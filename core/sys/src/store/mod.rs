@@ -189,6 +189,37 @@ pub struct FileVersion {
     pub written_from: Option<String>,
 }
 
+/// How long a file deleted from a person's tree is kept, in seconds from the
+/// second it was deleted: thirty days.
+pub const DELETED_KEPT_SECS: u64 = 30 * 24 * 60 * 60;
+
+/// A file that was deleted and is still kept ([`SealedObjectAccess::deleted`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeletedFile {
+    /// The id of its delete: what [`SealedObjectAccess::put_back`] and
+    /// [`SealedObjectAccess::delete_for_good`] name it by. The same on every
+    /// device that holds the delete.
+    pub id: String,
+    /// The key it was deleted from.
+    pub path: String,
+    /// True (unpadded) size, in bytes.
+    pub size: u64,
+    /// Unix second it was deleted, by the clock of the device that did.
+    pub at: u64,
+    /// When it is let go if nothing is done: `at` and [`DELETED_KEPT_SECS`].
+    pub expires: u64,
+}
+
+/// One file to put back ([`SealedObjectAccess::put_back`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PutBack {
+    /// The [`DeletedFile::id`].
+    pub id: String,
+    /// Another key, in the folder it was deleted from, to put it at: how a
+    /// file is put back beside the one now at its place. `None` is its place.
+    pub to: Option<std::path::PathBuf>,
+}
+
 /// Metadata about a stored object
 #[derive(Debug, Clone)]
 pub struct ObjectMetadata {
@@ -286,6 +317,10 @@ pub trait ObjectStorage: Send + Sync {
     async fn put(&self, key: &Path, data: &[u8]) -> ObjectStorageResult<()>;
 
     /// Delete an object
+    ///
+    /// This keeps nothing to put back. A file of the person's is deleted with
+    /// [`delete_kept`](SealedObjectAccess::delete_kept), which keeps it for
+    /// [`DELETED_KEPT_SECS`].
     ///
     /// # Arguments
     /// * `key` - Object key/path
@@ -618,7 +653,11 @@ pub trait SealedObjectAccess: ObjectStorage {
     /// by the snapshot alone.
     ///
     /// A snapshot records **live state only** — it carries no deletions for
-    /// paths already gone. That is safe because a device whose high-water mark
+    /// paths already gone, except where a person's file was deleted within
+    /// [`DELETED_KEPT_SECS`]: that path's entries are carried forward as they
+    /// were made, its deletes among them, so a device away for less than that
+    /// reads the delete, and a file put back since is told from one deleted.
+    /// Past that, omitting them is safe because a device whose high-water mark
     /// predates the retained window does not *merge*: it adopts the snapshot as
     /// its base state, exactly as a hosted service tells a client with too old
     /// a cursor to resync. Merging an ancient segment against a snapshot is the
@@ -647,9 +686,9 @@ pub trait SealedObjectAccess: ObjectStorage {
 
     /// Erase a path and **its entire history** (RFC-0047 `purge`).
     ///
-    /// Ordinary deletion is non-destructive on a store that keeps history: the
-    /// file leaves the current state and stays recoverable, which is what makes
-    /// a generous retention default safe to offer. `purge` is the way back out
+    /// Deleting a person's file keeps it ([`delete_kept`](Self::delete_kept)):
+    /// it leaves the current state and can be put back for thirty days, which
+    /// is what makes a generous retention default safe to offer. `purge` is the way back out
     /// of that bargain, and it is what lets retention be generous in the first
     /// place — a user who deletes something sensitive can insist it is gone.
     ///
@@ -659,7 +698,8 @@ pub trait SealedObjectAccess: ObjectStorage {
     /// segment that did. It therefore subsumes the whole log, not merely the
     /// part outside the retention window.
     ///
-    /// This removes the **record** as well as the content. Dropping only the
+    /// This removes the **record** as well as the content, and a file deleted
+    /// from the path that was still kept. Dropping only the
     /// bytes would leave entries saying that a path of some size existed at
     /// some time, which is most of what a user purging a file wants gone.
     ///
@@ -811,6 +851,66 @@ pub trait SealedObjectAccess: ObjectStorage {
     async fn restore_version(&self, key: &Path, content_id: &str) -> ObjectStorageResult<()> {
         let bytes = self.read_version(key, content_id).await?;
         self.put(key, &bytes).await
+    }
+
+    /// Delete the files at `keys` in one step and **keep** each for
+    /// [`DELETED_KEPT_SECS`]: it is no longer read, listed or found at its key,
+    /// it is in [`deleted`](Self::deleted), and its bytes are held.
+    ///
+    /// A key no file is at is passed over, and `NotFound` when none holds one.
+    /// The versions a file kept are released with it. An empty folder's own
+    /// entry is deleted and not kept.
+    ///
+    /// The default deletes each and keeps nothing, for a store with no pack
+    /// layer to keep it in.
+    async fn delete_kept(&self, keys: &[&Path]) -> ObjectStorageResult<()> {
+        for key in keys {
+            self.delete(key).await?;
+        }
+        Ok(())
+    }
+
+    /// Write `data` at `key`, and keep the file it replaces as
+    /// [`delete_kept`](Self::delete_kept) would, both in one step. With no
+    /// file there, or the same content, it is a write.
+    ///
+    /// The default is an ordinary write.
+    async fn replace_kept(&self, key: &Path, data: &[u8]) -> ObjectStorageResult<()> {
+        self.put(key, data).await
+    }
+
+    /// The files deleted and still kept, newest first. Empty from a store that
+    /// keeps none.
+    async fn deleted(&self) -> ObjectStorageResult<Vec<DeletedFile>> {
+        Ok(Vec::new())
+    }
+
+    /// Put deleted files back, in one step, each at its place or at the other
+    /// key in the same folder it is asked at. Its content is not written
+    /// again. The file returns without the versions it had kept.
+    ///
+    /// Returns the ids not put back: one whose place holds a file, which is
+    /// untouched and the deleted one still kept, and one no longer kept. Two
+    /// asked at one place are taken in the order given. A key outside the
+    /// folder the file was deleted from is refused, and nothing is put back.
+    async fn put_back(&self, back: &[PutBack]) -> ObjectStorageResult<Vec<String>> {
+        Ok(back.iter().map(|b| b.id.clone()).collect())
+    }
+
+    /// Let go of deleted files now, by id, on this device and on each other at
+    /// its next reconcile: none can be put back. An id no longer kept is
+    /// passed over.
+    async fn delete_for_good(&self, ids: &[String]) -> ObjectStorageResult<()> {
+        let _ = ids;
+        Ok(())
+    }
+
+    /// Let go of the files deleted `term` seconds or more before `now`, and
+    /// say how many went. It is written nowhere another device reads: each
+    /// lets go by its own clock.
+    async fn expire_deleted(&self, term: u64, now: u64) -> ObjectStorageResult<usize> {
+        let _ = (term, now);
+        Ok(0)
     }
 
     /// What `key`'s kept versions cost, in bytes: the content of every chunk

@@ -160,6 +160,23 @@ pub struct FileEntry {
     pub keep_versions: bool,
 }
 
+/// A file deleted from a path and still kept ([`Manifest::deleted`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeletedEntry {
+    /// The entry as it stood, with its versions switch off.
+    pub entry: FileEntry,
+    /// Unix second of the delete.
+    pub at: u64,
+}
+
+impl DeletedEntry {
+    /// The id of the delete that put this here, from `path`
+    /// ([`crate::history::delete_id`]): the same on every device.
+    pub fn id(&self, path: &str) -> String {
+        crate::history::delete_id(path, Some(&self.entry.content_id()), self.at)
+    }
+}
+
 /// For `skip_serializing_if`: an off switch is the absence of the field.
 fn is_false(b: &bool) -> bool {
     !*b
@@ -202,8 +219,7 @@ pub fn content_id_of_digests<'a>(digests: impl IntoIterator<Item = &'a str>) -> 
 /// manifest chunks dedupable and comparisons meaningful.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Manifest {
-    /// Format version. Currently 1: the manifest as the first release reads it,
-    /// every field below included.
+    /// Format version: 1, or 2 where [`deleted`](Self::deleted) is not empty.
     ///
     /// A field added after a release is written under a raised version whenever
     /// it is not empty, and when it is empty is absent from the bytes, which are
@@ -289,6 +305,17 @@ pub struct Manifest {
     /// for byte, the manifest it was before the map existed.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub retiring: BTreeMap<PackId, u64>,
+    /// path → the files deleted from it and still **kept**, oldest first.
+    ///
+    /// A liveness set, as `versions` is: an entry here is what holds a deleted
+    /// file's chunks until it is put back, deleted for good, or expires. It is
+    /// not a path: nothing that reads the tree answers from it.
+    ///
+    /// Changed only by [`set_deleted`](Self::set_deleted), which keeps
+    /// `version` to it. Empty is not serialized, and the manifest is then
+    /// version 1, byte for byte what it was before the field existed.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub deleted: BTreeMap<String, Vec<DeletedEntry>>,
 }
 
 impl Manifest {
@@ -302,7 +329,45 @@ impl Manifest {
             conflicts: BTreeMap::new(),
             versions: BTreeMap::new(),
             retiring: BTreeMap::new(),
+            deleted: BTreeMap::new(),
         }
+    }
+
+    /// Keep exactly `kept` of the files deleted from `path`.
+    pub fn set_deleted(&mut self, path: &str, mut kept: Vec<DeletedEntry>) {
+        if kept.is_empty() {
+            self.deleted.remove(path);
+        } else {
+            kept.sort_by_key(|d| d.at);
+            self.deleted.insert(path.to_owned(), kept);
+        }
+        self.version = if self.deleted.is_empty() { 1 } else { 2 };
+    }
+
+    /// Add `entry`, deleted from `path` at `at`, to what is kept.
+    pub fn keep_deleted(&mut self, path: &str, mut entry: FileEntry, at: u64) {
+        entry.keep_versions = false;
+        let mut kept = self.deleted.remove(path).unwrap_or_default();
+        kept.push(DeletedEntry { entry, at });
+        self.set_deleted(path, kept);
+    }
+
+    /// Take the file the delete `id` left out of what is kept from `path`.
+    pub fn take_deleted(&mut self, path: &str, id: &str) -> Option<DeletedEntry> {
+        let mut kept = self.deleted.get(path)?.clone();
+        let taken = kept.iter().position(|d| d.id(path) == id).map(|i| kept.remove(i))?;
+        self.set_deleted(path, kept);
+        Some(taken)
+    }
+
+    /// The newest file deleted from `path` that is still kept.
+    pub fn newest_deleted(&self, path: &str) -> Option<&DeletedEntry> {
+        self.deleted.get(path)?.last()
+    }
+
+    /// The entry of every file deleted and still kept.
+    pub fn deleted_entries(&self) -> impl Iterator<Item = &FileEntry> {
+        self.deleted.values().flatten().map(|d| &d.entry)
     }
 
     /// Whether `r` may be reused by a write: its pack is not one that lives
@@ -337,9 +402,14 @@ impl Manifest {
             Ok(m) => m,
             Err(e) => return Err(refusal_or_malformed(bytes, e)),
         };
-        if manifest.version != 1 {
+        if !matches!(manifest.version, 1 | 2) {
             return Err(ManifestDecodeError::Malformed(ObjectStorageError::BackendError(
                 format!("unsupported manifest version {}", manifest.version),
+            )));
+        }
+        if manifest.version == 1 && !manifest.deleted.is_empty() {
+            return Err(ManifestDecodeError::Malformed(ObjectStorageError::BackendError(
+                "a version 1 manifest names deleted files, which version 2 added".into(),
             )));
         }
         Ok(manifest)
@@ -349,15 +419,15 @@ impl Manifest {
 /// Why a manifest did not decode.
 ///
 /// The two are told apart because they ask for different things of a reader
-/// (`crate::packed::load_committed`). A refused pack id is a version-1
-/// manifest, well formed in every other way, with a ref a device wrote
+/// (`crate::packed::load_committed`). A refused pack id is a
+/// manifest of a version this code reads, well formed in every other way, with a ref a device wrote
 /// wrongly: the generation can be passed over and what only it names held. A
 /// malformed one, including one of a version this code does not read, may be
 /// a newer device's correct write, and passing over it would build past that
 /// device: the load fails, as it always did.
 #[derive(Debug)]
 pub enum ManifestDecodeError {
-    /// A version-1 manifest that decodes once its refused pack ids are set
+    /// A manifest of a version this code reads that decodes once its refused pack ids are set
     /// aside; the first refusal (kotton #273).
     PackIdRefused(crate::NotCanonical),
     /// Anything else: not a manifest chunk, not JSON, not this shape, or not
@@ -387,7 +457,7 @@ impl From<ManifestDecodeError> for ObjectStorageError {
 /// did not parse (`parse_error`). Only on the failure path: a manifest that
 /// parses never reaches it.
 ///
-/// It is a refusal when the JSON is version 1 and, with every refused
+/// It is a refusal when the JSON is of a version this code reads and, with every refused
 /// `pack_id` replaced by an admitted placeholder, it parses. Anything else is
 /// malformed, reported with the parse error itself.
 ///
@@ -407,7 +477,8 @@ fn refusal_or_malformed(bytes: &[u8], parse_error: serde_json::Error) -> Manifes
     let Ok(StrictValue(mut value)) = serde_json::from_slice::<StrictValue>(bytes) else {
         return malformed();
     };
-    if value.get("version").and_then(serde_json::Value::as_u64) != Some(1) {
+    let version = value.get("version").and_then(serde_json::Value::as_u64);
+    if !matches!(version, Some(1 | 2)) || (version == Some(1) && value.get("deleted").is_some()) {
         return malformed();
     }
     let mut first_refused = None;
@@ -655,8 +726,8 @@ mod tests {
 
     /// **Only a refused pack id is a refusal** (kotton #273). The reader
     /// passes over a generation for [`ManifestDecodeError::PackIdRefused`] and
-    /// fails on anything else, so that variant must mean exactly "a version-1
-    /// manifest, well formed but for its pack ids". A bad id beside another
+    /// fails on anything else, so that variant must mean exactly "a manifest
+    /// of a version this code reads, well formed but for its pack ids". A bad id beside another
     /// defect, or in a manifest of another version, is malformed; so is one
     /// that names a key twice, whichever key and wherever (kotton #317).
     #[test]
@@ -687,7 +758,7 @@ mod tests {
         for (what, json) in [
             ("two pack_id keys in one ref, the second refused", duplicate_pack_id),
             ("a duplicate key after a bad id", duplicate_after_bad_id),
-            ("another version", with_bad_id.replace("\"version\":1", "\"version\":2")),
+            ("another version", with_bad_id.replace("\"version\":1", "\"version\":3")),
             ("a bad size beside it", with_bad_id.replace("\"size\":", "\"size\":\"x\",\"was\":")),
             ("not JSON", with_bad_id[..with_bad_id.len() / 2].to_string()),
         ] {
@@ -698,9 +769,9 @@ mod tests {
                 decode(&json)
             );
         }
-        let v2 = serde_json::to_string(&good).unwrap().replace("\"version\":1", "\"version\":2");
-        match decode(&v2) {
-            Err(ManifestDecodeError::Malformed(e)) => assert!(e.to_string().contains("unsupported manifest version 2"), "{e}"),
+        let v3 = serde_json::to_string(&good).unwrap().replace("\"version\":1", "\"version\":3");
+        match decode(&v3) {
+            Err(ManifestDecodeError::Malformed(e)) => assert!(e.to_string().contains("unsupported manifest version 3"), "{e}"),
             other => panic!("a newer version was not malformed: {other:?}"),
         }
         assert!(matches!(
@@ -748,16 +819,42 @@ mod tests {
         assert!(m.reusable(&m.files["notes/2026/trip.md"].chunks[0]));
 
         // A version this code does not read is still refused, map or none.
-        relocking.version = 2;
+        relocking.version = 3;
         assert!(Manifest::from_chunk(&relocking.to_chunk().unwrap()).is_err());
     }
 
     #[test]
     fn an_unsupported_version_is_refused() {
         let mut m = sample();
-        m.version = 2;
+        m.version = 3;
         let framed = m.to_chunk().unwrap();
         assert!(Manifest::from_chunk(&framed).is_err());
+    }
+
+    /// **A manifest that keeps a deleted file is version 2**, which a build
+    /// that reads only version 1 refuses rather than reads past. With none it
+    /// is version 1 and says nothing of the field, and a version 1 that names
+    /// deleted files is refused here.
+    #[test]
+    fn a_manifest_is_version_2_exactly_while_it_keeps_a_deleted_file() {
+        let path = "files/notes/trip.md";
+        let before = sample().to_chunk().unwrap();
+        let mut m = sample();
+        let entry = m.files["notes/2026/trip.md"].clone();
+        m.keep_deleted(path, entry.clone(), 1_700_000_100);
+        let json = serde_json::to_string(&m).unwrap();
+        assert!(json.starts_with(r#"{"version":2,"#), "{json}");
+        assert_eq!(Manifest::from_chunk(&m.to_chunk().unwrap()).unwrap(), m);
+
+        let as_one = json.replacen(r#""version":2"#, r#""version":1"#, 1);
+        assert!(Manifest::from_chunk(&frame_chunk(ChunkKind::Manifest, as_one.as_bytes())).is_err());
+        let refused = json.replace("\"_pack/c-", "\"_pack/x-");
+        let refused = frame_chunk(ChunkKind::Manifest, refused.as_bytes());
+        assert!(matches!(Manifest::decode(&refused), Err(ManifestDecodeError::PackIdRefused(_))));
+
+        let id = m.newest_deleted(path).unwrap().id(path);
+        assert_eq!(m.take_deleted(path, &id).unwrap().entry, entry);
+        assert_eq!(m.to_chunk().unwrap(), before, "a manifest that keeps nothing deleted is not what it was");
     }
 
     /// The digest is content identity: same payload, same digest; one byte off,

@@ -179,6 +179,15 @@
 //! that lands on a path while a pass is packing it is what the store reads
 //! after the pass.
 //!
+//! That is a delete that keeps nothing, and it is what the daemon's own
+//! records are deleted by. **A file deleted from the person's tree is kept**:
+//! `delete_kept` commits at once, moving the file's entry from the manifest's
+//! `files` to its `deleted`, where it holds its chunks as a kept version does,
+//! until it is put back, deleted for good, or thirty days pass
+//! (`DELETED_KEPT_SECS`). A file not yet packed is packed first, so no such
+//! delete removes bytes. Letting go of one frees its chunks for compaction to
+//! reclaim on its own schedule, like any others nothing names.
+//!
 //! A delete writes the tombstone before it removes the loose copy, so a delete
 //! that stops partway leaves the file deleted or whole, never its earlier
 //! packed version standing in its place (`delete`).
@@ -265,9 +274,10 @@
 //! sync.
 
 use crate::chunker::chunk_boundaries;
-use crate::history::{Entry as HistoryEntry, Segment, SegmentName};
+use crate::fs_view::kept_when_deleted;
+use crate::history::{delete_id, is_delete_id, Entry as HistoryEntry, Segment, SegmentName};
 use crate::manifest::{
-    chunk_digest, frame_chunk, unframe_chunk, ChunkKind, FileEntry, Manifest, ManifestDecodeError,
+    chunk_digest, frame_chunk, unframe_chunk, ChunkKind, DeletedEntry, FileEntry, Manifest, ManifestDecodeError,
     PackChunkRef,
 };
 use crate::pack::{open_pack, read_chunk_from_plaintext, scan_chunks, ChunkRef};
@@ -283,9 +293,9 @@ use chacha20poly1305::{
     ChaCha20Poly1305, Nonce,
 };
 use kotton_sys::store::{
-    CompactSummary, FileVersion, ObjectMetadata, ObjectSink, ObjectStorage, ObjectStorageError,
+    CompactSummary, DeletedFile, FileVersion, ObjectMetadata, ObjectSink, ObjectStorage, ObjectStorageError,
     ObjectStorageResult, PackSummary, ReconcileSummary, RecordSegmentView, ScanRecovery,
-    SealedObjectAccess, SnapshotSummary, SyncableStore,
+    PutBack, SealedObjectAccess, SnapshotSummary, SyncableStore, DELETED_KEPT_SECS,
 };
 use kotton_sys::store::{children_of, names_after, Backing};
 use rand::RngCore as _;
@@ -674,8 +684,8 @@ struct Tombstones {
 /// the store, its passes and its sinks.
 ///
 /// A path in `names` or `decides` says that some pass holds it, not which: the
-/// rules built on it rest on one pass at a time on a store, which the mount's
-/// lock gives every caller of a pass.
+/// rules built on it rest on one pass at a time on a store
+/// (`PackState::pass_lock`).
 #[derive(Default)]
 struct InFlight {
     /// The loose paths a pass may name in the manifest it commits. A streamed
@@ -701,8 +711,8 @@ struct TakenOut {
     streaming: bool,
 }
 
-/// The path a streamed write commits on, held from the start of its commit to
-/// its end. Taking it takes the path out of any pass in flight, whose commit
+/// The path a streamed write, or a put back, commits on, held from the start of
+/// its commit to its end. Taking it takes the path out of any pass in flight, whose commit
 /// would otherwise name or delete the path over the stream's. While the
 /// stream decides the path, it may clear the tombstone there and remove the
 /// loose copy there, which it supersedes; once a put or a delete lands on the
@@ -933,6 +943,12 @@ struct PackState {
     commit_lock: Arc<tokio::sync::Mutex<()>>,
     known: Arc<Known>,
     sweep_lock: Arc<tokio::sync::RwLock<()>>,
+    /// Held by a packing pass for its whole length.
+    pass_lock: tokio::sync::Mutex<()>,
+    /// The ids of the deletes this device made, or saw in a base or a replay,
+    /// in a second not yet past
+    /// ([`PackState::is_a_second_delete`]).
+    delete_ids: Mutex<BTreeMap<String, u64>>,
     /// Held by a pack arriving through the sealed door while it lands
     /// ([`land_pack`]): the backing's one, whatever the pack key, which a
     /// fetch on open into the same shelf takes too (`crate::landing`).
@@ -974,6 +990,51 @@ impl PackState {
     /// only writer ([`PackedObjectStorage::new`]).
     fn own(k_pack: &[u8; 32]) -> Arc<Self> {
         Arc::new(PackState { key_digest: Self::key_digest(k_pack), ..PackState::default() })
+    }
+
+    /// Whether a delete of `content` from `path` at `at` would have the id of
+    /// one already made. An id is taken from the path, the content and the
+    /// second, so a file deleted, put back and deleted again inside one second
+    /// would be two deletes of one id, and the put back would undo both: the
+    /// later one waits for the next second.
+    fn is_a_second_delete(&self, base: &Manifest, path: &str, content: &str, at: u64) -> bool {
+        let mut committed = self.delete_ids.lock().unwrap();
+        committed.retain(|_, made| *made >= at);
+        let id = delete_id(path, Some(content), at);
+        committed.contains_key(&id) || base.deleted.get(path).into_iter().flatten().any(|d| d.id(path) == id)
+    }
+
+    /// Remember the deletes a commit made, and those its base kept, which it
+    /// may have put back or let go of, for
+    /// [`is_a_second_delete`](Self::is_a_second_delete).
+    fn deletes_committed(&self, base: &Manifest, deleted: &[Deletes]) {
+        let now = now_secs().unwrap_or(0);
+        let mut committed = self.delete_ids.lock().unwrap();
+        for (path, d) in base.deleted.iter().flat_map(|(path, kept)| kept.iter().map(move |d| (path, d))) {
+            if d.at >= now {
+                committed.insert(d.id(path), d.at);
+            }
+        }
+        for d in deleted.iter().filter(|d| d.for_good.is_none()) {
+            let content = base.files.get(&d.path).map(FileEntry::content_id);
+            committed.insert(delete_id(&d.path, content.as_deref(), d.at), d.at);
+        }
+    }
+
+    /// Remember the deletes of a person's files a reconcile replayed, for
+    /// [`is_a_second_delete`](Self::is_a_second_delete): one let go of, or put
+    /// back, by the time it arrived is in no base.
+    fn deletes_replayed<'a>(&self, segments: impl Iterator<Item = &'a Segment>) {
+        let now = now_secs().unwrap_or(0);
+        let mut seen = self.delete_ids.lock().unwrap();
+        seen.retain(|_, made| *made >= now);
+        for entry in segments.flat_map(|segment| &segment.entries) {
+            if let HistoryEntry::ObjectDelete { path, parent, at } = entry {
+                if *at >= now && kept_when_deleted(path) {
+                    seen.insert(delete_id(path, parent.as_deref(), *at), *at);
+                }
+            }
+        }
     }
 
     /// What tells one pack key's state from another's: SHA-256 over a label
@@ -1370,6 +1431,9 @@ impl<S: LooseObjectSource + 'static> PackedObjectStorage<S> {
     /// stream's commit has moved it; each build names no path a stream has
     /// taken since the listing, and applies no tombstone there.
     async fn run_pack_pass(&self) -> ObjectStorageResult<PackSummary> {
+        // One pass at a time on a store: a delete that packs first is not
+        // under the mount's lock, which keeps the other callers apart.
+        let _one_pass = self.state.pass_lock.lock().await;
         // The set this pass applies and the loose objects it packs are read
         // under the tombstone lock, and the paths it is about to name are
         // registered before the lock goes: a delete either lands before and is
@@ -1482,13 +1546,13 @@ impl<S: LooseObjectSource + 'static> PackedObjectStorage<S> {
             // where a put, a delete or a streamed write has landed on the
             // path since the pass read the set: what landed is newer.
             let packed_now: BTreeSet<&str> = planned.iter().map(String::as_str).collect();
-            let mut deleted_paths: Vec<(String, u64)> = Vec::new();
+            let mut deleted_paths: Vec<Deletes> = Vec::new();
             for (path, at) in &tombs.deleted {
                 if packing.decides(path)
                     && !packed_now.contains(path.as_str())
                     && new_manifest.files.remove(path).is_some()
                 {
-                    deleted_paths.push((path.clone(), *at));
+                    deleted_paths.push(Deletes { path: path.clone(), at: *at, for_good: None });
                 }
             }
             // What this pass superseded, kept where the file keeps its versions
@@ -1707,6 +1771,12 @@ impl<S: LooseObjectSource + 'static> PackedObjectStorage<S> {
             }
         }
 
+        // And the files deleted and still kept: what holds them until they are
+        // put back, deleted for good, or expire is that they are named here.
+        for r in base_manifest.deleted_entries().flat_map(|entry| &entry.chunks) {
+            live.entry(r.digest.clone()).or_insert_with(|| r.clone());
+        }
+
         // Packs are fixed-size, so capacity is the denominator for every live
         // fraction and no pack has to be opened to be measured.
         let capacity = crate::pack::max_payload();
@@ -1885,7 +1955,13 @@ impl<S: LooseObjectSource + 'static> PackedObjectStorage<S> {
                 }
             }
         }
-        // Kept versions follow their chunks, for the reason retained losers do.
+        // Kept versions and kept deleted files follow their chunks, for the
+        // reason retained losers do.
+        for r in new_manifest.deleted.values_mut().flatten().flat_map(|d| &mut d.entry.chunks) {
+            if let Some(new_ref) = moved.get(&r.digest) {
+                *r = new_ref.clone();
+            }
+        }
         for entries in new_manifest.versions.values_mut() {
             for entry in entries.iter_mut() {
                 for r in &mut entry.chunks {
@@ -1938,6 +2014,18 @@ impl<S: LooseObjectSource + 'static> PackedObjectStorage<S> {
                     return Err(ObjectStorageError::BackendError(format!(
                         "compaction refused: a kept version of {path} still references pack \
                          {} slated for retirement; no pack retired",
+                        r.pack_id
+                    )));
+                }
+            }
+        }
+
+        for (path, kept) in &new_manifest.deleted {
+            for r in kept.iter().flat_map(|d| &d.entry.chunks) {
+                if to_retire.contains(&r.pack_id) {
+                    return Err(ObjectStorageError::BackendError(format!(
+                        "compaction refused: a deleted file kept from {path} still references \
+                         pack {} slated for retirement; no pack retired",
                         r.pack_id
                     )));
                 }
@@ -2127,12 +2215,24 @@ impl<S: LooseObjectSource + 'static> PackedObjectStorage<S> {
         // entries are carried forward verbatim below instead, and the union of
         // entries for that path is then exactly what it was before this pass:
         // replay is a function of that set, so it reaches the same answer.
-        let kept: BTreeSet<String> = manifest
+        let mut kept: BTreeSet<String> = manifest
             .files
             .iter()
             .filter(|(p, e)| e.keep_versions && exclude != Some(p.as_str()))
             .map(|(p, _)| p.clone())
             .collect();
+        // So is a path a file was deleted from within the term: the delete is
+        // what a device that was away reads to delete it too, and what a put
+        // back names. After the term the path collapses as any other, and no
+        // base carries its delete.
+        let now = now_secs().unwrap_or(0);
+        for entry in segments.iter().flat_map(|(_, s)| &s.entries) {
+            if let HistoryEntry::ObjectDelete { path, at, .. } = entry {
+                if within_term(*at, now) && kept_when_deleted(path) && exclude != Some(path.as_str()) {
+                    kept.insert(path.clone());
+                }
+            }
+        }
         for (path, v) in state.live() {
             if exclude == Some(path) || kept.contains(path) {
                 continue;
@@ -2142,8 +2242,11 @@ impl<S: LooseObjectSource + 'static> PackedObjectStorage<S> {
                 digest: v.digest.clone().unwrap_or_default(),
                 size: v.size,
                 // The snapshot *is* the base state, so its entries claim no
-                // predecessor: nothing before it survives to be a parent.
-                parent: None,
+                // predecessor: nothing before it survives to be a parent. A
+                // write that came after a delete says so still: the delete
+                // may be in a segment a drive kept, and it did not delete
+                // this.
+                parent: v.parent.clone().filter(|p| is_delete_id(p)),
                 at: v.at,
                 // Nor where it came from, for the same reason. A file whose
                 // written-from matters to a person keeps its versions, and its
@@ -2171,13 +2274,19 @@ impl<S: LooseObjectSource + 'static> PackedObjectStorage<S> {
                 .map(|(_, s)| s.clone())
                 .collect()
         };
+        // Oldest first, by the moment replay orders them by: an entry's place
+        // in its segment is part of that, and the order of the log is only the
+        // order a scan met its segments in once the store has reconciled.
+        let mut carried: Vec<((u64, String, u64, usize), HistoryEntry)> = Vec::new();
         for seg in subsumed(&segments) {
-            for entry in seg.entries {
+            for (place, entry) in seg.entries.into_iter().enumerate() {
                 if entry.path().is_some_and(|p| kept.contains(p)) {
-                    snapshot.entries.push(entry);
+                    carried.push(((entry.at(), seg.writer.clone(), seg.seq, place), entry));
                 }
             }
         }
+        carried.sort_by(|a, b| a.0.cmp(&b.0));
+        snapshot.entries.extend(carried.into_iter().map(|(_, entry)| entry));
         let records_captured = match record_rows {
             Some(rows) => {
                 // Bounding: the caller's current merged state replaces the
@@ -2214,9 +2323,10 @@ impl<S: LooseObjectSource + 'static> PackedObjectStorage<S> {
 
         if let Some(path) = exclude {
             manifest.files.remove(path);
-            // A purge erases a path's entire history, and a kept version is
-            // history with its bytes still attached.
+            // A purge erases a path's entire history, and a kept version, or a
+            // kept deleted file, is history with its bytes still attached.
             manifest.versions.remove(path);
+            manifest.set_deleted(path, Vec::new());
         }
         manifest.generation = generation;
         manifest.log = std::iter::once(snapshot_ref.clone())
@@ -2377,12 +2487,15 @@ impl<S: LooseObjectSource + 'static> PackedObjectStorage<S> {
                 .collect::<Vec<_>>(),
         );
 
+        self.state.deletes_replayed(segments.iter().map(|(_, _, segment)| segment));
+
         // Where the bytes are: any manifest in the pack set that describes this
         // content will do, because a content id is content-addressed and a peer
         // materialising the same bytes produces the same entry.
         let mut by_content: HashMap<String, FileEntry> = HashMap::new();
         for m in &manifests {
-            for entry in m.files.values() {
+            let not_current = m.versions.values().chain(m.conflicts.values()).flatten();
+            for entry in m.files.values().chain(m.deleted_entries()).chain(not_current) {
                 by_content
                     .entry(entry.content_id())
                     .or_insert_with(|| entry.clone());
@@ -2426,6 +2539,20 @@ impl<S: LooseObjectSource + 'static> PackedObjectStorage<S> {
             }
         }
 
+        // The files deleted within the term and not since put back or let go,
+        // wherever they were deleted. A path no person's file is at is not
+        // kept: the log says a record of the daemon's was deleted in the same
+        // words, and only its path tells the two apart.
+        let now = now_secs().unwrap_or(0);
+        let mut deleted = Manifest::new();
+        for (path, deletes) in state.deleted.iter().filter(|(path, _)| kept_when_deleted(path)) {
+            for v in deletes.iter().filter(|v| within_term(v.at, now)) {
+                if let Some(entry) = v.parent.as_deref().and_then(|content| by_content.get(content)) {
+                    deleted.keep_deleted(path, entry.clone(), v.at);
+                }
+            }
+        }
+
         let paths_changed = files
             .iter()
             .filter(|(p, e)| {
@@ -2442,6 +2569,8 @@ impl<S: LooseObjectSource + 'static> PackedObjectStorage<S> {
         let base = manifest.clone();
         manifest.files = files;
         keep_what_was_superseded(&base, &mut manifest);
+        manifest.deleted = deleted.deleted;
+        manifest.version = deleted.version;
         manifest.conflicts = retained;
         manifest.log = segments.iter().map(|(r, _, _)| r.clone()).collect();
         manifest.generation = generation;
@@ -2967,7 +3096,7 @@ enum Checked {
 
 /// Every pack the generation whose manifest is `manifest`, kept in
 /// `manifest_pack`, names: the packs its files, its retained losing versions,
-/// its kept versions and its history segments point into, and the pack the
+/// its kept versions, its kept deleted files and its history segments point into, and the pack the
 /// manifest itself is in. Delete any one of these and the generation names
 /// what is gone: it no longer opens as a fallback, or opens on a file it
 /// cannot read.
@@ -2977,10 +3106,14 @@ fn packs_named(manifest: &Manifest, manifest_pack: &PackId) -> BTreeSet<PackId> 
     for entry in manifest.files.values() {
         named.extend(entry.chunks.iter().map(|r| r.pack_id.clone()));
     }
-    for entries in manifest.conflicts.values().chain(manifest.versions.values()) {
-        for entry in entries {
-            named.extend(entry.chunks.iter().map(|r| r.pack_id.clone()));
-        }
+    for entry in manifest
+        .conflicts
+        .values()
+        .chain(manifest.versions.values())
+        .flatten()
+        .chain(manifest.deleted_entries())
+    {
+        named.extend(entry.chunks.iter().map(|r| r.pack_id.clone()));
     }
     named.extend(manifest.log.iter().map(|r| r.pack_id.clone()));
     named
@@ -3322,8 +3455,8 @@ async fn read_framed_chunk_from<S: SealedObjectAccess + ?Sized>(
 /// its digest, and the manifest has been parsed back into exactly what was
 /// committed.
 ///
-/// `written` names the paths this change writes and `deleted` the paths it
-/// removes — together they are the history segment's contents and the set
+/// `written` names the paths this change writes and `deleted` the deletes it
+/// makes — together they are the history segment's contents and the set
 /// verified before anything is deleted. `intact` says what a failure leaves untouched, because the caller
 /// knows what it has not yet retired and this does not.
 ///
@@ -3342,8 +3475,8 @@ async fn commit_new_state<S: SealedObjectAccess + ?Sized>(
     new_manifest: &mut Manifest,
     base_gen: u64,
     written: &[String],
-    deleted: &[(String, u64)],
-    written_from: &BTreeMap<String, String>,
+    deleted: &[Deletes],
+    made_from: &BTreeMap<String, MadeFrom>,
     intact: &str,
 ) -> ObjectStorageResult<Result<(u64, usize, String), Superseded>> {
     // Stamped before serialization so the sealed manifest carries the
@@ -3392,24 +3525,29 @@ async fn commit_new_state<S: SealedObjectAccess + ?Sized>(
 
             for path in written {
                 let entry = &new_manifest.files[path];
-                let parent = base_manifest.files.get(path).map(|e| e.content_id());
+                // A write that says where it came from is recorded as saying
+                // so — a restore and a put back do. Any other write was made
+                // from the version this store held when it landed, which is
+                // the one any writer reading the file would have opened.
+                let MadeFrom { parent, written_from } = match made_from.get(path) {
+                    Some(made_from) => made_from.clone(),
+                    None => MadeFrom::held(base_manifest, path),
+                };
                 segment.entries.push(HistoryEntry::ObjectWrite {
                     path: path.clone(),
                     digest: entry.content_id(),
                     size: entry.size,
-                    // A write that says where it came from is recorded as
-                    // saying so — a restore does. Any other write was made from
-                    // the version this store held when it landed, which is the
-                    // one any writer reading the file would have opened.
-                    written_from: written_from.get(path).cloned().or_else(|| parent.clone()),
+                    written_from,
                     parent,
                     at: entry.modified.or_else(now_secs).unwrap_or(0),
                 });
             }
-            for (path, at) in deleted {
+            for Deletes { path, at, for_good } in deleted {
                 segment.entries.push(HistoryEntry::ObjectDelete {
                     path: path.clone(),
-                    parent: base_manifest.files.get(path).map(|e| e.content_id()),
+                    parent: for_good
+                        .clone()
+                        .or_else(|| base_manifest.files.get(path).map(|e| e.content_id())),
                     at: *at,
                 });
             }
@@ -3472,6 +3610,45 @@ async fn commit_new_state<S: SealedObjectAccess + ?Sized>(
     Ok(commit_on_base(store, k_pack, commit_lock, base_gen, manifest_ref)
         .await?
         .map(|key| (generation, packs_written, key)))
+}
+
+/// A delete a commit logs.
+struct Deletes {
+    path: String,
+    at: u64,
+    /// The id of the delete whose file this lets go for good, or `None` for a
+    /// delete of the file the base held at the path.
+    for_good: Option<String>,
+}
+
+/// What a write a commit logs came after, and where its content came from
+/// ([`HistoryEntry::ObjectWrite`]).
+#[derive(Clone)]
+struct MadeFrom {
+    parent: Option<String>,
+    written_from: Option<String>,
+}
+
+impl MadeFrom {
+    /// A write made on what `base` holds at `path`: the file there, or, where
+    /// there is none, the newest delete of one still kept, by its id. Nothing
+    /// was open there, so such a write was written from nothing.
+    fn held(base: &Manifest, path: &str) -> Self {
+        match base.files.get(path).map(FileEntry::content_id) {
+            Some(held) => Self { parent: Some(held.clone()), written_from: Some(held) },
+            None => Self { parent: base.newest_deleted(path).map(|d| d.id(path)), written_from: None },
+        }
+    }
+}
+
+/// How long a delete that would share another's id waits before it asks the
+/// clock again.
+const SECOND_DELETE_WAIT: std::time::Duration = std::time::Duration::from_millis(50);
+
+/// Whether a file deleted at `at` is still kept at `now`
+/// ([`DELETED_KEPT_SECS`]).
+fn within_term(at: u64, now: u64) -> bool {
+    at.saturating_add(DELETED_KEPT_SECS) > now
 }
 
 /// A commit not made because the generation it built on is no longer the
@@ -3610,6 +3787,9 @@ struct PackStreamSink<S: LooseObjectSource + 'static> {
     seen: HashMap<String, PackChunkRef>,
     /// True size of everything pushed so far.
     size: u64,
+    /// The file this write replaces is kept as a deleted file is
+    /// ([`PackedObjectStorage::replace_kept`]).
+    keeps_replaced: bool,
 }
 
 impl<S: LooseObjectSource + 'static> PackStreamSink<S> {
@@ -3650,7 +3830,13 @@ impl<S: LooseObjectSource + 'static> ObjectSink for PackStreamSink<S> {
         // names it or applies a tombstone to it, and a put or a delete that
         // lands on it from now on is what the store reads after this commit.
         let claim = StreamClaim::take(Arc::clone(&self.packing), self.path.clone());
+        self.commit_claimed(claim).await
+    }
+}
 
+impl<S: LooseObjectSource + 'static> PackStreamSink<S> {
+    /// [`commit`](ObjectSink::commit), the path claimed.
+    async fn commit_claimed(&mut self, claim: StreamClaim) -> ObjectStorageResult<()> {
         let mut chunker = std::mem::take(&mut self.chunker);
         for chunk in chunker.finish() {
             self.place(&chunk).await?;
@@ -3682,10 +3868,39 @@ impl<S: LooseObjectSource + 'static> ObjectSink for PackStreamSink<S> {
                     None => (0, ShelfReading::default(), Manifest::new()),
                 };
             let mut new_manifest = base_manifest.clone();
+            // What a replacing write replaces is deleted in the same commit,
+            // and the write names that delete. The same contents again replace
+            // nothing.
+            let mut deleted: Vec<Deletes> = Vec::new();
+            let mut made_from = BTreeMap::new();
+            if let Some(replaced) = base_manifest
+                .files
+                .get(&self.path)
+                .filter(|held| self.keeps_replaced && held.content_id() != entry.content_id())
+            {
+                let content = replaced.content_id();
+                let at = now_secs().unwrap_or(0);
+                if self._state.is_a_second_delete(&base_manifest, &self.path, &content, at) {
+                    tokio::time::sleep(SECOND_DELETE_WAIT).await;
+                    continue;
+                }
+                new_manifest.keep_deleted(&self.path, replaced.clone(), at);
+                made_from.insert(
+                    self.path.clone(),
+                    MadeFrom { parent: Some(delete_id(&self.path, Some(&content), at)), written_from: None },
+                );
+                deleted.push(Deletes { path: self.path.clone(), at, for_good: None });
+            }
             new_manifest.files.insert(self.path.clone(), entry.clone());
             // A streamed write supersedes like any other: the file's switch
             // decides whether what it replaced is kept.
             keep_what_was_superseded(&base_manifest, &mut new_manifest);
+            if !deleted.is_empty() {
+                // The replaced file was deleted, and its switch and versions
+                // go with it, as they do in `delete_kept`.
+                new_manifest.versions.remove(&self.path);
+                new_manifest.files.insert(self.path.clone(), entry.clone());
+            }
 
             match commit_new_state(
                 &*self.store,
@@ -3697,13 +3912,16 @@ impl<S: LooseObjectSource + 'static> ObjectSink for PackStreamSink<S> {
                 &mut new_manifest,
                 base_gen,
                 &written,
-                &[],
-                &BTreeMap::new(),
+                &deleted,
+                &made_from,
                 intact,
             )
             .await?
             {
-                Ok((generation, _, key)) => break (generation, reading, new_manifest, key),
+                Ok((generation, _, key)) => {
+                    self._state.deletes_committed(&base_manifest, &deleted);
+                    break (generation, reading, new_manifest, key);
+                }
                 Err(moved) => {
                     builds += 1;
                     if builds >= BUILDS_ON_A_MOVED_BASE {
@@ -4133,6 +4351,7 @@ impl<S: LooseObjectSource + 'static> PackedObjectStorage<S> {
 /// like any other dead chunk.
 fn keep_what_was_superseded(base: &Manifest, next: &mut Manifest) {
     let mut versions: BTreeMap<String, Vec<FileEntry>> = BTreeMap::new();
+    let mut put_back = Vec::new();
     for (path, entry) in next.files.iter_mut() {
         // Entries rebuilt from elsewhere — reconciliation takes them from any
         // manifest holding the same content — carry whatever switch that
@@ -4140,6 +4359,7 @@ fn keep_what_was_superseded(base: &Manifest, next: &mut Manifest) {
         // only here.
         entry.keep_versions = false;
         let Some(before) = base.files.get(path) else {
+            put_back.push(path.clone());
             continue;
         };
         if !before.keep_versions {
@@ -4163,6 +4383,22 @@ fn keep_what_was_superseded(base: &Manifest, next: &mut Manifest) {
         }
     }
     next.versions = versions;
+    for path in put_back {
+        put_back_by_writing(base, next, &path);
+    }
+}
+
+/// A write at `path`, where `base` held no file, of the contents of the newest
+/// file deleted from it is that file put back: it names the delete
+/// ([`MadeFrom::held`]), and the file is at its path, so it is no longer kept
+/// as deleted. Replay reads the log the same way.
+fn put_back_by_writing(base: &Manifest, next: &mut Manifest, path: &str) {
+    let written = next.files.get(path).map(FileEntry::content_id);
+    if let Some(newest) = base.newest_deleted(path) {
+        if written == Some(newest.entry.content_id()) {
+            next.take_deleted(path, &newest.id(path));
+        }
+    }
 }
 
 /// The content id `bytes` would have once packed — the same value
@@ -4423,20 +4659,8 @@ impl<S: LooseObjectSource + 'static> PackedObjectStorage<S> {
             .and_then(|kept| kept.iter().find(|e| e.content_id() == content_id))
             .ok_or_else(not_found)?;
 
-        // A chunk placed only in a retiring pack is not reused: it is read
-        // from its tree, verified, and sealed again here, under the same
-        // digest, so the content id is the version's.
         let mut writer = PackWriter::content(Arc::clone(&self.inner), self.k_pack);
-        let mut chunks = Vec::with_capacity(kept.chunks.len());
-        for r in &kept.chunks {
-            if base.reusable(r) {
-                chunks.push(r.clone());
-                continue;
-            }
-            let plaintext = self.open_placed(&base, &r.pack_id).await?;
-            let framed = framed_from_plaintext(&plaintext, r)?;
-            chunks.push(writer.push(framed, &r.digest).await?);
-        }
+        let chunks = self.reused(&base, kept, &mut writer).await?;
         let mut next = (*base).clone();
         next.files.insert(
             canon.clone(),
@@ -4460,7 +4684,10 @@ impl<S: LooseObjectSource + 'static> PackedObjectStorage<S> {
             base_gen,
             std::slice::from_ref(&canon),
             &[],
-            &BTreeMap::from([(canon.clone(), content_id.to_owned())]),
+            &BTreeMap::from([(
+                canon.clone(),
+                MadeFrom { parent: Some(current.content_id()), written_from: Some(content_id.to_owned()) },
+            )]),
             intact,
         )
         .await?;
@@ -4481,6 +4708,29 @@ impl<S: LooseObjectSource + 'static> PackedObjectStorage<S> {
         Ok(())
     }
 
+    /// The chunks of `kept`, an entry `base` holds, for a write of the same
+    /// content. A chunk placed only in a retiring pack is not reused: it is
+    /// read from its tree, verified, and sealed again into `writer`, under the
+    /// same digest, so the content id is the entry's.
+    async fn reused(
+        &self,
+        base: &Manifest,
+        kept: &FileEntry,
+        writer: &mut PackWriter<S>,
+    ) -> ObjectStorageResult<Vec<PackChunkRef>> {
+        let mut chunks = Vec::with_capacity(kept.chunks.len());
+        for r in &kept.chunks {
+            if base.reusable(r) {
+                chunks.push(r.clone());
+                continue;
+            }
+            let plaintext = self.open_placed(base, &r.pack_id).await?;
+            let framed = framed_from_plaintext(&plaintext, r)?;
+            chunks.push(writer.push(framed, &r.digest).await?);
+        }
+        Ok(chunks)
+    }
+
     /// Distinct chunks the kept versions hold that nothing else live does, by
     /// digest, with their content length — the bytes the switch is costing.
     fn cost_of<'a>(
@@ -4492,6 +4742,7 @@ impl<S: LooseObjectSource + 'static> PackedObjectStorage<S> {
             .files
             .values()
             .chain(manifest.conflicts.values().flatten())
+            .chain(manifest.deleted_entries())
             .flat_map(|e| &e.chunks)
         {
             elsewhere.insert(r.digest.as_str());
@@ -4525,6 +4776,380 @@ impl<S: LooseObjectSource + 'static> PackedObjectStorage<S> {
             return Ok(0);
         };
         Ok(Self::cost_of(&manifest, manifest.versions.values().flatten()))
+    }
+}
+
+/// A commit of [`PackedObjectStorage`]'s own making: the state it builds, and
+/// what the log says of it. One that writes and deletes nothing is not logged.
+struct Change {
+    next: Manifest,
+    written: Vec<String>,
+    deleted: Vec<Deletes>,
+    made_from: BTreeMap<String, MadeFrom>,
+}
+
+/// Deleted files.
+///
+/// **A file deleted from the person's tree is kept** ([`Manifest::deleted`])
+/// until it is put back, deleted for good, or expires. Each verb here is one
+/// commit however many files it names, built again on the current generation
+/// where another commit lands first, and each delete and put back is in the
+/// log, so a device that reconciles keeps, and lets go of, the same files.
+impl<S: LooseObjectSource + 'static> PackedObjectStorage<S> {
+    /// The state a verb here builds on, read from the shelf.
+    async fn base(&self) -> ObjectStorageResult<(u64, ShelfReading, Manifest)> {
+        Ok(match load_committed(&*self.inner, &self.k_pack, &self.known).await? {
+            Some(c) => (c.base_generation(), c.reading(), c.manifest),
+            None => (0, ShelfReading::default(), Manifest::new()),
+        })
+    }
+
+    /// Commit `change`, built on `base`, unless the shelf has moved past it.
+    async fn commit_change(
+        &self,
+        writer: &mut PackWriter<S>,
+        (base_gen, reading, base): (u64, &ShelfReading, &Manifest),
+        change: Change,
+        intact: &str,
+    ) -> ObjectStorageResult<Result<(), Superseded>> {
+        let Change { mut next, written, deleted, made_from } = change;
+        let logged = !written.is_empty() || !deleted.is_empty();
+        let committed = commit_new_state(
+            &*self.inner,
+            &self.k_pack,
+            &self.commit_lock,
+            self.log.as_deref().filter(|_| logged),
+            writer,
+            base,
+            &mut next,
+            base_gen,
+            &written,
+            &deleted,
+            &made_from,
+            intact,
+        )
+        .await?;
+        let (generation, _, key) = match committed {
+            Ok(committed) => committed,
+            Err(moved) => return Ok(Err(moved)),
+        };
+        self.state.deletes_committed(base, &deleted);
+        cache_state(&self.manifest_cache, Some((generation, Arc::new(next))));
+        if let Err(e) = retire_superseded(&*self.inner, &self.k_pack, &self.known, &key, reading).await {
+            tracing::warn!(error = %e, "old superblock retirement failed; harmless, retried next pass");
+        }
+        Ok(Ok(()))
+    }
+
+    /// Whether a loose copy is at `path`.
+    async fn is_loose(&self, path: &str) -> ObjectStorageResult<bool> {
+        match self.inner.metadata(Path::new(path)).await {
+            Ok(_) => Ok(true),
+            Err(ObjectStorageError::NotFound(_)) => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Run a packing pass if any of `paths` has a loose copy or a tombstone
+    /// the manifest does not yet say, so what follows reads one state.
+    async fn settle(&self, paths: impl IntoIterator<Item = &String>) -> ObjectStorageResult<()> {
+        let tombs = self.load_tombstones().await?;
+        for path in paths {
+            if tombs.deleted.contains_key(path) || self.is_loose(path).await? {
+                self.run_pack_pass().await?;
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    /// Delete the files at `keys` and keep them. See
+    /// [`SealedObjectAccess::delete_kept`].
+    ///
+    /// A file with a loose copy is packed first, so no delete removes bytes. A
+    /// put that lands on a path while this runs is packed by that pass, or
+    /// stands after the delete.
+    pub async fn delete_kept(&self, keys: &[&Path]) -> ObjectStorageResult<()> {
+        self.delete_kept_at(keys, None).await
+    }
+
+    /// [`delete_kept`](Self::delete_kept), stamped `at`, or by the clock.
+    async fn delete_kept_at(&self, keys: &[&Path], at: Option<u64>) -> ObjectStorageResult<()> {
+        let _writing = self.writing().await;
+        let paths: BTreeSet<String> = keys.iter().map(|key| Self::canon(key)).collect();
+        self.settle(&paths).await?;
+        let mut writer = PackWriter::content(Arc::clone(&self.inner), self.k_pack);
+        let intact = "nothing was deleted";
+        let mut builds = 0;
+        'build: loop {
+            let (base_gen, reading, base) = self.base().await?;
+            let tombs = self.load_tombstones().await?;
+            let mut next = base.clone();
+            let mut deleted = Vec::new();
+            let now = at.or_else(now_secs).unwrap_or(0);
+            for path in paths.iter().filter(|path| !tombs.deleted.contains_key(*path)) {
+                let Some(entry) = next.files.remove(path) else {
+                    continue;
+                };
+                if self.state.is_a_second_delete(&base, path, &entry.content_id(), now) {
+                    tokio::time::sleep(SECOND_DELETE_WAIT).await;
+                    continue 'build;
+                }
+                if kept_when_deleted(path) {
+                    next.keep_deleted(path, entry, now);
+                }
+                deleted.push(Deletes { path: path.clone(), at: now, for_good: None });
+            }
+            if deleted.is_empty() {
+                return Err(ObjectStorageError::NotFound(paths.into_iter().next().unwrap_or_default()));
+            }
+            keep_what_was_superseded(&base, &mut next);
+            let change = Change { next, written: Vec::new(), deleted, made_from: BTreeMap::new() };
+            match self.commit_change(&mut writer, (base_gen, &reading, &base), change, intact).await? {
+                Ok(()) => return Ok(()),
+                Err(moved) => {
+                    builds += 1;
+                    if builds >= BUILDS_ON_A_MOVED_BASE {
+                        return Err(moved.refused("delete", intact));
+                    }
+                }
+            }
+        }
+    }
+
+    /// Write `data` at `key` and keep the file it replaces as a deleted one.
+    /// See [`SealedObjectAccess::replace_kept`].
+    ///
+    /// The write is a streamed one ([`PackStreamSink`]). It takes its path
+    /// while no loose copy is there, so a copy written before it is packed and
+    /// kept, and a put after it stands over it.
+    pub async fn replace_kept(&self, key: &Path, data: &[u8]) -> ObjectStorageResult<()> {
+        let path = Self::canon(key);
+        let mut sink = PackStreamSink { keeps_replaced: true, ..self.sink(key).await };
+        sink.push(data).await?;
+        for _ in 0..BUILDS_ON_A_MOVED_BASE {
+            self.settle([&path]).await?;
+            let claim = {
+                let _no_put_lands = self.loose_lock.write().await;
+                if self.is_loose(&path).await? {
+                    continue;
+                }
+                StreamClaim::take(Arc::clone(&self.packing), path.clone())
+            };
+            return sink.commit_claimed(claim).await;
+        }
+        Err(ObjectStorageError::BackendError(format!(
+            "{path} was not replaced: it is being written; its content is untouched"
+        )))
+    }
+
+    /// The files deleted and still kept, newest first. See
+    /// [`SealedObjectAccess::deleted`].
+    pub async fn deleted(&self) -> ObjectStorageResult<Vec<DeletedFile>> {
+        let Some((_, manifest)) = self.manifest().await? else {
+            return Ok(Vec::new());
+        };
+        let mut out: Vec<DeletedFile> = manifest
+            .deleted
+            .iter()
+            .flat_map(|(path, kept)| kept.iter().map(move |d| (path, d)))
+            .map(|(path, d)| DeletedFile {
+                id: d.id(path),
+                path: path.clone(),
+                size: d.entry.size,
+                at: d.at,
+                expires: d.at.saturating_add(DELETED_KEPT_SECS),
+            })
+            .collect();
+        out.sort_by(|a, b| b.at.cmp(&a.at).then_with(|| a.path.cmp(&b.path)).then_with(|| a.id.cmp(&b.id)));
+        Ok(out)
+    }
+
+    /// Put deleted files back. See [`SealedObjectAccess::put_back`].
+    ///
+    /// A new write of the kept entry's chunks, as a restore is, that names the
+    /// delete it undoes.
+    pub async fn put_back(&self, back: &[PutBack]) -> ObjectStorageResult<Vec<String>> {
+        self.put_back_at(back, now_secs().unwrap_or(0)).await
+    }
+
+    async fn put_back_at(&self, back: &[PutBack], now: u64) -> ObjectStorageResult<Vec<String>> {
+        let _writing = self.writing().await;
+        let asked: BTreeMap<&str, Option<String>> =
+            back.iter().map(|b| (b.id.as_str(), b.to.as_deref().map(Self::canon))).collect();
+        // Where each file goes, of those kept.
+        let places = |manifest: &Manifest| -> ObjectStorageResult<BTreeMap<String, (String, String)>> {
+            let mut places = BTreeMap::new();
+            for (path, d) in manifest.deleted.iter().flat_map(|(path, kept)| kept.iter().map(move |d| (path, d))) {
+                let id = d.id(path);
+                let Some(to) = asked.get(id.as_str()) else {
+                    continue;
+                };
+                let to = to.clone().unwrap_or_else(|| path.clone());
+                if Path::new(&to).parent() != Path::new(path).parent() || !kept_when_deleted(&to) {
+                    return Err(ObjectStorageError::InvalidKey(format!(
+                        "{to} is not in the folder {path} was deleted from; nothing was put back"
+                    )));
+                }
+                places.insert(id, (path.clone(), to));
+            }
+            Ok(places)
+        };
+        let targets: Vec<String> = places(&self.base().await?.2)?.into_values().map(|(_, to)| to).collect();
+        self.settle(&targets).await?;
+
+        // No put lands during the look at each place. One that lands after it
+        // is a write made after, and stands over the file put back.
+        let mut taken: BTreeSet<&String> = BTreeSet::new();
+        let mut claims = Vec::new();
+        {
+            let _no_put_lands = self.loose_lock.write().await;
+            for path in &targets {
+                if self.is_loose(path).await? {
+                    taken.insert(path);
+                } else {
+                    claims.push(StreamClaim::take(Arc::clone(&self.packing), path.clone()));
+                }
+            }
+        }
+        let mut writer = PackWriter::content(Arc::clone(&self.inner), self.k_pack);
+        let intact = "nothing was put back";
+        let mut builds = 0;
+        loop {
+            let (base_gen, reading, base) = self.base().await?;
+            let tombs = self.load_tombstones().await?;
+            let places = places(&base)?;
+            let mut change =
+                Change { next: base.clone(), written: Vec::new(), deleted: Vec::new(), made_from: BTreeMap::new() };
+            let mut left = Vec::new();
+            let mut seen = BTreeSet::new();
+            for id in back.iter().map(|b| b.id.clone()).filter(|id| seen.insert(id.clone())) {
+                let Some((path, to)) = places.get(&id) else {
+                    left.push(id);
+                    continue;
+                };
+                if change.next.files.contains_key(to) || tombs.deleted.contains_key(to) || taken.contains(to) {
+                    left.push(id);
+                    continue;
+                }
+                let Some(kept) = change.next.take_deleted(path, &id) else {
+                    continue;
+                };
+                let chunks = self.reused(&base, &kept.entry, &mut writer).await?;
+                let entry = FileEntry { modified: Some(now), chunks, ..kept.entry };
+                let written_from = Some(entry.content_id());
+                change.next.files.insert(to.clone(), entry);
+                let parent = if to == path {
+                    Some(id)
+                } else {
+                    // The file is at another path, so at its own the delete is
+                    // done with, for good.
+                    change.deleted.push(Deletes { path: path.clone(), at: now, for_good: Some(id) });
+                    put_back_by_writing(&base, &mut change.next, to);
+                    MadeFrom::held(&base, to).parent
+                };
+                change.made_from.insert(to.clone(), MadeFrom { parent, written_from });
+                change.written.push(to.clone());
+            }
+            if change.written.is_empty() {
+                return Ok(left);
+            }
+            match self.commit_change(&mut writer, (base_gen, &reading, &base), change, intact).await? {
+                Ok(()) => return Ok(left),
+                Err(moved) => {
+                    builds += 1;
+                    if builds >= BUILDS_ON_A_MOVED_BASE {
+                        return Err(moved.refused("put back", intact));
+                    }
+                }
+            }
+        }
+    }
+
+    /// Let go of deleted files. See [`SealedObjectAccess::delete_for_good`].
+    pub async fn delete_for_good(&self, ids: &[String]) -> ObjectStorageResult<()> {
+        self.delete_for_good_at(ids, now_secs().unwrap_or(0)).await
+    }
+
+    async fn delete_for_good_at(&self, ids: &[String], now: u64) -> ObjectStorageResult<()> {
+        let ids: BTreeSet<&str> = ids.iter().map(String::as_str).collect();
+        self.let_go("delete for good", Some(now), |_, id| ids.contains(id)).await.map(|_| ())
+    }
+
+    /// Let go of the files deleted `term` seconds or more before `now`. See
+    /// [`SealedObjectAccess::expire_deleted`].
+    pub async fn expire_deleted(&self, term: u64, now: u64) -> ObjectStorageResult<usize> {
+        self.let_go("expiry of deleted files", None, |d, _| d.at.saturating_add(term) <= now).await
+    }
+
+    /// Take each kept deleted file `goes` picks out of the manifest, and log
+    /// it as deleted for good at `logged_at`, or not at all. How many went.
+    async fn let_go(
+        &self,
+        what: &str,
+        logged_at: Option<u64>,
+        goes: impl Fn(&DeletedEntry, &str) -> bool,
+    ) -> ObjectStorageResult<usize> {
+        let _writing = self.writing().await;
+        let mut writer = PackWriter::content(Arc::clone(&self.inner), self.k_pack);
+        let intact = "every deleted file is still kept";
+        let mut builds = 0;
+        loop {
+            let (base_gen, reading, base) = self.base().await?;
+            let mut next = base.clone();
+            let mut gone: Vec<(String, String)> = Vec::new();
+            for (path, kept) in &base.deleted {
+                for (d, id) in kept.iter().map(|d| (d, d.id(path))) {
+                    if goes(d, &id) {
+                        next.take_deleted(path, &id);
+                        gone.push((path.clone(), id));
+                    }
+                }
+            }
+            if gone.is_empty() {
+                return Ok(0);
+            }
+            let count = gone.len();
+            let deleted = gone
+                .into_iter()
+                .filter_map(|(path, id)| Some(Deletes { path, at: logged_at?, for_good: Some(id) }))
+                .collect();
+            let change = Change { next, written: Vec::new(), deleted, made_from: BTreeMap::new() };
+            match self.commit_change(&mut writer, (base_gen, &reading, &base), change, intact).await? {
+                Ok(()) => return Ok(count),
+                Err(moved) => {
+                    builds += 1;
+                    if builds >= BUILDS_ON_A_MOVED_BASE {
+                        return Err(moved.refused(what, intact));
+                    }
+                }
+            }
+        }
+    }
+
+    /// A streamed write to `key`, begun.
+    async fn sink(&self, key: &Path) -> PackStreamSink<S> {
+        PackStreamSink {
+            store: Arc::clone(&self.inner),
+            k_pack: self.k_pack,
+            log: self.log.clone(),
+            manifest_cache: Arc::clone(&self.manifest_cache),
+            tombstone_cache: Arc::clone(&self.tombstone_cache),
+            tombstone_lock: Arc::clone(&self.tombstone_lock),
+            loose_lock: Arc::clone(&self.loose_lock),
+            packing: Arc::clone(&self.packing),
+            commit_lock: Arc::clone(&self.commit_lock),
+            known: Arc::clone(&self.known),
+            _writing: Arc::clone(&self.sweep_lock).read_owned().await,
+            _state: Arc::clone(&self.state),
+            path: Self::canon(key),
+            chunker: crate::chunker::StreamChunker::new(),
+            writer: Some(PackWriter::content(Arc::clone(&self.inner), self.k_pack)),
+            chunks: Vec::new(),
+            seen: HashMap::new(),
+            size: 0,
+            keeps_replaced: false,
+        }
     }
 }
 
@@ -4658,26 +5283,7 @@ impl<S: LooseObjectSource + 'static> ObjectStorage for PackedObjectStorage<S> {
     /// produced: the same content-defined chunks, in the same pack format,
     /// named by the same manifest.
     async fn begin_stream(&self, key: &Path) -> ObjectStorageResult<Option<Box<dyn ObjectSink>>> {
-        Ok(Some(Box::new(PackStreamSink {
-            store: Arc::clone(&self.inner),
-            k_pack: self.k_pack,
-            log: self.log.clone(),
-            manifest_cache: Arc::clone(&self.manifest_cache),
-            tombstone_cache: Arc::clone(&self.tombstone_cache),
-            tombstone_lock: Arc::clone(&self.tombstone_lock),
-            loose_lock: Arc::clone(&self.loose_lock),
-            packing: Arc::clone(&self.packing),
-            commit_lock: Arc::clone(&self.commit_lock),
-            known: Arc::clone(&self.known),
-            _writing: Arc::clone(&self.sweep_lock).read_owned().await,
-            _state: Arc::clone(&self.state),
-            path: Self::canon(key),
-            chunker: crate::chunker::StreamChunker::new(),
-            writer: Some(PackWriter::content(Arc::clone(&self.inner), self.k_pack)),
-            chunks: Vec::new(),
-            seen: HashMap::new(),
-            size: 0,
-        })))
+        Ok(Some(Box::new(self.sink(key).await)))
     }
 
     /// Tombstones the packed entry, then removes the loose copy.
@@ -4937,6 +5543,30 @@ impl<S: LooseObjectSource + 'static> SealedObjectAccess for PackedObjectStorage<
 
     async fn restore_version(&self, key: &Path, content_id: &str) -> ObjectStorageResult<()> {
         PackedObjectStorage::restore_version(self, key, content_id).await
+    }
+
+    async fn delete_kept(&self, keys: &[&Path]) -> ObjectStorageResult<()> {
+        PackedObjectStorage::delete_kept(self, keys).await
+    }
+
+    async fn replace_kept(&self, key: &Path, data: &[u8]) -> ObjectStorageResult<()> {
+        PackedObjectStorage::replace_kept(self, key, data).await
+    }
+
+    async fn deleted(&self) -> ObjectStorageResult<Vec<DeletedFile>> {
+        PackedObjectStorage::deleted(self).await
+    }
+
+    async fn put_back(&self, back: &[PutBack]) -> ObjectStorageResult<Vec<String>> {
+        PackedObjectStorage::put_back(self, back).await
+    }
+
+    async fn delete_for_good(&self, ids: &[String]) -> ObjectStorageResult<()> {
+        PackedObjectStorage::delete_for_good(self, ids).await
+    }
+
+    async fn expire_deleted(&self, term: u64, now: u64) -> ObjectStorageResult<usize> {
+        PackedObjectStorage::expire_deleted(self, term, now).await
     }
 
     async fn versions_cost(&self, key: &Path) -> ObjectStorageResult<u64> {
@@ -5205,6 +5835,24 @@ impl<S: LooseObjectSource + 'static> SealedObjectAccess for RetiringTree<S> {
     async fn restore_version(&self, key: &Path, _content_id: &str) -> ObjectStorageResult<()> {
         Err(Self::refused("restore", Some(key)))
     }
+    async fn delete_kept(&self, keys: &[&Path]) -> ObjectStorageResult<()> {
+        Err(Self::refused("a delete", keys.first().copied()))
+    }
+    async fn replace_kept(&self, key: &Path, _data: &[u8]) -> ObjectStorageResult<()> {
+        Err(Self::refused("replace", Some(key)))
+    }
+    async fn deleted(&self) -> ObjectStorageResult<Vec<DeletedFile>> {
+        self.store.deleted().await
+    }
+    async fn put_back(&self, _back: &[PutBack]) -> ObjectStorageResult<Vec<String>> {
+        Err(Self::refused("a put back", None))
+    }
+    async fn delete_for_good(&self, _ids: &[String]) -> ObjectStorageResult<()> {
+        Err(Self::refused("a delete for good", None))
+    }
+    async fn expire_deleted(&self, _term: u64, _now: u64) -> ObjectStorageResult<usize> {
+        Err(Self::refused("expiry of deleted files", None))
+    }
     async fn versions_cost(&self, key: &Path) -> ObjectStorageResult<u64> {
         self.store.versions_cost(key).await
     }
@@ -5356,6 +6004,7 @@ impl<S: LooseObjectSource + 'static> StandingStore<S> {
             .values()
             .chain(opening.conflicts.values().flatten())
             .chain(opening.versions.values().flatten())
+            .chain(opening.deleted_entries())
             .flat_map(|entry| entry.chunks.iter().map(|r| r.pack_id.clone()))
             .collect();
         for pack in named {
@@ -5541,6 +6190,24 @@ impl<S: LooseObjectSource + 'static> SealedObjectAccess for StandingStore<S> {
     }
     async fn restore_version(&self, key: &Path, content_id: &str) -> ObjectStorageResult<()> {
         standing_write!(self, "restore", Some(key), restore_version(key, content_id))
+    }
+    async fn delete_kept(&self, keys: &[&Path]) -> ObjectStorageResult<()> {
+        standing_write!(self, "a delete", keys.first().copied(), delete_kept(keys))
+    }
+    async fn replace_kept(&self, key: &Path, data: &[u8]) -> ObjectStorageResult<()> {
+        standing_write!(self, "replace", Some(key), replace_kept(key, data))
+    }
+    async fn deleted(&self) -> ObjectStorageResult<Vec<DeletedFile>> {
+        standing_read!(self, deleted())
+    }
+    async fn put_back(&self, back: &[PutBack]) -> ObjectStorageResult<Vec<String>> {
+        standing_write!(self, "a put back", None, put_back(back))
+    }
+    async fn delete_for_good(&self, ids: &[String]) -> ObjectStorageResult<()> {
+        standing_write!(self, "a delete for good", None, delete_for_good(ids))
+    }
+    async fn expire_deleted(&self, term: u64, now: u64) -> ObjectStorageResult<usize> {
+        standing_write!(self, "expiry of deleted files", None, expire_deleted(term, now))
     }
     async fn versions_cost(&self, key: &Path) -> ObjectStorageResult<u64> {
         standing_read!(self, versions_cost(key))
@@ -6499,6 +7166,94 @@ mod tests {
                 reads_as(&s, &owed, &format!("after the next pass, {at}")).await;
             }
             assert!(held > 3, "the stream's commit was held at only {held} writes (put: {put}, tombstoned: {tombstoned})");
+        }
+    }
+
+    /// A verb that deletes, puts back or replaces a person's file.
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum Verb {
+        Delete,
+        PutBack,
+        Replace,
+    }
+
+    /// A put that lands on a file while it is deleted, put back or replaced,
+    /// at any one of the verb's writes or reads, is lost by none of them. It is
+    /// what the store reads after the verb and after the next pass, unless a
+    /// delete or a replace had not yet read its path: then it is what that verb
+    /// deleted, and is kept. What was there before is kept too, except where it
+    /// was put back and the put is the write made after. A put waits for no
+    /// commit of a put back.
+    #[tokio::test]
+    async fn a_put_during_a_delete_a_put_back_or_a_replace_is_not_lost() {
+        const FIRST: &[u8] = b"first";
+        const PUT: &[u8] = b"put while the verb ran";
+        const NEW: &[u8] = b"what replaces it";
+        let path = Path::new(TRIP);
+        for verb in [Verb::Delete, Verb::PutBack, Verb::Replace] {
+            for (loose, reads) in [(false, false), (false, true), (true, false), (true, true)] {
+                let mut held = 0;
+                for n in 0.. {
+                    let (s, stop) = stopping_store();
+                    s.put(path, FIRST).await.unwrap();
+                    if !loose {
+                        s.pack_loose().await.unwrap();
+                    }
+                    let mut back = Vec::new();
+                    if verb == Verb::PutBack {
+                        s.delete_kept(&[path]).await.unwrap();
+                        back.push(at_its_place(&s.deleted().await.unwrap()[0].id));
+                    }
+                    if reads {
+                        stop.hold_read_after(n);
+                    } else {
+                        stop.hold_after(n);
+                    }
+                    let run = async {
+                        match verb {
+                            Verb::Delete => s.delete_kept(&[path]).await,
+                            Verb::PutBack => s.put_back(&back).await.map(drop),
+                            Verb::Replace => s.replace_kept(path, NEW).await,
+                        }
+                    };
+                    let put = async { s.put(path, PUT).await.unwrap() };
+                    let may_land_now = || {
+                        let may = s.loose_lock.try_read().is_ok();
+                        assert!(may || verb != Verb::PutBack, "a put waits for a put back's commit");
+                        may
+                    };
+                    if !a_pass_with_writes_at_the_hold(&stop, run, put, may_land_now).await {
+                        break;
+                    }
+                    held += 1;
+                    for after in ["the verb", "the next pass"] {
+                        let when = format!(
+                            "{verb:?}, a put held at {} {n}, loose: {loose}, after {after}",
+                            if reads { "read" } else { "write" }
+                        );
+                        let shown = match s.get(path).await {
+                            Ok(bytes) => Some(bytes.to_vec()),
+                            Err(ObjectStorageError::NotFound(_)) => None,
+                            Err(e) => panic!("{when}: {e}"),
+                        };
+                        let base = s.base().await.unwrap().2;
+                        let kept: Vec<String> =
+                            base.deleted.get(TRIP).into_iter().flatten().map(|d| d.entry.content_id()).collect();
+                        if shown.as_deref() != Some(PUT) {
+                            let left = (verb == Verb::Replace).then(|| NEW.to_vec());
+                            assert!(verb != Verb::PutBack && shown == left, "{when}: the store reads {shown:?}");
+                            assert!(kept.contains(&content_id_of(PUT)), "{when}: the put is lost");
+                        }
+                        // A put over a copy still loose may replace it before
+                        // the verb has read it, as any put does.
+                        if verb != Verb::PutBack && !loose {
+                            assert!(kept.contains(&content_id_of(FIRST)), "{when}: what was there is lost");
+                        }
+                        s.pack_loose().await.unwrap();
+                    }
+                }
+                assert!(held > 1, "{verb:?} was held at only {held} (loose: {loose}, reads: {reads})");
+            }
         }
     }
 
@@ -8257,6 +9012,553 @@ mod tests {
                 );
             }
         }
+    }
+
+    // ── files deleted and kept ──────────────────────────────────────────────
+
+    const TRIP: &str = "files/notes/trip.md";
+
+    /// `s` holds `content` at `key`, or no file for `None`.
+    async fn holds(s: &TestStore, key: &str, content: Option<&[u8]>, when: &str) {
+        let read = match s.get(Path::new(key)).await {
+            Ok(bytes) => Some(bytes.to_vec()),
+            Err(ObjectStorageError::NotFound(_)) => None,
+            Err(e) => panic!("{when}: {e}"),
+        };
+        assert!(read.as_deref() == content, "{when}: {key} holds {:?}", read.map(|b| b.len()));
+    }
+
+    /// Write `content` at `key`, packed, stamped `at`.
+    async fn write_at(s: &TestStore, key: &str, content: &[u8], at: u64) {
+        let (base_gen, reading, base) = s.base().await.unwrap();
+        let mut writer = PackWriter::content(Arc::clone(&s.inner), s.k_pack);
+        let framed = frame_chunk(ChunkKind::Data, content);
+        let digest = chunk_digest(&framed);
+        let chunks = vec![writer.push(framed, &digest).await.unwrap()];
+        let mut next = base.clone();
+        let entry = FileEntry { size: content.len() as u64, modified: Some(at), chunks, keep_versions: false };
+        next.files.insert(key.to_owned(), entry);
+        let change =
+            Change { next, written: vec![key.to_owned()], deleted: Vec::new(), made_from: BTreeMap::new() };
+        let done = s.commit_change(&mut writer, (base_gen, &reading, &base), change, "test").await.unwrap();
+        assert!(done.is_ok());
+    }
+
+    async fn deleted_ids(s: &TestStore) -> Vec<String> {
+        s.deleted().await.unwrap().into_iter().map(|d| d.id).collect()
+    }
+
+    fn at_its_place(id: &str) -> PutBack {
+        PutBack { id: id.to_owned(), to: None }
+    }
+
+    /// One exchange through a drive that holds no key: `from`'s packs onto it,
+    /// and all it holds onto `to`, which then reconciles.
+    async fn through(drive: &MemoryObjectStorage, from: &TestStore, to: &TestStore) {
+        for m in from.inner.list_sealed(Path::new(PACK_PREFIX)).await.unwrap() {
+            let blob = from.inner.get_sealed(Path::new(&m.key)).await.unwrap();
+            assert!(has_its_fixed_size(&m.key, blob.len() as u64), "a drive was handed {} of {}", m.key, blob.len());
+            drive.put_sealed(Path::new(&m.key), &blob).await.unwrap();
+        }
+        for m in drive.list_sealed(Path::new(PACK_PREFIX)).await.unwrap() {
+            let blob = drive.get_sealed(Path::new(&m.key)).await.unwrap();
+            to.inner.put_sealed(Path::new(&m.key), &blob).await.unwrap();
+        }
+        to.reconcile().await.unwrap().unwrap();
+    }
+
+    async fn content_packs(s: &TestStore) -> BTreeSet<String> {
+        let listed = s.inner.list_sealed(Path::new(PACK_PREFIX)).await.unwrap();
+        listed.into_iter().map(|m| m.key).filter(|k| is_content_pack(k)).collect()
+    }
+
+    /// A file deleted a second after it was written, before any pass, is kept
+    /// whole and put back whole, with no chunk of it written again.
+    #[tokio::test]
+    async fn a_file_deleted_while_loose_is_put_back_whole() {
+        let s = logging_store();
+        let content = noise(300_000, 7);
+        s.put(Path::new(TRIP), &content).await.unwrap();
+        s.delete_kept(&[Path::new(TRIP)]).await.unwrap();
+
+        holds(&s, TRIP, None, "deleted").await;
+        assert!(s.list(Path::new("files")).await.unwrap().is_empty());
+        assert!(matches!(s.metadata(Path::new(TRIP)).await, Err(ObjectStorageError::NotFound(_))));
+        assert!(s.packs_holding(&|_| true).await.unwrap().unwrap().is_empty());
+        let kept = s.deleted().await.unwrap();
+        assert_eq!(kept.len(), 1);
+        assert_eq!((kept[0].path.as_str(), kept[0].size), (TRIP, 300_000));
+        assert_eq!(kept[0].expires, kept[0].at + DELETED_KEPT_SECS);
+
+        let before = content_packs(&s).await;
+        assert!(s.put_back(&[at_its_place(&kept[0].id)]).await.unwrap().is_empty());
+        holds(&s, TRIP, Some(&content), "put back").await;
+        assert!(s.deleted().await.unwrap().is_empty());
+        assert_eq!(content_packs(&s).await, before, "put back wrote content again");
+        assert!(matches!(
+            s.delete_kept(&[Path::new("files/none.md")]).await,
+            Err(ObjectStorageError::NotFound(_))
+        ));
+    }
+
+    /// Nothing before the term reclaims a deleted file's bytes: not a snapshot
+    /// that keeps no history in full, not compaction, however many. When it is
+    /// let go they are reclaimed as any dead chunk is.
+    #[tokio::test]
+    async fn a_deleted_file_is_held_through_snapshots_and_compactions_until_its_term() {
+        let s = logging_store();
+        let now = now_secs().unwrap();
+        // Three packs each mostly dead but for the deleted file, so the pass
+        // moves its chunks.
+        let mut want = Vec::new();
+        for n in 0..3u64 {
+            let path = format!("files/kept-{n}.bin");
+            let content = noise(200_000, 40 + n);
+            write_at(&s, &path, &content, now - 60).await;
+            want.push((path, content));
+        }
+        let keys: Vec<&Path> = want.iter().map(|(p, _)| Path::new(p)).collect();
+        s.delete_kept_at(&keys, Some(now)).await.unwrap();
+        let mut moved = 0;
+        for _ in 0..3 {
+            s.snapshot(0, &[]).await.unwrap().unwrap();
+            moved += s.compact().await.unwrap().unwrap().packs_rewritten;
+        }
+        assert!(moved > 0, "no pass moved a deleted file's chunks, so this shows nothing");
+        assert_eq!(s.expire_deleted(DELETED_KEPT_SECS, now + DELETED_KEPT_SECS - 1).await.unwrap(), 0);
+
+        // A reconcile rebuilds the same list out of the log the snapshot left.
+        let ids = deleted_ids(&s).await;
+        let other = device("did:kel:zOther");
+        other.put(Path::new("files/other.md"), b"other").await.unwrap();
+        other.pack_loose().await.unwrap();
+        ship_packs(&other, &s).await;
+        s.reconcile().await.unwrap();
+        assert_eq!(deleted_ids(&s).await, ids);
+
+        s.put_back(&[at_its_place(&ids[0])]).await.unwrap();
+        let back = s.list(Path::new("files")).await.unwrap();
+        let (path, content) = want.iter().find(|(p, _)| back.iter().any(|m| m.key == *p)).unwrap();
+        holds(&s, path, Some(content), "put back after the passes").await;
+
+        assert_eq!(s.expire_deleted(DELETED_KEPT_SECS, now + DELETED_KEPT_SECS).await.unwrap(), 2);
+        assert!(s.deleted().await.unwrap().is_empty());
+        assert_eq!(s.manifest().await.unwrap().unwrap().1.version, 1);
+    }
+
+    /// A folder is one commit and one segment, whatever is in it, and each
+    /// file in it returns by its own id. The folder's own entry goes with it
+    /// and is not kept.
+    #[tokio::test]
+    async fn a_folder_is_deleted_in_one_commit() {
+        let s = logging_store();
+        let folder = crate::fs_view::folder_key("files/trip");
+        for key in ["files/trip/a.md", "files/trip/deep/b.md", folder.as_str(), "files/trip.md"] {
+            s.inner.put(Path::new(key), key.as_bytes()).await.unwrap();
+        }
+        s.pack_loose().await.unwrap();
+        let (before, _) = s.manifest().await.unwrap().unwrap();
+        let keys = ["files/trip/a.md", "files/trip/deep/b.md", folder.as_str()].map(Path::new);
+        s.delete_kept(&keys).await.unwrap();
+        let (after, manifest) = s.manifest().await.unwrap().unwrap();
+        assert_eq!(after, before + 1, "a folder took more than one commit");
+        assert_eq!(head_segment(&s).await.unwrap().entries.len(), 3);
+        assert_eq!(manifest.files.keys().collect::<Vec<_>>(), ["files/trip.md"]);
+        let kept: Vec<String> = s.deleted().await.unwrap().into_iter().map(|d| d.path).collect();
+        assert_eq!(kept, ["files/trip/a.md", "files/trip/deep/b.md"]);
+
+        let back: Vec<PutBack> = deleted_ids(&s).await.iter().map(|id| at_its_place(id)).collect();
+        assert!(s.put_back(&back).await.unwrap().is_empty());
+        assert_eq!(s.manifest().await.unwrap().unwrap().0, after + 1);
+        holds(&s, "files/trip/deep/b.md", Some(b"files/trip/deep/b.md"), "put back").await;
+    }
+
+    /// Put back where a file now is leaves both as they are and says so, the
+    /// file packed or still loose. At another name in the folder, both are
+    /// there; outside the folder it is refused.
+    #[tokio::test]
+    async fn put_back_onto_a_taken_place_leaves_both() {
+        for packed in [true, false] {
+            let s = logging_store();
+            s.put(Path::new(TRIP), b"first").await.unwrap();
+            s.delete_kept(&[Path::new(TRIP)]).await.unwrap();
+            s.put(Path::new(TRIP), b"second").await.unwrap();
+            if packed {
+                s.pack_loose().await.unwrap();
+            }
+            let ids = deleted_ids(&s).await;
+            assert_eq!(s.put_back(&[at_its_place(&ids[0])]).await.unwrap(), ids);
+            holds(&s, TRIP, Some(b"second"), "left").await;
+            assert_eq!(deleted_ids(&s).await, ids);
+
+            let to = |key: &str| [PutBack { id: ids[0].clone(), to: Some(key.into()) }];
+            assert!(matches!(
+                s.put_back(&to("files/elsewhere/trip.md")).await,
+                Err(ObjectStorageError::InvalidKey(_))
+            ));
+            assert_eq!(deleted_ids(&s).await, ids);
+            assert!(s.put_back(&to("files/notes/trip 2.md")).await.unwrap().is_empty());
+            holds(&s, TRIP, Some(b"second"), "kept both").await;
+            holds(&s, "files/notes/trip 2.md", Some(b"first"), "kept both").await;
+            assert!(s.deleted().await.unwrap().is_empty());
+            assert_eq!(s.put_back(&[at_its_place("del-none")]).await.unwrap(), ["del-none"]);
+        }
+    }
+
+    /// Replace keeps what it replaced, an edit no pass had packed among it, in
+    /// one commit after that is packed; put back beside it, both files are
+    /// there, here and on another device.
+    #[tokio::test]
+    async fn a_replaced_file_is_kept_and_put_back_beside_the_new_one() {
+        let (a, b) = (device("did:kel:zA"), device("did:kel:zB"));
+        let drive = MemoryObjectStorage::new();
+        a.put(Path::new(TRIP), b"first").await.unwrap();
+        a.pack_loose().await.unwrap();
+        a.put(Path::new(TRIP), b"edited").await.unwrap();
+        a.replace_kept(Path::new(TRIP), b"imported").await.unwrap();
+        holds(&a, TRIP, Some(b"imported"), "replaced").await;
+        let head = head_segment(&a).await.unwrap();
+        assert_eq!(head.entries.len(), 2, "the delete and the write are one commit");
+        let ids = deleted_ids(&a).await;
+        assert_eq!(ids.len(), 1);
+
+        // The same content again replaces nothing.
+        a.replace_kept(Path::new(TRIP), b"imported").await.unwrap();
+        assert_eq!(deleted_ids(&a).await, ids);
+
+        through(&drive, &a, &b).await;
+        holds(&b, TRIP, Some(b"imported"), "replaced on the other device").await;
+        assert_eq!(deleted_ids(&b).await, ids);
+        let beside = "files/notes/trip (before).md";
+        assert!(b.put_back(&[PutBack { id: ids[0].clone(), to: Some(beside.into()) }]).await.unwrap().is_empty());
+        through(&drive, &b, &a).await;
+        for s in [&a, &b] {
+            holds(s, TRIP, Some(b"imported"), "both").await;
+            holds(s, beside, Some(b"edited"), "both").await;
+            assert!(s.deleted().await.unwrap().is_empty());
+            assert!(s.retained_conflicts().await.unwrap().is_empty());
+        }
+
+        // With nothing there it is a write.
+        a.replace_kept(Path::new("files/new.md"), b"new").await.unwrap();
+        holds(&a, "files/new.md", Some(b"new"), "nothing replaced").await;
+        assert!(a.deleted().await.unwrap().is_empty());
+    }
+
+    /// Replacing a file that keeps versions is its delete and a write: the
+    /// file is kept as a deleted one, its versions are released with it, and
+    /// the file written in its place keeps none until its own switch is on.
+    /// The same content again replaces nothing and leaves them.
+    #[tokio::test]
+    async fn replacing_a_file_that_keeps_versions_releases_them_with_its_delete() {
+        let s = logging_store();
+        write_packed(&s, TRIP, b"version one").await;
+        s.set_keep_versions(Path::new(TRIP), true).await.unwrap();
+        let one = chunks_of(&s, TRIP).await;
+        write_packed(&s, TRIP, b"version two").await;
+        let two = chunks_of(&s, TRIP).await;
+        s.replace_kept(Path::new(TRIP), b"version two").await.unwrap();
+        assert_eq!(s.versions(Path::new(TRIP)).await.unwrap().len(), 1);
+        assert!(s.keeps_versions(Path::new(TRIP)).await.unwrap());
+
+        s.replace_kept(Path::new(TRIP), b"imported").await.unwrap();
+        holds(&s, TRIP, Some(b"imported"), "replaced").await;
+        assert!(!s.keeps_versions(Path::new(TRIP)).await.unwrap());
+        assert!(s.versions(Path::new(TRIP)).await.unwrap().is_empty());
+        s.compact().await.unwrap();
+        assert!(!held_anywhere(&s, &one).await, "a version outlived the file it was of");
+        assert!(held_anywhere(&s, &two).await, "the replaced file is not held");
+
+        let ids = deleted_ids(&s).await;
+        assert_eq!(ids.len(), 1);
+        s.delete_kept(&[Path::new(TRIP)]).await.unwrap();
+        assert!(s.put_back(&[at_its_place(&ids[0])]).await.unwrap().is_empty());
+        holds(&s, TRIP, Some(b"version two"), "put back").await;
+    }
+
+    /// Two devices and a drive that holds no key: a file deleted on one is
+    /// listed on the other under the same id, and, put back there by a clock
+    /// an hour behind the delete's, is on both and deleted on neither. So it
+    /// is again after a snapshot, and with the log it left replayed beside the
+    /// segments the drive still holds.
+    #[tokio::test]
+    async fn a_put_back_stands_on_both_devices_with_its_clock_behind() {
+        let (a, b) = (device("did:kel:zA"), device("did:kel:zB"));
+        let drive = MemoryObjectStorage::new();
+        let now = now_secs().unwrap();
+        a.put(Path::new(TRIP), b"content").await.unwrap();
+        a.pack_loose().await.unwrap();
+        through(&drive, &a, &b).await;
+        a.delete_kept_at(&[Path::new(TRIP)], Some(now + 3600)).await.unwrap();
+        through(&drive, &a, &b).await;
+        holds(&b, TRIP, None, "deleted on the other device").await;
+        let ids = deleted_ids(&a).await;
+        assert_eq!(ids.len(), 1);
+        assert_eq!(deleted_ids(&b).await, ids, "one delete has two ids");
+
+        assert!(b.put_back_at(&[at_its_place(&ids[0])], now).await.unwrap().is_empty());
+        through(&drive, &b, &a).await;
+        b.snapshot(0, &[]).await.unwrap().unwrap();
+        a.put(Path::new("files/more.md"), b"more").await.unwrap();
+        a.pack_loose().await.unwrap();
+        through(&drive, &a, &b).await;
+        through(&drive, &b, &a).await;
+        for s in [&a, &b] {
+            holds(s, TRIP, Some(b"content"), "put back").await;
+            assert!(s.deleted().await.unwrap().is_empty());
+            assert!(s.retained_conflicts().await.unwrap().is_empty(), "a put back reads as a conflict with itself");
+        }
+    }
+
+    /// Put back on one device and deleted for good on the other, neither
+    /// having seen it: the newer shows on both. Where that is the delete, the
+    /// device keeps what it put back as a retained conflict.
+    #[tokio::test]
+    async fn a_put_back_and_a_delete_for_good_made_apart() {
+        for put_back_is_newer in [true, false] {
+            let (a, b) = (device("did:kel:zA"), device("did:kel:zB"));
+            let drive = MemoryObjectStorage::new();
+            let now = now_secs().unwrap();
+            a.put(Path::new(TRIP), b"content").await.unwrap();
+            a.delete_kept_at(&[Path::new(TRIP)], Some(now)).await.unwrap();
+            through(&drive, &a, &b).await;
+            let ids = deleted_ids(&b).await;
+            let (put, gone) = if put_back_is_newer { (now + 20, now + 10) } else { (now + 10, now + 20) };
+            b.put_back_at(&[at_its_place(&ids[0])], put).await.unwrap();
+            a.delete_for_good_at(&ids, gone).await.unwrap();
+            assert!(a.deleted().await.unwrap().is_empty());
+            assert_eq!(a.put_back(&[at_its_place(&ids[0])]).await.unwrap(), ids, "put back after it was let go");
+
+            through(&drive, &a, &b).await;
+            through(&drive, &b, &a).await;
+            for s in [&a, &b] {
+                holds(s, TRIP, put_back_is_newer.then_some(b"content"), "made apart").await;
+                assert!(s.deleted().await.unwrap().is_empty());
+            }
+            assert_eq!(b.retained_conflicts().await.unwrap().contains_key(TRIP), !put_back_is_newer);
+        }
+    }
+
+    /// Letting go of an old deleted file says nothing of what is at its path
+    /// now, nor of a file deleted from it since.
+    #[tokio::test]
+    async fn letting_go_of_a_deleted_file_leaves_what_came_after_it() {
+        for then_deleted in [false, true] {
+            let (a, b) = (device("did:kel:zA"), device("did:kel:zB"));
+            let drive = MemoryObjectStorage::new();
+            let now = now_secs().unwrap();
+            a.put(Path::new(TRIP), b"first").await.unwrap();
+            a.delete_kept_at(&[Path::new(TRIP)], Some(now)).await.unwrap();
+            let first = deleted_ids(&a).await;
+            a.put(Path::new(TRIP), b"second").await.unwrap();
+            a.pack_loose().await.unwrap();
+            assert_eq!(deleted_ids(&a).await, first);
+            if then_deleted {
+                a.delete_kept_at(&[Path::new(TRIP)], Some(now + 10)).await.unwrap();
+            }
+            a.delete_for_good_at(&first, now + 20).await.unwrap();
+            let left = deleted_ids(&a).await;
+            assert_eq!(left.len(), usize::from(then_deleted));
+            through(&drive, &a, &b).await;
+            b.put(Path::new("files/b.md"), b"b").await.unwrap();
+            b.pack_loose().await.unwrap();
+            through(&drive, &b, &a).await;
+            for s in [&a, &b] {
+                holds(s, TRIP, (!then_deleted).then_some(b"second"), "after letting go").await;
+                assert_eq!(deleted_ids(s).await, left);
+            }
+        }
+    }
+
+    /// Deleted on one device and edited on another, neither having seen the
+    /// other: the newer clock shows on both. Where that is the edit, the file
+    /// is not listed as deleted; where it is the delete, it is, as it was
+    /// deleted, and the edit is retained.
+    #[tokio::test]
+    async fn a_delete_against_an_edit_made_apart() {
+        for edit_is_newer in [true, false] {
+            let (a, b) = (device("did:kel:zA"), device("did:kel:zB"));
+            let drive = MemoryObjectStorage::new();
+            let now = now_secs().unwrap();
+            write_at(&a, TRIP, b"content", now - 200).await;
+            through(&drive, &a, &b).await;
+            let at = if edit_is_newer { now - 100 } else { now + 100 };
+            a.delete_kept_at(&[Path::new(TRIP)], Some(at)).await.unwrap();
+            b.put(Path::new(TRIP), b"edited").await.unwrap();
+            b.pack_loose().await.unwrap();
+            through(&drive, &a, &b).await;
+            through(&drive, &b, &a).await;
+            for s in [&a, &b] {
+                holds(s, TRIP, edit_is_newer.then_some(b"edited"), "made apart").await;
+                assert_eq!(s.deleted().await.unwrap().len(), usize::from(!edit_is_newer));
+            }
+            assert_eq!(a.retained_conflicts().await.unwrap().contains_key(TRIP), !edit_is_newer);
+            if !edit_is_newer {
+                b.put_back(&[at_its_place(&deleted_ids(&b).await[0])]).await.unwrap();
+                holds(&b, TRIP, Some(b"content"), "as it was deleted").await;
+            }
+        }
+    }
+
+    /// A device away while a file is deleted, and the log collapsed behind it,
+    /// holds the file when it returns. Under the term the file is then in its
+    /// list of deleted files; past it, it is not. Either way it leaves the
+    /// tree, and does not come back to the device that deleted it.
+    #[tokio::test]
+    async fn a_device_away_reads_the_delete_when_it_returns() {
+        for (ago, listed) in [(3 * 24 * 60 * 60, 1), (DELETED_KEPT_SECS + 60, 0)] {
+            let (a, b) = (device("did:kel:zA"), device("did:kel:zB"));
+            let drive = MemoryObjectStorage::new();
+            let then = now_secs().unwrap() - ago;
+            write_at(&a, TRIP, b"content", then - 60).await;
+            through(&drive, &a, &b).await;
+            a.delete_kept_at(&[Path::new(TRIP)], Some(then)).await.unwrap();
+            through(&drive, &a, &device("did:kel:zC")).await;
+            a.snapshot(0, &[]).await.unwrap().unwrap();
+            holds(&b, TRIP, Some(b"content"), "away").await;
+            through(&drive, &a, &b).await;
+            holds(&b, TRIP, None, "returned").await;
+            assert_eq!(b.deleted().await.unwrap().len(), listed);
+            b.put(Path::new("files/b.md"), b"b").await.unwrap();
+            b.pack_loose().await.unwrap();
+            through(&drive, &b, &a).await;
+            holds(&a, TRIP, None, "after the device away returned").await;
+        }
+    }
+
+    /// Deleted, put back and deleted again inside one second: each delete is
+    /// its own, and the last act stands when the log is replayed, and after a
+    /// snapshot of a log a reconcile put in another order.
+    #[tokio::test]
+    async fn deletes_and_put_backs_inside_one_second_stand_as_made() {
+        for last_is_a_delete in [true, false] {
+            let (a, b) = (device("did:kel:zA"), device("did:kel:zB"));
+            let drive = MemoryObjectStorage::new();
+            a.put(Path::new(TRIP), b"content").await.unwrap();
+            for _ in 0..3 {
+                a.delete_kept(&[Path::new(TRIP)]).await.unwrap();
+                a.put_back(&[at_its_place(&deleted_ids(&a).await[0])]).await.unwrap();
+            }
+            if last_is_a_delete {
+                a.delete_kept(&[Path::new(TRIP)]).await.unwrap();
+            }
+            let want = (!last_is_a_delete).then_some(&b"content"[..]);
+            for round in 0..2 {
+                b.put(Path::new("files/b.md"), format!("{round}").as_bytes()).await.unwrap();
+                b.pack_loose().await.unwrap();
+                through(&drive, &b, &a).await;
+                through(&drive, &a, &b).await;
+                for s in [&a, &b] {
+                    holds(s, TRIP, want, "replayed").await;
+                    assert_eq!(s.deleted().await.unwrap().len(), usize::from(last_is_a_delete));
+                }
+                a.snapshot(0, &[]).await.unwrap().unwrap();
+            }
+        }
+    }
+
+    /// Two devices whose clocks are apart stamp the same second. A delete made
+    /// on one and put back on the other is an id already used there, so a
+    /// delete of the file in that second waits, and the put back does not undo
+    /// it.
+    #[tokio::test]
+    async fn a_delete_does_not_take_the_id_of_one_put_back_from_another_device() {
+        let (a, b) = (device("did:kel:zA"), device("did:kel:zB"));
+        let drive = MemoryObjectStorage::new();
+        a.put(Path::new(TRIP), b"content").await.unwrap();
+        a.pack_loose().await.unwrap();
+        let ahead = now_secs().unwrap() + 3600;
+        a.delete_kept_at(&[Path::new(TRIP)], Some(ahead)).await.unwrap();
+        through(&drive, &a, &b).await;
+        b.put_back(&[at_its_place(&deleted_ids(&b).await[0])]).await.unwrap();
+        let base = b.base().await.unwrap().2;
+        assert!(base.deleted.is_empty());
+        let content = base.files[TRIP].content_id();
+        assert!(b.state.is_a_second_delete(&base, TRIP, &content, ahead));
+        assert!(!b.state.is_a_second_delete(&base, TRIP, &content, ahead + 1));
+    }
+
+    /// So is one whose delete and delete for good arrive together, so that it
+    /// was never kept here: the same contents written and deleted here in the
+    /// second it names are another delete, kept on both devices.
+    #[tokio::test]
+    async fn a_delete_does_not_take_the_id_of_one_let_go_of_before_it_arrived() {
+        let (a, b) = (device("did:kel:zA"), device("did:kel:zB"));
+        let drive = MemoryObjectStorage::new();
+        a.put(Path::new(TRIP), b"content").await.unwrap();
+        a.pack_loose().await.unwrap();
+        through(&drive, &a, &b).await;
+        let second = now_secs().unwrap() + 2;
+        a.delete_kept_at(&[Path::new(TRIP)], Some(second)).await.unwrap();
+        let let_go = deleted_ids(&a).await;
+        a.delete_for_good_at(&let_go, second).await.unwrap();
+        through(&drive, &a, &b).await;
+        holds(&b, TRIP, None, "let go of").await;
+        assert!(b.deleted().await.unwrap().is_empty());
+
+        while now_secs().unwrap() < second {
+            tokio::time::sleep(SECOND_DELETE_WAIT).await;
+        }
+        b.put(Path::new(TRIP), b"content").await.unwrap();
+        b.delete_kept(&[Path::new(TRIP)]).await.unwrap();
+        let ids = deleted_ids(&b).await;
+        assert!(ids.len() == 1 && ids != let_go, "{ids:?} is the id of the delete let go of");
+        through(&drive, &b, &a).await;
+        through(&drive, &a, &b).await;
+        for s in [&a, &b] {
+            holds(s, TRIP, None, "deleted again").await;
+            assert_eq!(deleted_ids(s).await, ids);
+        }
+    }
+
+    /// What the daemon deletes of its own is kept nowhere, on the device that
+    /// deleted it or on another, and a snapshot carries none of it.
+    #[tokio::test]
+    async fn a_record_of_the_daemons_is_not_kept_when_deleted() {
+        let (a, b) = (device("did:kel:zA"), device("did:kel:zB"));
+        let drive = MemoryObjectStorage::new();
+        a.put(Path::new("network/members/m"), b"member").await.unwrap();
+        a.pack_loose().await.unwrap();
+        a.delete(Path::new("network/members/m")).await.unwrap();
+        a.pack_loose().await.unwrap();
+        through(&drive, &a, &b).await;
+        assert!(a.deleted().await.unwrap().is_empty() && b.deleted().await.unwrap().is_empty());
+        a.snapshot(0, &[]).await.unwrap().unwrap();
+        assert!(head_segment(&a).await.unwrap().entries.is_empty());
+    }
+
+    /// A purge erases what was deleted from the path and still kept.
+    #[tokio::test]
+    async fn a_purge_erases_a_kept_deleted_file() {
+        let s = logging_store();
+        s.put(Path::new(TRIP), b"first").await.unwrap();
+        s.delete_kept(&[Path::new(TRIP)]).await.unwrap();
+        s.put(Path::new(TRIP), b"second").await.unwrap();
+        s.pack_loose().await.unwrap();
+        s.purge(Path::new(TRIP)).await.unwrap();
+        assert!(s.deleted().await.unwrap().is_empty());
+        assert!(!head_segment(&s).await.unwrap().entries.iter().any(|e| e.path() == Some(TRIP)));
+    }
+
+    /// A manifest that keeps a deleted file is found by a scan as any other
+    /// is, and the file is put back from it.
+    #[tokio::test]
+    async fn scan_recovery_adopts_a_manifest_that_keeps_a_deleted_file() {
+        let (s, backing) = store_with_backing();
+        let s = s.with_log(WRITER, K_LOG);
+        s.put(Path::new(TRIP), b"content").await.unwrap();
+        s.delete_kept(&[Path::new(TRIP)]).await.unwrap();
+        for m in backing.list_sealed(Path::new(SUPERBLOCK_PREFIX)).await.unwrap() {
+            backing.delete_sealed(Path::new(&m.key)).await.unwrap();
+        }
+        let enc = EncryptedObjectStorage::new(backing.clone(), CEK);
+        let blinded = BlindedObjectStorage::new(enc, derive_path_blind_key(&CEK));
+        let cold = PackedObjectStorage::new(blinded, derive_pack_key(&CEK)).with_log(WRITER, K_LOG);
+        cold.recover_by_scan().await.unwrap().unwrap();
+        let ids = deleted_ids(&cold).await;
+        assert_eq!(ids.len(), 1);
+        assert!(cold.put_back(&[at_its_place(&ids[0])]).await.unwrap().is_empty());
+        holds(&cold, TRIP, Some(b"content"), "put back after a scan").await;
     }
 
     /// The same sequence on one device whose log is then collapsed: the
@@ -10408,12 +11710,12 @@ mod tests {
         let s = fetching(&backing, &slot);
         s.put(Path::new("notes/a.md"), b"one").await.unwrap();
         s.pack_loose().await.unwrap();
-        commit_edited_manifest(&s, 2, |m| m["version"] = serde_json::Value::from(2)).await;
+        commit_edited_manifest(&s, 2, |m| m["version"] = serde_json::Value::from(3)).await;
 
         let before = shelf_keys(&backing).await;
         let fresh = fetching(&backing, &slot);
         let err = fresh.get(Path::new("notes/a.md")).await.expect_err("a newer format was skipped");
-        assert!(err.to_string().contains("unsupported manifest version 2"), "{err}");
+        assert!(err.to_string().contains("unsupported manifest version 3"), "{err}");
         assert!(fresh.list(Path::new("")).await.is_err(), "a newer format was listed past");
         assert!(fresh.compact().await.is_err(), "compaction ran past a newer format");
         assert_eq!(shelf_keys(&backing).await, before, "something was written or deleted");

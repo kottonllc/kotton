@@ -219,6 +219,19 @@ impl<'a> Fs<'a> {
 /// opaque name under an opaque prefix, and no two folders' markers blind alike.
 pub(crate) const FOLDER_ENTRY: &str = ".";
 
+/// Whether what is deleted from `key` is a person's file, which is kept
+/// (`Manifest::deleted`), rather than a record of the daemon's or a folder's
+/// own entry, which are not.
+///
+/// By the path, because the path is all the log says: a delete that keeps and
+/// one that does not are the same entry, and every device reading it must
+/// answer alike.
+pub(crate) fn kept_when_deleted(key: &str) -> bool {
+    key.strip_prefix(crate::runtime::user::files::PERSON_TREE_ROOT)
+        .and_then(|rest| rest.strip_prefix('/'))
+        .is_some_and(|path| path.rsplit('/').next() != Some(FOLDER_ENTRY))
+}
+
 /// The stored key a folder made at `dir_key` (already a stored key, from
 /// [`Fs::key`]) is kept at. See [`FOLDER_ENTRY`].
 pub(crate) fn folder_key(dir_key: &str) -> String {

@@ -29,13 +29,24 @@
 //! contents more than once: written, deleted, and put back. A write that names
 //! no parent, stamped after a delete of its path, stands though the delete
 //! names the contents it has ([`since_put_back`]).
+//!
+//! A parent can instead name a **delete**, by the delete's own id
+//! ([`delete_id`]), and that link is exact: the version came after that
+//! delete, whatever a clock says, so the delete is superseded and did not
+//! remove it. A delete is superseded in no other way. A put back is a write
+//! that names the delete it undoes; a delete for good is a delete that names
+//! the delete whose file it lets go. [`heads_by_id`] settles a path where any
+//! entry names a delete; the rest of this settles every other.
 
-use crate::history::{Entry, Segment, SegmentName};
+use crate::history::{delete_id, is_delete_id, Entry, Segment, SegmentName};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// One version of one path, as some writer recorded it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Version {
+    /// What a later version names as its `parent`: the content digest, or a
+    /// deletion's own id ([`delete_id`]).
+    pub id: String,
     /// Content digest, or `None` when this version is a deletion.
     pub digest: Option<String>,
     /// True (unpadded) size; zero for a deletion.
@@ -53,6 +64,16 @@ impl Version {
     /// Whether this version deletes the path.
     pub fn is_delete(&self) -> bool {
         self.digest.is_none()
+    }
+
+    /// The id of the delete this version names as its parent, if it names one.
+    fn names_delete(&self) -> Option<&str> {
+        self.parent.as_deref().filter(|p| is_delete_id(p))
+    }
+
+    /// Whether this is a delete for good: a delete of a kept delete's file.
+    fn is_for_good(&self) -> bool {
+        self.is_delete() && self.names_delete().is_some()
     }
 }
 
@@ -101,9 +122,144 @@ impl Recorded<'_> {
     }
 }
 
+/// Which version each of a path's `versions` was made out of, by index: the
+/// delete it names, or, of the writes of the contents it names, the newest not
+/// made after it.
+fn made_out_of(versions: &[Recorded<'_>]) -> Vec<Option<usize>> {
+    versions
+        .iter()
+        .enumerate()
+        .map(|(i, v)| {
+            versions.iter().enumerate().position(|(o, other)| {
+                o != i
+                    && v.version.parent.as_deref() == Some(&other.version.id)
+                    && (other.version.is_delete()
+                        || (!other.is_after(v) && other.version.names_delete() != Some(&v.version.id)))
+            })
+        })
+        .collect()
+}
+
+/// The version `v` and all it was made out of in turn, newest first.
+fn line_of(made_out_of: &[Option<usize>], v: usize) -> Vec<usize> {
+    let mut line = vec![v];
+    while let Some(next) = made_out_of[line[line.len() - 1]].filter(|next| !line.contains(next)) {
+        line.push(next);
+    }
+    line
+}
+
+/// The heads of a path where some entry names a delete, newest first, by index.
+///
+/// Names first: a delete is superseded by an entry that names its id and by
+/// nothing else, and an entry supersedes nothing that was made out of it. Only
+/// then the clock, for what a name of *contents* leaves open, which of the
+/// writes of them its writer saw: every one not made after the entry; or,
+/// where all were, so that the entry's clock is behind, the earliest.
+fn heads_by_id(versions: &[Recorded<'_>], made_out_of: &[Option<usize>]) -> Vec<usize> {
+    // One entry: itself, or the copy of it a snapshot carries. A writer can
+    // write the same contents twice in one second, and those are two.
+    let is_same = |a: usize, i: usize| {
+        let (x, y) = (&versions[a], &versions[i]);
+        a == i
+            || (x.version.id == y.version.id
+                && x.version.at == y.version.at
+                && x.version.parent == y.version.parent
+                && !std::ptr::eq(x.segment, y.segment)
+                && (x.segment.snapshot || y.segment.snapshot))
+    };
+    let mut superseded: BTreeSet<usize> = BTreeSet::new();
+    for (i, v) in versions.iter().enumerate() {
+        if let Some(delete) = v.version.names_delete() {
+            superseded.extend((0..versions.len()).filter(|&d| versions[d].version.id == delete));
+            continue;
+        }
+        let (after, seen): (Vec<usize>, Vec<usize>) = (0..versions.len())
+            .filter(|&w| w != i && v.names(&versions[w]))
+            .filter(|&w| !line_of(made_out_of, w)[1..].iter().any(|&o| is_same(o, i)))
+            .partition(|&w| versions[w].is_after(v));
+        if seen.is_empty() {
+            let earliest = after.iter().map(|&w| versions[w].version.at).min();
+            superseded.extend(after.into_iter().filter(|&w| Some(versions[w].version.at) == earliest));
+        }
+        superseded.extend(seen);
+    }
+    // Every one named is contents that went back and forth: the whole set,
+    // rather than dropping the path.
+    let whole = superseded.len() == versions.len();
+    // Heads with one id and one parent are one version, the newest kept: the
+    // same file put back on two devices, or an entry and the copy of it a
+    // snapshot carries.
+    let mut seen: BTreeSet<(&str, Option<&str>)> = BTreeSet::new();
+    let mut heads: Vec<usize> = (0..versions.len())
+        .filter(|i| whole || !superseded.contains(i))
+        .filter(|&i| seen.insert((&versions[i].version.id, versions[i].version.parent.as_deref())))
+        .collect();
+    settle_for_good(versions, &mut heads);
+    heads
+}
+
+/// Whether `v` is a write of what the delete with the id `delete` deleted,
+/// naming that delete: a put back of it.
+fn puts_back(versions: &[Recorded<'_>], v: &Version, delete: &str) -> bool {
+    v.names_delete() == Some(delete)
+        && !v.is_delete()
+        && versions.iter().any(|d| d.version.id == delete && d.version.parent == v.digest)
+}
+
+/// Move each delete for good behind the other heads, where one of them is not
+/// a put back of the delete it names. It lets go of a file that was already
+/// deleted, so it says nothing of another file written, or deleted, at the
+/// path since. Against a put back made apart, the newer shows.
+fn settle_for_good(versions: &[Recorded<'_>], heads: &mut Vec<usize>) {
+    let (behind, mut ahead): (Vec<usize>, Vec<usize>) = heads.iter().copied().partition(|&h| {
+        let v = &versions[h].version;
+        v.is_for_good()
+            && v.names_delete().is_some_and(|delete| {
+                heads.iter().map(|&o| &versions[o].version).any(|o| !o.is_for_good() && !puts_back(versions, o, delete))
+            })
+    });
+    ahead.extend(behind);
+    *heads = ahead;
+}
+
+/// The deletes of contents that a person can still undo, newest first
+/// ([`ReplayState::deleted`]).
+fn still_deleted(versions: &[Recorded<'_>], made_out_of: &[Option<usize>], heads: &[usize]) -> Vec<Version> {
+    let Some((&winner, losers)) = heads.split_first() else {
+        return Vec::new();
+    };
+    if !versions.iter().any(|v| v.version.is_delete()) {
+        return Vec::new();
+    }
+    let line = line_of(made_out_of, winner);
+    let mut listed: BTreeSet<&str> = BTreeSet::new();
+    let mut out = Vec::new();
+    for (i, d) in versions.iter().enumerate() {
+        let delete = &d.version;
+        let Some(content) = delete.parent.as_deref().filter(|_| delete.is_delete() && !delete.is_for_good()) else {
+            continue;
+        };
+        // Let go for good, put back, or written again after it with the same
+        // contents by a writer that no longer held it.
+        let used = versions.iter().any(|v| {
+            (v.version.is_for_good() && v.version.names_delete() == Some(&delete.id))
+                || puts_back(versions, &v.version, &delete.id)
+                || (v.version.digest.as_deref() == Some(content) && v.version.parent.is_none() && v.is_after(d))
+        });
+        // Lost to an edit made apart from it, out of the write it deleted: the
+        // file went on there.
+        let lost = losers.contains(&i) && made_out_of[i].is_some_and(|deleted| line.contains(&deleted));
+        if !used && !lost && listed.insert(&delete.id) {
+            out.push(delete.clone());
+        }
+    }
+    out
+}
+
 /// The heads by name alone, by index: the versions whose contents no entry
-/// names. Deletes are never named as a parent (a writer that saw a delete
-/// records `None`), so every delete is one.
+/// names. For a path where no entry names a delete ([`heads_by_id`] settles
+/// one where an entry does), so every delete is one.
 fn unnamed(versions: &[Recorded<'_>]) -> BTreeSet<usize> {
     let named: BTreeSet<&str> = versions
         .iter()
@@ -181,6 +337,12 @@ pub struct ReplayState {
     /// other. Nothing here has been discarded — retaining the loser is the
     /// invariant that separates this from the LWW-on-mtime path it replaces.
     pub conflicts: BTreeMap<String, Vec<Version>>,
+    /// path → the deletes of its contents that can still be undone, newest
+    /// first: not one that lost to an edit made apart, nor one a later version
+    /// put back or deleted for good. A delete that a write of other contents
+    /// followed is still here. A pure function of the log, as all of this is:
+    /// how long a delete is kept is the store's to say.
+    pub deleted: BTreeMap<String, Vec<Version>>,
     /// Opaque record payloads, in the order encountered, for the record layer
     /// to interpret. This module deliberately does not look inside them.
     pub records: Vec<Vec<u8>>,
@@ -255,6 +417,7 @@ pub fn replay(segments: &[(SegmentName, Segment)]) -> ReplayState {
             };
             by_path.entry(path.clone()).or_default().push(Recorded {
                 version: Version {
+                    id: digest.clone().unwrap_or_else(|| delete_id(path, parent.as_deref(), at)),
                     digest,
                     size,
                     writer: seg.writer.clone(),
@@ -271,15 +434,21 @@ pub fn replay(segments: &[(SegmentName, Segment)]) -> ReplayState {
         // Deterministic: newest first, the same on every device.
         versions.sort_by(|a, b| b.moment().cmp(&a.moment()));
 
-        // What remains are the heads: the versions nobody built on, and what
-        // stands since the path was put back.
-        let mut kept = unnamed(&versions);
-        kept.extend(since_put_back(&versions));
-        let mut heads = versions
-            .into_iter()
-            .enumerate()
-            .filter(|(i, _)| kept.contains(i))
-            .map(|(_, v)| v.version);
+        let made_out_of = made_out_of(&versions);
+        let heads: Vec<usize> = if versions.iter().any(|v| v.version.names_delete().is_some()) {
+            heads_by_id(&versions, &made_out_of)
+        } else {
+            // What remains are the heads: the versions nobody built on, and
+            // what stands since the path was put back.
+            let mut kept = unnamed(&versions);
+            kept.extend(since_put_back(&versions));
+            kept.into_iter().collect()
+        };
+        let deleted = still_deleted(&versions, &made_out_of, &heads);
+        if !deleted.is_empty() {
+            state.deleted.insert(path.clone(), deleted);
+        }
+        let mut heads = heads.into_iter().map(|i| versions[i].version.clone());
 
         let Some(winner) = heads.next() else {
             continue;
@@ -605,8 +774,8 @@ mod tests {
     /// - a delete they show is undone only where a write that names no parent
     ///   is stamped after it;
     /// - where the clocks agree and nothing was folded, the last act shows;
-    /// - the order the segments and the entries of a snapshot arrive in does
-    ///   not matter to the first two.
+    /// - every order the segments arrive in gives the same result, and the
+    ///   order of a snapshot's entries does not matter to the first two.
     #[test]
     fn over_random_histories_nothing_held_is_dropped_and_no_delete_undone() {
         use rand::{rngs::StdRng, seq::SliceRandom, Rng, SeedableRng};
@@ -662,7 +831,11 @@ mod tests {
             }
             log.shuffle(&mut rng);
 
-            let s = replay(&log);
+            let s = replayed(&log);
+            for _ in 0..4 {
+                log.shuffle(&mut rng);
+                assert_eq!(replay(&log), s, "run {run}: another order of {log:?}");
+            }
             let shown = &s.current["f"];
             let now_held: Vec<(Option<String>, u64, String)> = std::iter::once(shown)
                 .chain(s.conflicts.get("f").into_iter().flatten())
@@ -724,5 +897,348 @@ mod tests {
         )]);
         assert_eq!(s.live().count(), 2);
         assert!(!s.has_conflicts());
+    }
+
+    /// The id of `path`'s delete of `content` at `at`.
+    fn del(content: &str, at: u64) -> String {
+        delete_id("f", Some(content), at)
+    }
+
+    /// `log` replayed, the same whichever way round it is handed over.
+    fn replayed(log: &[(SegmentName, Segment)]) -> ReplayState {
+        let s = replay(log);
+        let reversed: Vec<_> = log.iter().rev().cloned().collect();
+        assert_eq!(replay(&reversed), s);
+        s
+    }
+
+    fn deleted_at(s: &ReplayState) -> Vec<u64> {
+        s.deleted.get("f").into_iter().flatten().map(|v| v.at).collect()
+    }
+
+    /// A put back names the delete it undoes, so it stands whatever its clock
+    /// says, and the same one made on two devices is one version.
+    #[test]
+    fn a_put_back_stands_over_its_delete_whatever_the_clocks_say() {
+        for at in [5, 20, 90] {
+            let gone = del("d1", 20);
+            let mut log = vec![
+                seg("did:a", 1, vec![write("f", "d1", None, 10)]),
+                seg("did:a", 2, vec![delete("f", Some("d1"), 20)]),
+            ];
+            assert_eq!(deleted_at(&replayed(&log)), [20]);
+            log.push(seg("did:b", 1, vec![write("f", "d1", Some(&gone), at)]));
+            log.push(seg("did:c", 1, vec![write("f", "d1", Some(&gone), at + 1)]));
+            let s = replayed(&log);
+            assert_eq!(s.current["f"].digest.as_deref(), Some("d1"), "put back at {at}");
+            assert!(!s.has_conflicts() && s.deleted.is_empty());
+        }
+    }
+
+    /// A delete is superseded only by an entry that names it: a write that
+    /// names no parent wins by its clock and leaves the delete a head.
+    #[test]
+    fn a_delete_nothing_names_is_a_head() {
+        let s = replayed(&[
+            seg("did:a", 1, vec![write("f", "d1", None, 10)]),
+            seg("did:a", 2, vec![delete("f", Some("d1"), 20)]),
+            seg("did:b", 1, vec![write("f", "d2", None, 30)]),
+        ]);
+        assert_eq!(s.current["f"].digest.as_deref(), Some("d2"));
+        assert!(s.conflicts["f"][0].is_delete());
+        assert_eq!(deleted_at(&s), [20], "what a write of other contents followed can still be put back");
+    }
+
+    /// A delete for good uses up the delete it names, and is a version only
+    /// against a put back of it: a file written, or deleted, at the path since
+    /// is not touched.
+    #[test]
+    fn a_delete_for_good_reaches_only_the_file_it_names() {
+        let gone = del("d1", 20);
+        let log = [
+            seg("did:a", 1, vec![write("f", "d1", None, 10)]),
+            seg("did:a", 2, vec![delete("f", Some("d1"), 20)]),
+            seg("did:a", 3, vec![delete("f", Some(&gone), 50)]),
+        ];
+        let with = |entry: Entry| {
+            let mut log = log.to_vec();
+            log.push(seg("did:b", 1, vec![entry]));
+            log
+        };
+        let s = replayed(&log);
+        assert!(s.current["f"].is_delete() && s.deleted.is_empty());
+
+        // Against a put back made apart, the newer shows and the other is kept.
+        for (at, stands) in [(40, false), (60, true)] {
+            let s = replayed(&with(write("f", "d1", Some(&gone), at)));
+            assert_eq!(!s.current["f"].is_delete(), stands);
+            assert_eq!(s.conflicts["f"].len(), 1);
+            assert!(s.deleted.is_empty());
+        }
+
+        // Another file written after the first delete, older than the second.
+        let mut log = with(write("f", "d2", Some(&gone), 40));
+        let s = replayed(&log);
+        assert_eq!(s.current["f"].digest.as_deref(), Some("d2"));
+        assert!(s.deleted.is_empty());
+        // And that file deleted in its turn is still kept.
+        log.push(seg("did:b", 2, vec![delete("f", Some("d2"), 45)]));
+        let s = replayed(&log);
+        assert!(s.current["f"].is_delete());
+        assert_eq!(deleted_at(&s), [45]);
+        // An older delete put back does not use up the newer.
+        log.remove(2);
+        log.push(seg("did:b", 3, vec![write("f", "d1", Some(&gone), 70)]));
+        let s = replayed(&log);
+        assert_eq!(s.current["f"].digest.as_deref(), Some("d1"));
+        assert_eq!(deleted_at(&s), [45]);
+    }
+
+    /// A delete that lost to an edit made apart is not one a person can undo:
+    /// the file went on. One that won is.
+    #[test]
+    fn a_delete_that_lost_to_an_edit_is_not_kept() {
+        for (at, kept) in [(30, vec![]), (10, vec![20])] {
+            let s = replayed(&[
+                seg("did:a", 1, vec![write("f", "d1", None, 5)]),
+                seg("did:a", 2, vec![delete("f", Some("d1"), 20)]),
+                seg("did:b", 1, vec![write("f", "d2", Some("d1"), at)]),
+            ]);
+            assert_eq!(s.current["f"].is_delete(), !kept.is_empty());
+            assert_eq!(deleted_at(&s), kept);
+            assert_eq!(s.conflicts["f"].len(), 1);
+        }
+    }
+
+    /// One device writes the same contents twice inside one second, then
+    /// deletes the file for good in it: what it wrote between is not shown in
+    /// its place, and what it writes there after is not lost.
+    #[test]
+    fn contents_written_twice_in_a_second_are_two_writes() {
+        let of = |contents: &[&str]| {
+            let mut entries: Vec<Entry> = Vec::new();
+            let mut parent = None;
+            for &content in contents {
+                entries.push(write("f", content, parent, 10));
+                parent = Some(content);
+            }
+            let last = contents[contents.len() - 1];
+            entries.push(delete("f", parent, 10));
+            entries.push(delete("f", Some(&del(last, 10)), 10));
+            entries
+        };
+        let one_each = |entries: Vec<Entry>| -> Vec<(SegmentName, Segment)> {
+            entries.into_iter().zip(1..).map(|(e, seq)| seg("did:a", seq, vec![e])).collect()
+        };
+        let s = replayed(&one_each(of(&["A", "B", "A"])));
+        assert!(s.current["f"].is_delete(), "{:?} shows in place of the file deleted", s.current["f"]);
+
+        let mut entries = of(&["A", "B", "A", "B"]);
+        entries.push(write("f", "B", None, 10));
+        let s = replayed(&one_each(entries));
+        let mut held = s.current.values().chain(s.conflicts.values().flatten());
+        assert!(held.any(|v| v.digest.as_deref() == Some("B")), "the last write is nowhere: {:?}", s.current["f"]);
+    }
+
+    /// Over histories of one path by two devices, each act made after seeing
+    /// the one before, some in one second, with clocks that agree and clocks up
+    /// to 30 seconds apart: writes, deletes, put backs and deletes for good,
+    /// each naming what it was made from as the store does, some folded into a
+    /// snapshot that a device holds with or without what it folded:
+    ///
+    /// - every order the segments arrive in gives the same result;
+    /// - nothing the names alone hold is dropped but a delete an entry names;
+    /// - where the clocks agree and no two acts share a second, the last act
+    ///   is not dropped;
+    /// - where one device made every act and none is folded, the last act
+    ///   shows, whatever shares a second.
+    #[test]
+    fn over_histories_that_name_deletes_no_order_matters_and_nothing_held_is_dropped() {
+        use rand::{rngs::StdRng, seq::SliceRandom, Rng, SeedableRng};
+        let mut rng = StdRng::seed_from_u64(1158);
+        for run in 0..6000 {
+            let agree = run % 2 == 0;
+            let apart = if agree { 0 } else { rng.gen_range(-30i64..=30) };
+            let share_a_second = rng.gen_bool(0.5);
+            let one_device = rng.gen_bool(0.4);
+            let mut now = 1000i64;
+            let mut held: Option<&str> = None;
+            let mut kept: Vec<(&str, u64)> = Vec::new();
+            let mut ids: BTreeSet<String> = BTreeSet::new();
+            // The last act that says what is at the path, and, for a delete, its
+            // id: a delete for good of that one is the last delete there is.
+            let mut last = (None, 0);
+            let mut last_id = None;
+            let mut log: Vec<(SegmentName, Segment)> = Vec::new();
+            for seq in 1..=rng.gen_range(2..9u64) {
+                let same_second = share_a_second && rng.gen_bool(0.5);
+                now += if same_second { 0 } else { rng.gen_range(1..=20) };
+                let (writer, clock) = match one_device {
+                    true => ("did:a", 0),
+                    false => *[("did:a", 0), ("did:b", apart)].choose(&mut rng).unwrap(),
+                };
+                let mut at = (now + clock) as u64;
+                let act = rng.gen_range(0..6);
+                let entry = match held {
+                    Some(content) if act < 2 => {
+                        // A delete does not take the id of another.
+                        while !ids.insert(del(content, at)) {
+                            now += 1;
+                            at += 1;
+                        }
+                        held = None;
+                        kept.push((content, at));
+                        delete("f", Some(content), at)
+                    }
+                    None if act < 2 && !kept.is_empty() => {
+                        let (content, was) = kept.remove(rng.gen_range(0..kept.len()));
+                        held = Some(content);
+                        write("f", content, Some(&del(content, was)), at)
+                    }
+                    _ if act == 2 && !kept.is_empty() => {
+                        let (content, was) = kept.remove(rng.gen_range(0..kept.len()));
+                        delete("f", Some(&del(content, was)), at)
+                    }
+                    _ => {
+                        let content = ["d1", "d2", "d3"][rng.gen_range(0..3)];
+                        let newest = kept.iter().max_by_key(|k| k.1).copied();
+                        let parent = held.map(str::to_owned).or(newest.map(|(c, was)| del(c, was)));
+                        if held.is_none() && newest.is_some_and(|k| k.0 == content) {
+                            kept.retain(|k| Some(*k) != newest);
+                        }
+                        held = Some(content);
+                        write("f", content, parent.as_deref(), at)
+                    }
+                };
+                match &entry {
+                    Entry::ObjectDelete { parent: Some(p), .. } if is_delete_id(p) => {
+                        if last_id.as_ref() == Some(p) {
+                            last = (None, at);
+                        }
+                    }
+                    Entry::ObjectDelete { parent, .. } => {
+                        last = (None, at);
+                        last_id = Some(delete_id("f", parent.as_deref(), at));
+                    }
+                    _ => {
+                        last = (held.map(str::to_owned), at);
+                        last_id = None;
+                    }
+                }
+                log.push(seg(writer, seq, vec![entry]));
+            }
+            let folded = rng.gen_bool(0.4);
+            if folded {
+                let upto = rng.gen_range(1..=log.len());
+                let mut carried: Vec<(&str, u64, Entry)> =
+                    log[..upto].iter().map(|(_, s)| (s.writer.as_str(), s.seq, s.entries[0].clone())).collect();
+                carried.sort_by_key(|(writer, seq, e)| (e.at(), *writer, *seq));
+                let entries = carried.into_iter().map(|(.., e)| e).collect();
+                let mut s = Segment::new("did:a", 100);
+                s.snapshot = true;
+                s.parents = log[..upto].iter().map(|(n, _)| n.clone()).collect();
+                s.entries = entries;
+                log.drain(..rng.gen_range(0..=upto));
+                log.push((SegmentName::from_hex("did:a:100"), s));
+            }
+
+            let s = replayed(&log);
+            for _ in 0..4 {
+                log.shuffle(&mut rng);
+                assert_eq!(replay(&log), s, "run {run}: another order of {log:?}");
+            }
+            let is_held = |digest: &Option<String>, at: u64| {
+                let mut held = s.current.values().chain(s.conflicts.values().flatten());
+                held.any(|v| v.digest == *digest && v.at == at)
+            };
+            let entries = || log.iter().flat_map(|(_, s)| &s.entries);
+            let is_named = |id: &str| {
+                entries().any(|e| match e {
+                    Entry::ObjectWrite { parent, .. } | Entry::ObjectDelete { parent, .. } => parent.as_deref() == Some(id),
+                    Entry::Record { .. } => false,
+                })
+            };
+            let deletes_named: BTreeSet<u64> = entries()
+                .filter(|e| matches!(e, Entry::ObjectDelete { parent, at, .. } if is_named(&delete_id("f", parent.as_deref(), *at))))
+                .map(Entry::at)
+                .collect();
+            for (digest, at, _) in held_by_names_alone(&log) {
+                if digest.is_some() || !deletes_named.contains(&at) {
+                    assert!(is_held(&digest, at), "run {run}: dropped {digest:?} at {at} of {log:?}");
+                }
+            }
+            if agree && !share_a_second {
+                assert!(is_held(&last.0, last.1), "run {run}: dropped the last act, {last:?}, of {log:?}");
+            }
+            if one_device && !folded {
+                let shown = &s.current["f"];
+                assert_eq!((shown.digest.clone(), shown.at), last, "run {run}: {log:?}");
+            }
+        }
+    }
+
+    /// Over generated histories of one path, each act made by one of two
+    /// devices that has seen every act before it, with clocks that agree: what
+    /// the last act left shows, with no conflict, and what can still be undone
+    /// is exactly what was deleted and neither put back nor let go.
+    #[test]
+    fn histories_made_with_clocks_that_agree_replay_to_what_was_done() {
+        let mut x = 88172645463325252u64;
+        let mut rnd = |n: usize| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x % n as u64) as usize
+        };
+        for _ in 0..20_000 {
+            let mut current: Option<&str> = None;
+            let mut kept: Vec<(&str, u64)> = Vec::new();
+            let mut log = Vec::new();
+            for n in 1..=(3 + rnd(6) as u64) {
+                let at = 1000 + 10 * n;
+                let entry = match (rnd(4), current) {
+                    (0, _) if !kept.is_empty() => {
+                        let (content, was) = kept.remove(rnd(kept.len()));
+                        delete("f", Some(&del(content, was)), at)
+                    }
+                    (1, None) if !kept.is_empty() => {
+                        let (content, was) = kept.remove(rnd(kept.len()));
+                        current = Some(content);
+                        write("f", content, Some(&del(content, was)), at)
+                    }
+                    (2, Some(content)) => {
+                        kept.push((content, at));
+                        current = None;
+                        delete("f", Some(content), at)
+                    }
+                    _ => {
+                        let content = ["A", "B", "C"][rnd(3)];
+                        let parent = match current {
+                            Some(held) => Some(held.to_owned()),
+                            None => kept.last().map(|&(content, was)| del(content, was)),
+                        };
+                        if current.is_none() && kept.last().is_some_and(|k| k.0 == content) {
+                            kept.pop();
+                        }
+                        current = Some(content);
+                        write("f", content, parent.as_deref(), at)
+                    }
+                };
+                log.push(seg(["did:a", "did:b"][rnd(2)], n, vec![entry]));
+            }
+            let s = replayed(&log);
+            assert_eq!(s.current["f"].digest.as_deref(), current, "{log:#?}");
+            // Where no entry names a delete, contents that went back and forth
+            // are all named, and all but the newest are reported as conflicts.
+            let names_a_delete = log.iter().flat_map(|(_, seg)| &seg.entries).any(|entry| {
+                matches!(entry, Entry::ObjectWrite { parent: Some(p), .. } | Entry::ObjectDelete { parent: Some(p), .. } if is_delete_id(p))
+            });
+            if names_a_delete {
+                assert!(!s.conflicts.get("f").into_iter().flatten().any(|v| !v.is_delete()), "{log:#?}");
+            }
+            let mut want: Vec<u64> = kept.iter().map(|k| k.1).collect();
+            want.reverse();
+            assert_eq!(deleted_at(&s), want, "{log:#?}");
+        }
     }
 }
