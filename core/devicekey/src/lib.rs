@@ -5,18 +5,14 @@
 //! The key is a root of that person's custody, under the label
 //! `kotton:device_key:<user_id>`, kept in its owner's entry beside their other roots. Custody
 //! keeps it and answers it through a handle's calls of its own, `read_device_key_root`,
-//! `keep_device_key_root`, `adopt_device_key_root`, `take_device_key_from_copy`,
-//! `clear_device_key_on_platform` and `remove_device_key_root`, each taking that label alone;
-//! its general calls answer nothing for the label and refuse a write, a delete, a take or a
-//! clear of it. The read answers the text in a type that gives nothing away, which
-//! `core/identity` opens once (`open_device_key_root`) to make this type. Where the person has a
-//! sealed copy on the device the key comes into memory custody from the copy, as their other
-//! roots do: a seal and an unlock take it there (`take_device_key_from_copy`), asking no store,
-//! and delete the platform's entry under its label (`clear_device_key_on_platform`), reading
-//! nothing; it is read from memory custody alone, together with the time custody stops holding
-//! it. Where they have none it is kept in the platform's store and read from there, but on a
-//! person's device, whose custody keeps it nowhere and reads none there, and the
-//! read says so. [`Held`] carries the key with that answer, so a holder never has the key
+//! `take_device_key_from_copy` and `remove_device_key_root`, each taking that label alone;
+//! its general calls answer nothing for the label and refuse a write, a delete or a take of it.
+//! The read answers the text in a type that gives nothing away, which
+//! `core/identity` opens once (`open_device_key_root`) to make this type. The key comes into
+//! memory custody from the person's sealed copy on the device, as their other roots do: a seal
+//! and an unlock take it there (`take_device_key_from_copy`). It is read from memory custody
+//! alone, together with the time custody stops holding it, and kept nowhere else but in the
+//! copy. [`Held`] carries the key with that time, so a holder never has the key
 //! without knowing when it ends.
 //!
 //! A sealed copy carries the key as its fourth entry, sealed under a key made from two parts:
@@ -35,15 +31,14 @@
 //! `core/peer`, which stands and dials under it; `core/device`, which hands one to the other.
 //! `cargo xtask key-reach-check` holds the list: no other crate depends on this one or
 //! re-exports it; the names its row lists are named in no other crate, but for its keeper:
-//! `make_device_key`, `read_device_key`, `store_device_key`, `stand_person`, `device_key_of`,
+//! `make_device_key`, `read_device_key`, `stand_person`, `device_key_of`,
 //! the label's constructor `device_key_label`, custody's calls for the entry
-//! (`read_device_key_root`, `keep_device_key_root`, `adopt_device_key_root`,
-//! `take_device_key_from_copy`, `clear_device_key_on_platform`, `remove_device_key_root`) and
+//! (`read_device_key_root`, `take_device_key_from_copy`, `remove_device_key_root`) and
 //! the opener of what its read answers (`open_device_key_root`),
 //! the dialer that holds a person's key in hand (`for_person_with_key_in_hand`), the read under
-//! a caller's read of custody (`read_device_key_under`, `RootRead`), the key's two removals
-//! (`remove_device_key`, `remove_device_key_at_rest`) and the cases' own deletion of it
-//! (`forget_device_key`); and the label's prefix, the text its row spells, is written in no
+//! a caller's read of custody (`read_device_key_under`, `RootRead`), the key's removal
+//! (`remove_device_key`) and the cases' own hold and deletion of it
+//! (`hold_device_key_for_cases`, `forget_device_key`); and the label's prefix, the text its row spells, is written in no
 //! other crate, the keeper included, read as written in the `.rs` files of the trees the check
 //! reads.
 //!
@@ -55,10 +50,9 @@
 //! another type) joins the row in the change that adds it.
 //!
 //! The keeper is `core/secret`: custody keeps the key under its label as text, as it keeps
-//! every root, without naming this type. It defines the handle's six calls and the opener,
+//! every root, without naming this type. It defines the handle's three calls and the opener,
 //! names no other name of the row, does not depend on this crate, re-exports nothing of it and
-//! spells no label. The text is still read because the platform's store beneath custody keeps
-//! the entry under it for a person with no sealed copy on the device.
+//! spells no label.
 //!
 //! ## What the type gives and keeps
 //!
@@ -123,32 +117,20 @@ impl fmt::Debug for DeviceKey {
     }
 }
 
-/// When a held device key stops being readable.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Ends {
-    /// The person has a sealed copy on this device, and memory custody holds the key until
-    /// this time, in Unix seconds. At or after it the key is not readable.
-    Until(i64),
-    /// The person has no sealed copy on this device: the key is kept in the platform's store
-    /// and is readable until the person is removed.
-    NoSealedCopy,
-}
-
-impl Ends {
-    /// Whether the key is still readable at `now`, in Unix seconds.
-    pub fn live_at(&self, now: i64) -> bool {
-        match self {
-            Ends::Until(until) => *until > now,
-            Ends::NoSealedCopy => true,
-        }
-    }
-}
-
 /// A device key as a read answers it: the key, and when it stops being readable.
 #[derive(Debug)]
 pub struct Held {
     pub key: DeviceKey,
-    pub ends: Ends,
+    /// When custody stops holding it, in Unix seconds: the end of the person's unlock. At or
+    /// after it the key is not readable.
+    pub until: i64,
+}
+
+impl Held {
+    /// Whether the key is still readable at `now`, in Unix seconds.
+    pub fn live_at(&self, now: i64) -> bool {
+        self.until > now
+    }
 }
 
 #[cfg(test)]
@@ -172,8 +154,8 @@ mod tests {
             let secret = key.signing_key().to_bytes();
             let printed = [
                 format!("{key:?}"),
-                format!("{:?}", Held { key: DeviceKey::from_bytes(&secret), ends: Ends::Until(7) }),
-                format!("{:#?}", Held { key: DeviceKey::from_bytes(&secret), ends: Ends::NoSealedCopy }),
+                format!("{:?}", Held { key: DeviceKey::from_bytes(&secret), until: 7 }),
+                format!("{:#?}", Held { key: DeviceKey::from_bytes(&secret), until: 7 }),
             ];
             let hex: String = secret.iter().map(|b| format!("{b:02x}")).collect();
             let decimal = format!("{secret:?}");
@@ -214,9 +196,9 @@ mod tests {
     }
 
     #[test]
-    fn an_end_is_live_before_its_time_and_a_platform_key_until_removal() {
-        assert!(Ends::Until(10).live_at(9));
-        assert!(!Ends::Until(10).live_at(10));
-        assert!(Ends::NoSealedCopy.live_at(i64::MAX));
+    fn a_held_key_is_live_before_its_time_and_not_at_it() {
+        let held = Held { key: DeviceKey::generate(), until: 10 };
+        assert!(held.live_at(9));
+        assert!(!held.live_at(10));
     }
 }

@@ -72,11 +72,6 @@ mod enrollment_tests {
         secrets
             .set_secret(&kdf_labels::seed32_keychain_key(user), &hex::encode(seed))
             .unwrap();
-        // The device-level operational key the real daemon persists at startup
-        // (distinct from the identity key — the bootstrap presents this one).
-        secrets
-            .set_secret(&kdf_labels::device_operational_key(), &hex::encode(seed))
-            .unwrap();
     }
 
     /// A legacy `seed32`-bootstrapped account resolves the **whole** data
@@ -150,7 +145,7 @@ mod enrollment_tests {
     impl kotton_sys::secret::SecretsStore for OneUnreadable {
         fn get_secret(&self, key: &str) -> kotton_sys::secret::SecretsResult<Option<String>> {
             if key == self.broken {
-                return Err(kotton_sys::secret::SecretsError::Storage("the keychain did not answer".into()));
+                return Err(kotton_sys::secret::SecretsError::Storage("the store did not answer".into()));
             }
             self.inner.get_secret(key)
         }
@@ -182,7 +177,7 @@ mod enrollment_tests {
                 .unwrap();
             let s = OneUnreadable { inner, broken: broken.clone() };
             let got = format!("{:?}", resolve_data_keys("alice", &s));
-            assert!(got.contains("the keychain did not answer"), "{broken}: the read's error is returned: {got}");
+            assert!(got.contains("the store did not answer"), "{broken}: the read's error is returned: {got}");
         }
     }
 
@@ -831,7 +826,7 @@ mod enrollment_tests {
         assert_eq!(set.list_members().await.unwrap(), vec![member.clone()], "a refused revoke removed the member");
 
         // Held again as her sealed copy holds it: a general write of a root her entry does
-        // not hold goes to the platform's store, which no read of hers asks.
+        // not hold is refused.
         runtime.custody().take_from_copy(&kdf_labels::identity_signing_key("alice"), &signing).unwrap();
         match revoke().await.unwrap() {
             UserResponse::Error { message } => assert!(message.contains("still admits it: vault ("), "{message}"),

@@ -188,7 +188,7 @@ mod tests {
         let rt = runtime(&temp).await;
         rt.reachability.holds_people();
         assert!(rt.person_stands_under_a_new_key("alice", None, handler()).await.unwrap());
-        kotton_identity::provisioning::store_device_key(&rt, "bob", &kotton_identity::provisioning::make_device_key()).unwrap();
+        kotton_identity::provisioning::hold_device_key_for_cases(&rt, "bob", &kotton_identity::provisioning::make_device_key()).unwrap();
         assert!(rt.person_registers("bob").unwrap());
 
         let alices = rt.set_for("alice").expect("alice stands");

@@ -1,12 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! `kotton device reset --yes` under `KOTTON_SECRETS=file` leaves no base
-//! directory behind.
-//!
-//! The reset removes the directory and then deletes this install's secret
-//! entries. Under the file store those entries were `system/secrets.json`,
-//! inside the directory, and a delete that wrote recreated `system/` with an
-//! empty store and its lock — after the command had printed that the
-//! directory was gone. Red on e99e03317.
+//! `kotton device reset --yes` leaves no base directory behind: the directory is
+//! all Kotton keeps on a device, and nothing the command does after removing it
+//! writes there again.
 //!
 //! The binary is run with an environment of only the variables named here.
 #![cfg(unix)]
@@ -39,32 +34,24 @@ fn listing(dir: &Path) -> Vec<PathBuf> {
 }
 
 #[test]
-fn a_reset_under_a_file_store_leaves_no_base_directory() {
+fn a_reset_leaves_no_base_directory() {
     let root = scratch_root();
     let base = root.join("base");
-    // The child's temp directory, beside the base rather than above it: a base
-    // under the temp directory is a throwaway root, which gets an in-process
-    // store and would never reach the file this test is about. This is also
-    // where the daemon probe looks for a door, and nothing listens here.
+    // The child's temp directory: where the daemon probe looks for a door, and
+    // nothing listens here.
     let tmp = root.join("tmp");
     std::fs::create_dir_all(&tmp).unwrap();
-    assert!(!base.starts_with(&tmp), "the base is under the child's temp directory: {}", base.display());
 
-    // An install as the file store leaves one: a device key in the store, and
-    // one identity's directory.
-    std::fs::create_dir_all(base.join("system")).unwrap();
+    // An install: this device's own keys in the device's store, and one
+    // identity's directory.
+    std::fs::create_dir_all(&base).unwrap();
+    kotton_secret::DeviceStore::for_base_dir(&base).make().unwrap();
     std::fs::create_dir_all(base.join("users").join("alice")).unwrap();
-    std::fs::write(
-        base.join("system").join("secrets.json"),
-        br#"{"kotton:device_operational_key": "hex"}"#,
-    )
-    .unwrap();
 
     let out = Command::new(env!("CARGO_BIN_EXE_kotton"))
         .args(["device", "reset", "--yes"])
         .env_clear()
         .env("KOTTON_BASE_DIR", &base)
-        .env("KOTTON_SECRETS", "file")
         .env("TMPDIR", &tmp)
         .output()
         .unwrap();

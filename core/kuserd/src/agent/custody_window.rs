@@ -70,7 +70,7 @@ use crate::residency::{RecordStores, UserRegistry};
 use kotton_common::time::now_secs;
 use kotton_device::users::DeviceUsers as _;
 use kotton_device::DeviceRuntime;
-use kotton_secret::sealed_custody::DEFAULT_WINDOW_SECS;
+use kotton_secret::DEFAULT_WINDOW_SECS;
 use kotton_session::lock_policy::LockPolicy;
 use std::collections::HashMap;
 use std::path::Path;
@@ -783,8 +783,7 @@ pub(crate) async fn lock_on_request(residence: Residence<'_>, user_id: &str, ask
 
 /// Read when `user_id`'s custody closes, after the close that read reports, so
 /// what a person is told and what their stores hold agree. `Some` is *open*,
-/// until that time; `None` is not open, and the caller says why from the
-/// platform's store.
+/// until that time; `None` is not open, and the caller says why.
 ///
 /// **Under the person's lock, in this order:** the window is read, then the end
 /// that read met is closed ([`close_person`]), and the lock is let go. The read
@@ -793,9 +792,6 @@ pub(crate) async fn lock_on_request(residence: Residence<'_>, user_id: &str, ask
 /// the key it says is gone. Under the lock so that an end a sweep or a lock on
 /// request already took has finished its rebuild before the read is made. It
 /// closes the person asked about and no other, whose ends are the sweep's.
-///
-/// The platform's store is read by the caller after this returns, outside the
-/// lock: a store that is slow to answer delays this answer and no close.
 ///
 /// Beside it, whether the person stands and until when, read from the table in
 /// the same held section after that close, so a person whose end the read met is
@@ -901,8 +897,8 @@ pub fn check_the_credential(
 /// `UnlockWithPin` arm and the window's `front_door::unlock`, each of which has
 /// verified the credential before it calls. Takes the person's lock and, under
 /// it, restores the roots from the sealed copy where memory custody does not
-/// hold them ([`restore_roots_if_absent`]) — or, with `repair`, restores them and
-/// removes the platform's entries ([`repair_roots_from_vault`]) — rebuilds the
+/// hold them ([`restore_roots_if_absent`]) — or, with `repair`, restores them
+/// from a copy the key log shows current alone ([`repair_roots_from_vault`]) — rebuilds the
 /// resident store with the key ([`rekey_resident_store`]), arms the window from
 /// the person's policy ([`arm`]) and then has the person stand
 /// (`standing::stands`). The vault's key derivation runs under the lock, so a
@@ -1001,10 +997,8 @@ pub async fn open_person(
 /// Rebuilds where the resident store holds no key, or where none is resident
 /// because a close dropped it ([`rebuild_cold`]), and nowhere else: unlocking an
 /// account that is already open does not churn a live handle, and a person this
-/// daemon never loaded is not made resident by an unlock. For a person with a
-/// sealed copy the store it loads is keyed by the roots memory custody holds,
-/// and by nothing the platform's store holds: custody reads such a person's
-/// roots from memory alone. Returns whether the
+/// daemon never loaded is not made resident by an unlock. The store it
+/// loads is keyed by the roots memory custody holds, which are nowhere else. Returns whether the
 /// store was rebuilt; a rebuild that failed is logged and the keyless store
 /// stays, or none, which is the case `app_launch`'s `keys_loaded` question
 /// exists for.
@@ -1128,12 +1122,10 @@ async fn rebuild_cold(held: &mut PersonHeld, runtime: &DeviceRuntime, users: &Us
 /// restores no key is refused, not answered as open.
 ///
 /// For a person with a sealed copy on this device, "absent" is memory custody
-/// not holding each of the three roots the copy seals, read by `held`, which
-/// never asks the platform's store. Where any is absent the copy is opened and
+/// not holding each of the three roots the copy seals, read by `held`. Where any is absent the copy is opened and
 /// its three roots are taken into memory and nowhere else
-/// (`kotton_identity::provisioning::unlock_with_pin`): no root is read from the
-/// platform's store or written to it, so an entry there that reads, differs or
-/// cannot be read neither refuses the unlock nor is written over.
+/// (`kotton_identity::provisioning::unlock_with_pin`): no root is read from a
+/// store or written to one.
 ///
 /// For a person with no sealed copy, "absent" is the store answering that it
 /// holds no master secret, and a store that could not answer is an error, with
@@ -1182,12 +1174,11 @@ async fn restore_roots_if_absent(runtime: &DeviceRuntime, user_id: &str, credent
 }
 
 /// After a credential is proved, and only when the owner asked for it: the
-/// repair — restore the roots from the sealed copy into memory, delete the
-/// platform's entries of them, and answer a delete the store refuses
-/// (`kotton_identity::provisioning::repair_roots_from_vault`). It reads nothing
-/// from the platform's store.
+/// repair — restore the roots from the sealed copy into memory, where the key log
+/// shows the copy current, and refuse where it does not
+/// (`kotton_identity::provisioning::repair_roots_from_vault`).
 ///
-/// Returns the labels restored from the copy and cleared. Reached only from
+/// Returns the labels restored from the copy. Reached only from
 /// [`open_person`] with `repair` set — the `UnlockWithPin` arm's — after
 /// `try_unlock_with_pin` has accepted the credential, so the repair answers to
 /// exactly the guards the unlock does, and under the person's lock, as the
@@ -1224,8 +1215,6 @@ pub(crate) mod holds {
     pub const PASS_ASKED: &str = "pass-asked";
     /// The unlock state, between its read of the window and its close.
     pub const STATE_READ: &str = "state-read";
-    /// The unlock state's read of the platform's store.
-    pub const PLATFORM_READ: &str = "platform-read";
     /// A recovery, holding the person's lock, before its local section.
     pub const RECOVER_LOCKED: &str = "recover-locked";
     /// A recovery, after its install and before it arms.
@@ -1330,8 +1319,7 @@ mod tests {
         use kotton_common::crypto::kdf_labels;
         pub use kotton_sys::secret::SecretsStore;
         pub use kotton_wire::ipc::UserResponse;
-        use kotton_sys::secret::{SecretsError, SecretsResult};
-        use std::collections::HashSet;
+        use kotton_sys::secret::SecretsResult;
         use std::sync::Mutex;
 
         pub const PASSPHRASE: &str = "canyon-orbit-velvet-fish-hospital";
@@ -1345,7 +1333,7 @@ mod tests {
         }
 
         /// The three root labels and the older seed's: every label of a person's
-        /// roots the platform's store may hold in the clear.
+        /// roots.
         pub fn four(user: &str) -> [String; 4] {
             let [master, identity, cek] = roots(user);
             [master, identity, cek, kdf_labels::seed32_keychain_key(user)]
@@ -1357,34 +1345,30 @@ mod tests {
             format!("{}:{}:{user}", "kotton", "device_key")
         }
 
-        /// A platform keychain whose `corrupt` entries fail every read until
-        /// they are written — a keyring `BadEncoding`, which an overwrite
-        /// replaces — that refuses the delete of every label in `undeletable`,
-        /// and that records every read, write and delete once `watching`. A case
-        /// reads it directly, through `inner`, and never through custody.
+        /// A store beneath custody that records every read, write and delete once
+        /// `watching`. A case reads it directly, through `inner`, and never
+        /// through custody.
         #[derive(Default)]
-        pub struct Keychain {
+        pub struct Beneath {
             pub inner: kotton_secret::MemorySecrets,
-            pub corrupt: Mutex<HashSet<String>>,
-            pub undeletable: Mutex<HashSet<String>>,
             pub watching: std::sync::atomic::AtomicBool,
-            pub read: Mutex<Vec<String>>,
-            pub written: Mutex<Vec<String>>,
-            pub deleted: Mutex<Vec<String>>,
+            pub asked: Mutex<Vec<String>>,
         }
-        impl Keychain {
-            fn watching(&self) -> bool {
-                self.watching.load(std::sync::atomic::Ordering::SeqCst)
+        impl Beneath {
+            fn ask(&self, label: &str) {
+                if self.watching.load(std::sync::atomic::Ordering::SeqCst) {
+                    self.asked.lock().unwrap().push(label.to_string());
+                }
             }
 
             pub fn watch(&self) {
                 self.watching.store(true, std::sync::atomic::Ordering::SeqCst);
             }
 
-            /// The root labels of `user`'s read, written or deleted while watched,
-            /// from `of`.
-            pub fn roots_in(of: &Mutex<Vec<String>>, user: &str) -> Vec<String> {
-                of.lock().unwrap().iter().filter(|label| four(user).contains(label)).cloned().collect()
+            /// The root and device key labels of `user`'s asked for while watched.
+            pub fn asked_of(&self, user: &str) -> Vec<String> {
+                let hers = |label: &&String| four(user).contains(label) || **label == device_key(user);
+                self.asked.lock().unwrap().iter().filter(hers).cloned().collect()
             }
 
             /// What the store holds under each of `user`'s four root labels and
@@ -1400,51 +1384,37 @@ mod tests {
                     .collect()
             }
         }
-        impl SecretsStore for Keychain {
+        impl SecretsStore for Beneath {
             fn get_secret(&self, key: &str) -> SecretsResult<Option<String>> {
-                if self.watching() {
-                    self.read.lock().unwrap().push(key.to_string());
-                }
-                if self.corrupt.lock().unwrap().contains(key) {
-                    return Err(SecretsError::Storage(format!("{key}: BadEncoding")));
-                }
+                self.ask(key);
                 self.inner.get_secret(key)
             }
             fn set_secret(&self, key: &str, value: &str) -> SecretsResult<()> {
-                if self.watching() {
-                    self.written.lock().unwrap().push(key.to_string());
-                }
-                self.corrupt.lock().unwrap().remove(key);
+                self.ask(key);
                 self.inner.set_secret(key, value)
             }
             fn delete_secret(&self, key: &str) -> SecretsResult<()> {
-                if self.undeletable.lock().unwrap().contains(key) {
-                    return Err(SecretsError::Storage("the keychain will not let go".into()));
-                }
-                if self.watching() {
-                    self.deleted.lock().unwrap().push(key.to_string());
-                }
-                self.corrupt.lock().unwrap().remove(key);
+                self.ask(key);
                 self.inner.delete_secret(key)
             }
         }
 
         /// Alice created at `base` over `keychain` with a passphrase vault, the
-        /// process gone, and a daemon booted over the same keychain, as after a
+        /// process gone, and a daemon booted over the same beneath, as after a
         /// restart: custody holds nothing of hers. Returns the daemon and the
         /// three roots her copy seals, by label, as hex.
-        pub async fn alice_booted(base: &Path, keychain: &Arc<Keychain>) -> (DeviceDaemon, Vec<(String, String)>) {
-            let copy = alice_created(base, keychain).await;
-            (booted(base, keychain).await, copy)
+        pub async fn alice_booted(base: &Path, beneath: &Arc<Beneath>) -> (DeviceDaemon, Vec<(String, String)>) {
+            let copy = alice_created(base, beneath).await;
+            (booted(base, beneath).await, copy)
         }
 
         /// Alice created at `base` over `keychain` with a passphrase vault, and
         /// the process gone. Returns the three roots her copy seals.
-        pub async fn alice_created(base: &Path, keychain: &Arc<Keychain>) -> Vec<(String, String)> {
+        pub async fn alice_created(base: &Path, beneath: &Arc<Beneath>) -> Vec<(String, String)> {
             let runtime = DeviceRuntime::new_with_secrets(
                 base.to_path_buf(),
                 kotton_device::config::RuntimeConfig::default(),
-                keychain.clone(),
+                beneath.clone(),
             )
             .await
             .unwrap();
@@ -1459,7 +1429,7 @@ mod tests {
         }
 
         /// A daemon booted at `base` over `keychain`, as a restart boots one.
-        pub async fn booted(base: &Path, keychain: &Arc<Keychain>) -> DeviceDaemon {
+        pub async fn booted(base: &Path, beneath: &Arc<Beneath>) -> DeviceDaemon {
             #[cfg(unix)]
             let endpoint = IpcEndpoint::UnixSocket(base.join("kuserd.sock"));
             #[cfg(windows)]
@@ -1467,7 +1437,7 @@ mod tests {
             DeviceDaemon::new_with_base_secrets_and_relay(
                 base.to_path_buf(),
                 endpoint,
-                keychain.clone(),
+                beneath.clone(),
                 RelayChoice::None,
             )
             .await
@@ -1509,27 +1479,23 @@ mod tests {
         }
     }
 
-    /// **A repair opens from the copy and leaves the platform holding none of the
-    /// roots.** The platform's store holds a master secret that fails every read,
-    /// an identity key that matches the copy, a content key and a seed. After
-    /// `UnlockWithPin` with `repair`: alice is open until a time, custody holds
-    /// the copy's three values, the store holds no entry under any of the four
-    /// labels, no root label was written to it and none read from it, and the
-    /// answer names the three and her device key's.
+    /// **A repair opens from the copy, whatever a store beneath custody holds.** The
+    /// store holds other values under each of her labels. After `UnlockWithPin` with
+    /// `repair`: alice is open until a time, custody holds the copy's three values, the
+    /// store was asked for none of hers and is as it was, and the answer names the three
+    /// roots and her device key.
     #[tokio::test]
-    async fn a_repair_opens_from_the_copy_and_leaves_the_platform_holding_none_of_the_roots() {
+    async fn a_repair_opens_from_the_copy_and_asks_no_store() {
         use repair::*;
         let temp = tempfile::tempdir().unwrap();
-        let keychain = Arc::new(Keychain::default());
-        let (daemon, copy) = alice_booted(temp.path(), &keychain).await;
+        let beneath = Arc::new(Beneath::default());
+        let (daemon, copy) = alice_booted(temp.path(), &beneath).await;
         let ctx = daemon.agent_context();
-        let [master, identity, cek, seed] = four("alice");
-        keychain.inner.set_secret(&master, &"0a".repeat(32)).unwrap();
-        keychain.corrupt.lock().unwrap().insert(master.clone());
-        keychain.inner.set_secret(&identity, &copy[1].1).unwrap();
-        keychain.inner.set_secret(&cek, &"0c".repeat(32)).unwrap();
-        keychain.inner.set_secret(&seed, &"0d".repeat(32)).unwrap();
-        keychain.watch();
+        for (label, byte) in four("alice").iter().zip(["0a", "0b", "0c", "0d"]) {
+            beneath.inner.set_secret(label, &byte.repeat(32)).unwrap();
+        }
+        let before = beneath.holds("alice");
+        beneath.watch();
 
         let resp = unlock(&ctx, true).await;
 
@@ -1538,41 +1504,15 @@ mod tests {
             other => panic!("the repair opens her: {other:?}"),
         };
         holds_the_copy(&ctx, &copy, "after the repair");
-        for label in four("alice") {
-            assert_eq!(keychain.inner.get_secret(&label).unwrap(), None, "the platform still holds {label}");
-        }
-        assert_eq!(Keychain::roots_in(&keychain.written, "alice"), Vec::<String>::new(), "a root was written to the platform");
-        assert_eq!(Keychain::roots_in(&keychain.read, "alice"), Vec::<String>::new(), "a root was read from the platform");
-        assert_eq!(repaired, vec![master, identity, cek, device_key("alice")], "the repair names what it restored and cleared");
-    }
-
-    /// **An entry that reads and differs is removed, and the copy's value is
-    /// held.** The repair is not refused: the platform's content key, which reads
-    /// and is not the copy's, is gone, and custody holds the copy's.
-    #[tokio::test]
-    async fn an_entry_that_reads_and_differs_is_removed_and_the_copys_value_is_held() {
-        use repair::*;
-        let temp = tempfile::tempdir().unwrap();
-        let keychain = Arc::new(Keychain::default());
-        let (daemon, copy) = alice_booted(temp.path(), &keychain).await;
-        let ctx = daemon.agent_context();
-        let cek = kotton_common::crypto::kdf_labels::operational_cek("alice");
-        keychain.inner.set_secret(&cek, &hex::encode([7u8; 32])).unwrap();
-        keychain.watch();
-
-        let resp = unlock(&ctx, true).await;
-
-        assert!(matches!(resp, UserResponse::UnlockOk { repaired: Some(_), .. }), "the repair opens her: {resp:?}");
-        assert_eq!(keychain.inner.get_secret(&cek).unwrap(), None, "the differing entry is gone");
-        holds_the_copy(&ctx, &copy, "after the repair");
-        assert_eq!(Keychain::roots_in(&keychain.read, "alice"), Vec::<String>::new(), "a root was read from the platform");
+        assert_eq!(beneath.asked_of("alice"), Vec::<String>::new(), "a store was asked for a key of hers");
+        assert_eq!(beneath.holds("alice"), before, "the store beneath custody was changed");
+        let [master, identity, cek, _] = four("alice");
+        assert_eq!(repaired, vec![master, identity, cek, device_key("alice")], "the repair names what it restored");
     }
 
     /// A copy re-sealed around an identity key alice's key log never installed —
-    /// it is behind the log — with a staged copy beside it that does not open, and
-    /// every root of hers in the platform's store at other values.
-    async fn a_copy_behind_the_key_log(runtime: &DeviceRuntime, keychain: &repair::Keychain) {
-        use kotton_sys::secret::SecretsStore as _;
+    /// it is behind the log — with a staged copy beside it that does not open.
+    async fn a_copy_behind_the_key_log(runtime: &DeviceRuntime) {
         let dir = runtime.base_dir().join("users").join("alice");
         // Her device key held, so the stale copy seals it as every copy of hers does
         // (version 5), and then let go with the rest of her, as a restart leaves her.
@@ -1589,77 +1529,56 @@ mod tests {
         assert_eq!(copy.version, 5, "the copy behind the log seals her device key");
         assert!(runtime.custody().lock_identity("alice"));
         std::fs::write(dir.join(kotton_identity::provisioning::STAGED_VAULT_FILE), b"not a vault").unwrap();
-        for (label, byte) in repair::four("alice").iter().zip(["1a", "1b", "1c", "1d"]) {
-            keychain.inner.set_secret(label, &byte.repeat(32)).unwrap();
-        }
     }
 
-    /// What is told where the key log does not show the copy current: the
-    /// platform was not asked to delete its root entries, and what to do, by name.
+    /// What is told where the key log does not show the copy current: that nothing was
+    /// taken from it, and what to do, by name.
     fn told_what_brings_the_copy_up_to_date(message: &str) {
-        assert!(
-            message.contains("platform store was not asked to delete"),
-            "the refusal says nothing was deleted: {message}"
-        );
+        assert!(message.contains("Nothing was taken from the copy"), "the refusal says nothing was taken: {message}");
         assert!(message.contains("kotton id recover alice"), "the refusal names what to do: {message}");
     }
 
-    /// **A vault the key log does not install refuses the repair, and deletes
-    /// nothing** — the state a rotation that crashed leaves: the key log moved
-    /// to a new identity key, the live copy still seals the old one, and the
-    /// staged copy that would have carried the new one does not open. The
-    /// platform's store is byte for byte as it was, memory holds nothing of hers,
-    /// the session the door made is gone, and she is told what brings the copy
-    /// up to date. A plain unlock after it opens her from the copy and also
-    /// deletes nothing.
+    /// **A vault the key log does not install refuses the repair, and takes nothing**
+    /// — the state a rotation that crashed leaves: the key log moved to a new
+    /// identity key, the live copy still seals the old one, and the staged copy that
+    /// would have carried the new one does not open. Memory holds nothing of hers,
+    /// the session the door made is gone, and she is told what brings the copy up to
+    /// date. A plain unlock after it opens her from the copy.
     #[tokio::test]
-    async fn a_vault_the_key_log_does_not_install_refuses_the_repair_and_deletes_nothing() {
+    async fn a_vault_the_key_log_does_not_install_refuses_the_repair_and_takes_nothing() {
         use repair::*;
         let temp = tempfile::tempdir().unwrap();
-        let keychain = Arc::new(Keychain::default());
-        let (daemon, _copy) = alice_booted(temp.path(), &keychain).await;
+        let (daemon, _copy) = alice_booted(temp.path(), &Arc::new(Beneath::default())).await;
         let ctx = daemon.agent_context();
-        a_copy_behind_the_key_log(&ctx.runtime, &keychain).await;
-        let before = keychain.holds("alice");
-        keychain.watch();
+        a_copy_behind_the_key_log(&ctx.runtime).await;
 
         match unlock(&ctx, true).await {
             UserResponse::Error { message } => told_what_brings_the_copy_up_to_date(&message),
             other => panic!("a copy the key log does not install must refuse the repair: {other:?}"),
         }
-        assert_eq!(keychain.holds("alice"), before, "the repair changed the platform's store");
-        assert_eq!(*keychain.deleted.lock().unwrap(), Vec::<String>::new(), "the repair deleted");
         assert!(!ctx.runtime.custody().is_unlocked_for("alice"), "memory holds something of hers");
         assert_eq!(sessions_of_alice(&ctx), 0, "the session the door made is left");
+        assert_eq!(
+            ctx.runtime.standing_state("alice"),
+            kotton_wire::ipc::StandingState::NotStanding,
+            "she stands after a refused repair"
+        );
 
         let resp = unlock(&ctx, false).await;
         assert!(matches!(resp, UserResponse::UnlockOk { .. }), "a plain unlock opens her from the copy: {resp:?}");
-        assert_eq!(
-            Keychain::roots_in(&keychain.deleted, "alice"),
-            Vec::<String>::new(),
-            "the plain unlock deleted a root"
-        );
-        assert_eq!(&keychain.holds("alice")[..4], &before[..4], "the plain unlock changed the platform's roots");
-        assert_eq!(Keychain::roots_in(&keychain.read, "alice"), Vec::<String>::new(), "a root was read from the platform");
     }
 
-    /// **A key log that cannot be read refuses the repair, and deletes nothing**:
-    /// the copy cannot be shown current, so nothing is deleted on its word.
+    /// **A key log that cannot be read refuses the repair, and takes nothing**:
+    /// the copy cannot be shown current.
     #[tokio::test]
-    async fn a_key_log_that_cannot_be_read_refuses_the_repair_and_deletes_nothing() {
+    async fn a_key_log_that_cannot_be_read_refuses_the_repair_and_takes_nothing() {
         use repair::*;
         let temp = tempfile::tempdir().unwrap();
-        let keychain = Arc::new(Keychain::default());
-        let (daemon, _copy) = alice_booted(temp.path(), &keychain).await;
+        let (daemon, _copy) = alice_booted(temp.path(), &Arc::new(Beneath::default())).await;
         let ctx = daemon.agent_context();
         let kel = temp.path().join("users").join("alice").join("identity").join("kel.json");
         assert!(kel.exists(), "alice's key log is where the case expects it");
         std::fs::write(&kel, b"not a key log").unwrap();
-        for (label, byte) in four("alice").iter().zip(["1a", "1b", "1c", "1d"]) {
-            keychain.inner.set_secret(label, &byte.repeat(32)).unwrap();
-        }
-        let before = keychain.holds("alice");
-        keychain.watch();
 
         match unlock(&ctx, true).await {
             UserResponse::Error { message } => {
@@ -1668,20 +1587,18 @@ mod tests {
             }
             other => panic!("a key log that cannot be read must refuse the repair: {other:?}"),
         }
-        assert_eq!(keychain.holds("alice"), before, "the repair changed the platform's store");
-        assert_eq!(*keychain.deleted.lock().unwrap(), Vec::<String>::new(), "the repair deleted");
         assert!(!ctx.runtime.custody().is_unlocked_for("alice"), "memory holds something of hers");
         assert_eq!(sessions_of_alice(&ctx), 0, "the session the door made is left");
     }
 
     /// What `GetUnlockState` says of alice's copy on `conn`, read with the
-    /// platform's store watched: nothing of hers is read from it for the answer.
+    /// store beneath custody watched: it is asked for nothing of hers for the answer.
     async fn copy_said(
         ctx: &crate::agent::AgentContext,
-        keychain: &repair::Keychain,
+        beneath: &repair::Beneath,
         conn: &repair::Conn,
     ) -> Option<kotton_wire::ipc::CopyState> {
-        keychain.watch();
+        beneath.watch();
         let said = match crate::agent::dispatch::handle_request(
             ctx,
             kotton_wire::ipc::UserRequest::GetUnlockState { user_id: "alice".into() },
@@ -1694,11 +1611,7 @@ mod tests {
             repair::UserResponse::UnlockState { copy, .. } => copy,
             other => panic!("the unlock state: {other:?}"),
         };
-        assert_eq!(
-            repair::Keychain::roots_in(&keychain.read, "alice"),
-            Vec::<String>::new(),
-            "the unlock state read a root from the platform"
-        );
+        assert_eq!(beneath.asked_of("alice"), Vec::<String>::new(), "the unlock state asked a store for a key of hers");
         said
     }
 
@@ -1708,7 +1621,7 @@ mod tests {
     /// copy that seals an identity key the key log does not install; not shown
     /// current, after one where the key log cannot be read. Locked, it says
     /// nothing of the copy, and open, it says nothing to a connection with no
-    /// session of hers. No answer reads a root from the platform's store.
+    /// session of hers. No answer asks a store for a key of hers.
     #[tokio::test]
     async fn status_says_whether_the_copy_an_unlock_opened_from_is_the_one_the_key_log_installs() {
         use kotton_wire::ipc::CopyState;
@@ -1719,12 +1632,12 @@ mod tests {
             ("with a key log that cannot be read", CopyState::KeyLogUnreadable),
         ] {
             let temp = tempfile::tempdir().unwrap();
-            let keychain = Arc::new(Keychain::default());
-            let (daemon, _copy) = alice_booted(temp.path(), &keychain).await;
+            let beneath = Arc::new(Beneath::default());
+            let (daemon, _copy) = alice_booted(temp.path(), &beneath).await;
             let ctx = daemon.agent_context();
             match want {
                 CopyState::Current => {}
-                CopyState::BehindKeyLog => a_copy_behind_the_key_log(&ctx.runtime, &keychain).await,
+                CopyState::BehindKeyLog => a_copy_behind_the_key_log(&ctx.runtime).await,
                 CopyState::KeyLogUnreadable => {
                     let kel = temp.path().join("users").join("alice").join("identity").join("kel.json");
                     std::fs::write(&kel, b"not a key log").unwrap();
@@ -1732,7 +1645,7 @@ mod tests {
             }
             let hers: Conn = Arc::new(std::sync::Mutex::new(None));
             let no_session: Conn = Arc::new(std::sync::Mutex::new(None));
-            assert_eq!(copy_said(&ctx, &keychain, &hers).await, None, "{run}: locked, the copy is not said");
+            assert_eq!(copy_said(&ctx, &beneath, &hers).await, None, "{run}: locked, the copy is not said");
             let resp = crate::agent::dispatch::handle_request(
                 &ctx,
                 kotton_wire::ipc::UserRequest::UnlockWithPin {
@@ -1747,51 +1660,12 @@ mod tests {
             .unwrap();
             assert!(matches!(resp, UserResponse::UnlockOk { .. }), "{run}: a plain unlock opens her: {resp:?}");
             assert_eq!(
-                copy_said(&ctx, &keychain, &no_session).await,
+                copy_said(&ctx, &beneath, &no_session).await,
                 None,
                 "{run}: open, the copy is said to a connection with no session of hers"
             );
-            assert_eq!(copy_said(&ctx, &keychain, &hers).await, Some(want), "{run}: what status says of the copy");
+            assert_eq!(copy_said(&ctx, &beneath, &hers).await, Some(want), "{run}: what status says of the copy");
         }
-    }
-
-    /// **A repair the store will not delete for is answered, and takes nothing.**
-    /// The platform's store refuses the delete of her content key's label: the
-    /// repair answers an error that names that label and the labels cleared
-    /// before it, memory holds nothing of hers, the session is gone and she does
-    /// not stand. A plain unlock after it opens her.
-    #[tokio::test]
-    async fn a_repair_the_store_will_not_delete_for_is_answered_and_takes_nothing() {
-        use repair::*;
-        let temp = tempfile::tempdir().unwrap();
-        let keychain = Arc::new(Keychain::default());
-        let (daemon, copy) = alice_booted(temp.path(), &keychain).await;
-        let ctx = daemon.agent_context();
-        let [master, identity, cek, _] = four("alice");
-        keychain.inner.set_secret(&cek, &"0c".repeat(32)).unwrap();
-        keychain.undeletable.lock().unwrap().insert(cek.clone());
-
-        match unlock(&ctx, true).await {
-            UserResponse::Error { message } => {
-                assert!(message.contains(&format!("would not delete {cek}")), "the refusal names the label: {message}");
-                assert!(
-                    message.contains(&format!("already cleared: {master}, {identity}")),
-                    "the refusal names the labels cleared before it: {message}"
-                );
-            }
-            other => panic!("a delete the store refuses must be the repair's answer: {other:?}"),
-        }
-        assert!(!ctx.runtime.custody().is_unlocked_for("alice"), "memory holds something of hers");
-        assert_eq!(sessions_of_alice(&ctx), 0, "the session the door made is left");
-        assert_eq!(
-            ctx.runtime.standing_state("alice"),
-            kotton_wire::ipc::StandingState::NotStanding,
-            "she stands after a refused repair"
-        );
-
-        let resp = unlock(&ctx, false).await;
-        assert!(matches!(resp, UserResponse::UnlockOk { .. }), "a plain unlock opens her: {resp:?}");
-        holds_the_copy(&ctx, &copy, "after the plain unlock");
     }
 
     /// **A copy that does not open under the credential refuses the restore.**
@@ -1826,7 +1700,7 @@ mod tests {
         const PASSPHRASE: &str = "canyon-orbit-velvet-fish-hospital";
 
         /// Alice created, the process gone, a daemon booted over the same
-        /// keychain, and alice unlocked through the `UnlockWithPin` arm: her
+        /// beneath, and alice unlocked through the `UnlockWithPin` arm: her
         /// resident store keyed, her `agent.db` open, her event log running
         /// and her record store opened.
         pub(super) async fn alice_open(base: &Path) -> DeviceDaemon {
@@ -2398,14 +2272,12 @@ mod tests {
             }
         }
 
-        /// **The unlock state is answered after its close, and reads the
-        /// platform's store outside the lock.** Alice past her deadline: the
+        /// **The unlock state is answered after its close.** Alice past her deadline: the
         /// answer is *locked* and her store is cold when it is given. Her window
         /// ending after the read and before the close: the store is cold when the
-        /// answer is given, which is the window the read saw. With the platform
-        /// store's read held, a lock on request for alice returns.
+        /// answer is given, which is the window the read saw.
         #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-        async fn the_unlock_state_is_answered_after_its_close_and_reads_the_platform_store_outside_the_lock() {
+        async fn the_unlock_state_is_answered_after_its_close() {
             let temp = tempfile::tempdir().unwrap();
             let daemon = alice_open(temp.path()).await;
             let ctx = daemon.agent_context();
@@ -2432,21 +2304,6 @@ mod tests {
                 matches!(answer, kotton_wire::ipc::CustodyState::Open { .. }),
                 "the answer is the window the read saw: {answer:?}"
             );
-
-            // The platform's store is read outside the lock.
-            unlocked_ok(&send(&ctx, &conn(), unlock_request("alice")).await);
-            assert!(ctx.runtime.custody().set_open_until("alice", now_secs() - 1));
-            let platform = ctx.gates.holds.hold(holds::PLATFORM_READ, "alice");
-            let mut state = spawn_send(&ctx, &conn(), state_request());
-            reached(&platform, &mut state).await;
-            assert!(
-                !returns_without_waiting(&ctx, "alice", "the lock on request", || spawn_lock(&ctx, "alice")).await,
-                "the state's close already took her end"
-            );
-            assert!(!state.is_finished(), "the state's platform read is still held");
-            platform.release();
-            assert_eq!(custody_answered(state.await.unwrap()), kotton_wire::ipc::CustodyState::Locked);
-            closed_cold(&ctx);
         }
 
         /// A `Recover` for alice with her phrase, onto the vault at a line whose
@@ -2495,7 +2352,7 @@ mod tests {
             use kotton_device::users::recover::dial_holds::Dial;
             for (case, dial) in [("(a)", Dial::Fetch), ("(b)", Dial::Admission)] {
                 let temp = tempfile::tempdir().unwrap();
-                let (daemon, phrase) = alice_with_a_phrase_open(temp.path(), Arc::new(kotton_secret::MemorySecrets::new())).await;
+                let (daemon, phrase) = alice_with_a_phrase_open(temp.path()).await;
                 let ctx = daemon.agent_context();
                 let alices = conn();
                 unlocked_ok(&send(&ctx, &alices, unlock_request("alice")).await);
@@ -2532,7 +2389,7 @@ mod tests {
         async fn a_recoverys_local_section_is_under_the_lock() {
             for point in [holds::RECOVER_INSTALLED, holds::STAND_SEEDING] {
                 let temp = tempfile::tempdir().unwrap();
-                let (daemon, phrase) = alice_with_a_phrase_open(temp.path(), Arc::new(kotton_secret::MemorySecrets::new())).await;
+                let (daemon, phrase) = alice_with_a_phrase_open(temp.path()).await;
                 let ctx = daemon.agent_context();
                 let alices = conn();
                 unlocked_ok(&send(&ctx, &alices, unlock_request("alice")).await);
@@ -2567,7 +2424,7 @@ mod tests {
         #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
         async fn a_request_waiting_behind_a_recovery_on_a_session_it_ended_is_refused() {
             let temp = tempfile::tempdir().unwrap();
-            let (daemon, phrase) = alice_with_a_phrase_open(temp.path(), Arc::new(kotton_secret::MemorySecrets::new())).await;
+            let (daemon, phrase) = alice_with_a_phrase_open(temp.path()).await;
             let ctx = daemon.agent_context();
             let earlier = conn();
             unlocked_ok(&send(&ctx, &earlier, unlock_request("alice")).await);
@@ -2613,7 +2470,7 @@ mod tests {
         #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
         async fn a_request_on_a_session_a_recovery_ends_ends_with_it() {
             let temp = tempfile::tempdir().unwrap();
-            let (daemon, phrase) = alice_with_a_phrase_open(temp.path(), Arc::new(kotton_secret::MemorySecrets::new())).await;
+            let (daemon, phrase) = alice_with_a_phrase_open(temp.path()).await;
             let ctx = daemon.agent_context();
             let earlier = conn();
             unlocked_ok(&send(&ctx, &earlier, unlock_request("alice")).await);
@@ -2640,7 +2497,7 @@ mod tests {
         #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
         async fn a_verb_named_to_run_to_its_end_does_though_its_session_ends() {
             let temp = tempfile::tempdir().unwrap();
-            let (daemon, phrase) = alice_with_a_phrase_open(temp.path(), Arc::new(kotton_secret::MemorySecrets::new())).await;
+            let (daemon, phrase) = alice_with_a_phrase_open(temp.path()).await;
             let ctx = daemon.agent_context();
             let earlier = conn();
             unlocked_ok(&send(&ctx, &earlier, unlock_request("alice")).await);
@@ -2690,7 +2547,7 @@ mod tests {
         #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
         async fn a_read_that_runs_to_its_end_answers_as_its_session_stands() {
             let temp = tempfile::tempdir().unwrap();
-            let (daemon, _phrase) = alice_with_a_phrase_open(temp.path(), Arc::new(kotton_secret::MemorySecrets::new())).await;
+            let (daemon, _phrase) = alice_with_a_phrase_open(temp.path()).await;
             let ctx = daemon.agent_context();
             let earlier = conn();
             unlocked_ok(&send(&ctx, &earlier, unlock_request("alice")).await);
@@ -2760,7 +2617,7 @@ mod tests {
             let label = kotton_common::crypto::kdf_labels::identity_signing_key("alice");
             for unlocked_after in [false, true] {
                 let temp = tempfile::tempdir().unwrap();
-                let (daemon, phrase) = alice_with_a_phrase_open(temp.path(), Arc::new(kotton_secret::MemorySecrets::new())).await;
+                let (daemon, phrase) = alice_with_a_phrase_open(temp.path()).await;
                 let ctx = daemon.agent_context();
                 let alices = conn();
                 unlocked_ok(&send(&ctx, &alices, unlock_request("alice")).await);
@@ -2806,7 +2663,7 @@ mod tests {
 
             // The third run: a fetch that finds no node.
             let temp = tempfile::tempdir().unwrap();
-            let (daemon, phrase) = alice_with_a_phrase_open(temp.path(), Arc::new(kotton_secret::MemorySecrets::new())).await;
+            let (daemon, phrase) = alice_with_a_phrase_open(temp.path()).await;
             let ctx = daemon.agent_context();
             let alices = conn();
             unlocked_ok(&send(&ctx, &alices, unlock_request("alice")).await);
@@ -2835,7 +2692,7 @@ mod tests {
         #[tokio::test]
         async fn a_recovery_refused_its_persons_lock_takes_back_the_node_its_fetch_added() {
             let temp = tempfile::tempdir().unwrap();
-            let (daemon, phrase) = alice_with_a_phrase_open(temp.path(), Arc::new(kotton_secret::MemorySecrets::new())).await;
+            let (daemon, phrase) = alice_with_a_phrase_open(temp.path()).await;
             let ctx = daemon.agent_context();
             let alices = conn();
             unlocked_ok(&send(&ctx, &alices, unlock_request("alice")).await);
@@ -2862,7 +2719,7 @@ mod tests {
         async fn a_recovery_writes_nothing_naming_its_person_once_its_lock_is_let_go() {
             use kotton_device::users::recover::dial_holds::Dial;
             let temp = tempfile::tempdir().unwrap();
-            let (daemon, phrase) = alice_with_a_phrase_open(temp.path(), Arc::new(kotton_secret::MemorySecrets::new())).await;
+            let (daemon, phrase) = alice_with_a_phrase_open(temp.path()).await;
             let ctx = daemon.agent_context();
             let alices = conn();
             unlocked_ok(&send(&ctx, &alices, unlock_request("alice")).await);
@@ -2899,59 +2756,18 @@ mod tests {
             assert_eq!(rows().await, left, "the recovery wrote a row of hers after her removal");
         }
 
-        /// A platform store that holds the first delete of one label until it
-        /// is released: a rotation passes its deletes through to it after its
-        /// append, so a rotation is held there with nothing in `core/device`
-        /// changed. It blocks the thread it is called on, so the case runs on a
-        /// runtime with more than one.
-        #[derive(Default)]
-        struct HoldsADelete {
-            inner: kotton_secret::MemorySecrets,
-            label: std::sync::Mutex<Option<String>>,
-            reached: Option<tokio::sync::watch::Sender<bool>>,
-            release: std::sync::Mutex<Option<std::sync::mpsc::Receiver<()>>>,
-        }
-
-        impl kotton_sys::secret::SecretsStore for HoldsADelete {
-            fn get_secret(&self, key: &str) -> kotton_sys::secret::SecretsResult<Option<String>> {
-                self.inner.get_secret(key)
-            }
-            fn set_secret(&self, key: &str, value: &str) -> kotton_sys::secret::SecretsResult<()> {
-                self.inner.set_secret(key, value)
-            }
-            fn delete_secret(&self, key: &str) -> kotton_sys::secret::SecretsResult<()> {
-                let held = {
-                    let mut label = self.label.lock().unwrap();
-                    (label.as_deref() == Some(key)).then(|| label.take())
-                };
-                if held.is_some() {
-                    self.reached.as_ref().unwrap().send_replace(true);
-                    let release = self.release.lock().unwrap().take().unwrap();
-                    release.recv().unwrap();
-                }
-                self.inner.delete_secret(key)
-            }
-        }
-
         /// Alice open with a sealed copy and a recovery phrase, and her rotation
-        /// held after it stages its sealed copy and appends to her key log,
-        /// before it settles the copy — at the platform store's delete it
-        /// passes through after the append.
+        /// held after it stages its sealed copy, as its append to her key log is
+        /// written, before it settles the copy (`kel_store::holds`).
         struct HeldRotation {
             daemon: DeviceDaemon,
             alices: Conn,
             rotation: JoinHandle<UserResponse>,
-            release: std::sync::mpsc::Sender<()>,
+            append: Arc<kotton_identity::kel_store::holds::Hold>,
         }
 
         async fn a_held_rotation(base: &Path) -> HeldRotation {
-            let (release, released) = std::sync::mpsc::channel();
-            let platform = Arc::new(HoldsADelete {
-                reached: Some(tokio::sync::watch::channel(false).0),
-                release: std::sync::Mutex::new(Some(released)),
-                ..Default::default()
-            });
-            let (daemon, phrase) = alice_with_a_phrase_open(base, platform.clone()).await;
+            let (daemon, phrase) = alice_with_a_phrase_open(base).await;
             let ctx = daemon.agent_context();
             let alices = conn();
             unlocked_ok(&send(&ctx, &alices, unlock_request("alice")).await);
@@ -2960,8 +2776,7 @@ mod tests {
                 "precondition: alice keeps a sealed copy"
             );
 
-            *platform.label.lock().unwrap() = Some(kotton_common::crypto::kdf_labels::written_by_an_earlier_build("alice")[0].clone());
-            let mut reached = platform.reached.as_ref().unwrap().subscribe();
+            let append = kotton_identity::kel_store::holds::hold(base, "alice");
             let mut rotation = spawn_send(
                 &ctx,
                 &alices,
@@ -2971,11 +2786,15 @@ mod tests {
                     credential: Some(SecretText::new(PASSPHRASE)),
                 },
             );
+            let held = tokio::task::spawn_blocking({
+                let append = Arc::clone(&append);
+                move || append.reached()
+            });
             tokio::select! {
-                held = reached.wait_for(|r| *r) => { held.unwrap(); }
+                held = held => { held.unwrap(); }
                 returned = &mut rotation => panic!("the rotation returned before it was held: {returned:?}"),
             }
-            HeldRotation { daemon, alices, rotation, release }
+            HeldRotation { daemon, alices, rotation, append }
         }
 
         /// The sealed copy opens under `credential` to the key the key log,
@@ -2999,8 +2818,8 @@ mod tests {
 
         /// **A rotation and its person's other doors run one at a time.** Alice
         /// is open with a sealed copy. Her rotation is held after it stages its
-        /// sealed copy and appends to her key log, before it settles the copy —
-        /// at the platform store's delete it passes through after the append. A
+        /// sealed copy, as its append to her key log is written, before it settles
+        /// the copy. A
         /// lock on request, an unlock and a credential set for alice do not
         /// return while it is held. Released, each returns, in the order each
         /// took her lock: the sealed copy opens to the key the key log installs,
@@ -3008,7 +2827,7 @@ mod tests {
         #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
         async fn a_rotation_and_its_persons_other_doors_run_one_at_a_time() {
             let temp = tempfile::tempdir().unwrap();
-            let HeldRotation { daemon, alices, rotation, release } = a_held_rotation(temp.path()).await;
+            let HeldRotation { daemon, alices, rotation, append } = a_held_rotation(temp.path()).await;
             let ctx = daemon.agent_context();
 
             let lock = waits_and_has_not_returned(&ctx, "alice", "the lock on request", || spawn_lock(&ctx, "alice")).await;
@@ -3025,7 +2844,7 @@ mod tests {
             .await;
             assert!(!rotation.is_finished(), "the rotation is held");
 
-            release.send(()).unwrap();
+            append.release();
             let rotated = rotation.await.unwrap();
             assert!(matches!(rotated, UserResponse::IdentityRotated { .. }), "the rotation lands: {rotated:?}");
             assert!(lock.await.unwrap(), "the lock closed her");
@@ -3038,14 +2857,14 @@ mod tests {
         }
 
         /// **An added recovery phrase and a rotation run one at a time.** Alice's
-        /// rotation is held after it appends to her key log, before it settles
+        /// rotation is held as its append to her key log is written, before it settles
         /// her sealed copy. A recovery phrase added for alice does not return
         /// while it is held. Released, both return: the key log replays, and the
         /// sealed copy, the key log and custody name one identity key.
         #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
         async fn an_added_recovery_phrase_and_a_rotation_run_one_at_a_time() {
             let temp = tempfile::tempdir().unwrap();
-            let HeldRotation { daemon, alices, rotation, release } = a_held_rotation(temp.path()).await;
+            let HeldRotation { daemon, alices, rotation, append } = a_held_rotation(temp.path()).await;
             let ctx = daemon.agent_context();
 
             let added = waits_and_has_not_returned(&ctx, "alice", "the added recovery phrase", || {
@@ -3054,7 +2873,7 @@ mod tests {
             .await;
             assert!(!rotation.is_finished(), "the rotation is held");
 
-            release.send(()).unwrap();
+            append.release();
             let rotated = rotation.await.unwrap();
             assert!(matches!(rotated, UserResponse::IdentityRotated { .. }), "the rotation lands: {rotated:?}");
             let added = added.await.unwrap();
@@ -3104,7 +2923,7 @@ mod tests {
         }
 
         /// Alice and bob created, the process gone, a daemon booted over the
-        /// same keychain, and both unlocked through the `UnlockWithPin` arm.
+        /// same beneath, and both unlocked through the `UnlockWithPin` arm.
         async fn alice_and_bob_open(base: &Path) -> DeviceDaemon {
             let secrets: Arc<dyn SecretsStore> = Arc::new(kotton_secret::MemorySecrets::default());
             let runtime = DeviceRuntime::new_with_secrets(
@@ -3126,13 +2945,11 @@ mod tests {
             daemon
         }
 
-        /// Alice created with a recovery phrase over `platform`, the process
-        /// gone, a daemon booted over the same store, and alice unlocked.
+        /// Alice created with a recovery phrase, the process gone, a daemon
+        /// booted at the same base, and alice unlocked.
         /// Returns the daemon and her phrase.
-        async fn alice_with_a_phrase_open(
-            base: &Path,
-            platform: Arc<dyn SecretsStore + Send + Sync>,
-        ) -> (DeviceDaemon, String) {
+        async fn alice_with_a_phrase_open(base: &Path) -> (DeviceDaemon, String) {
+            let platform: Arc<dyn SecretsStore + Send + Sync> = Arc::new(kotton_secret::MemorySecrets::new());
             let runtime = DeviceRuntime::new_with_secrets(
                 base.to_path_buf(),
                 kotton_device::config::RuntimeConfig::default(),
@@ -3181,7 +2998,7 @@ mod tests {
         let handler = kotton_peer::door::PeerDoor::<(), ()>::serving(|_, ()| async {}, |_| ());
         assert!(runtime.person_stands_under_a_new_key("alice", Some(PASSPHRASE), handler).await.unwrap());
         let before = runtime.person_standing("alice").expect("alice stands");
-        let until = before.until().expect("a person unlocked stands until a time");
+        let until = before.until;
         assert!(until > now_secs() + 5 * 60, "the default window is longer than the policy's");
 
         kotton_session::lock_policy::prepare_policy(
@@ -3198,7 +3015,7 @@ mod tests {
         let armed = arm(&held, &runtime, temp.path()).expect("her roots are held");
 
         let after = runtime.person_standing("alice").expect("alice still stands");
-        assert_eq!(after.until(), Some(armed), "the standing's time is the window's");
+        assert_eq!(after.until, armed, "the standing's time is the window's");
         assert!(armed < until, "the policy shortened the window");
         assert_eq!(after.id, before.id, "the standing it was");
     }
@@ -3219,11 +3036,10 @@ mod tests {
         use crate::agent::*;
         use kotton_wire::ipc::{CustodyState, StandingState};
 
-        /// Every root of alice's her copy seals, in the platform's store in the
-        /// clear, as a keychain that kept them holds them.
-        fn her_roots_on_the_platform(keychain: &Keychain, copy: &[(String, String)]) {
+        /// Every root of alice's her copy seals, in the store beneath custody.
+        fn her_roots_beneath_custody(beneath: &Beneath, copy: &[(String, String)]) {
             for (label, value) in copy {
-                keychain.inner.set_secret(label, value).unwrap();
+                beneath.inner.set_secret(label, value).unwrap();
             }
         }
 
@@ -3264,23 +3080,23 @@ mod tests {
         }
 
         /// **Nobody with a sealed copy is keyed at start.** A daemon booted over a
-        /// platform store that holds alice's three roots in the clear, alice
+        /// store that holds alice's three roots beneath custody, alice
         /// created earlier with a passphrase: her resident store holds no key,
         /// `agent.db` and her record store do not open, her unlock state is
         /// `Locked` and she does not stand. She unlocks: open until a time, keyed,
-        /// standing until that time, and the platform's store holds none of the
-        /// three.
+        /// standing until that time, and the store was asked for none of the three.
         #[tokio::test]
         async fn nobody_with_a_sealed_copy_is_keyed_at_start() {
             let temp = tempfile::tempdir().unwrap();
-            let keychain = Arc::new(Keychain::default());
-            let copy = alice_created(temp.path(), &keychain).await;
-            her_roots_on_the_platform(&keychain, &copy);
-            let daemon = booted(temp.path(), &keychain).await;
+            let beneath = Arc::new(Beneath::default());
+            let copy = alice_created(temp.path(), &beneath).await;
+            her_roots_beneath_custody(&beneath, &copy);
+            beneath.watch();
+            let daemon = booted(temp.path(), &beneath).await;
             let ctx = daemon.agent_context();
 
             assert!(ctx.users.get("alice").is_some(), "she is resident");
-            assert!(!keyed(&ctx), "her store is keyed at start from the platform's store");
+            assert!(!keyed(&ctx), "her store is keyed at start from beneath custody");
             assert!(!agent_db_opens(&ctx).await, "agent.db opens at start");
             assert!(!record_store_opens(&ctx), "her record store opens at start");
             assert_eq!(
@@ -3298,55 +3114,43 @@ mod tests {
                 "her unlock state after the unlock"
             );
             assert!(keyed(&ctx), "her store is keyed after the unlock");
-            for (label, _) in &copy {
-                assert_eq!(keychain.inner.get_secret(label).unwrap(), None, "the platform still holds {label}");
-            }
+            assert_eq!(beneath.asked_of("alice"), Vec::<String>::new(), "a store was asked for a key of hers");
         }
 
-        /// **An unlock restores from the copy, whatever the platform holds.** In a
-        /// run for each: the platform holds nothing of hers; it holds her three
-        /// roots; it holds other values under them; its master secret's entry
-        /// fails every read. In each the unlock answers open, custody holds the
-        /// copy's values under a deadline, and no root label was written to the
-        /// platform during the unlock, the entry that cannot be read included. In
-        /// a second run, memory holds her master secret and not her content key:
-        /// the unlock restores, and all three are held.
+        /// **An unlock restores from the copy, whatever a store beneath custody
+        /// holds.** In a run for each: the store holds nothing of hers; it holds her
+        /// three roots; it holds other values under them. In each the unlock answers
+        /// open, custody holds the copy's values under a deadline, and the store was
+        /// asked for nothing of hers. In a second run, memory holds her master secret
+        /// and not her content key: the unlock restores, and all three are held.
         #[tokio::test]
-        async fn an_unlock_restores_from_the_copy_whatever_the_platform_holds() {
-            for run in ["nothing", "her roots", "other values", "an unreadable master secret"] {
+        async fn an_unlock_restores_from_the_copy_whatever_a_store_beneath_custody_holds() {
+            for run in ["nothing", "her roots", "other values"] {
                 let temp = tempfile::tempdir().unwrap();
-                let keychain = Arc::new(Keychain::default());
-                let (daemon, copy) = alice_booted(temp.path(), &keychain).await;
+                let beneath = Arc::new(Beneath::default());
+                let (daemon, copy) = alice_booted(temp.path(), &beneath).await;
                 let ctx = daemon.agent_context();
                 match run {
-                    "her roots" => her_roots_on_the_platform(&keychain, &copy),
+                    "her roots" => her_roots_beneath_custody(&beneath, &copy),
                     "other values" => {
                         for (label, _) in &copy {
-                            keychain.inner.set_secret(label, &"0e".repeat(32)).unwrap();
+                            beneath.inner.set_secret(label, &"0e".repeat(32)).unwrap();
                         }
-                    }
-                    "an unreadable master secret" => {
-                        her_roots_on_the_platform(&keychain, &copy);
-                        keychain.corrupt.lock().unwrap().insert(copy[0].0.clone());
                     }
                     _ => {}
                 }
-                keychain.watch();
+                beneath.watch();
 
                 let resp = unlock(&ctx, false).await;
 
-                assert!(matches!(resp, UserResponse::UnlockOk { .. }), "where the platform holds {run}: {resp:?}");
-                holds_the_copy(&ctx, &copy, &format!("where the platform holds {run}"));
-                assert_eq!(
-                    Keychain::roots_in(&keychain.written, "alice"),
-                    Vec::<String>::new(),
-                    "where the platform holds {run}: a root was written to it"
-                );
+                assert!(matches!(resp, UserResponse::UnlockOk { .. }), "where the store holds {run}: {resp:?}");
+                holds_the_copy(&ctx, &copy, &format!("where the store holds {run}"));
+                assert_eq!(beneath.asked_of("alice"), Vec::<String>::new(), "where the store holds {run}: it was asked");
             }
 
             let temp = tempfile::tempdir().unwrap();
-            let keychain = Arc::new(Keychain::default());
-            let (daemon, copy) = alice_booted(temp.path(), &keychain).await;
+            let beneath = Arc::new(Beneath::default());
+            let (daemon, copy) = alice_booted(temp.path(), &beneath).await;
             let ctx = daemon.agent_context();
             ctx.runtime.custody().take_from_copy(&copy[0].0, &copy[0].1).unwrap();
             assert!(ctx.runtime.custody().held(&copy[2].0).is_none(), "the premise: her content key is not held");
@@ -3395,8 +3199,8 @@ mod tests {
         async fn refused_at(door: &'static str) {
             {
                 let temp = tempfile::tempdir().unwrap();
-                let keychain = Arc::new(Keychain::default());
-                let (daemon, copy) = alice_booted(temp.path(), &keychain).await;
+                let beneath = Arc::new(Beneath::default());
+                let (daemon, copy) = alice_booted(temp.path(), &beneath).await;
                 let ctx = daemon.agent_context();
                 let arm = ctx.gates.holds.hold(holds::ARM, "alice");
                 let mut task = spawn_unlock_at(&ctx, door);
@@ -3427,7 +3231,7 @@ mod tests {
         }
 
         /// **A person opened from the copy is closed by the clock and on
-        /// request.** Alice, her roots in the platform's store, unlocked: a lock
+        /// request.** Alice, unlocked: a lock
         /// on request answers that something was held, and her store is resident
         /// with no key, installed and not dropped. Unlocked again, with her
         /// deadline then set in the past, a pass names her and closes her the
@@ -3435,10 +3239,8 @@ mod tests {
         #[tokio::test]
         async fn a_person_opened_from_the_copy_is_closed_by_the_clock_and_on_request() {
             let temp = tempfile::tempdir().unwrap();
-            let keychain = Arc::new(Keychain::default());
-            let copy = alice_created(temp.path(), &keychain).await;
-            her_roots_on_the_platform(&keychain, &copy);
-            let daemon = booted(temp.path(), &keychain).await;
+            let beneath = Arc::new(Beneath::default());
+            let (daemon, _copy) = alice_booted(temp.path(), &beneath).await;
             let ctx = daemon.agent_context();
             let installed_with_no_key = |when: &str| {
                 let resident = ctx.users.get("alice").unwrap_or_else(|| panic!("{when}: her store was dropped, not installed"));

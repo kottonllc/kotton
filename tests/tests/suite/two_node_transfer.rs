@@ -16,13 +16,8 @@
 //! cross-process *happy path* — same identity on both nodes, via enrollment —
 //! lives in `joined_device::file_written_on_one_device_syncs_to_a_joined_device`.
 //!
-//! History: this test once also exposed a keychain-collision defect — OS
-//! keychain entries are keyed by user_id alone and machine-global, so B's
-//! `create_user("alice")` rewrote A's roots, and A then *advertised* the
-//! keychain's domain while *sealing* under its runtime's CEK. The blobs passed
-//! B's domain gate and landed unopenable. `user_cek_domain_id` now derives
-//! from the live runtime's CEK, making the gate truthful and this refusal
-//! deterministic.
+//! `user_cek_domain_id` derives from the live runtime's CEK, which is what makes
+//! the gate truthful and this refusal deterministic.
 //!
 //! This test promotes the Phase 2 "two-node loopback sync integration test"
 //! deferred item from `oss-ready-v2/rfc_0017_ksyncd.md`.

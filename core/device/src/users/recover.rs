@@ -1322,7 +1322,7 @@ pub(super) mod tests {
 
     /// **A fetch writes nothing the person's lock orders.** On a device that holds alice's key
     /// log, `fetch` answers with her key log, recovery copy, sealed copy, lock policy and the
-    /// device's registry byte for byte as they were, and custody and the platform's store
+    /// device's registry byte for byte as they were, and custody and the store beneath it
     /// answering what they answered for her; it is handed no host to install a store in. The
     /// node the line names is paired. This is the fetch that dials nobody; the fetch that dials
     /// for a key log and carries it is held to writing nothing by the suite's recovery onto a
@@ -1367,7 +1367,7 @@ pub(super) mod tests {
 
         assert!(read(&files) == bytes, "the fetch wrote a file the lock orders");
         assert_eq!(policy(), policy_before, "the fetch changed her lock policy");
-        assert!(answered() == answered_before, "custody or the platform's store answers otherwise after the fetch");
+        assert!(answered() == answered_before, "custody or the store beneath it answers otherwise after the fetch");
         assert!(fetched.material.is_none(), "the premise: the device held her key log and a copy, so nothing was fetched");
         assert!(rt.recovery_dials.came("alice").is_empty(), "a node was dialled for a copy the device holds");
         let left = rows(&pool).await;
@@ -1427,10 +1427,10 @@ pub(super) mod tests {
     }
 
     /// **A recovery where the person stood leaves one standing**, under the key it made, and
-    /// **a recovered person's platform store holds no device key**: the key is in their
+    /// **the store beneath custody holds no device key of theirs**: the key is in their
     /// sealed copy and in memory custody alone.
     #[tokio::test]
-    async fn a_recovery_where_the_person_stood_leaves_one_standing_and_no_key_on_the_platform() {
+    async fn a_recovery_where_the_person_stood_leaves_one_standing_and_no_key_beneath_custody() {
         let temp = tempfile::tempdir().unwrap();
         let platform = Arc::new(kotton_secret::MemorySecrets::new());
         let rt = DeviceRuntime::new_with_secrets(temp.path().to_path_buf(), crate::config::RuntimeConfig::default(), platform.clone())
@@ -1449,24 +1449,16 @@ pub(super) mod tests {
         let after = rt.device_public_key("alice").expect("the recovery's key reads");
         assert_ne!(*after.as_bytes(), before, "the premise: the recovery made another key");
         assert_eq!(rt.reachability.standing_keys(), vec![*after.as_bytes()], "one standing is left, under the key the recovery made");
-        assert_eq!(crate::runtime::people::on_the_platform(&rt, &platform, "alice"), None, "the platform's store holds her device key");
+        assert_eq!(kotton_sys::SecretsStore::get_secret(&*platform, "kotton:device_key:alice").unwrap(), None, "beneath custody");
     }
 
-    /// **A recovery that brings the copy up to date is followed by the delete.**
-    /// Alice's copy seals an identity key her key log does not install, and the
-    /// platform's store holds her four root labels: an unlock opens her from the
-    /// copy and deletes none of them. The recovery that follows seals a copy the
-    /// key log installs, and then the platform's store holds none of the four.
+    /// **A recovery brings a copy behind the key log up to date.** Alice's copy seals an
+    /// identity key her key log does not install: an unlock opens her from it, and her held
+    /// key is not the one the log installs. After the recovery it is.
     #[tokio::test]
-    async fn a_recovery_that_brings_the_copy_up_to_date_is_followed_by_the_delete() {
-        use kotton_sys::secret::SecretsStore as _;
+    async fn a_recovery_brings_a_copy_behind_the_key_log_up_to_date() {
         let temp = tempfile::tempdir().unwrap();
-        let platform = Arc::new(kotton_secret::MemorySecrets::new());
-        let rt = DeviceRuntime::new_with_secrets(temp.path().to_path_buf(), crate::config::RuntimeConfig::default(), platform.clone())
-            .await
-            .unwrap();
-        create_user(&rt, "alice", OLD_PASSPHRASE).await.unwrap();
-        let phrase = add_recovery_phrase(rt.base_dir(), rt.secrets(), "alice").await.unwrap();
+        let (rt, phrase) = a_device_that_kept_its_sealed_copy(&temp).await;
         let live = open_vault_under(&rt, "alice", OLD_PASSPHRASE).unwrap();
         let stale = kotton_identity::provisioning::ThreeRoots {
             master_secret: live.master_secret,
@@ -1474,27 +1466,15 @@ pub(super) mod tests {
             cek: live.cek,
         };
         kotton_identity::provisioning::seal_copy_for_cases(&rt, "alice", OLD_PASSPHRASE, &stale).unwrap();
-        let four = [
-            kdf_labels::master_secret_keychain_key("alice"),
-            kdf_labels::identity_signing_key("alice"),
-            kdf_labels::operational_cek("alice"),
-            kdf_labels::seed32_keychain_key("alice"),
-        ];
-        for (label, byte) in four.iter().zip(["1a", "1b", "1c", "1d"]) {
-            platform.set_secret(label, &byte.repeat(32)).unwrap();
-        }
         assert!(rt.custody().lock_identity("alice"));
+        let current = || kotton_identity::provisioning::held_key_log_installs(&rt, "alice").map(|said| said.unwrap());
 
         rt.unlock_with_pin("alice", OLD_PASSPHRASE).await.expect("the unlock opens her from the copy");
-        for label in &four {
-            assert!(platform.get_secret(label).unwrap().is_some(), "the unlock deleted {label}");
-        }
+        assert_eq!(current(), Some(false), "the premise: her copy is behind her key log");
 
         let pool = agent_db().await;
         proved(&rt, &pool, &phrase).await.unwrap();
-        for label in &four {
-            assert_eq!(platform.get_secret(label).unwrap(), None, "after the recovery the platform holds {label}");
-        }
+        assert_eq!(current(), Some(true), "after the recovery the copy is the one her key log installs");
     }
 
     /// **After a recovery the recovery copies open under the words used and the words the log

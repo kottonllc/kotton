@@ -203,10 +203,6 @@ impl UnlockState {
         let vault = match self.custody {
             CustodyState::Open { until } => format!("open, locks in {}", left(until)),
             CustodyState::Locked => format!("locked — run `kotton id unlock {user_id}`"),
-            CustodyState::InPlatformStore => format!(
-                "open, in the keychain, with no passphrase to close it — set one with \
-                 `kotton id set-passphrase {user_id}`"
-            ),
             CustodyState::NothingKept => nothing_kept(user_id),
         };
         let mut lines = vec![("session".to_string(), session), ("vault".to_string(), vault)];
@@ -223,9 +219,7 @@ impl UnlockState {
             lines.push((
                 "copy".to_string(),
                 format!(
-                    "{why}, so this device's platform store is not asked to delete its entries of your \
-                     master secret, identity key and content key — bring the copy up to date with your \
-                     recovery phrase: `kotton id recover {user_id}`"
+                    "{why} — bring the copy up to date with your recovery phrase: `kotton id recover {user_id}`"
                 ),
             ));
         }
@@ -234,14 +228,13 @@ impl UnlockState {
                 (StandingState::Until { until }, _) => {
                     format!("answered here for your other devices, ends in {}", left(until))
                 }
-                (StandingState::NoEnd, _) => "answered here for your other devices, with no unlock".to_string(),
                 (StandingState::NotStanding, CustodyState::Locked) => {
                     format!("not answered here — run `kotton id unlock {user_id}`")
                 }
                 (StandingState::NotStanding, CustodyState::NothingKept) => {
                     format!("not answered here — {}", nothing_kept(user_id))
                 }
-                (StandingState::NotStanding, CustodyState::Open { .. } | CustodyState::InPlatformStore) => format!(
+                (StandingState::NotStanding, CustodyState::Open { .. }) => format!(
                     "not answered here — this device holds no device key of yours it can read; unlock \
                      again with `kotton id unlock {user_id}`, or, for an identity that holds none, run \
                      `kotton id recover`"
@@ -510,13 +503,11 @@ impl KottonClient {
         Ok(self.unlock(user_id, pin, false).await?.0)
     }
 
-    /// Unlock as [`Self::unlock_with_pin`] does, and **repair**: the operational
-    /// roots are restored from the sealed copy, the platform's store is asked to
-    /// delete its entries of them, and a delete it refuses is the answer's error,
-    /// naming the label. Returns, beside the unlock's answer, the labels restored
-    /// and cleared, and `None` when the daemon ran no repair (one that predates
-    /// `repair` ignores the field and answers a plain unlock)
-    /// (`TASK-a-keychain-entry-that-fails-permanently-has-no-repair-verb-and-lockedby-says-it-is-recoverable`).
+    /// Unlock as [`Self::unlock_with_pin`] does, and **repair**: the roots and the
+    /// device key are restored from the sealed copy into memory, and a copy the key
+    /// log does not show current is refused, with what brings it up to date. Returns,
+    /// beside the unlock's answer, the labels restored, and `None` when the daemon ran
+    /// no repair (one that predates `repair` ignores the field and answers a plain unlock).
     pub async fn unlock_repairing_roots(&mut self, user_id: &str, pin: &str) -> io::Result<(PinUnlock, Option<Vec<String>>)> {
         self.unlock(user_id, pin, true).await
     }
@@ -604,9 +595,8 @@ mod tests {
     }
 
     /// **The readout says who is answered, where it is told.** With the field present, a line
-    /// for the person's other devices follows the vault's: answered until a time; answered with
-    /// no unlock; not answered until an unlock, the vault locked; not answered for want of a
-    /// device key this device can read, the vault open or in the keychain, with both remedies.
+    /// for the person's other devices follows the vault's: answered until a time; not answered until an unlock, the vault locked; not answered for want of a
+    /// device key this device can read, the vault open, with both remedies.
     /// With the field absent, the readout is the session's and the vault's lines alone, word for
     /// word as before.
     #[test]
@@ -621,25 +611,20 @@ mod tests {
             lines[2].1.clone()
         };
         assert_eq!(devices(&state(open.clone(), Some(StandingState::Until { until: NOW + 600 }))), "answered here for your other devices, ends in 10m 0s");
-        assert_eq!(devices(&state(CustodyState::InPlatformStore, Some(StandingState::NoEnd))), "answered here for your other devices, with no unlock");
         assert_eq!(devices(&state(CustodyState::Locked, Some(StandingState::NotStanding))), "not answered here — run `kotton id unlock alice`");
         let unreadable = "not answered here — this device holds no device key of yours it can read; unlock again with \
                           `kotton id unlock alice`, or, for an identity that holds none, run `kotton id recover`";
         assert_eq!(devices(&state(open.clone(), Some(StandingState::NotStanding))), unreadable);
-        assert_eq!(devices(&state(CustodyState::InPlatformStore, Some(StandingState::NotStanding))), unreadable);
 
         let as_before = |custody: CustodyState| {
             let vault = match &custody {
                 CustodyState::Open { .. } => "open, locks in 10m 0s".to_string(),
                 CustodyState::Locked => "locked — run `kotton id unlock alice`".to_string(),
-                CustodyState::InPlatformStore => "open, in the keychain, with no passphrase to close it — set one with \
-                                                  `kotton id set-passphrase alice`"
-                    .to_string(),
                 CustodyState::NothingKept => unreachable!("not asked here"),
             };
             vec![("session".to_string(), "yes, expires in 1h 0m".to_string()), ("vault".to_string(), vault)]
         };
-        for custody in [open, CustodyState::Locked, CustodyState::InPlatformStore] {
+        for custody in [open, CustodyState::Locked] {
             assert_eq!(state(custody.clone(), None).readout("alice", NOW), as_before(custody), "the field absent");
         }
     }
@@ -658,8 +643,7 @@ mod tests {
 
     /// **The readout says a copy that is not shown current, and what brings it up
     /// to date.** A copy behind the key log, and a key log that cannot be read,
-    /// each add a line after the vault's: that the platform's store is not asked
-    /// to delete its entries of the person's roots, and the recovery that brings the copy
+    /// each add a line after the vault's: why, and the recovery that brings the copy
     /// up to date, by name. A current copy, and no word on the copy, add none.
     #[test]
     fn the_readout_says_a_copy_not_shown_current_and_what_brings_it_up_to_date() {
@@ -673,11 +657,6 @@ mod tests {
             assert_eq!(lines.len(), 3, "a line for the copy: {lines:?}");
             assert_eq!(lines[2].0, "copy");
             assert!(lines[2].1.contains(why), "{copy:?}: {}", lines[2].1);
-            assert!(
-                lines[2].1.contains("not asked to delete its entries of your master secret"),
-                "{copy:?}: {}",
-                lines[2].1
-            );
             assert!(lines[2].1.contains("`kotton id recover alice`"), "{copy:?}: {}", lines[2].1);
         }
         for copy in [Some(CopyState::Current), None] {

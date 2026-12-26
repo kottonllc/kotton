@@ -876,10 +876,9 @@ kinds! {
     ListSealed => WritesNothing,
     WriteSealed => RunsToItsEnd("writes the sealed object beside its name, then renames it over it"),
     RemoteAdd => RunsToItsEnd("makes the remote's directory, then adds the remote"),
-    RemoteRemove => RunsToItsEnd("deletes the credentials an earlier build kept for the remote, then removes the remote"),
+    RemoteRemove => RunsToItsEnd("takes the remote out of the person's remotes, then writes their configuration"),
     RemoteList => WritesNothing,
     RemoteCacheClear => WritesNothing,
-    RemoteCredentialsSet => WritesNothing,
     StorageReload => RunsToItsEnd("rebuilds the person's mounts and puts them in place of the old"),
     SyncMount => RunsToItsEnd("may open the drive's remote, then pushes and pulls object by object"),
     PairNodeEphemeral => RunsToItsEnd("writes a new session row each time it is said"),
@@ -1642,7 +1641,6 @@ async fn answer_request(
             user_id,
             name,
             backend,
-            credentials,
         } => {
             kotton_device::users::files::remote_add(
                 db,
@@ -1650,7 +1648,6 @@ async fn answer_request(
                 user_id,
                 name,
                 backend,
-                credentials.map(|c| c.expose().clone()),
             )
             .await
         }
@@ -1676,9 +1673,6 @@ async fn answer_request(
                 name,
             )
             .await
-        }
-        UserRequest::RemoteCredentialsSet { name, .. } => {
-            Ok(UserResponse::Error { message: kotton_device::users::files::no_credentials_kept(&name) })
         }
 
         // Sync
@@ -2785,7 +2779,7 @@ async fn answer_request(
             };
             // Keep the at-rest vault in sync with the credential: sealing the
             // three operational roots under the same secret lets a later
-            // `UnlockWithPin` restore them after keychain loss.
+            // `UnlockWithPin` restore them after a restart.
             // Changing the credential re-seals, which is what makes it
             // changeable rather than merely re-hashed.
             let mut sealed = false;
@@ -2877,47 +2871,30 @@ async fn answer_request(
             let session = token
                 .and_then(|t| sessions::live_session(sessions, &t))
                 .filter(|s| s.user_id == user_id);
-            // The custody half is the user's, whoever asks. Three states, in
-            // the order that makes the third honest: held in memory with an
-            // end; nothing held anywhere; or held by the platform keychain with
-            // no end, which is readable and is not what "open" promises. The
-            // window is read under the person's lock and answered after the
-            // close it reports: an end this read meets is closed, its stores
-            // rebuilt cold, before the answer is given. The platform's store is
-            // read after the lock is let go, so a store slow to answer delays
-            // this answer and no close of the person.
+            // The custody half is the user's, whoever asks: held in memory with an
+            // end, or not held, which is all there is, since nothing on this device
+            // holds a person's roots but memory under their unlock. The window is read
+            // under the person's lock and answered after the close it reports: an end
+            // this read meets is closed, its stores rebuilt cold, before the answer is
+            // given.
             let (open_until, standing) = match custody_window::answered_after_close(ctx.residence(), &user_id).await {
                 Ok(answered) => answered,
                 Err(refused) => return Ok(refused.answer(&user_id)),
             };
             let custody = match open_until {
                 Some(until) => kotton_wire::ipc::CustodyState::Open { until },
-                None => {
-                    #[cfg(test)]
-                    gates.at(custody_window::holds::PLATFORM_READ, &user_id).await;
-                    let in_platform = runtime
-                        .secrets()
-                        .get_secret(&kotton_common::crypto::kdf_labels::master_secret_keychain_key(&user_id))
-                        .ok()
-                        .flatten()
-                        .is_some();
-                    if in_platform {
-                        kotton_wire::ipc::CustodyState::InPlatformStore
-                    } else if session.is_some() && kotton_identity::provisioning::nothing_kept(runtime.as_ref(), &user_id) {
-                        // A statement about what this device keeps of one person, so answered
-                        // as the copy half is: only where this connection's live session is
-                        // theirs. To any other it reads as locked.
-                        kotton_wire::ipc::CustodyState::NothingKept
-                    } else {
-                        kotton_wire::ipc::CustodyState::Locked
-                    }
+                None if session.is_some() && kotton_identity::provisioning::nothing_kept(runtime.as_ref(), &user_id) => {
+                    // A statement about what this device keeps of one person, so answered
+                    // as the copy half is: only where this connection's live session is
+                    // theirs. To any other it reads as locked.
+                    kotton_wire::ipc::CustodyState::NothingKept
                 }
+                None => kotton_wire::ipc::CustodyState::Locked,
             };
             // While the keys are held, whether the copy they were opened from is
             // the one the key log installs: read from the identity key held in
-            // memory against the key log, and nothing from the platform's store.
-            // Where it is not, an unlock deletes none of their roots' entries
-            // there, and the person is told what brings the copy up to date. A
+            // memory against the key log. Where it is not, the person is told what
+            // brings the copy up to date. A
             // statement about one person's keys, so answered as the session half
             // is: only where this connection's live session is theirs.
             let copy = match custody {

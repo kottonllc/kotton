@@ -33,14 +33,7 @@ RUN apt-get update -q && DEBIAN_FRONTEND=noninteractive apt-get install -y -q --
 RUN useradd -m friend
 DOCKERFILE
 
-# `seccomp=unconfined` because the daemon keeps its device key in the kernel
-# keyring (kotton-secret, `linux-no-secret-service`), and docker's default seccomp
-# profile refuses `add_key` and `keyctl`: under it the daemon exits with
-# `Platform secure storage failure: PermissionDenied` before it listens. A Linux
-# desktop allows those calls; a default container is not the machine a friend has.
-# Measured 2026-09-25, and filed:
-# TASK-the-daemon-dies-opaquely-where-the-kernel-keyring-is-refused.
-docker run --rm --network none --security-opt seccomp=unconfined -u friend -w /home/friend \
+docker run --rm --network none -u friend -w /home/friend \
     -v "$archive:/tmp/kotton.tar.gz:ro" "$tag" sh -eu -c '
     say() { echo "clean-machine: $*"; }
     for t in cargo rustc rustup python3 python pkg-config cc gcc; do

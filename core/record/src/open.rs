@@ -78,17 +78,9 @@ pub struct Locked {
 /// Why a locked account's key did not resolve. Both ask for the credential —
 /// the distinction [`Locked`] exists to carry against a database that will not
 /// open — and they differ in what the person is told. `NoKey` is recoverable by
-/// a credential. `UnreadableStore` is recoverable only when the failure is
-/// transient (a locked keychain); a permanent failure of one entry — a keyring
-/// `BadEncoding`, a tampered entry — is refused at every door, a plain unlock
-/// included. For a person with a sealed copy on the device no read reaches the
-/// platform's store, so neither arises from it: their keys are opened from the
-/// copy, and the owner's repair verb, `UnlockWithPin` with `repair`
-/// (`kotton id unlock <name> --repair`), restores from the copy and has the
-/// platform's store delete its entries (`kotton_identity::provisioning::repair_roots_from_vault`,
-/// `TASK-a-keychain-entry-that-fails-permanently-has-no-repair-verb-and-lockedby-says-it-is-recoverable`).
-/// The window does not offer it yet
-/// (`TASK-the-lock-screen-cannot-offer-the-repair-a-failing-keychain-entry-needs`).
+/// a credential. `UnreadableStore` is a store that failed the read, and does not
+/// arise from a person's own keys: those are opened from the sealed copy on the
+/// device into memory, and read from there.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LockedBy {
     /// The secrets store answered that it holds no key: the account's roots are

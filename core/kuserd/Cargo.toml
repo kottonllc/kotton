@@ -17,8 +17,9 @@ path = "src/main.rs"
 [features]
 # `residency::UserRegistry::install_for_a_case`: a registry a case builds by hand. The
 # integration suite turns it on; no daemon's build does, and `cargo xtask ship-check`
-# refuses a packed binary whose closure turns it on.
-test-support = []
+# refuses a packed binary whose closure turns it on. With it the daemon's constructors over a
+# store a case hands in (`DeviceDaemon::new_with_base_and_secrets` and those beside it).
+test-support = ["kotton-device/test-support", "kotton-secret/test-support"]
 
 [dependencies]
 kotton-sys = { path = "../sys" }
@@ -95,8 +96,8 @@ kotton-fs = { path = "../fs" }
 workspace-hack = { path = "../../tools/workspace-hack" }
 tempfile = "3.8"
 env_logger = "0.11"
-# Enable MemorySecrets (feature-gated) for the enrollment handler tests.
-kotton-secret = { path = "../secret", features = ["test-utils"] }
+# The stores named bare, for the cases that hand a daemon one or read what it kept.
+kotton-secret = { path = "../secret", features = ["test-support"] }
 # A relay at a loopback port, for the contact ceremony tests that end a
 # ceremony with its stream (`ceremony_ends_tests`): the version kotton-net
 # speaks to a relay with, and the relay's half of its channel.

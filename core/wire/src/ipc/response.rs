@@ -267,12 +267,8 @@ pub enum UserResponse {
         /// What a repair did: `Some` with the labels an unlock with `repair`
         /// restored from the sealed copy, and `None` when no repair ran: a plain
         /// unlock, or a daemon that predates `repair` and ignored it. The three
-        /// root labels come first; the platform's store was asked to delete its
-        /// entry under each, and under the older seed's label (not listed), and
-        /// said it did. The device key's label follows where the copy seals one:
-        /// that key is adopted as a plain unlock adopts it, and what the platform's
-        /// store answered of its own entry is not carried here. Labels only,
-        /// never a value.
+        /// root labels come first, and the device key's follows where the copy seals
+        /// one. Labels only, never a value.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         repaired: Option<Vec<String>>,
         /// Where the person's sealed copy seals a device key and this unlock

@@ -9,7 +9,7 @@ description = "The machine's own authority — device identity and node configur
 [features]
 # `DeviceRuntime::test_hooks`: pauses a test sets to order two devices' verbs
 # (kotton #143). The integration suite turns it on; no daemon's build does.
-test-support = ["kotton-identity/test-support"]
+test-support = ["kotton-identity/test-support", "kotton-secret/test-support"]
 
 [dependencies]
 anyhow = "1.0"
@@ -78,6 +78,9 @@ workspace-hack = { path = "../../tools/workspace-hack" }
 # `kel_store::holds`, for the cases that hold a write of a key log inside its lock, and
 # `kel_store::save_chain`, for the cases that plant a key log.
 kotton-identity = { path = "../identity", features = ["test-support"] }
+# The device's store named bare, for a case that plants an entry in it, and custody over a store
+# of the case's own.
+kotton-secret = { path = "../secret", features = ["test-support"] }
 # `DidKeyMethod::spelled_otherwise`, for a row stored under another spelling of its key's DID.
 kotton-crypto = { path = "../crypto", features = ["test-utils"] }
 # `UserStore::history_writer`, for a case of the writer a joined store opens with.

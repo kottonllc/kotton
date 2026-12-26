@@ -34,6 +34,7 @@ pub mod tenancy;
 use kotton_device::users::DeviceUsers as _;
 use kotton_device::{DeviceRuntime, RuntimeConfig};
 use kotton_sys::ipc::IpcEndpoint;
+#[cfg(any(test, feature = "test-support"))]
 use kotton_sys::secret::SecretsStore;
 use meter::Meter;
 use peer::PeerContext;
@@ -73,15 +74,16 @@ impl Vault {
             "secrets: the vault's own key in the device's store (system/device-store), its other entries in \
              system/secrets.json, on every host"
         );
-        let secrets = instance::other_entries(&base)?;
+        let custody = instance::custody(&base)?;
         let shelves = shelf::from_env()?;
-        Self::open(base, endpoint, secrets, shelves).await
+        Self::open(base, endpoint, custody, shelves).await
     }
 
     /// A vault at an explicit `base`, with an injected store for its other
     /// entries, on the local disk — what a test constructs, one per temporary
     /// directory. Its own key is read from the device's store of `base`, as
     /// [`Self::new`] reads it.
+    #[cfg(any(test, feature = "test-support"))]
     pub async fn new_with_base_and_secrets(
         base: PathBuf,
         endpoint: IpcEndpoint,
@@ -90,25 +92,30 @@ impl Vault {
         Self::new_with_shelves(base, endpoint, secrets, shelf::local()).await
     }
 
-    /// A vault whose pools rest on `shelves` — a bucket, when the landlord has
-    /// one (RFC-0084 V5). Everything the vault keeps beside the pools (its own
-    /// key, each person's chain and sealed recovery copy, the paired-nodes
-    /// table) stays under `base` on its disk: small, and the vault's own.
+    /// [`Self::new_with_base_and_secrets`] with its pools on `shelves`, as
+    /// [`Self::new`] takes them from the environment.
+    #[cfg(any(test, feature = "test-support"))]
     pub async fn new_with_shelves(
         base: PathBuf,
         endpoint: IpcEndpoint,
         secrets: Arc<dyn SecretsStore + Send + Sync>,
         shelves: Arc<dyn kotton_sys::store::Shelves>,
     ) -> io::Result<Self> {
-        Self::open(base, endpoint, secrets, shelves).await
+        let devices = kotton_secret::DeviceStore::for_base_dir(&base);
+        let custody = kotton_secret::custody_for_a_case(devices, Some(secrets));
+        Self::open(base, endpoint, custody, shelves).await
     }
 
     /// The vault: its own key read from the device's store of `base`, which
-    /// is opened and never made, and `secrets` for every other entry.
+    /// is opened and never made, and `custody` for every entry. Its pools rest on
+    /// `shelves` — a bucket, when the landlord has one (RFC-0084 V5). Everything it
+    /// keeps beside the pools (its own key, each person's chain and sealed recovery
+    /// copy, the paired-nodes table) stays under `base` on its disk: small, and the
+    /// vault's own.
     async fn open(
         base: PathBuf,
         endpoint: IpcEndpoint,
-        secrets: Arc<dyn SecretsStore + Send + Sync>,
+        custody: kotton_device::runtime::Custody,
         shelves: Arc<dyn kotton_sys::store::Shelves>,
     ) -> io::Result<Self> {
         // No vault exists unowned (RFC-0084 V19): before anything is opened,
@@ -126,7 +133,7 @@ impl Vault {
         // The device's store, opened and never made, and the vault's own key
         // in it: the runtime below would make a key where there is none, which
         // a device may and a vault may not (`instance::refuse_unless_keyed`).
-        instance::refuse_unless_keyed(&base, &instance::the_vaults_store(&base)?)?;
+        instance::refuse_unless_keyed(&base, &instance::the_vaults_key(&base)?)?;
         let db = kotton_device::db::open_machine_db(instance::machine_db(&base))
             .await
             .map_err(|e| io::Error::other(format!("failed to open machine db: {e}")))?;
@@ -160,7 +167,7 @@ impl Vault {
             principal: None,
             ..RuntimeConfig::default()
         };
-        let runtime = DeviceRuntime::new_for_a_vault(base.clone(), config, secrets, shelves)
+        let runtime = DeviceRuntime::new_for_a_vault(base.clone(), config, custody, shelves)
             .await
             .map_err(|e| io::Error::other(e.to_string()))?;
 

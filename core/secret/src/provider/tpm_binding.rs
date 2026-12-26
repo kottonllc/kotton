@@ -190,7 +190,7 @@ impl TpmBinding {
     /// Probes by opening the provider rather than by reading a capability flag,
     /// because a provider that is registered but unusable (TPM disabled in
     /// firmware, cleared, or owned by another OS install) is the failure this
-    /// needs to catch.
+    /// needs to catch. It opens the provider and makes no key.
     pub fn is_available() -> bool {
         imp::provider_is_usable()
     }

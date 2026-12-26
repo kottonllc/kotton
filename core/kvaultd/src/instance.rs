@@ -18,9 +18,9 @@
 //! **The vault's key is in the device's store** of its state directory,
 //! `system/device-store`, on every host: made there by `create`, where the
 //! state holds nothing a store was made for, and read there alone by every
-//! start ([`the_vaults_store`]). A start never makes a store or a key. Every
+//! start ([`the_vaults_key`]). A start never makes a store or a key. Every
 //! other entry a vault keeps, which names its tenants, is in the file
-//! `system/secrets.json` beside it ([`other_entries`]), on every host as
+//! `system/secrets.json` beside it ([`custody`]), on every host as
 //! well, so no setting chooses where either is and nothing beside the store
 //! records it: the store's own header says how it is kept. `KOTTON_SECRETS`
 //! is not read, and a value other than `file` is refused by name
@@ -37,7 +37,7 @@
 //! pooled SQLite whose writer waits for SQLite's own lock, which serialises
 //! writes and does not keep a second process out; this does.
 
-use kotton_secret::{DeviceStore, DeviceStoreError};
+use kotton_secret::{DeviceStoreError, OneEntry};
 use kotton_sys::secret::SecretsStore;
 use kotton_wire::ipc::OperatedService;
 use kotton_wire::line::InstanceLine;
@@ -188,13 +188,11 @@ fn store_refused(state_dir: &Path, e: DeviceStoreError, act: Act) -> io::Error {
     io::Error::new(kind, said)
 }
 
-/// The device's store of the vault at `state_dir`, opened, for a start or for
-/// `create` over a vault already there: never made, so a store that is not
+/// The vault's own key, in the device's store of `state_dir`, opened for a start:
+/// never made, so a store that is not
 /// open is refused in the vault's words ([`store_refused`]).
-pub fn the_vaults_store(state_dir: &Path) -> io::Result<DeviceStore> {
-    let store = DeviceStore::for_base_dir(state_dir);
-    store.open().map_err(|e| store_refused(state_dir, e, Act::Start))?;
-    Ok(store)
+pub fn the_vaults_key(state_dir: &Path) -> io::Result<OneEntry> {
+    kotton_secret::the_vaults_own_key(state_dir).map_err(|e| store_refused(state_dir, e, Act::Start))
 }
 
 /// Whether the vault's device's store holds its key: a start never makes a key
@@ -222,11 +220,12 @@ pub fn refuse_unless_keyed(state_dir: &Path, store: &(dyn SecretsStore + Send + 
     }
 }
 
-/// Every entry a vault keeps that is not the device's: the file
-/// `system/secrets.json` under `state_dir`, on every host. A file there that
-/// does not read is refused with the way on, never taken for an empty store.
-pub fn other_entries(state_dir: &Path) -> io::Result<std::sync::Arc<dyn SecretsStore + Send + Sync>> {
-    let file = kotton_secret::FileSecrets::for_base_dir(state_dir).map_err(|e| {
+/// The vault's custody ([`kotton_secret::custody_at_a_vault`]): its own key in the
+/// device's store of `state_dir`, and every entry that is not the device's in the file
+/// `system/secrets.json` beside it, on every host. A file there that does not
+/// read is refused with the way on, never taken for an empty store.
+pub fn custody(state_dir: &Path) -> io::Result<kotton_device::runtime::Custody> {
+    kotton_secret::custody_at_a_vault(state_dir).map_err(|e| {
         io::Error::new(
             io::ErrorKind::InvalidData,
             format!(
@@ -238,8 +237,7 @@ pub fn other_entries(state_dir: &Path) -> io::Result<std::sync::Arc<dyn SecretsS
                 Act::Start.verb()
             ),
         )
-    })?;
-    Ok(std::sync::Arc::new(file))
+    })
 }
 
 /// `KOTTON_SECRETS`, as a vault answers it: not read, and refused by name
@@ -509,8 +507,7 @@ async fn create_with(state_dir: &Path, operator: &str, hint: String) -> io::Resu
         }
         // 4. Adopted: its own key, from its own device's store, which is
         // opened and never made, or nothing at all.
-        let store = DeviceStore::for_base_dir(state_dir);
-        store.open().map_err(|e| store_refused(state_dir, e, Act::Create))?;
+        let store = kotton_secret::the_vaults_own_key(state_dir).map_err(|e| store_refused(state_dir, e, Act::Create))?;
         kotton_device::runtime::stored_machine_key(&store)
             .map_err(|e| unreadable_key(state_dir, e))?
             .ok_or_else(|| {
@@ -531,7 +528,7 @@ async fn create_with(state_dir: &Path, operator: &str, hint: String) -> io::Resu
         // state holds nothing a store was made for. One the store already
         // keeps is kept, and one is made only when the store answered that it
         // holds none: a store it could not read may hold one, and is refused.
-        let store = kotton_secret::the_devices_store(state_dir).map_err(|e| store_refused(state_dir, e, Act::Create))?;
+        let store = kotton_secret::the_vaults_own_key_made(state_dir).map_err(|e| store_refused(state_dir, e, Act::Create))?;
         match kotton_device::runtime::stored_machine_key(&store).map_err(|e| unreadable_key(state_dir, e))? {
             Some(key) => key,
             None => kotton_device::runtime::make_machine_key(&store).map_err(|e| io::Error::other(e.to_string()))?,
@@ -556,7 +553,7 @@ async fn create_with(state_dir: &Path, operator: &str, hint: String) -> io::Resu
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use kotton_secret::MemorySecrets;
+    use kotton_secret::{DeviceStore, MemorySecrets};
     use std::sync::Arc;
 
     /// An operator key with a public half on the curve, 64 hex.
@@ -884,7 +881,7 @@ pub(crate) mod tests {
         let base = a_state_dir();
         created(base.path()).await;
         std::fs::write(base.path().join("system/secrets.json"), b"this is not a secrets store").unwrap();
-        let e = other_entries(base.path()).err().expect("entries that do not read were opened");
+        let e = custody(base.path()).err().expect("entries that do not read were opened");
         let said = e.to_string();
         assert_eq!(e.kind(), io::ErrorKind::InvalidData, "{said}");
         assert!(said.contains("so the vault does not start"), "{said}");
@@ -1057,16 +1054,20 @@ pub(crate) mod tests {
 
     /// **A started vault serves with the key its line names, read from the
     /// device's store**, and keeps none of it among its other entries in
-    /// `system/secrets.json`.
+    /// `system/secrets.json`, which a start leaves as it found it.
     #[tokio::test]
     async fn a_started_vault_serves_with_the_key_in_its_devices_store() {
         let (_door_dir, door) = crate::control::tests::a_door();
         let base = a_state_dir();
         let line = create(base.path(), &a_key().1, String::new()).await.unwrap();
-        let secrets = other_entries(base.path()).unwrap();
+        let secrets: Arc<dyn SecretsStore + Send + Sync> =
+            Arc::new(kotton_secret::FileSecrets::for_base_dir(base.path()).unwrap());
+        let pin = kotton_common::crypto::kdf_labels::sealed_mount_domain("avery", "photos");
+        secrets.set_secret(&pin, "7").unwrap();
         let vault = crate::Vault::new_with_base_and_secrets(base.path().to_owned(), door, Arc::clone(&secrets))
             .await
             .expect("a created vault starts");
+        assert_eq!(secrets.get_secret(&pin).unwrap().as_deref(), Some("7"), "the start took the vault's own entry");
         assert_eq!(vault.peer.runtime.machine_key_bytes(), line.key, "the vault serves with another key");
         assert!(
             kotton_device::runtime::stored_machine_key(secrets.as_ref()).unwrap().is_none(),

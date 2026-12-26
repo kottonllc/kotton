@@ -512,10 +512,8 @@ impl Drop for BoundEnv {
     }
 }
 
-/// `secrets` is shared across spawns at the same base dir: the OS keychain
-/// persists across daemon restarts in production, and per-user databases are
-/// keyed from it (RFC-0063 stage 3b) — a fresh store per spawn would model a
-/// wiped keychain, which is not what a restart is.
+/// `secrets` is shared across spawns at the same base dir, as what lies beneath
+/// custody outlives a restart.
 async fn spawn_daemon_at(
     base_path: PathBuf,
     endpoint: IpcEndpoint,

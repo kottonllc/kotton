@@ -80,7 +80,6 @@ async fn a_device_its_admitter_introduces_reaches_the_persons_drive_until_revoke
                 USER,
                 "vault",
                 RemoteBackend::Kotton { peer_did: drive.did.clone(), label: "vault".into() },
-                None,
             )
             .await;
     }
@@ -568,7 +567,7 @@ async fn a_device_is_refused_as_a_sync_target() {
         .expect_err("B synced with A");
     assert!(adhoc.to_string().contains("a device is not a sync target"), "{adhoc}");
     let remote = client_b
-        .remote_add(USER, "a", RemoteBackend::Kotton { peer_did: a_did.clone(), label: "a".into() }, None)
+        .remote_add(USER, "a", RemoteBackend::Kotton { peer_did: a_did.clone(), label: "a".into() })
         .await
         .expect_err("B opened A as a remote");
     assert!(remote.to_string().contains("a device is not a sync target"), "{remote}");

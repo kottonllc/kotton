@@ -70,10 +70,7 @@ impl Host {
 
     /// [`Host::installed`], its root `sub` below the temporary directory.
     fn installed_at(sub: &str) -> Self {
-        // Under cargo's own temporary directory, not the system's: a base
-        // directory under the system's is a throwaway root to the vault, whose
-        // key then lives in memory and is gone between `create` and the start —
-        // and a start never makes a key over existing state.
+        // Under cargo's own temporary directory, beside the build it installs.
         let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
         let root = dir.path().join(sub);
         let bin = root.join("usr/local/bin");

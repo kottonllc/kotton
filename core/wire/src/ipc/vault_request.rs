@@ -530,31 +530,6 @@ impl std::fmt::Debug for SecretText {
     }
 }
 
-/// A structured secret: a storage backend's credentials, which the daemon hands
-/// to the keychain and which arrive as JSON rather than as one string. The same
-/// shape as [`SecretText`], over [`serde_json::Value`]: on the wire the value it
-/// was (`serde(transparent)`), in a `{:?}` `<redacted>`.
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(transparent)]
-pub struct SecretValue(serde_json::Value);
-
-impl SecretValue {
-    pub fn new(value: serde_json::Value) -> Self {
-        Self(value)
-    }
-
-    /// The value, for the one reader that stores it.
-    pub fn expose(&self) -> &serde_json::Value {
-        &self.0
-    }
-}
-
-impl std::fmt::Debug for SecretValue {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("<redacted>")
-    }
-}
-
 /// Key material as bytes: an Ed25519 seed handed to the one process that signs
 /// with it. The same shape as [`SecretText`], over `Vec<u8>`: on the wire the
 /// bytes as they were (`serde(transparent)`), in a `{:?}` `<redacted>`.

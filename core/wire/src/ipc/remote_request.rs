@@ -300,16 +300,10 @@ pub enum RemoteRequest {
         user_id: String,
         name: String,
         backend: RemoteBackend,
-        credentials: Option<crate::ipc::SecretValue>,
     },
     RemoteCacheClear {
         user_id: String,
         name: String,
-    },
-    RemoteCredentialsSet {
-        user_id: String,
-        name: String,
-        credentials: crate::ipc::SecretValue,
     },
     RemoteList {
         user_id: String,
@@ -534,9 +528,8 @@ impl From<RemoteRequest> for UserRequest {
             RemoteRequest::RecordQuery { user_id, schema_nsid, field_eq, limit, offset, root, app_id } => UserRequest::RecordQuery { user_id, schema_nsid, field_eq, limit, offset, root, app_id },
             RemoteRequest::RecordSearch { user_id, nsid, text, limit, app_id } => UserRequest::RecordSearch { user_id, nsid, text, limit, app_id },
             RemoteRequest::RecordSyncAvailable { user_id, nsids } => UserRequest::RecordSyncAvailable { user_id, nsids },
-            RemoteRequest::RemoteAdd { user_id, name, backend, credentials } => UserRequest::RemoteAdd { user_id, name, backend, credentials },
+            RemoteRequest::RemoteAdd { user_id, name, backend } => UserRequest::RemoteAdd { user_id, name, backend },
             RemoteRequest::RemoteCacheClear { user_id, name } => UserRequest::RemoteCacheClear { user_id, name },
-            RemoteRequest::RemoteCredentialsSet { user_id, name, credentials } => UserRequest::RemoteCredentialsSet { user_id, name, credentials },
             RemoteRequest::RemoteList { user_id } => UserRequest::RemoteList { user_id },
             RemoteRequest::RemoteRemove { user_id, name } => UserRequest::RemoteRemove { user_id, name },
             RemoteRequest::RendezvousSet { url } => UserRequest::RendezvousSet { url },

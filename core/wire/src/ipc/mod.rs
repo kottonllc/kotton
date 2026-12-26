@@ -36,4 +36,4 @@ pub use browser_inner::{ChannelCall, ChannelFrame};
 pub use peer_request::PeerRequest;
 pub use sealed_verb::SealedVerb;
 pub use vault_peer_request::{LandlordVerb, TenantVerb, VaultPeerRequest, VaultVerb};
-pub use vault_request::{LineCame, LineEnrolled, LineToEnrol, MintWaiting, OperatedService, OperatorVerb, SecretBytes, SecretText, SecretValue, Unstood, UnstoodRelay, UnstoodRelayState, UnstoodWhy, VaultRequest, VaultTenant};
+pub use vault_request::{LineCame, LineEnrolled, LineToEnrol, MintWaiting, OperatedService, OperatorVerb, SecretBytes, SecretText, Unstood, UnstoodRelay, UnstoodRelayState, UnstoodWhy, VaultRequest, VaultTenant};

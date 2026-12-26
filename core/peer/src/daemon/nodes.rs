@@ -230,7 +230,7 @@ async fn still_paired(db: &Arc<SqlitePool>, key: &[u8; 32]) -> io::Result<bool> 
 /// Constructs a `GuestAccessToken` with:
 /// - Per-path `GrantEnvelope` grants from `paths` + `permissions`
 /// - An `issuer_signature` covering all token fields, signed with the user's
-///   Ed25519 identity key (loaded from the OS keychain)
+///   Ed25519 identity key (read from custody)
 /// - When `guest_ephemeral_pubkey` is `Some(x25519_pubkey)`, `wrapped_deks`
 ///   is populated with per-path DEKs re-wrapped to the ECDH-derived session
 ///   key.  When `None`, `wrapped_deks` is empty (backwards-compatible).
@@ -376,7 +376,7 @@ pub async fn pair_node_ephemeral(
     let signable_bytes = serde_json::to_vec(&signable).map_err(json_err)?;
 
     // Sign with the user's identity key if available; fall back to empty sig
-    // when the identity key is not in the OS keychain (e.g. test environments
+    // when the identity key is not in custody (e.g. test environments
     // that don't persist the signing key).
     let issuer_signature: Vec<u8> = match load_signing_key(&user_id, secrets) {
         Ok(signing_key) => signing_key.sign(&signable_bytes).to_bytes().to_vec(),
@@ -893,14 +893,14 @@ pub async fn session_end(
 // Pairing ceremony
 // ---------------------------------------------------------------------------
 
-/// Load the user's Ed25519 identity signing key from the OS keychain.
+/// Load the user's Ed25519 identity signing key from custody.
 pub fn load_signing_key(
     user_id: &str,
     secrets: &dyn SecretsStore,
 ) -> io::Result<SigningKey> {
     let hex_key = secrets
         .get_secret(&kdf_labels::identity_signing_key(user_id))
-        .map_err(|e| io::Error::other(format!("keychain read failed: {e}")))?
+        .map_err(|e| io::Error::other(format!("the secrets store could not be read: {e}")))?
         .ok_or_else(|| {
             io::Error::other(format!(
                 "identity signing key not found for user '{}' — session may be locked",
@@ -914,7 +914,7 @@ pub fn load_signing_key(
     Ok(SigningKey::from_bytes(&key_bytes))
 }
 
-/// Load the raw `seed32` bytes from the OS keychain for `user_id`.
+/// Load the raw `seed32` bytes from custody for `user_id`.
 ///
 /// Returns `None` if the secret is absent (blind relay or locked session).
 pub fn load_seed32_opt(
@@ -923,7 +923,7 @@ pub fn load_seed32_opt(
 ) -> io::Result<Option<[u8; 32]>> {
     let hex_seed = match secrets
         .get_secret(&kdf_labels::seed32_keychain_key(user_id))
-        .map_err(|e| io::Error::other(format!("keychain read failed: {e}")))?
+        .map_err(|e| io::Error::other(format!("the secrets store could not be read: {e}")))?
     {
         Some(s) => s,
         None => return Ok(None),

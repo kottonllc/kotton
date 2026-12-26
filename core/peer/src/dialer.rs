@@ -393,7 +393,7 @@ fn dial_key<'a>(rt: &'a Dialer, user_id: &str) -> anyhow::Result<DialKey<'a>> {
             let Some(held) = keys.device_key_of(user_id) else {
                 anyhow::bail!("no device key is read for this person on this device, so nothing is dialled");
             };
-            if !held.ends.live_at(now) {
+            if !held.live_at(now) {
                 anyhow::bail!("this person's device key is past its time on this device, so nothing is dialled");
             }
             Ok(DialKey::Read(Box::new(held)))
@@ -1502,7 +1502,7 @@ mod a_dial_reads_its_key {
 
     use super::*;
     use kotton_crypto::ed25519::VerifyingKey;
-    use kotton_device_key::{DeviceKey, Ends, Held};
+    use kotton_device_key::{DeviceKey, Held};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Mutex;
     use std::time::Duration;
@@ -1511,14 +1511,14 @@ mod a_dial_reads_its_key {
     /// asked, and for whom.
     #[derive(Default)]
     struct Source {
-        answers: Mutex<Option<(u8, Ends)>>,
+        answers: Mutex<Option<(u8, i64)>>,
         asked: Mutex<Vec<String>>,
     }
 
     impl crate::DeviceKeys for Source {
         fn device_key_of(&self, person: &str) -> Option<Held> {
             self.asked.lock().unwrap().push(person.to_string());
-            self.answers.lock().unwrap().map(|(n, ends)| Held { key: DeviceKey::from_bytes(&[n; 32]), ends })
+            self.answers.lock().unwrap().map(|(n, until)| Held { key: DeviceKey::from_bytes(&[n; 32]), until })
         }
     }
 
@@ -1632,7 +1632,7 @@ mod a_dial_reads_its_key {
         let (person, server) = (key(3), key(4));
         let (node, admitted, cut) = a_peer(&server, &person).await;
         let source = Arc::new(Source::default());
-        *source.answers.lock().unwrap() = Some((3, Ends::NoSealedCopy));
+        *source.answers.lock().unwrap() = Some((3, i64::MAX));
         let dialer = Dialer::for_people(
             Arc::clone(&source) as Arc<dyn crate::DeviceKeys>,
             Arc::new(crate::Reachability::new(Default::default())),
@@ -1664,7 +1664,7 @@ mod a_dial_reads_its_key {
         assert!(open_channel(&dialer, &watched, "avery").await.is_err());
         assert!(nothing_dialled(&taken, &udp), "an address was dialled with nothing read");
         let now = kotton_common::time::now_secs();
-        *source.answers.lock().unwrap() = Some((3, Ends::Until(now)));
+        *source.answers.lock().unwrap() = Some((3, now));
         let ended = open_channel(&dialer, &watched, "avery").await.err().expect("a dial at the time");
         assert!(ended.to_string().contains("past its time"), "{ended}");
         assert!(nothing_dialled(&taken, &udp), "an address was dialled with the key past its time");

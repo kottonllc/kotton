@@ -58,6 +58,7 @@ futures-executor = { version = "0.3.34", default-features = false, features = ["
 futures-io = { version = "0.3.34", default-features = false, features = ["default", "std"] }
 futures-sink = { version = "0.3.34", default-features = false, features = ["alloc", "default", "std"] }
 futures-task = { version = "0.3.34", default-features = false, features = ["alloc", "std"] }
+futures-util = { version = "0.3.34", default-features = false, features = ["alloc", "async-await", "async-await-macro", "channel", "futures-channel", "futures-io", "futures-macro", "futures-sink", "io", "memchr", "sink", "slab", "std"] }
 generic-array = { version = "0.14.7", default-features = false, features = ["more_lengths"] }
 getrandom-v0_2_17 = { package = "getrandom", version = "0.2.17", default-features = false, features = ["custom", "js", "js-sys", "std", "wasm-bindgen"] }
 getrandom-v0_4_3 = { package = "getrandom", version = "0.4.3", default-features = false, features = ["std", "sys_rng"] }
@@ -83,9 +84,10 @@ kotton-device = { path = "../../core/device", default-features = false, features
 kotton-ed25519 = { path = "../../core/ed25519", default-features = false, features = ["default", "test-utils"] }
 kotton-identity = { path = "../../core/identity", default-features = false, features = ["test-support"] }
 kotton-peer = { path = "../../core/peer", default-features = false, features = ["test-support"] }
-kotton-secret = { path = "../../core/secret", default-features = false, features = ["default", "test-utils"] }
+kotton-secret = { path = "../../core/secret", default-features = false, features = ["default", "test-support"] }
 kotton-store = { path = "../../core/store", default-features = false, features = ["test-support"] }
 kuserd = { path = "../../core/kuserd", default-features = false, features = ["test-support"] }
+kvaultd = { path = "../../core/kvaultd", default-features = false, features = ["test-support"] }
 libc = { version = "0.2.189", default-features = false, features = ["default", "extra_traits", "std"] }
 libm = { version = "0.2.16", default-features = false, features = ["arch", "default"] }
 libsqlite3-sys = { version = "0.28.0", default-features = false, features = ["bundled", "bundled-sqlcipher", "bundled_bindings", "cc", "default", "min_sqlite_version_3_14_0", "pkg-config", "unlock_notify", "vcpkg"] }
@@ -162,38 +164,25 @@ zmij = { version = "1.0.23", default-features = false, features = [] }
 
 [target.aarch64-apple-darwin.dependencies]
 errno = { version = "0.3.14", default-features = false, features = ["default", "std"] }
-futures-util = { version = "0.3.34", default-features = false, features = ["alloc", "async-await", "async-await-macro", "channel", "futures-channel", "futures-io", "futures-macro", "futures-sink", "io", "memchr", "sink", "slab", "std"] }
 nix = { version = "0.28.0", default-features = false, features = ["default", "fs", "ioctl", "poll", "process", "signal", "term"] }
 rustix = { version = "1.1.4", default-features = false, features = ["alloc", "default", "event", "fs", "mm", "net", "param", "process", "std", "termios", "thread", "time"] }
-security-framework-sys = { version = "2.17.0", default-features = false, features = ["OSX_10_10", "OSX_10_11", "OSX_10_12", "OSX_10_13", "OSX_10_9", "default"] }
 tokio = { version = "1.53.1", default-features = false, features = ["bytes", "default", "fs", "full", "io-std", "io-util", "libc", "macros", "mio", "net", "parking_lot", "process", "rt", "rt-multi-thread", "signal", "signal-hook-registry", "socket2", "sync", "test-util", "time", "tokio-macros"] }
 
 [target.x86_64-pc-windows-msvc.dependencies]
-futures-util = { version = "0.3.34", default-features = false, features = ["alloc", "async-await", "async-await-macro", "channel", "futures-channel", "futures-io", "futures-macro", "futures-sink", "io", "memchr", "sink", "slab", "std"] }
 rustix = { version = "1.1.4", default-features = false, features = ["alloc", "default", "event", "net", "std"] }
 tokio = { version = "1.53.1", default-features = false, features = ["bytes", "default", "fs", "full", "io-std", "io-util", "libc", "macros", "mio", "net", "parking_lot", "process", "rt", "rt-multi-thread", "signal", "signal-hook-registry", "socket2", "sync", "test-util", "time", "tokio-macros", "windows-sys"] }
 winapi = { version = "0.3.9", default-features = false, features = ["consoleapi", "fileapi", "handleapi", "impl-debug", "impl-default", "knownfolders", "minwinbase", "minwindef", "namedpipeapi", "objbase", "processenv", "processthreadsapi", "shlobj", "synchapi", "timezoneapi", "winbase", "winerror", "winnt", "winreg", "winsock2", "winuser"] }
 windows-sys-v0_48_0 = { package = "windows-sys", version = "0.48.0", default-features = false, features = ["Win32", "Win32_Foundation", "Win32_Networking", "Win32_Networking_WinSock", "Win32_Security", "Win32_Storage", "Win32_Storage_FileSystem", "Win32_System", "Win32_System_IO", "Win32_System_LibraryLoader", "Win32_System_Threading", "Win32_System_WindowsProgramming", "default"] }
-windows-sys-v0_52_0 = { package = "windows-sys", version = "0.52.0", default-features = false, features = ["Win32", "Win32_Foundation", "Win32_Networking", "Win32_Networking_WinSock", "Win32_Security", "Win32_Security_Credentials", "Win32_System", "Win32_System_Console", "Win32_System_IO", "Win32_System_Threading", "Win32_System_WindowsProgramming", "Win32_UI", "Win32_UI_Input", "Win32_UI_Input_KeyboardAndMouse", "default"] }
+windows-sys-v0_52_0 = { package = "windows-sys", version = "0.52.0", default-features = false, features = ["Win32", "Win32_Foundation", "Win32_Networking", "Win32_Networking_WinSock", "Win32_Security", "Win32_System", "Win32_System_Console", "Win32_System_IO", "Win32_System_Threading", "Win32_System_WindowsProgramming", "Win32_UI", "Win32_UI_Input", "Win32_UI_Input_KeyboardAndMouse", "default"] }
 windows-sys-v0_59_0 = { package = "windows-sys", version = "0.59.0", default-features = false, features = ["Win32", "Win32_Foundation", "Win32_NetworkManagement", "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis", "Win32_Networking", "Win32_Networking_WinSock", "Win32_Storage", "Win32_Storage_FileSystem", "Win32_System", "Win32_System_Console", "Win32_System_IO", "Win32_System_Memory", "Win32_System_Threading", "default"] }
 windows-sys-v0_61_2 = { package = "windows-sys", version = "0.61.2", default-features = false, features = ["Wdk", "Wdk_Foundation", "Wdk_Storage", "Wdk_Storage_FileSystem", "Wdk_System", "Wdk_System_IO", "Win32", "Win32_Devices", "Win32_Devices_Communication", "Win32_Foundation", "Win32_Networking", "Win32_Networking_WinSock", "Win32_Security", "Win32_Security_Authorization", "Win32_Security_Cryptography", "Win32_Security_Isolation", "Win32_Storage", "Win32_Storage_FileSystem", "Win32_System", "Win32_System_Com", "Win32_System_Console", "Win32_System_Diagnostics", "Win32_System_Diagnostics_Debug", "Win32_System_IO", "Win32_System_Ioctl", "Win32_System_JobObjects", "Win32_System_Kernel", "Win32_System_LibraryLoader", "Win32_System_Memory", "Win32_System_Performance", "Win32_System_Pipes", "Win32_System_Registry", "Win32_System_SystemInformation", "Win32_System_SystemServices", "Win32_System_Threading", "Win32_System_WindowsProgramming", "Win32_UI", "Win32_UI_Shell", "default"] }
 
 [target.x86_64-unknown-linux-gnu.dependencies]
-aho-corasick = { version = "1.1.5", default-features = false, features = ["perf-literal", "std"] }
-cipher = { version = "0.4.4", default-features = false, features = ["alloc", "block-padding", "zeroize"] }
-event-listener = { version = "5.4.2", default-features = false, features = ["default", "parking", "std"] }
-futures-util = { version = "0.3.34", default-features = false, features = ["alloc", "async-await", "async-await-macro", "channel", "default", "futures-channel", "futures-io", "futures-macro", "futures-sink", "io", "memchr", "sink", "slab", "std"] }
-inout = { version = "0.1.4", default-features = false, features = ["block-padding"] }
 linux-raw-sys = { version = "0.12.1", default-features = false, features = ["auxvec", "elf", "errno", "general", "if_ether", "ioctl", "net", "netlink", "no_std", "prctl", "xdp"] }
 mio-v0_8_11 = { package = "mio", version = "0.8.11", default-features = false, features = ["default", "log", "net", "os-ext", "os-poll"] }
 nix = { version = "0.28.0", default-features = false, features = ["default", "fs", "ioctl", "poll", "process", "signal", "term"] }
-num-bigint = { version = "0.4.8", default-features = false, features = ["default", "std"] }
-parking = { version = "2.2.1", default-features = false, features = [] }
-regex = { version = "1.13.1", default-features = false, features = ["default", "perf", "perf-backtrack", "perf-cache", "perf-dfa", "perf-inline", "perf-literal", "perf-onepass", "std", "unicode", "unicode-age", "unicode-bool", "unicode-case", "unicode-gencat", "unicode-perl", "unicode-script", "unicode-segment"] }
 rustix = { version = "1.1.4", default-features = false, features = ["alloc", "default", "event", "fs", "mm", "net", "param", "process", "std", "termios", "thread", "time"] }
 tokio = { version = "1.53.1", default-features = false, features = ["bytes", "default", "fs", "full", "io-std", "io-util", "libc", "macros", "mio", "net", "parking_lot", "process", "rt", "rt-multi-thread", "signal", "signal-hook-registry", "socket2", "sync", "test-util", "time", "tokio-macros"] }
-toml_datetime = { version = "0.6.3", default-features = false, features = ["serde"] }
-winnow = { version = "0.5.40", default-features = false, features = ["alloc", "default", "std"] }
 
 [build-dependencies]
 allocator-api2 = { version = "0.2.21", default-features = false, features = ["alloc"] }
@@ -297,12 +286,4 @@ zerovec = { version = "0.11.8", default-features = false, features = ["derive", 
 zmij = { version = "1.0.23", default-features = false, features = [] }
 
 [target.x86_64-unknown-linux-gnu.build-dependencies]
-aho-corasick = { version = "1.1.5", default-features = false, features = ["perf-literal", "std"] }
-event-listener = { version = "5.4.2", default-features = false, features = ["default", "parking", "std"] }
 linux-raw-sys = { version = "0.12.1", default-features = false, features = ["auxvec", "elf", "errno", "general", "ioctl", "no_std"] }
-parking = { version = "2.2.1", default-features = false, features = [] }
-regex = { version = "1.13.1", default-features = false, features = ["default", "perf", "perf-backtrack", "perf-cache", "perf-dfa", "perf-inline", "perf-literal", "perf-onepass", "std", "unicode", "unicode-age", "unicode-bool", "unicode-case", "unicode-gencat", "unicode-perl", "unicode-script", "unicode-segment"] }
-regex-automata = { version = "0.4.18", default-features = false, features = ["alloc", "dfa-onepass", "hybrid", "meta", "nfa-backtrack", "nfa-pikevm", "nfa-thompson", "perf-inline", "perf-literal", "perf-literal-multisubstring", "perf-literal-substring", "std", "syntax", "unicode", "unicode-age", "unicode-bool", "unicode-case", "unicode-gencat", "unicode-perl", "unicode-script", "unicode-segment", "unicode-word-boundary"] }
-regex-syntax = { version = "0.8.11", default-features = false, features = ["default", "std", "unicode", "unicode-age", "unicode-bool", "unicode-case", "unicode-gencat", "unicode-perl", "unicode-script", "unicode-segment"] }
-toml_datetime = { version = "0.6.3", default-features = false, features = [] }
-winnow = { version = "0.5.40", default-features = false, features = ["alloc", "default", "std"] }

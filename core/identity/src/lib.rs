@@ -32,12 +32,12 @@ pub mod kel_store;
 pub mod recovery;
 pub mod retired_keys;
 
-/// The DID derived from a user's identity signing key in the keychain — the
+/// The DID derived from a user's identity signing key in custody — the
 /// value a stored org row records as `owner_did`. `None` when the key is absent (a locked
 /// user, or a dev reset).
 ///
 /// *Moved here from `kuserd`'s `db/user_db.rs` 2026-08-20.* It lived in a
-/// database module and **touched no database** — it reads the keychain and
+/// database module and **touched no database** — it reads custody and
 /// derives a DID, which is this domain's whole job. Its own doc there said "one
 /// home for a helper that lived in two"; this is the home that was meant.
 pub fn owner_did_for(
@@ -48,7 +48,7 @@ pub fn owner_did_for(
     Some(kotton_crypto::DidKeyMethod::from_public_key(&kotton_crypto::ed25519::verifying_key(&sk)).to_string())
 }
 
-/// The user's identity signing key from the keychain — the key [`owner_did_for`] names.
+/// The user's identity signing key from custody — the key [`owner_did_for`] names.
 /// `None` when it is absent (a locked user, or a dev reset).
 pub fn identity_signing_key_for(
     user_id: &str,

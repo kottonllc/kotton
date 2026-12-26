@@ -70,7 +70,7 @@ impl Window {
         Self::on_with(base, Arc::new(kotton_secret::MemorySecrets::new())).await
     }
 
-    /// [`Self::on`], over `secrets` as the platform store.
+    /// [`Self::on`], over `secrets` as the store beneath custody.
     async fn on_with(base: &std::path::Path, secrets: Arc<kotton_secret::MemorySecrets>) -> (Arc<DeviceDaemon>, Self) {
         #[cfg(unix)]
         let door = IpcEndpoint::UnixSocket(base.join("kuserd.sock"));

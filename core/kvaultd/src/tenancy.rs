@@ -257,7 +257,7 @@ pub async fn left_on(shelf: &dyn SyncableStore) -> bool {
 ///
 /// In three steps, standing first so nothing is admitted for them from the
 /// first step on: the rows, and what memory projects from them; the bytes on
-/// the shelf; then the directory, the registry entry and the keychain. The
+/// the shelf; then the directory, the registry entry and their entries in the vault's store. The
 /// registry entry goes last, so a drop that fails part-way leaves the name
 /// listed and running it again finishes it.
 ///
@@ -355,8 +355,8 @@ pub async fn drop_tenant(
     }
 
     // 3. The directory — chain, recovery copy, configuration — the registry
-    // entry and routes, and the per-user keychain labels. `logout_user` is the
-    // device's own "remove a user", which leaves no trace in the keychain.
+    // entry and routes, and their entries in the vault's store. `logout_user` is the
+    // device's own "remove a user", which leaves none of them behind.
     let registered = kotton_device::registry::load_users(&base.join("system"))
         .map(|r| r.users.iter().any(|u| u.user_id == user_id))
         .unwrap_or(false);

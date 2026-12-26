@@ -23,7 +23,7 @@
 //! each a property this repository holds that hakari's model would break:
 //!
 //! 1. **A dev-dependency, not a dependency.** hakari's hack is a normal dependency, so a test
-//!    feature (`tokio/test-util`) and a member's test double (`kotton-secret/test-utils`,
+//!    feature (`tokio/test-util`) and a member's test double (`kotton-secret/test-support`,
 //!    `kotton-ipc/test-utils`) would reach every shipped binary. `kinferd`'s dev-dependency
 //!    comment says it: *"it is a dev-dependency so nothing that ships can reach it"*. A
 //!    dev-dependency is never in a shipped build's graph, and `infer-check` and `vault-check`,

@@ -539,6 +539,21 @@ mod tests {
         assert_eq!(j.refused, Vec::<String>::new());
     }
 
+    /// **The bare stores ship nowhere.** The feature that compiles `kotton-secret`'s bare stores
+    /// and custody over a store a case hands in is this one: a binary built with it is refused.
+    #[test]
+    fn a_binary_built_with_the_bare_secret_stores_is_refused() {
+        let manifest = Path::new(env!("CARGO_MANIFEST_DIR")).join("../core/secret/Cargo.toml");
+        let declared = std::fs::read_to_string(manifest).unwrap();
+        assert!(declared.lines().any(|l| l.starts_with(&format!("{TEST_SUPPORT} = "))), "the feature has another name");
+        let j = judged(
+            "0kuserd v0.1.0 (/r/core/kuserd)|default\n\
+             1kotton-secret v0.1.0 (/r/core/secret)|default,test-support\n",
+        );
+        assert_eq!(j.refused.len(), 1, "{:?}", j.refused);
+        assert!(j.refused[0].contains("kotton-secret"), "{}", j.refused[0]);
+    }
+
     /// **Over the workspace, features alone are judged.** A crate of this repository built with
     /// `test-support` through a member no archive packs is refused, once, by name; that member,
     /// which is on neither list, and a crates.io crate with a feature of that name are not.

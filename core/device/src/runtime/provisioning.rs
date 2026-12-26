@@ -12,12 +12,12 @@
 //! things.
 //!
 //! The two calls for a person's identity key go to custody's read and
-//! replacement of a root held in memory. The six calls for a person's device
+//! replacement of a root held in memory. The three calls for a person's device
 //! key, and the three for a sealed copy's copy secret, go to the runtime's own
 //! handle of custody's calls for them, which the runtime keeps private, and
 //! each is handed a token only `core/identity`'s provisioning makes, which it
-//! does nothing with: the reads their own, and the keeps, the adoption, the
-//! take, the clear and the removals another.
+//! does nothing with: the reads their own, and the keep, the take and the
+//! removals another.
 
 use kotton_common::crypto::kdf_labels;
 use kotton_identity::provisioning::{FromProvisioning, ReadFromProvisioning};
@@ -70,33 +70,12 @@ impl ProvisioningHost for crate::runtime::DeviceRuntime {
         Ok(self.custody().replace_held(&kdf_labels::identity_signing_key(user_id), value)?)
     }
 
-    fn clear_on_platform(&self, label: &str) -> anyhow::Result<()> {
-        Ok(self.custody().clear_on_platform(label)?)
-    }
-
-    fn read_device_key_root(
-        &self,
-        label: &str,
-        from: kotton_secret::ReadsFrom,
-        _: &ReadFromProvisioning,
-    ) -> anyhow::Result<Option<kotton_secret::DeviceKeyRoot>> {
-        Ok(self.device_keys.read_device_key_root(label, from)?)
-    }
-
-    fn keep_device_key_root(&self, label: &str, value: &str, _: &FromProvisioning) -> anyhow::Result<()> {
-        Ok(self.device_keys.keep_device_key_root(label, value)?)
-    }
-
-    fn adopt_device_key_root(&self, label: &str, _: &FromProvisioning) -> anyhow::Result<bool> {
-        Ok(self.device_keys.adopt_device_key_root(label)?)
+    fn read_device_key_root(&self, label: &str, _: &ReadFromProvisioning) -> anyhow::Result<Option<kotton_secret::DeviceKeyRoot>> {
+        Ok(self.device_keys.read_device_key_root(label)?)
     }
 
     fn take_device_key_from_copy(&self, label: &str, value: &str, _: &FromProvisioning) -> anyhow::Result<()> {
         Ok(self.device_keys.take_device_key_from_copy(label, value)?)
-    }
-
-    fn clear_device_key_on_platform(&self, label: &str, _: &FromProvisioning) -> anyhow::Result<()> {
-        Ok(self.device_keys.clear_device_key_on_platform(label)?)
     }
 
     fn remove_device_key_root(&self, label: &str, _: &FromProvisioning) -> anyhow::Result<()> {

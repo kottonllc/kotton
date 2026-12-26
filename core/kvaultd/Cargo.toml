@@ -15,6 +15,11 @@ path = "src/lib.rs"
 name = "kvaultd"
 path = "src/main.rs"
 
+[features]
+# `Vault::new_with_base_and_secrets` and `Vault::new_with_shelves`: a vault over a store and
+# shelves a case hands it. The integration suite turns it on; no shipped build does.
+test-support = ["kotton-secret/test-support"]
+
 # What a keeper links, and — checked by `cargo xtask vault-check` — what it does
 # not: `kotton-app`, `kotton-surface`, `kotton-msg`, `kotton-wasm`. A vault is
 # the binary in which the apps, the sandbox, the display and every plaintext
@@ -74,6 +79,8 @@ rustix = { version = "1.1", features = ["fs", "process"] }
 # `kel_store::holds`, for the case that holds an adoption of a key log inside its lock, and
 # `kel_store::save_chain`, for the cases that plant a key log.
 kotton-identity = { path = "../identity", features = ["test-support"] }
+# The stores named bare, for a case that hands a vault one or reads what it kept.
+kotton-secret = { path = "../secret", features = ["test-support"] }
 # Test-only: the signatures a strict check refuses, for the tests that hold each check.
 kotton-crypto = { path = "../crypto", features = ["test-utils"] }
 workspace-hack = { path = "../../tools/workspace-hack" }

@@ -707,19 +707,9 @@ async fn recover_from_the_card(someone_else: Option<&str>, door: Door) {
 /// with **no daemon running** — which is both the state it is built for and the
 /// state it insists on.
 ///
-/// ## What this test can and cannot see
-///
-/// It sees the directory half: the listing names every identity found on disk,
-/// the refusal without `--yes` leaves the tree untouched, and `--yes` removes it.
-///
-/// It **cannot** see the keychain half. A base directory under the system temp
-/// dir is a throwaway root, so `secrets_for_base_dir` hands back an in-process
-/// store on purpose (`core/secret/src/provider/mod.rs` — 250 permanent Windows
-/// credentials were left behind before that rule existed). The purge therefore
-/// runs against a store that persists nothing. What holds that half is
-/// `every_device_label_is_purged` in `core/identity`, which loads the labels into
-/// a store and checks they are gone; a process test that claimed to cover it
-/// would be an instrument reporting on something it cannot perceive.
+/// The listing names every identity found on disk, the refusal without `--yes`
+/// leaves the tree untouched, and `--yes` removes it. Nothing a device keeps is
+/// outside that directory.
 #[tokio::test]
 async fn device_reset_lists_what_it_will_delete_and_refuses_until_told_twice() {
     let tmp = tempfile::tempdir().expect("a base dir to reset");

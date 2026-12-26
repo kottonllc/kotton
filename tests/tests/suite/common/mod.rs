@@ -479,7 +479,7 @@ impl TestEnv {
         Self::spawn_placed_over(runner, placement, relay, Arc::new(MemorySecrets::new())).await
     }
 
-    /// [`Self::spawn`], over `secrets` as the daemon's platform store: a test that
+    /// [`Self::spawn`], over `secrets` as the store beneath the daemon's custody: a test that
     /// reads what the daemon writes there hands it a store that records it.
     pub async fn spawn_over(secrets: Arc<dyn SecretsStore + Send + Sync>) -> Self {
         Self::spawn_placed_over(PathBuf::from(mock_runner_bin()), Placement::Isolated, RelayChoice::Configured, secrets)
@@ -1140,7 +1140,7 @@ impl kotton_app::daemon::apps::OccupantHost for NullOccupant {
     }
 }
 
-/// A keychain that holds nothing.
+/// A secrets store that holds nothing.
 ///
 /// `AppHost::secrets` exists for one job at launch — re-minting a grant envelope
 /// that predates the signed `app_id` binding (`DEC-0052`) — and a store with no

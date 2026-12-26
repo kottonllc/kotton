@@ -875,9 +875,6 @@ pub enum UserRequest {
         user_id: String,
         name: String,
         backend: RemoteBackend,
-        /// Credentials for the backend. The daemon keeps none for a remote, and refuses an
-        /// add that gives any.
-        credentials: Option<crate::ipc::SecretValue>,
     },
     RemoteRemove {
         user_id: String,
@@ -889,12 +886,6 @@ pub enum UserRequest {
     RemoteCacheClear {
         user_id: String,
         name: String,
-    },
-    RemoteCredentialsSet {
-        user_id: String,
-        name: String,
-        /// The daemon keeps no credentials for a remote, and refuses these.
-        credentials: crate::ipc::SecretValue,
     },
     /// Signal kuserd to re-read `storage-mounts.toml` and rebuild the mount router
     /// without restarting. Triggered by `kotton config storage add/remove`.
@@ -2089,11 +2080,9 @@ pub enum UserRequest {
         user_id: String,
         pin: crate::ipc::vault_request::SecretText,
         /// The owner asks, with the same credential, for the **repair**: the
-        /// operational roots restored from the sealed copy into memory, the
-        /// platform store's entries of them deleted, and a delete it refuses
-        /// answered as an error naming the label. Nothing is read from the
-        /// platform's store
-        /// (`TASK-a-keychain-entry-that-fails-permanently-has-no-repair-verb-and-lockedby-says-it-is-recoverable`).
+        /// operational roots restored from the sealed copy into memory and their
+        /// labels answered, and a copy the key log does not show current refused
+        /// with what brings it up to date.
         ///
         /// A field and not a verb of its own, on purpose: a repair is reachable
         /// exactly where an unlock is and answers to exactly its guards — Local
@@ -2573,7 +2562,6 @@ impl UserRequest {
             Self::RemoteRemove { user_id, .. } => Some(user_id),
             Self::RemoteList { user_id } => Some(user_id),
             Self::RemoteCacheClear { user_id, .. } => Some(user_id),
-            Self::RemoteCredentialsSet { user_id, .. } => Some(user_id),
             Self::SyncMount { user_id, .. } => Some(user_id),
             Self::PairNodeEphemeral { user_id, .. } => Some(user_id),
             Self::DeviceAdd { user_id, .. } => Some(user_id),
@@ -2927,7 +2915,6 @@ impl UserRequest {
             Self::RemoteRemove { .. } => "RemoteRemove",
             Self::RemoteList { .. } => "RemoteList",
             Self::RemoteCacheClear { .. } => "RemoteCacheClear",
-            Self::RemoteCredentialsSet { .. } => "RemoteCredentialsSet",
             Self::SyncMount { .. } => "SyncMount",
             Self::DeviceAdd { .. } => "DeviceAdd",
             Self::DeviceJoin { .. } => "DeviceJoin",
@@ -3148,7 +3135,6 @@ pub const REMOTE_ELIGIBLE: &[&str] = &[
     "RecordSyncAvailable",
     "RemoteAdd",
     "RemoteCacheClear",
-    "RemoteCredentialsSet",
     "RemoteList",
     "RemoteRemove",
     "RendezvousSet",
@@ -3668,7 +3654,6 @@ impl UserRequest {
             | Self::RemoteRemove { .. }
             | Self::RemoteList { .. }
             | Self::RemoteCacheClear { .. }
-            | Self::RemoteCredentialsSet { .. }
             | Self::SyncMount { .. }
             | Self::PairNodeEphemeral { .. }
             | Self::NodeList { .. }
@@ -4329,12 +4314,10 @@ mod secret_debug_tests {
     //! **No secret a request carries prints through `Debug`.** `UserRequest`
     //! and `RemoteRequest` derive it, so every field that holds a passphrase,
     //! a PIN, a recovery phrase, a session or ceremony token or
-    //! a code that admits is `SecretText`, and a backend's credentials are
-    //! `SecretValue`: what it was on the wire, `<redacted>` in a `{:?}`.
+    //! a code that admits is `SecretText`: what it was on the wire, `<redacted>` in a `{:?}`.
 
     use super::*;
-    use crate::ipc::{SecretText, SecretValue};
-    use crate::remote::RemoteBackend;
+    use crate::ipc::SecretText;
     use crate::RemoteRequest;
 
     const PASSPHRASE: &str = "velvet-orchard-passphrase-4417";
@@ -4350,15 +4333,6 @@ mod secret_debug_tests {
     const SPOKEN: &str = "amber-falcon-river";
     const INVITE: &str = "kotton-invite:vault:fame-cheap-unfold@http://relay.example:7700";
     const ENROL: &str = "gateway-enrol-4d2b";
-    const SECRET_ACCESS_KEY: &str = "wJalrXUtnFEMI-K7MDENG-bPxRfiCY";
-
-    fn credentials() -> SecretValue {
-        SecretValue::new(serde_json::json!({ "access_key_id": "AKIA", "secret_access_key": SECRET_ACCESS_KEY }))
-    }
-
-    fn s3() -> RemoteBackend {
-        RemoteBackend::S3 { bucket: "b".into(), region: "r".into(), endpoint: None }
-    }
 
     fn s(text: impl Into<String>) -> SecretText {
         SecretText::new(text)
@@ -4438,14 +4412,6 @@ mod secret_debug_tests {
             &[JOINS_UNDER],
         );
         hides(&UserRequest::GatewayEnroll { user_id: user(), code: s(ENROL), ttl_seconds: 60 }, &[ENROL]);
-        hides(
-            &UserRequest::RemoteAdd { user_id: user(), name: "s3".into(), backend: s3(), credentials: Some(credentials()) },
-            &[SECRET_ACCESS_KEY],
-        );
-        hides(
-            &UserRequest::RemoteCredentialsSet { user_id: user(), name: "s3".into(), credentials: credentials() },
-            &[SECRET_ACCESS_KEY],
-        );
     }
 
     #[test]
@@ -4465,19 +4431,11 @@ mod secret_debug_tests {
             &[PASSPHRASE],
         );
         hides(&RemoteRequest::Authenticate { token: s(SESSION), scope: None }, &[SESSION]);
-        hides(
-            &RemoteRequest::RemoteAdd { user_id: user(), name: "s3".into(), backend: s3(), credentials: Some(credentials()) },
-            &[SECRET_ACCESS_KEY],
-        );
-        hides(
-            &RemoteRequest::RemoteCredentialsSet { user_id: user(), name: "s3".into(), credentials: credentials() },
-            &[SECRET_ACCESS_KEY],
-        );
     }
 
     /// The recorded surfaces hold the rule for a field not written yet: one
     /// named for a secret, on a request or on an answer, is a secret wrapper
-    /// (`SecretText`, `SecretValue`, `SecretBytes`) or a `bool` that says
+    /// (`SecretText`, `SecretBytes`) or a `bool` that says
     /// whether one is set, or the surface says otherwise and this names it.
     #[test]
     fn every_field_named_for_a_secret_is_secret_text_on_the_recorded_surface() {
@@ -4491,9 +4449,9 @@ mod secret_debug_tests {
             "session_token",
             "credentials",
         ];
-        const SECRET_TYPES: [&str; 3] = ["SecretText", "SecretValue", "SecretBytes"];
+        const SECRET_TYPES: [&str; 2] = ["SecretText", "SecretBytes"];
         let surfaces = [
-            ("request", include_str!("../../wire-surface.txt"), 22),
+            ("request", include_str!("../../wire-surface.txt"), 20),
             ("response", include_str!("../../response-surface.txt"), 9),
             ("peer request", include_str!("../../peer-request-surface.txt"), 1),
             // No field of the vault's peer wire is named for a secret today;
@@ -4621,11 +4579,10 @@ mod target_user_id_tests {
             UserRequest::Status { user_id: u() },
             UserRequest::ListSealed { user_id: u(), mount: s(), prefix: s() },
             UserRequest::WriteSealed { user_id: u(), mount: s(), path: s(), blob: vec![], domain_id: s(), offset: 0, total_size: 0, content_hash: s() },
-            UserRequest::RemoteAdd { user_id: u(), name: s(), backend: RemoteBackend::Local { path: Default::default() }, credentials: None },
+            UserRequest::RemoteAdd { user_id: u(), name: s(), backend: RemoteBackend::Local { path: Default::default() } },
             UserRequest::RemoteRemove { user_id: u(), name: s() },
             UserRequest::RemoteList { user_id: u() },
             UserRequest::RemoteCacheClear { user_id: u(), name: s() },
-            UserRequest::RemoteCredentialsSet { user_id: u(), name: s(), credentials: crate::ipc::SecretValue::new(serde_json::Value::Null) },
             UserRequest::StorageReload { user_id: u() },
             UserRequest::SyncMount { user_id: u(), mount: s(), remote: s(), direction: None },
             UserRequest::PairNodeEphemeral { user_id: u(), label: s(), paths: vec![], permissions: SessionPermissions::Read, ttl_seconds: 0, guest_ephemeral_pubkey: None },

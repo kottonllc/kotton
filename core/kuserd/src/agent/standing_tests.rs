@@ -13,22 +13,6 @@ const PASSPHRASE: &str = "canyon-orbit-velvet-fish-hospital";
 
 type Conn = Arc<std::sync::Mutex<Option<ConnSessionData>>>;
 
-/// A platform store that keeps everything ever written to it: a delete of one is answered and
-/// changes nothing. So a person's device key a case writes there is still there at the next start.
-struct KeepsEverything(kotton_secret::MemorySecrets);
-
-impl SecretsStore for KeepsEverything {
-    fn get_secret(&self, key: &str) -> kotton_sys::secret::SecretsResult<Option<String>> {
-        self.0.get_secret(key)
-    }
-    fn set_secret(&self, key: &str, value: &str) -> kotton_sys::secret::SecretsResult<()> {
-        self.0.set_secret(key, value)
-    }
-    fn delete_secret(&self, _key: &str) -> kotton_sys::secret::SecretsResult<()> {
-        Ok(())
-    }
-}
-
 /// `people` created at `base` over `secrets`, then the process gone; a daemon booted over the
 /// same store, as a restart builds one. It is not served: a case starts what it needs.
 async fn created_then_booted(base: &Path, secrets: Arc<dyn SecretsStore>, people: &[&str]) -> DeviceDaemon {
@@ -99,10 +83,9 @@ fn standing_id(ctx: &AgentContext, user_id: &str) -> Option<u64> {
     ctx.runtime.person_standing(user_id).map(|s| s.id)
 }
 
-/// **Nobody stands at start.** The platform's store holds a device key under Alice's label
-/// and one under Bob's, Alice has a sealed copy here and Bob has none; at the daemon's start
-/// each stands on nothing, since a person's key is read from their unlock alone, and Alice
-/// stands once she unlocks. That Bob has no sealed copy is said, with the way back.
+/// **Nobody stands at start.** Alice has a sealed copy here and Bob has none; at the daemon's
+/// start each stands on nothing, since a person's key is read from their unlock alone, and
+/// Alice stands once she unlocks. That Bob has no sealed copy is said, with the way back.
 #[tokio::test]
 async fn nobody_stands_at_start() {
     let temp = a_base();
@@ -119,16 +102,14 @@ async fn nobody_stands_at_start() {
     assert!(said.contains("kotton id recover bob") && said.contains("kotton id join bob"), "the way back is not named: {said}");
 }
 
-/// Alice and Bob created at `base` over a platform store that already holds a device key under
-/// each one's label and lets go of nothing ([`KeepsEverything`]), Bob's sealed copy then
-/// removed; the process gone, and a daemon started over the same store, its residents stood.
+/// Alice and Bob created at `base`, Bob's sealed copy then removed; the process gone, and a
+/// daemon started over the same store, its residents stood.
 async fn alice_and_bob_with_no_copy_started(base: &Path) -> DeviceDaemon {
-    let secrets: Arc<dyn SecretsStore> = Arc::new(KeepsEverything(kotton_secret::MemorySecrets::default()));
+    let secrets: Arc<dyn SecretsStore> = memory();
     let runtime = DeviceRuntime::new_with_secrets(base.to_path_buf(), RuntimeConfig::default(), secrets.clone())
         .await
         .unwrap();
     for person in ["alice", "bob"] {
-        runtime.keep_a_new_device_key(person).expect("a key in the store, the premise");
         runtime.create_user(person, PASSPHRASE).await.unwrap();
     }
     assert!(kotton_identity::provisioning::remove_sealed_copy(&runtime, "bob").unwrap(), "bob's copy, the premise");

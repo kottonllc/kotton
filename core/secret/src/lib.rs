@@ -5,6 +5,6 @@
 //! implementations. Higher tiers arrive as `05_runtime` and `06_daemon`
 //! dissolve.
 
-pub mod provider;
+mod provider;
 
 pub use provider::*;

@@ -138,7 +138,7 @@ impl RunningDevice {
         self._base.path().join("system").join("agent.db")
     }
 
-    /// Stop this device's daemon, and start another on its directory and platform store.
+    /// Stop this device's daemon, and start another on its directory and store beneath custody.
     async fn restarts(self, label: &str) -> RunningDevice {
         let RunningDevice { _base, secrets, daemon, _task, .. } = self;
         _task.abort();
@@ -159,7 +159,7 @@ pub(crate) async fn spawn_device_at(label: &str, relay: kotton_device::config::d
     device_on(base, Arc::new(MemorySecrets::new()), label, relay).await
 }
 
-/// A device's daemon on `base`, over the platform store `secrets`.
+/// A device's daemon on `base`, over the store beneath custody `secrets`.
 async fn device_on(
     base: tempfile::TempDir,
     secrets: Arc<dyn SecretsStore + Send + Sync>,
@@ -269,7 +269,6 @@ pub(crate) async fn enrol_vault_from(
                 peer_did: did.clone(),
                 label: label.to_string(),
             },
-            None,
         )
         .await
         .expect("remote_add vault");
@@ -360,7 +359,6 @@ pub(crate) async fn recover_from(
                 peer_did: vault.did.clone(),
                 label: "vault".to_string(),
             },
-            None,
         )
         .await
         .expect("remote_add on cold");
@@ -427,7 +425,7 @@ const NEW_PASSPHRASE: &str = "abandon-ability-able-about-above";
 /// under the new passphrase is on disk when `Recover` answers, before anything else
 /// is asked of the daemon. The old passphrase is refused as wrong and the new one
 /// opens a session; then a restart — a fresh runtime over the device's directory
-/// and the platform store it kept, with nothing in memory — unlocks under the new
+/// and the store beneath custody it kept, with nothing in memory — unlocks under the new
 /// passphrase and not the old, to the recovered key.
 async fn only_the_chosen_passphrase_unlocks(device: &RunningDevice, user: &str, recovered_key_hex: &str) -> [u8; 32] {
     use kotton::PinUnlock;
@@ -633,7 +631,7 @@ async fn the_claim_writes(cold: &RunningDevice, claimant: &mut kotton::KottonCli
         .await
         .expect("the claim's session sets a lock policy");
     claimant
-        .remote_add("alice", "the-claims-remote", RemoteBackend::Local { path: std::env::temp_dir().join("the-claims-remote") }, None)
+        .remote_add("alice", "the-claims-remote", RemoteBackend::Local { path: std::env::temp_dir().join("the-claims-remote") })
         .await
         .expect("the claim's session adds a remote");
     claimant
@@ -2095,7 +2093,6 @@ async fn a_vaults_invite_admits_its_holder_under_the_people_i_invite_holding_no_
             "sam",
             "vault",
             RemoteBackend::Kotton { peer_did: vault_node.device_did.to_string(), label: "vault".to_string() },
-            None,
         ),
     )
     .await
@@ -2153,7 +2150,6 @@ async fn a_fresh_connect(tenant: &mut Tenant, user: &str) {
                 peer_did: tenant.vault_did.clone(),
                 label: "vault".to_string(),
             },
-            None,
         )
         .await
         .expect("remote_add");
@@ -3671,7 +3667,7 @@ async fn the_operator_dials_their_own_vault_relayed_at_their_own_relay_under_onl
     let deadline = std::time::Instant::now() + Duration::from_secs(30);
     loop {
         let remote = RemoteBackend::Kotton { peer_did: node.device_did.to_string(), label: "vault".to_string() };
-        match desk.client.remote_add("lee", "vault", remote, None).await {
+        match desk.client.remote_add("lee", "vault", remote).await {
             Ok(_) => break,
             Err(_) if std::time::Instant::now() < deadline => tokio::time::sleep(Duration::from_millis(500)).await,
             Err(e) => panic!("the operator's desktop could not reach its own vault at its address: {e}"),
@@ -4077,7 +4073,6 @@ async fn the_boxs_operator_invites_themselves_in_one_act_and_pushes() {
                 peer_did: node.device_did.to_string(),
                 label: "vault".to_string(),
             },
-            None,
         )
         .await
         .expect("remote_add vault");
@@ -5121,7 +5116,6 @@ async fn an_invite_admits_a_vault_through_the_relay_with_nothing_listening() {
                 peer_did: vault_node.device_did.to_string(),
                 label: "vault".to_string(),
             },
-            None,
         )
         .await;
     if let Err(e) = remote_added {
@@ -5766,7 +5760,6 @@ async fn an_admit_under_an_invite_for_another_name_says_so_and_a_matching_one_sy
                         peer_did: node.device_did.to_string(),
                         label: "vault".to_string(),
                     },
-                    None,
                 )
                 .await
                 .expect("remote_add vault");
@@ -5797,7 +5790,6 @@ async fn an_admit_under_an_invite_for_another_name_says_so_and_a_matching_one_sy
                 peer_did: node.device_did.to_string(),
                 label: "vault".to_string(),
             },
-            None,
         )
         .await
         .expect("remote_add vault");

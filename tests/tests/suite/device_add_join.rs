@@ -117,7 +117,6 @@ async fn device_add_join_streams_a_confirmed_six_digit_ceremony() {
     .await
     .expect("daemon N");
 
-    let runtime_e = daemon_e.runtime();
     let _task_e = tokio::spawn(async move { std::sync::Arc::new(daemon_e).run().await });
     let daemon_n = std::sync::Arc::new(daemon_n);
     let runtime_n = daemon_n.runtime();
@@ -183,24 +182,15 @@ async fn device_add_join_streams_a_confirmed_six_digit_ceremony() {
     );
 
     // ── A join hands no share, and no device keeps one. The joiner holds what it
-    //    was handed in memory, sealed in its copy under the passphrase it was given;
-    //    its platform's store holds none of it, and neither side holds anything under
-    //    the names written for a share, a package, a join's key or its delegation. ──
+    //    was handed in memory, sealed in its copy under the passphrase it was given,
+    //    and the store beneath its custody holds none of it. ──
     use kotton_common::crypto::kdf_labels;
-    for label in kdf_labels::written_by_an_earlier_build("alice") {
-        assert_eq!(secrets_e.get_secret(&label).unwrap(), None, "the issuer's platform store holds {label}");
-        assert_eq!(runtime_e.secrets().get_secret(&label).unwrap(), None, "the issuer holds {label}");
-        assert_eq!(runtime_n.secrets().get_secret(&label).unwrap(), None, "the joiner holds {label}");
-    }
     for label in [
         kdf_labels::operational_cek("alice"),
         kdf_labels::operational_cek_epoch("alice"),
         kdf_labels::master_secret_keychain_key("alice"),
-    ]
-    .into_iter()
-    .chain(kdf_labels::written_by_an_earlier_build("alice"))
-    {
-        assert_eq!(secrets_n.get_secret(&label).unwrap(), None, "the joiner's platform store holds {label}");
+    ] {
+        assert_eq!(secrets_n.get_secret(&label).unwrap(), None, "the store beneath the joiner's custody holds {label}");
     }
     let copy: kotton_crypto::AtRestVault = serde_json::from_str(
         &std::fs::read_to_string(base_n.path().join("users").join("alice").join("vault.json")).expect("the joiner's copy"),

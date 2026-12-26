@@ -585,7 +585,6 @@ async fn a_model_comes_back_from_the_phrase_after_every_device_is_lost() {
                     peer_did: did_b_dev.clone(),
                     label: "blind-vps".to_string(),
                 },
-                None,
             )
             .await
             .expect("remote_add B on E");
@@ -644,7 +643,6 @@ async fn a_model_comes_back_from_the_phrase_after_every_device_is_lost() {
                 peer_did: did_b_dev.clone(),
                 label: "vault".to_string(),
             },
-            None,
         )
         .await
         .expect("remote_add B on C");

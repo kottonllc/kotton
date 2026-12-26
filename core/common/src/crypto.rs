@@ -156,7 +156,7 @@ pub mod kdf_labels {
     /// user's `master_secret` and is never stored.
     pub const HMAC_EVENTS: &str = "kotton:hmac:events:v1";
 
-    /// OS keychain entry name under which a user's `seed32` is stored.
+    /// The label under which a user's `seed32` is stored.
     ///
     /// The value is a lowercase-hex 32-byte string.  Written at account creation
     /// or recovery login; deleted at logout.
@@ -324,7 +324,7 @@ pub mod kdf_labels {
     /// unrecoverable from their mnemonic.
     pub const KEL_RECOVERY: &str = "kotton:kel:recovery:v1";
 
-    /// OS keychain entry name under which a user's Ed25519 identity signing key
+    /// The label under which a user's Ed25519 identity signing key
     /// scalar is stored.
     ///
     /// The value is a lowercase-hex 32-byte scalar.  Written alongside `seed32`
@@ -334,7 +334,7 @@ pub mod kdf_labels {
         format!("kotton:identity_key:{user_id}")
     }
 
-    /// OS keychain entry name under which a user's **random operational
+    /// The label under which a user's **random operational
     /// `master_secret`** is stored (lowercase-hex 32 bytes).
     ///
     /// RFC-0039: the `master_secret` (DB-encryption root) is random — *not*
@@ -345,16 +345,8 @@ pub mod kdf_labels {
     pub fn master_secret_keychain_key(user_id: &str) -> String {
         format!("kotton:master_secret:{user_id}")
     }
-    /// The names an earlier build wrote under for `user_id`, which no device
-    /// holds anything under now: this build deletes each by name when a person
-    /// is loaded, at an unlock, at the settle of a listed seal, at the identity
-    /// key's rotation and at a person's removal, and never reads or writes one. This holds the rule that no Kotton secret rests in a
-    /// platform's store on a machine that ran an earlier build.
-    pub fn written_by_an_earlier_build(user_id: &str) -> [String; 4] {
-        ["frost_share", "frost_pubkey", "warm_key", "warm_delegation"].map(|kind| format!("kotton:{kind}:{user_id}"))
-    }
 
-    /// OS keychain entry name under which an enrolled device stores the
+    /// The label under which an enrolled device stores the
     /// operational Content Encryption Key (CEK) delivered at enrollment
     /// (lowercase-hex 32 bytes).
     ///
@@ -369,10 +361,8 @@ pub mod kdf_labels {
     /// that opens the user's data, as opposed to a fingerprint, epoch, or
     /// bookkeeping value.
     ///
-    /// RFC-0053 step 4 turns on this distinction: the platform may *hold*
-    /// Kotton's secrets but what it holds should be ciphertext, so a root must
-    /// never sit in an OS keychain in the clear once the user has a daily
-    /// credential to seal it under. Everything else may.
+    /// Custody turns on this distinction (RFC-0053 step 4): on a person's device a root is in
+    /// memory under its owner's unlock, or sealed in their copy, and in no store.
     ///
     /// It lives here, beside the functions that mint these labels, because the
     /// only safe place to decide "is this a root" is the module that names them
@@ -418,7 +408,7 @@ pub mod kdf_labels {
     /// anywhere, in its separator, or that has no owner, is the same label
     /// here, and a label put together from parts is decided as its whole text
     /// is. Custody's general calls decide on this, not on [`device_key_owner`]:
-    /// whether two spellings name one entry is the platform's store's to
+    /// whether two spellings name one entry is the store's beneath it to
     /// decide, and custody does not rest on it. No other label made here reads
     /// as one, the machine's own key among them, whose second piece is longer.
     pub fn reads_as_a_device_key(label: &str) -> bool {
@@ -458,21 +448,17 @@ pub mod kdf_labels {
     ///
     /// Custody holds such an entry in its owner's entry in memory where it is
     /// taken from their sealed copy, and lets it go with the roots at a lock, an
-    /// end and a removal; its general read answers memory first, then the
-    /// platform's store, whether or not the owner has a sealed copy. They are
-    /// not roots ([`is_operational_root`]): none opens data, and a root's read
-    /// would not answer the platform's store for a person with a sealed copy.
+    /// end and a removal. They are not roots ([`is_operational_root`]): none opens
+    /// data.
     ///
-    /// A write of one goes where the general write puts it: to memory where
-    /// custody holds that label for its owner, and otherwise to the platform's
-    /// store, or, on a person's device, nowhere: it is refused. A device that joined holds none of them in the platform's store
-    /// once its copy is sealed.
+    /// A write of one goes to memory where custody holds that label for its owner,
+    /// and is refused where it does not.
     pub fn copy_entry_owner(label: &str) -> Option<&str> {
         let (kind, owner) = label.strip_prefix("kotton:")?.split_once(':')?;
         (kind == "cek_epoch" && !owner.is_empty()).then_some(owner)
     }
 
-    /// OS keychain entry name under which an enrolled device stores the CEK
+    /// The label under which an enrolled device stores the CEK
     /// rotation **epoch** (decimal string) for [`operational_cek`].
     pub fn operational_cek_epoch(user_id: &str) -> String {
         format!("kotton:cek_epoch:{user_id}")
@@ -494,7 +480,7 @@ pub mod kdf_labels {
         format!("kotton:sealed_mount_domain:{user_id}:{mount}")
     }
 
-    /// OS keychain entry name for this **device's** operational signing key
+    /// The label of this **device's** operational signing key
     /// (lowercase-hex 32-byte Ed25519 seed) — the key the device's handshake
     /// answers under and proves, on its peer connections and its dials.
     ///
@@ -505,7 +491,7 @@ pub mod kdf_labels {
         "kotton:device_operational_key".to_string()
     }
 
-    /// OS keychain entry name for this machine's **operator** signing key
+    /// The label of this machine's **operator** signing key
     /// (lowercase-hex 32-byte Ed25519 seed) — the warm credential `kctl`
     /// authenticates to `kdeviced` with.
     ///
@@ -580,7 +566,7 @@ pub mod kdf_labels {
         )
     }
 
-    /// OS keychain entry name under which an org's Ed25519 private key scalar
+    /// The label under which an org's Ed25519 private key scalar
     /// is stored.
     ///
     /// Kept for the key store's naming rules alone: an earlier build kept an org's key under
@@ -600,8 +586,8 @@ mod tests {
     ///
     /// The classifier and the constructors are two lists that have to agree, so
     /// this is the thing that keeps them agreeing: a new root label added
-    /// without a matching arm shows up here, not in a keychain full of
-    /// plaintext.
+    /// without a matching arm shows up here, not in a store holding a
+    /// root in the clear.
     #[test]
     fn every_root_label_is_classified() {
         for label in [
@@ -650,22 +636,6 @@ mod tests {
             }
         }
         assert_eq!(L::copy_entry_owner("kotton:cek_epoch:"), None, "no owner");
-    }
-
-    /// **What an earlier build wrote under is four names, each the person's own,
-    /// and none is a root, an entry of a copy or a name this build writes.**
-    #[test]
-    fn what_an_earlier_build_wrote_under_is_four_names_none_of_them_written_here() {
-        for owner in ["avery", "did:kel:Eabc"] {
-            let earlier = L::written_by_an_earlier_build(owner);
-            for (i, label) in earlier.iter().enumerate() {
-                assert!(label.starts_with("kotton:") && label.ends_with(&format!(":{owner}")), "{label}");
-                assert!(!earlier[..i].contains(label), "{label} twice");
-                assert!(!L::is_operational_root(label) && L::copy_entry_owner(label).is_none(), "{label}");
-            }
-            let made = every_label_made_here(owner);
-            assert!(earlier.iter().all(|label| !made.contains(label)), "a name an earlier build wrote under is made here");
-        }
     }
 
     /// Every label this module makes, by every constructor, for one owner.

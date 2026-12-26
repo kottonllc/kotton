@@ -566,15 +566,10 @@ mod tests {
     /// One of the person's devices: its own device key, the person's identity
     /// key, and `nat` as where it reserves.
     async fn device_of(dir: &std::path::Path, identity: &SigningKey, nat: kotton_peer::nat::NatNetworkConfig) -> DeviceRuntime {
-        use kotton_sys::secret::SecretsStore as _;
         let secrets = std::sync::Arc::new(kotton_secret::MemorySecrets::new());
-        secrets
-            .set_secret(
-                &kotton_common::crypto::kdf_labels::identity_signing_key(USER),
-                &hex::encode(identity.to_bytes()),
-            )
-            .unwrap();
         let runtime = DeviceRuntime::new_with_secrets(dir.to_path_buf(), RuntimeConfig::default(), secrets).await.unwrap();
+        let label = kotton_common::crypto::kdf_labels::identity_signing_key(USER);
+        runtime.custody().take_from_copy(&label, &hex::encode(identity.to_bytes())).unwrap();
         let now = std::time::SystemTime::now();
         crate::registry::save_users(
             &dir.join("system"),
@@ -591,7 +586,7 @@ mod tests {
             },
         )
         .unwrap();
-        kotton_identity::provisioning::store_device_key(&runtime, USER, &kotton_identity::provisioning::make_device_key()).unwrap();
+        kotton_identity::provisioning::hold_device_key_for_cases(&runtime, USER, &kotton_identity::provisioning::make_device_key()).unwrap();
         runtime.reconfigure_network(nat).await.unwrap();
         runtime
     }

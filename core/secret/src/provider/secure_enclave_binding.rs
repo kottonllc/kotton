@@ -101,9 +101,10 @@ impl SecureEnclaveBinding {
         Self { sealed }
     }
 
-    /// Whether this machine has a usable Secure Enclave.
+    /// No, on every machine for now, and asking makes no key. On macOS the file
+    /// alone until a run on a real machine settles the enclave.
     pub fn is_available() -> bool {
-        imp::enclave_is_usable()
+        false
     }
 }
 
@@ -321,10 +322,6 @@ mod imp {
         find_key().ok_or_else(|| fail("could not create or find the device-binding key"))
     }
 
-    pub(super) fn enclave_is_usable() -> bool {
-        open_or_create_key().is_ok()
-    }
-
     #[allow(unsafe_code)]
     pub(super) fn encrypt_to_enclave(secret: &[u8; SECRET_LEN]) -> SecretsResult<Vec<u8>> {
         let key = open_or_create_key()?;
@@ -389,9 +386,6 @@ mod imp {
         SecretsError::Storage("Secure Enclave binding is a macOS backend".into())
     }
 
-    pub(super) fn enclave_is_usable() -> bool {
-        false
-    }
     pub(super) fn encrypt_to_enclave(_: &[u8; SECRET_LEN]) -> SecretsResult<Vec<u8>> {
         Err(unsupported())
     }

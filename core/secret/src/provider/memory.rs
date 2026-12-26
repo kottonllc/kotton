@@ -3,12 +3,8 @@
 //!
 //! Simple HashMap-based implementation, holding nothing across a process exit.
 //!
-//! Chiefly for tests, which inject it directly. It is also what
-//! [`crate::secrets_for_base_dir`] selects for a **throwaway root** — a base
-//! directory under the system temp dir — and that is why this is compiled into
-//! every build rather than gated behind `test-utils`. A real install still gets
-//! [`crate::OsSecrets`]; the choice is made in one place, and the reasoning for
-//! it lives there.
+//! For a case, which hands it in: `test-support` alone exports it, so no shipped
+//! build holds a store that keeps nothing.
 
 use kotton_sys::secret::{SecretsResult, SecretsStore};
 use std::collections::HashMap;

@@ -17,11 +17,11 @@
 //! * **Inbox reads** are returned still encrypted; the calling client holds the
 //!   decryption key and must decrypt locally.
 //!
-//! ## Dependency on the OS keychain
+//! ## Dependency on custody
 //!
-//! The sender's/recipient's Ed25519 signing key seed (32 bytes hex) is stored at
-//! `kotton:identity_key:{user_id}` and read via `OsSecrets`.  If the key is not
-//! in the keychain (session not unlocked, different device), the handler returns
+//! The sender's/recipient's Ed25519 signing key seed (32 bytes hex) is held under
+//! `kotton:identity_key:{user_id}` in custody while they are unlocked.  If the key is
+//! not held (session not unlocked, different device), the handler returns
 //! an `Error` response — **no silent failure**.
 
 use kotton_wire::ipc::{
@@ -405,7 +405,7 @@ pub fn judge_reach_note(
     })
 }
 
-/// Load a user's Ed25519 signing key from the OS keychain.
+/// Load a user's Ed25519 signing key from custody.
 ///
 /// Returns `None` when the key is absent (session not unlocked or different
 /// device).  Callers must return an `Error` response in that case.

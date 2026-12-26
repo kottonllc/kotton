@@ -66,7 +66,6 @@ async fn remote_add_kotton_unknown_peer_returns_error() {
                 peer_did: "did:key:z6MkUnknownPeer".to_string(),
                 label: "ghost".to_string(),
             },
-            None,
         )
         .await;
 
@@ -203,7 +202,6 @@ async fn sync_mount_push_to_local_remote() {
             RemoteBackend::Local {
                 path: backup_path.clone(),
             },
-            None,
         )
         .await
         .expect("remote_add backup");
@@ -257,7 +255,6 @@ async fn sync_pushes_files_in_subdirectories() {
             RemoteBackend::Local {
                 path: backup_path.clone(),
             },
-            None,
         )
         .await
         .expect("remote_add backup");
@@ -321,7 +318,6 @@ async fn sync_mount_push_is_repeatable() {
             "alice",
             "backup",
             RemoteBackend::Local { path: backup_path },
-            None,
         )
         .await
         .expect("remote_add");
@@ -370,7 +366,6 @@ async fn sync_lww_local_newer_wins() {
             "alice",
             "backup",
             RemoteBackend::Local { path: backup_path },
-            None,
         )
         .await
         .expect("remote_add backup");
@@ -439,7 +434,6 @@ async fn sync_lww_remote_newer_wins() {
             "alice",
             "backup",
             RemoteBackend::Local { path: backup_path },
-            None,
         )
         .await
         .expect("remote_add backup");
@@ -850,7 +844,7 @@ async fn a_served_key_that_is_not_canonical_is_refused_before_any_path_is_built(
     let mut env = TestEnv::spawn().await;
     env.client.create_user("alice", crate::common::TEST_PASSPHRASE).await.expect("create_user");
     env.client
-        .remote_add("alice", "backup", RemoteBackend::Local { path: backup_path.clone() }, None)
+        .remote_add("alice", "backup", RemoteBackend::Local { path: backup_path.clone() })
         .await
         .expect("remote_add backup");
     // A first pass over the empty tree, so what any pass makes of the

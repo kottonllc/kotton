@@ -1542,8 +1542,8 @@ pub async fn app_install(
     // Build and sign a GrantEnvelope over the *approved* capabilities. Note what
     // is not here: `manifest.capabilities`. The manifest says what the app wants;
     // only `approved` says what anyone agreed to, and only that is signed.
-    // Best-effort: if the identity key isn't in the keychain (e.g. an install
-    // before any user has logged in), skip gracefully.
+    // Best-effort: if custody holds no identity key (the person is not
+    // unlocked), skip gracefully.
     // Self-issued: the user granting capabilities to an app on their own device,
     // the case `GrantEnvelope::expires_at` documents `None` for; revocation is
     // the control, enforced on every access. When the consent prompt lets a
@@ -1751,7 +1751,7 @@ fn own_kel_keys(base: &Path, user_id: Option<&str>) -> Vec<(String, [u8; 32])> {
 
 /// Build and sign a self-issued `GrantEnvelope` for `app_id`.
 ///
-/// Reads the user's identity signing key from the OS keychain, resolves the DID
+/// Reads the user's identity signing key from custody, resolves the DID
 /// (`user_root_did`), and produces a signed envelope with the given `lifetime`.
 ///
 /// The lifetime is a parameter rather than a literal because an install
@@ -1766,7 +1766,7 @@ fn own_kel_keys(base: &Path, user_id: Option<&str>) -> Vec<(String, [u8; 32])> {
 /// it is why the lifetime being a parameter earns its keep rather than merely
 /// being tidy.
 ///
-/// Returns `None` if the identity key is not available in the keychain.
+/// Returns `None` if custody holds no identity key: the person is not unlocked.
 pub fn build_signed_envelope(
     base: &Path,
     user_id: &str,
@@ -1775,7 +1775,7 @@ pub fn build_signed_envelope(
     secrets: &dyn SecretsStore,
     lifetime: GrantLifetime,
 ) -> Option<GrantEnvelope> {
-    // Retrieve the identity signing key scalar from the keychain.
+    // Retrieve the identity signing key scalar from custody.
     let hex_key = secrets
         .get_secret(&kdf_labels::identity_signing_key(user_id))
         .ok()??;

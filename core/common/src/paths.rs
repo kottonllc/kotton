@@ -65,16 +65,7 @@ pub fn base_dir_in(env: Env) -> Result<PathBuf> {
     default_base_dir_in(env)
 }
 
-/// The platform-default base directory, **ignoring** `KOTTON_BASE_DIR`.
-///
-/// Exists so a caller can tell whether it is running against the default
-/// install or an isolated one (dev, CI, a sideload) — which is what decides
-/// whether OS-keychain entries use the legacy unscoped names or a
-/// per-base-dir scope (`kotton_secret::OsSecrets::for_base_dir`).
-pub fn default_base_dir() -> Result<PathBuf> {
-    default_base_dir_in(&process_env)
-}
-
+/// The platform's default base directory, whatever `KOTTON_BASE_DIR` says.
 fn default_base_dir_in(env: Env) -> Result<PathBuf> {
     #[cfg(target_os = "windows")]
     {

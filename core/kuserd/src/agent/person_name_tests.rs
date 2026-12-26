@@ -17,7 +17,7 @@ const NEW_PASSPHRASE: &str = "lantern-quarry-meadow-socket-ribbon";
 const REGISTERED: &str = "alice";
 const SPELLED: &str = "Alice";
 
-/// A platform store that records every label asked of it.
+/// A store beneath custody that records every label asked of it.
 #[derive(Default)]
 struct Recording {
     inner: kotton_secret::MemorySecrets,
@@ -45,17 +45,17 @@ impl SecretsStore for Recording {
     }
 }
 
-/// Alice created over `platform`, the process gone, a daemon booted over the
+/// Alice created over `beneath`, the process gone, a daemon booted over the
 /// same store, and alice unlocked on a connection of her own. Returns the
 /// daemon and that connection.
 async fn alice_open(
     base: &Path,
-    platform: Arc<Recording>,
+    beneath: Arc<Recording>,
 ) -> (super::super::DeviceDaemon, Arc<Mutex<Option<ConnSessionData>>>) {
     let runtime = DeviceRuntime::new_with_secrets(
         base.to_path_buf(),
         kotton_device::config::RuntimeConfig::default(),
-        platform.clone(),
+        beneath.clone(),
     )
     .await
     .unwrap();
@@ -68,7 +68,7 @@ async fn alice_open(
     let daemon = super::super::DeviceDaemon::new_with_base_secrets_and_relay(
         base.to_path_buf(),
         endpoint,
-        platform,
+        beneath,
         kotton_device::config::db::RelayChoice::None,
     )
     .await
@@ -142,16 +142,16 @@ fn doors(user_id: &str) -> Vec<UserRequest> {
 /// connection; past it, as the gate hands a verb on, where the door's own
 /// refusal is the rule's; and at the window's door. Each is refused; no
 /// lock is made for `Alice`, nothing under `users/Alice` exists, and the
-/// platform's store is asked nothing under that spelling. Alice is as she was.
+/// store beneath custody is asked nothing under that spelling. Alice is as she was.
 #[tokio::test]
 async fn every_door_that_takes_a_persons_lock_refuses_a_name_that_is_not_a_user_id() {
     let temp = a_base();
-    let platform = Arc::new(Recording::default());
-    let (daemon, alices) = alice_open(temp.path(), platform.clone()).await;
+    let beneath = Arc::new(Recording::default());
+    let (daemon, alices) = alice_open(temp.path(), beneath.clone()).await;
     let ctx = daemon.agent_context();
     let token = alices.lock().unwrap().as_ref().expect("alice's connection holds her session").token.clone();
     let rule = crate::device_users::validate_user_id(SPELLED).expect_err("the rule refuses the spelling").to_string();
-    platform.asked.lock().unwrap().clear();
+    beneath.asked.lock().unwrap().clear();
 
     for request in doors(SPELLED) {
         let door = request.variant_name();
@@ -179,7 +179,7 @@ async fn every_door_that_takes_a_persons_lock_refuses_a_name_that_is_not_a_user_
 
     assert!(!ctx.gates.has_lock_for(SPELLED), "no lock is made for the spelling");
     assert!(!named_exactly(&ctx.base.join("users"), SPELLED), "nothing is written under users/{SPELLED}");
-    assert_eq!(platform.asked_under(SPELLED), Vec::<String>::new(), "the platform's store is asked nothing under it");
+    assert_eq!(beneath.asked_under(SPELLED), Vec::<String>::new(), "the store beneath custody is asked nothing under it");
     assert!(ctx.runtime.custody().open_until(REGISTERED).is_some(), "alice is still open");
     assert!(
         ctx.users.get(REGISTERED).is_some_and(|store| store.sealing_keys().is_some()),
@@ -231,16 +231,16 @@ fn on_the_list(base: &Path, user_id: &str) -> bool {
 /// refuses that the list does not hold, `Bob`, is refused by the removal with
 /// the rule's message. A join and an invite under `Bob` are refused with the
 /// rule's message, and nothing is written under it: no `users/Bob`, no entry
-/// in either list, no lock, and the platform's store is asked nothing.
+/// in either list, no lock, and the store beneath custody is asked nothing.
 #[tokio::test]
 async fn a_person_under_a_name_the_rule_refuses_is_removed_and_none_joins_under_one() {
     let temp = a_base();
     let base = temp.path();
-    let platform = Arc::new(Recording::default());
+    let beneath = Arc::new(Recording::default());
     let runtime = DeviceRuntime::new_with_secrets(
         base.to_path_buf(),
         kotton_device::config::RuntimeConfig::default(),
-        platform.clone(),
+        beneath.clone(),
     )
     .await
     .unwrap();
@@ -255,7 +255,7 @@ async fn a_person_under_a_name_the_rule_refuses_is_removed_and_none_joins_under_
     let daemon = super::super::DeviceDaemon::new_with_base_secrets_and_relay(
         base.to_path_buf(),
         endpoint,
-        platform.clone(),
+        beneath.clone(),
         kotton_device::config::db::RelayChoice::None,
     )
     .await
@@ -285,7 +285,7 @@ async fn a_person_under_a_name_the_rule_refuses_is_removed_and_none_joins_under_
         other => panic!("the removal refuses {UNHELD} by the rule: {other:?}"),
     }
 
-    platform.asked.lock().unwrap().clear();
+    beneath.asked.lock().unwrap().clear();
     let joins = [
         UserRequest::DeviceJoin { user_id: UNHELD.into(), code: SecretText::new("not-a-code"), as_name: None, passphrase: None },
         UserRequest::DeviceInvite { user_id: UNHELD.into(), ttl_seconds: 60, as_name: None, passphrase: None },
@@ -304,5 +304,5 @@ async fn a_person_under_a_name_the_rule_refuses_is_removed_and_none_joins_under_
         "nor does the daemon's own list of people"
     );
     assert!(!ctx.gates.has_lock_for(UNHELD), "no lock is made for {UNHELD}");
-    assert_eq!(platform.asked_under(UNHELD), Vec::<String>::new(), "the platform's store is asked nothing under it");
+    assert_eq!(beneath.asked_under(UNHELD), Vec::<String>::new(), "the store beneath custody is asked nothing under it");
 }

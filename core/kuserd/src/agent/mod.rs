@@ -6,6 +6,7 @@ use crate::device_users::UserId;
 use handlers::CallerContext;
 use kotton_app::daemon::db::app_registry_db;
 use kotton_common::base_dir;
+#[cfg(any(test, feature = "test-support"))]
 use kotton_device::config::db::RelayChoice;
 use kotton_device::config::RuntimeConfig;
 use kotton_device::users::DeviceUsers as _;
@@ -16,6 +17,7 @@ use kotton_ipc::{ChannelAcceptor, HandlerOutput, PeerUsers};
 use kotton_peer::door::Peer;
 use kotton_session::service::tokens as sessions;
 use kotton_sys::ipc::IpcEndpoint;
+#[cfg(any(test, feature = "test-support"))]
 use kotton_sys::secret::SecretsStore;
 use sqlx::SqlitePool;
 use std::collections::{HashMap, HashSet};
@@ -84,7 +86,7 @@ struct ConnSessionData {
     /// `false` on blind relay nodes (paired via `PairingPayload::BlindRelay`);
     /// any request requiring decryption returns `UserResponse::Error` with a
     /// message starting with `"NoCek:"`.  Set at `Authenticate` time by
-    /// checking whether `seed32` is present in the OS keychain.
+    /// checking whether `seed32` is held in custody.
     cek_available: bool,
     /// The connection's trust origin, bound here at `Authenticate` from the credential
     /// kuserd issued, by way of `Principal::trust_origin` — a gateway or a device the
@@ -546,12 +548,16 @@ impl DeviceDaemon {
     /// integration-test instance can use its own isolated [`tempfile::TempDir`]
     /// without environment-variable races between parallel tests.
     ///
+    /// `KOTTON_SECRETS` is not read; a value other than `file` is refused by name,
+    /// here, where every start of a shipped daemon comes.
+    ///
     /// # Startup order
     /// 1. Open & migrate `agent.db` first so `device_config` rows are available.
     /// 2. Load NAT settings (relay_url, relay_key, â€¦) from `device_config`.
     /// 3. Build `RuntimeConfig` with the persisted NAT settings.
     /// 4. Create `DeviceRuntime` with that config.
     pub async fn new_with_base(base: PathBuf, endpoint: IpcEndpoint) -> io::Result<Self> {
+        refuse_unless_secrets_is_file(std::env::var_os("KOTTON_SECRETS").as_deref())?;
         // â”€â”€ Step 1: open the machine DB and run its migrations, once â”€â”€
         let events_db = base.join("system").join("agent.db");
         let db = crate::event_log::open_machine_db(&events_db)
@@ -585,7 +591,10 @@ impl DeviceDaemon {
         // The runtime is handed what a key is to a person, asked of this
         // daemon's rows, and not the store it is read from.
         let db = Arc::new(db);
-        let runtime = machine_runtime(base.clone(), config, None, &db).await?;
+        let runtime = machine_runtime(base.clone(), config, &db).await?;
+        // Once the device's store is open: an install this build does not start
+        // keeps its file for the build that made it.
+        remove_an_earlier_builds_file(&base, &db).await;
         // The daemon's registry of who is resident. It is created here, by the
         // daemon, rather than found on the machine: residency is the daemon's
         // bookkeeping, not the machine's.
@@ -784,9 +793,9 @@ impl DeviceDaemon {
 
     /// Like [`new_with_base`] but injects a custom secrets store.
     ///
-    /// Used by integration tests to inject `MemorySecrets` instead of the OS
-    /// keychain, avoiding Windows Credential Manager contention between parallel
-    /// test processes.
+    /// For a case: the device's store is under `base` as [`Self::new_with_base`]
+    /// has it, and `secrets` is beneath custody for what is not the device's.
+    #[cfg(any(test, feature = "test-support"))]
     pub async fn new_with_base_and_secrets(
         base: PathBuf,
         endpoint: IpcEndpoint,
@@ -806,6 +815,7 @@ impl DeviceDaemon {
     /// which relay *this* daemon reserves at. The base dir, the endpoint and the
     /// secrets store are handed in for the same reason, so tests that run in
     /// parallel share no process-global state.
+    #[cfg(any(test, feature = "test-support"))]
     pub async fn new_with_base_secrets_and_relay(
         base: PathBuf,
         endpoint: IpcEndpoint,
@@ -831,6 +841,7 @@ impl DeviceDaemon {
     /// both process-wide, so a caller building several daemons in one process
     /// (the suite, standing up one person's daemon beside another's on one
     /// machine, as `kdeviced` spawns them) says it to each.
+    #[cfg(any(test, feature = "test-support"))]
     pub async fn new_supervised(
         base: PathBuf,
         endpoint: IpcEndpoint,
@@ -865,7 +876,7 @@ impl DeviceDaemon {
         };
 
         let db = Arc::new(db);
-        let runtime = machine_runtime(base.clone(), config, Some(secrets), &db).await?;
+        let runtime = machine_runtime_over(base.clone(), config, secrets, &db).await?;
         // The daemon's registry of who is resident. It is created here, by the
         // daemon, rather than found on the machine: residency is the daemon's
         // bookkeeping, not the machine's.
@@ -1840,16 +1851,16 @@ impl DeviceDaemon {
 /// engine or `DeviceRuntime` is here. **Module privacy** holds that this
 /// function's module cannot read a handle's fields. **Method discipline** —
 /// what the methods in `peer_reach.rs` and `file_host.rs` choose to do with
-/// those fields — holds the rest: `stores` holds the whole keychain,
+/// those fields — holds the rest: `stores` holds the whole secrets store,
 /// `Arc<dyn SecretsStore>`, and that it reads only its labels is true of its
 /// methods, not of its type (kotton #256).
 /// `guests` holds a read-only view of the agent databases the daemon already
 /// opened and nothing one opens from, so it cannot open, create or migrate a
 /// database, nor add a slot to the map, on a peer's request — held by its
-/// field types (kotton #262). The keychain and
+/// field types (kotton #262). The secrets store and
 /// a base directory, the inputs a record store opens from
 /// (`kotton_record::open`), still sit together in one handle: `stores` holds
-/// the keychain beside the resident stores, and a resident store answers its
+/// the secrets store beside the resident stores, and a resident store answers its
 /// base directory (`UserStore::base_dir`). That `stores` opens no record store
 /// is its methods' discipline (kotton #256).
 ///
@@ -1859,7 +1870,7 @@ impl DeviceDaemon {
 /// - `standing` — who the peer is to a person: the paired-node rows, the live
 ///   allowlist, and the identity chains a proof-admitted peer is replayed
 ///   against (`Chains`: the base directory's chains and the admission table,
-///   no keychain).
+///   no secrets store).
 /// - `guests` — the guest session a stranger's key may hold, found in the
 ///   person's own database when the daemon already has it open, and the
 ///   sessions revoked since they were read.
@@ -1881,7 +1892,7 @@ impl DeviceDaemon {
 /// **What is not here, by type:** the machine; the record stores, the sync
 /// host that opens them, the sync engine, the sessions and every other field
 /// of [`AgentContext`]; and, in `guests`, anything an agent database opens
-/// from (kotton #262). The keychain is still whole inside `stores`, and `stores`
+/// from (kotton #262). The secrets store is still whole inside `stores`, and `stores`
 /// reaches a base directory through the resident stores (kotton #256). In no
 /// build does a field here answer a signing round on the person's key.
 pub(super) struct PeerContext {
@@ -2290,20 +2301,65 @@ async fn offers_learned(db: &Arc<SqlitePool>, pk: &[u8; 32], user_id: &str) -> i
 /// constructors build their runtime here and nowhere else; a runtime built
 /// without the question learns no `offer` from any key.
 ///
-/// `secrets` is the store the caller hands in, or, when `None`, the one this
-/// install's base dir scopes ([`DeviceRuntime::new_asking`]).
+/// Its custody is over the device's store under `base` ([`DeviceRuntime::new_asking`]).
 async fn machine_runtime(
     base: PathBuf,
     config: RuntimeConfig,
-    secrets: Option<Arc<dyn SecretsStore + Send + Sync>>,
     db: &Arc<SqlitePool>,
 ) -> io::Result<DeviceRuntime> {
     let asks = Arc::new(MachineRows(Arc::clone(db)));
-    let runtime = match secrets {
-        Some(secrets) => DeviceRuntime::new_with_secrets_asking(base, config, secrets, asks).await,
-        None => DeviceRuntime::new_asking(base, config, asks).await,
-    };
-    runtime.map_err(|e| io::Error::other(e.to_string()))
+    DeviceRuntime::new_asking(base, config, asks).await.map_err(|e| io::Error::other(e.to_string()))
+}
+
+/// [`machine_runtime`] over a store a case hands in.
+#[cfg(any(test, feature = "test-support"))]
+async fn machine_runtime_over(
+    base: PathBuf,
+    config: RuntimeConfig,
+    secrets: Arc<dyn SecretsStore + Send + Sync>,
+    db: &Arc<SqlitePool>,
+) -> io::Result<DeviceRuntime> {
+    let asks = Arc::new(MachineRows(Arc::clone(db)));
+    DeviceRuntime::new_with_secrets_asking(base, config, secrets, asks).await.map_err(|e| io::Error::other(e.to_string()))
+}
+
+/// `KOTTON_SECRETS`, as this daemon answers it: not read, and refused by name where set to
+/// anything but `file`, since a person who set it expects a store this device no longer
+/// chooses. A device keeps its own keys in the device's store, a file, and a person's in
+/// memory under their unlock, on every host. The refusal names the variable, not its value.
+fn refuse_unless_secrets_is_file(set: Option<&std::ffi::OsStr>) -> io::Result<()> {
+    match set {
+        None => Ok(()),
+        Some(set) if set == "file" => Ok(()),
+        Some(_) => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "KOTTON_SECRETS is set, and kuserd does not read it, so it does not start: this device's own keys are \
+             in the device's store (system/device-store in the Kotton directory) and a person's are in memory while \
+             they are unlocked. The way on: unset KOTTON_SECRETS, or set it to `file`, and start again",
+        )),
+    }
+}
+
+/// Remove `system/secrets.json`, which an earlier build may have left on this device with
+/// entries in the clear and which nothing here reads, without reading it, and say so. A
+/// vault still keeps its own there: a state whose rows name an operator is a vault's, and one
+/// whose rows cannot be read may be, so neither is touched. A file that cannot be removed is
+/// said, and does not stop the start.
+async fn remove_an_earlier_builds_file(base: &std::path::Path, db: &SqlitePool) {
+    if !matches!(kotton_peer::daemon::db::operator_keys(db).await, Ok(operators) if operators.is_empty()) {
+        return;
+    }
+    match kotton_secret::remove_an_earlier_builds_file(base) {
+        Ok(false) => {}
+        Ok(true) => tracing::warn!(
+            "removed system/secrets.json, which an earlier build left, without reading it; keys sealed under a \
+             passphrase are unaffected"
+        ),
+        Err(e) => tracing::warn!(
+            error = %e,
+            "system/secrets.json, which an earlier build left and nothing reads, could not be removed; delete it by hand"
+        ),
+    }
 }
 
 /// Say, at the daemon's start, that this device records `user_id` and keeps no sealed copy
@@ -2361,19 +2417,19 @@ impl kotton_peer::dialer::WhatKeyIs for MachineRows {
 /// **The guest lookup cannot open a database, and that is held by type.**
 /// [`peer_reach::GuestSessions`] holds only a read-only view of the agent
 /// databases the daemon already opened (`user_db::OpenAgentDbs`, whose one
-/// method reads) and the revoked set — no base directory, no keychain, no way
+/// method reads) and the revoked set — no base directory, no secrets store, no way
 /// to write the map — so on a stranger's request this node opens, creates and
 /// migrates nothing, adds no slot for the name it gives, and reads no secret
 /// for it (kotton #262; the suite case
 /// `peer_sync::a_peer_naming_a_user_it_has_no_standing_with_leaves_no_directory_and_no_slot`
 /// holds the effects). [`peer_reach::Recovery`] holds the base directory and no
-/// keychain.
+/// secrets store.
 ///
 /// **Reach to a record store is not yet absent; it is held by method
 /// discipline**, in one handle now rather than two: [`file_host::PeerStoreHost`]
-/// holds the whole keychain beside the resident stores, and a resident store
+/// holds the whole secrets store beside the resident stores, and a resident store
 /// answers its base directory (`UserStore::base_dir`) — together, what
-/// `kotton_record::open` takes. The keychain itself is whole in that handle,
+/// `kotton_record::open` takes. The secrets store itself is whole in that handle,
 /// which reads only its labels because its methods do. Lending each only its labels, and no handle
 /// a base directory beside them, is kotton #256. What remains, and what holds
 /// each:
@@ -2385,7 +2441,7 @@ impl kotton_peer::dialer::WhatKeyIs for MachineRows {
 ///   from the person's drives when it is read (kotton #55) through the
 ///   `PackSource` the registry lent it, whose one verb is fetching a sealed
 ///   pack by key (the sync host's absence is held by type). The host holds the
-///   whole keychain, and its methods read and write `sealed_mount_domain` (a
+///   whole secrets store, and its methods read and write `sealed_mount_domain` (a
 ///   mount's pinned key domain) and read `operational_cek` (the CEK whose
 ///   domain this node advertises when the person's store is not resident) —
 ///   and, when no CEK is stored, **the person's root seed** (`seed32`), which
@@ -4154,6 +4210,44 @@ fn the_door_admits_its_own_uid_and_no_other() {
         assert!(ADMITS.require(&at(OsUserId::Uid(0))).is_err(), "root was admitted");
     }
     assert!(ADMITS.require(&Caller::anonymous()).is_err(), "an unnamed caller was admitted");
+}
+
+/// **`KOTTON_SECRETS` chooses nothing.** Unset and `file` start; anything else is refused by
+/// the variable's name and with the way on, and its value is not said.
+#[cfg(test)]
+#[test]
+fn kotton_secrets_is_refused_by_name_unless_it_says_file() {
+    let answered = |set: Option<&str>| refuse_unless_secrets_is_file(set.map(std::ffi::OsStr::new));
+    assert!(answered(None).is_ok(), "unset is refused");
+    assert!(answered(Some("file")).is_ok(), "`file` is refused");
+    for set in ["keychain", "FILE", "", "memory-zz"] {
+        let said = answered(Some(set)).expect_err("anything else starts").to_string();
+        assert!(said.starts_with("KOTTON_SECRETS is set") && said.contains("unset KOTTON_SECRETS"), "{set:?}: {said}");
+        assert!(set.len() < 5 || !said.contains(set), "the value is said: {said}");
+    }
+}
+
+/// **An earlier build's `system/secrets.json` is removed from a person's device and left at a
+/// vault**, whose rows name an operator, and where the rows do not answer.
+#[cfg(test)]
+#[tokio::test]
+async fn an_earlier_builds_file_goes_from_a_persons_device_and_stays_at_a_vault() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = crate::event_log::open_machine_db(&dir.path().join("system").join("agent.db")).await.unwrap();
+    let file = dir.path().join("system").join("secrets.json");
+
+    std::fs::write(&file, "not a store").unwrap();
+    remove_an_earlier_builds_file(dir.path(), &db).await;
+    assert!(!file.exists(), "the file stayed on a person's device");
+
+    std::fs::write(&file, "not a store").unwrap();
+    kotton_peer::daemon::db::enrol_operator_key(&db, &[7; 32]).await.unwrap();
+    remove_an_earlier_builds_file(dir.path(), &db).await;
+    assert!(file.exists(), "a vault's file was removed");
+
+    kotton_record::close_sqlite(&db).await;
+    remove_an_earlier_builds_file(dir.path(), &db).await;
+    assert!(file.exists(), "a file was removed where the rows did not answer");
 }
 
 #[cfg(test)]

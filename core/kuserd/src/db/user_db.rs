@@ -60,7 +60,7 @@ pub enum UserDbSlot {
 /// `migrations/` set — this is a different database with its own history.
 static USER_MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("./migrations_user");
 
-/// Resolve a user's master secret from the OS keychain.
+/// Resolve a user's master secret from custody.
 ///
 /// Prefers the random operational `master_secret`; falls back to
 /// the legacy `seed32`-derived master for pre-cutover accounts. `Ok(None)` when
@@ -170,7 +170,7 @@ pub(crate) async fn user_agent_db(
 /// could, and its map is private to this module. The daemon opens a person's
 /// database when it takes them up (boot, sign-in, unlock: [`user_agent_db`]);
 /// this answers from what that left. A holder of this view — the peer path's
-/// guest lookup (kotton #262) — holds no base directory or keychain to open one
+/// guest lookup (kotton #262) — holds no base directory or secrets store to open one
 /// with, and no way to write the map.
 #[derive(Clone)]
 pub(crate) struct OpenAgentDbs(UserDbMap);
@@ -208,9 +208,8 @@ async fn open_user_agent_db(
     // locked account has keys that are deliberately unresolvable,
     // and opening its encrypted file with no key both mis-reads it and memoises
     // the broken pool below, where a later unlock cannot reach it.
-    // A store that could not be read is `Locked` too, by its own cause: a locked
-    // keychain is transient, so the window offers the unlock — and it is not a
-    // database that will not open, which a credential could never fix.
+    // A store that could not be read is `Locked` too, by its own cause: it is not
+    // a database that will not open, which a credential could never fix.
     let db_key: [u8; 32] = resolve_master(secrets, user_id)
         .map_err(|e| {
             io::Error::other(kotton_record::open::Locked {
@@ -629,7 +628,7 @@ mod tests {
         impl SecretsStore for MasterUnreadable {
             fn get_secret(&self, key: &str) -> kotton_sys::secret::SecretsResult<Option<String>> {
                 if key == kdf_labels::master_secret_keychain_key("u") {
-                    return Err(kotton_sys::secret::SecretsError::Storage("the keychain did not answer".into()));
+                    return Err(kotton_sys::secret::SecretsError::Storage("the store did not answer".into()));
                 }
                 self.0.get_secret(key)
             }
@@ -643,7 +642,7 @@ mod tests {
         let inner = kotton_secret::MemorySecrets::new();
         inner.set_secret(&kdf_labels::seed32_keychain_key("u"), &hex::encode([7u8; 32])).unwrap();
         let got = format!("{:?}", resolve_master(&MasterUnreadable(inner), "u"));
-        assert!(got.contains("the keychain did not answer"), "the read's error is returned: {got}");
+        assert!(got.contains("the store did not answer"), "the read's error is returned: {got}");
     }
 
     /// A legacy machine-wide `agent.db` on disk, carrying the drained tables'

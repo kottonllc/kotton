@@ -6,9 +6,8 @@
 //! Socket name is controlled by `KDEVICED_IPC_NAME` (default: `kdeviced`).
 //! For dev isolation, set `KDEVICED_IPC_NAME=kdeviced-dev` alongside
 //! `KOTTON_BASE_DIR=.kotton.dev` so dev and production sockets never collide.
-//! OS-keychain entries scope to the base dir automatically (a non-default
-//! base dir gets its own keyring service), so dev secrets — the device
-//! operational key included — never touch production's.
+//! Every key of a device is under its base dir, so dev's never touch production's.
+//! This daemon opens no store of them.
 //!
 //! ```sh
 //! KOTTON_BASE_DIR=.kotton.dev KDEVICED_IPC_NAME=kdeviced-dev cargo run -p kdeviced

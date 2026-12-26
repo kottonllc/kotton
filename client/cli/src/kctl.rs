@@ -429,14 +429,15 @@ struct Answer {
 /// the login message that challenge makes, and nothing else. No parameter names
 /// anything else to sign, and the key does not leave it.
 ///
-/// The key is the device's, kept in the device's store under `base`
-/// ([`kotton_secret::the_devices_store`]), which this opens, or makes where the
-/// install holds nothing a store was made for. It is minted there where the
-/// store answers it holds none, and the answer says so. The keychain or the store is defense-in-depth, never
+/// The key is the device's, kept in the device's store under `base`, which
+/// [`kotton_secret::the_operators_key`] opens, or makes where the install holds
+/// nothing a store was made for, and answers this one entry of. It is minted
+/// there where the store answers it holds none, and the answer says so. The
+/// store is defense-in-depth, never
 /// the trust boundary — what admits the key is kdeviced's sudoers set, and
 /// revoking it there revokes it everywhere.
 fn answer_with_the_operator_key(base: &std::path::Path, challenge: &[u8]) -> io::Result<Answer> {
-    let store = kotton_secret::the_devices_store(base).map_err(io::Error::other)?;
+    let store = kotton_secret::the_operators_key(base).map_err(io::Error::other)?;
     answer_from(&store, challenge)
 }
 

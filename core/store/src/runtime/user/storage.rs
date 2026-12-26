@@ -21,7 +21,7 @@ impl UserStore {
     /// ## Arguments
     /// * `name` - User-chosen remote name (cannot be "local", which is reserved)
     /// * `storage` - ObjectStorage implementation
-    /// * `remote_config` - Backend configuration (no secrets — those go in the keychain)
+    /// * `remote_config` - Backend configuration (no secrets: a remote's credentials are not kept)
     ///
     /// ## Errors
     /// - Returns error if remote name already exists
