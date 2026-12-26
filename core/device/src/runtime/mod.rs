@@ -265,6 +265,27 @@ fn load_or_create_machine_key(
     }
 }
 
+/// Whose device a runtime is, which decides what its custody does with an entry of
+/// a person's that no unlock holds ([`DeviceRuntime::build`]).
+#[derive(Clone, Copy)]
+enum Whose {
+    /// A person's: it is written to no store and read from none
+    /// ([`SealedCustody::on_a_persons_device`]).
+    APersons,
+    /// A vault's, and a runtime a case builds by hand: it goes through to the store
+    /// beneath ([`SealedCustody::told_who_is_sealed`]).
+    AVaults,
+}
+
+/// What a runtime keeps in the device's store.
+enum DevicesStore {
+    /// Every entry of the device's: the machine's key, the operator key and the copy
+    /// secrets.
+    EveryEntry(kotton_secret::DeviceStore),
+    /// The copy secrets alone; the machine's key is in the store the runtime is handed.
+    CopySecretsAlone(kotton_secret::DeviceStore),
+}
+
 impl DeviceRuntime {
     /// Create a new DeviceRuntime with the given configuration
     ///
@@ -281,7 +302,7 @@ impl DeviceRuntime {
         // store that is not open stops the start before anything is made.
         let devices = Self::devices_store(&base_dir)?;
         let secrets = kotton_secret::secrets_for_base_dir(&base_dir)?;
-        Self::build(base_dir, config, secrets, Self::local_shelves(), None, Some(devices), None).await
+        Self::build(base_dir, config, secrets, Self::local_shelves(), None, DevicesStore::EveryEntry(devices), Whose::APersons).await
     }
 
     /// The device's store under `base_dir`, open, or made where the install
@@ -304,7 +325,7 @@ impl DeviceRuntime {
     ) -> Result<Self> {
         let devices = Self::devices_store(&base_dir)?;
         let secrets = kotton_secret::secrets_for_base_dir(&base_dir)?;
-        Self::build(base_dir, config, secrets, Self::local_shelves(), Some(what_key_is), Some(devices), None).await
+        Self::build(base_dir, config, secrets, Self::local_shelves(), Some(what_key_is), DevicesStore::EveryEntry(devices), Whose::APersons).await
     }
 
     /// The shelves a device has unless told otherwise: directories, through
@@ -319,33 +340,38 @@ impl DeviceRuntime {
         secrets: Arc<dyn SecretsStore + Send + Sync>,
         shelves: Arc<dyn kotton_sys::store::Shelves>,
         what_key_is: Option<Arc<dyn kotton_peer::dialer::WhatKeyIs>>,
-        devices: Option<kotton_secret::DeviceStore>,
-        copy_secrets: Option<kotton_secret::DeviceStore>,
+        devices: DevicesStore,
+        whose: Whose,
     ) -> Result<Self> {
         // Every secrets read in this process goes through custody: operational
         // roots the user has a sealed vault for are held in memory here and
-        // nowhere else, and everything else passes through to the platform.
-        // Custody is told who has a sealed copy on this device, by the one place
-        // that decides (`pin_is_set`), and reads such a person's roots from
-        // memory alone, whatever the platform's store holds. Wrapping at
+        // nowhere else. On a person's device nothing of a person's passes
+        // through to the store beneath: what no unlock holds is refused at a
+        // write and reads as none. Custody built the other way passes everything
+        // else through, and is told who has a sealed copy on this device, by the
+        // one place that decides (`pin_is_set`), so it reads such a person's
+        // roots from memory alone, whatever the store beneath holds. Wrapping at
         // construction rather than at call sites is what makes it impossible to
         // bypass — there is one store, and it is this one.
-        let users_dir = base_dir.join("users");
-        let (custody, device_keys) = SealedCustody::told_who_is_sealed(secrets, move |owner| {
-            kotton_identity::provisioning::pin_is_set(&users_dir.join(owner))
-        });
-        // Built over the device's store where the runtime opened one: the
-        // machine's key and the operator key are then read and written there
-        // alone, and never in the store beside it; and the copy secrets of
-        // people's sealed copies are read, kept and removed there by the handle,
-        // and nowhere else.
-        let device_keys = match devices.clone().or(copy_secrets) {
-            Some(store) => device_keys.with_the_devices_store(store),
-            None => device_keys,
+        let (custody, device_keys) = match whose {
+            Whose::APersons => SealedCustody::on_a_persons_device(secrets),
+            Whose::AVaults => {
+                let users_dir = base_dir.join("users");
+                SealedCustody::told_who_is_sealed(secrets, move |owner| {
+                    kotton_identity::provisioning::pin_is_set(&users_dir.join(owner))
+                })
+            }
         };
-        let custody = match devices {
-            Some(devices) => custody.with_the_devices_store(devices),
-            None => custody,
+        // Built over the device's store where every entry of the device's is
+        // there: the machine's key and the operator key are then read and written
+        // there alone, and never in the store beside it. The copy secrets of
+        // people's sealed copies are read, kept and removed there by the handle,
+        // and nowhere else, whichever it is.
+        let (custody, device_keys) = match devices {
+            DevicesStore::EveryEntry(store) => {
+                (custody.with_the_devices_store(store.clone()), device_keys.with_the_devices_store(store))
+            }
+            DevicesStore::CopySecretsAlone(store) => (custody, device_keys.with_the_devices_store(store)),
         };
         let device_keys = Arc::new(device_keys);
         let custody = Arc::new(custody);
@@ -623,17 +649,22 @@ impl DeviceRuntime {
     /// still kept in the device's store, and in no other: the one under
     /// `base_dir`, reached by the one call every process of the device reaches it
     /// by ([`Self::devices_store`]).
+    ///
+    /// Its custody is not a person's device's: what of a person's no unlock holds
+    /// is read from and written to `secrets`, so a case can place it there.
+    /// [`Self::new_with_secrets_asking`] is built as `kuserd`'s is.
     pub async fn new_with_secrets(
         base_dir: PathBuf,
         config: RuntimeConfig,
         secrets: Arc<dyn SecretsStore + Send + Sync>,
     ) -> Result<Self> {
         let copy_secrets = Self::devices_store(&base_dir)?;
-        Self::build(base_dir, config, secrets, Self::local_shelves(), None, None, Some(copy_secrets)).await
+        Self::build(base_dir, config, secrets, Self::local_shelves(), None, DevicesStore::CopySecretsAlone(copy_secrets), Whose::AVaults).await
     }
 
-    /// [`Self::new_with_secrets`], handed what a key is to a person, as
-    /// [`Self::new_asking`].
+    /// [`Self::new_asking`] over a store handed in, with custody as a person's
+    /// device has it: `secrets` is written nothing of a person's and read for none
+    /// of it.
     pub async fn new_with_secrets_asking(
         base_dir: PathBuf,
         config: RuntimeConfig,
@@ -641,7 +672,7 @@ impl DeviceRuntime {
         what_key_is: Arc<dyn kotton_peer::dialer::WhatKeyIs>,
     ) -> Result<Self> {
         let copy_secrets = Self::devices_store(&base_dir)?;
-        Self::build(base_dir, config, secrets, Self::local_shelves(), Some(what_key_is), None, Some(copy_secrets)).await
+        Self::build(base_dir, config, secrets, Self::local_shelves(), Some(what_key_is), DevicesStore::CopySecretsAlone(copy_secrets), Whose::APersons).await
     }
 
     /// A vault's runtime: custody built over the device's store of
@@ -657,7 +688,7 @@ impl DeviceRuntime {
         shelves: Arc<dyn kotton_sys::store::Shelves>,
     ) -> Result<Self> {
         let devices = kotton_secret::DeviceStore::for_base_dir(&base_dir);
-        Self::build(base_dir, config, secrets, shelves, None, Some(devices), None).await
+        Self::build(base_dir, config, secrets, shelves, None, DevicesStore::EveryEntry(devices), Whose::AVaults).await
     }
 
     /// Where this node's mounts rest.

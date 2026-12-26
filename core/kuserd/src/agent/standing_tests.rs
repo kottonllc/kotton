@@ -2,8 +2,8 @@
 //! Who stands on this device's doors, and when: at start, at each unlock door, at a change of
 //! lock policy, at a lock on request, at the clock's close, at a removal and at a shutdown.
 //!
-//! A person stands under their own device key while their unlock is open, or with no end where
-//! no sealed copy of theirs is kept here; the node's own key stands for nobody. Each case reads
+//! A person stands under their own device key while their unlock is open; one with no sealed
+//! copy here stands on nothing, and the node's own key stands for nobody. Each case reads
 //! the standing through `DeviceRuntime` and names no key.
 
 use super::*;
@@ -13,10 +13,9 @@ const PASSPHRASE: &str = "canyon-orbit-velvet-fish-hospital";
 
 type Conn = Arc<std::sync::Mutex<Option<ConnSessionData>>>;
 
-/// A platform store that keeps everything ever written to it under a label `keeps` takes: a
-/// delete of one is answered and changes nothing. So a person's device key, written to the
-/// platform at their create before their sealed copy took it, is still there at the next start.
-struct KeepsEverything(kotton_secret::MemorySecrets, fn(&str) -> bool);
+/// A platform store that keeps everything ever written to it: a delete of one is answered and
+/// changes nothing. So a person's device key a case writes there is still there at the next start.
+struct KeepsEverything(kotton_secret::MemorySecrets);
 
 impl SecretsStore for KeepsEverything {
     fn get_secret(&self, key: &str) -> kotton_sys::secret::SecretsResult<Option<String>> {
@@ -25,11 +24,8 @@ impl SecretsStore for KeepsEverything {
     fn set_secret(&self, key: &str, value: &str) -> kotton_sys::secret::SecretsResult<()> {
         self.0.set_secret(key, value)
     }
-    fn delete_secret(&self, key: &str) -> kotton_sys::secret::SecretsResult<()> {
-        if (self.1)(key) {
-            return Ok(());
-        }
-        self.0.delete_secret(key)
+    fn delete_secret(&self, _key: &str) -> kotton_sys::secret::SecretsResult<()> {
+        Ok(())
     }
 }
 
@@ -103,32 +99,38 @@ fn standing_id(ctx: &AgentContext, user_id: &str) -> Option<u64> {
     ctx.runtime.person_standing(user_id).map(|s| s.id)
 }
 
-/// **Nobody with a sealed copy stands at start.** Alice was created here, and the platform's
-/// store still holds every entry ever written for her, her device key's among them; at the
-/// daemon's start she stands on nothing, since custody holds nothing of hers until she
-/// unlocks, and she stands once she does. Bob, kept here with no sealed copy, as a device
-/// that joined keeps a person, stands from the start with no end.
+/// **Nobody stands at start.** The platform's store holds a device key under Alice's label
+/// and one under Bob's, Alice has a sealed copy here and Bob has none; at the daemon's start
+/// each stands on nothing, since a person's key is read from their unlock alone, and Alice
+/// stands once she unlocks. That Bob has no sealed copy is said, with the way back.
 #[tokio::test]
-async fn nobody_with_a_sealed_copy_stands_at_start() {
+async fn nobody_stands_at_start() {
     let temp = a_base();
-    let daemon = alice_and_a_joined_bob_started(temp.path(), |_| true).await;
+    let daemon = alice_and_bob_with_no_copy_started(temp.path()).await;
     let ctx = daemon.agent_context();
     assert_eq!(ctx.runtime.standing_state("alice"), StandingState::NotStanding, "alice stands at start");
-    assert_eq!(ctx.runtime.standing_state("bob"), StandingState::NoEnd, "bob, with no sealed copy, does not stand at start");
-    assert_eq!(ctx.runtime.reachability().people(), vec!["bob".to_string()], "who stands at start");
+    assert_eq!(ctx.runtime.standing_state("bob"), StandingState::NotStanding, "bob stands at start");
+    assert!(ctx.runtime.reachability().people().is_empty(), "somebody stands at start");
+    unlocked(&ctx, "alice").await;
+    assert_eq!(ctx.runtime.reachability().people(), vec!["alice".to_string()], "who stands after her unlock");
+
+    assert_eq!(kotton_identity::provisioning::no_sealed_copy(temp.path(), "alice"), None);
+    let said = kotton_identity::provisioning::no_sealed_copy(temp.path(), "bob").expect("bob has no sealed copy");
+    assert!(said.contains("bob") && said.contains("recovery") && said.contains("join"), "the way back is not named: {said}");
 }
 
-/// Alice and Bob created at `base` over a platform store that keeps every entry ever written
-/// under a label `keeps` takes ([`KeepsEverything`]), Bob's sealed copy then removed, as a
-/// device that joined him keeps none; the process gone, and a daemon started over the same
-/// store, its residents stood.
-async fn alice_and_a_joined_bob_started(base: &Path, keeps: fn(&str) -> bool) -> DeviceDaemon {
-    let secrets: Arc<dyn SecretsStore> = Arc::new(KeepsEverything(kotton_secret::MemorySecrets::default(), keeps));
+/// Alice and Bob created at `base` over a platform store that already holds a device key under
+/// each one's label and lets go of nothing ([`KeepsEverything`]), Bob's sealed copy then
+/// removed; the process gone, and a daemon started over the same store, its residents stood.
+async fn alice_and_bob_with_no_copy_started(base: &Path) -> DeviceDaemon {
+    let secrets: Arc<dyn SecretsStore> = Arc::new(KeepsEverything(kotton_secret::MemorySecrets::default()));
     let runtime = DeviceRuntime::new_with_secrets(base.to_path_buf(), RuntimeConfig::default(), secrets.clone())
         .await
         .unwrap();
-    runtime.create_user("alice", PASSPHRASE).await.unwrap();
-    runtime.create_user("bob", PASSPHRASE).await.unwrap();
+    for person in ["alice", "bob"] {
+        runtime.keep_a_new_device_key(person).expect("a key in the store, the premise");
+        runtime.create_user(person, PASSPHRASE).await.unwrap();
+    }
     assert!(kotton_identity::provisioning::remove_sealed_copy(&runtime, "bob").unwrap(), "bob's copy, the premise");
     drop(runtime);
     let daemon = booted(base, secrets).await;
@@ -203,12 +205,12 @@ async fn a_policy_given_no_credential_narrows_and_never_widens() {
 /// **A lock on request ends the standing.** Alice stands; `LockCustody`; when it returns she
 /// stands on nothing, and a connection admitted under her standing before the lock is given no
 /// handler. A second unlock while she stands
-/// leaves a connection admitted before it served. A lock on request of a person with no
-/// sealed copy here changes nothing of their standing.
+/// leaves a connection admitted before it served. A person with no sealed copy here stands on
+/// nothing, before a lock on request and after it.
 #[tokio::test]
 async fn a_lock_on_request_ends_the_standing() {
     let temp = a_base();
-    let daemon = alice_and_a_joined_bob_started(temp.path(), |label| label.ends_with(":bob")).await;
+    let daemon = alice_and_bob_with_no_copy_started(temp.path()).await;
     let ctx = daemon.agent_context();
     let conn = unlocked(&ctx, "alice").await;
     let held = ctx.runtime.person_standing("alice").expect("alice stands");
@@ -225,13 +227,10 @@ async fn a_lock_on_request_ends_the_standing() {
     assert!(reach.handler_for(&held.public, Some(held.id)).is_none(), "a connection held from before the lock is served");
     assert!(!Arc::ptr_eq(&door, &(reach.doors())()), "the kept door after the lock is the one that answered under her key");
 
-    // Bob with no sealed copy here stands with no end, and a lock asks nothing of it.
-    assert_eq!(ctx.runtime.standing_state("bob"), StandingState::NoEnd, "the premise");
-    let bobs = standing_id(&ctx, "bob");
+    assert_eq!(ctx.runtime.standing_state("bob"), StandingState::NotStanding, "bob, with no sealed copy, stands");
     let bob_conn: Conn = Arc::new(std::sync::Mutex::new(None));
     send(&ctx, &bob_conn, UserRequest::LockCustody { user_id: "bob".into() }).await;
-    assert_eq!(ctx.runtime.standing_state("bob"), StandingState::NoEnd);
-    assert_eq!(standing_id(&ctx, "bob"), bobs, "a lock on request moved a standing with no end");
+    assert_eq!(ctx.runtime.standing_state("bob"), StandingState::NotStanding, "a lock on request stood bob");
 }
 
 /// **The clock ends the standing at the close.** Custody's deadline is set in the past and
@@ -328,12 +327,12 @@ async fn a_removal_and_a_shutdown_let_go_first() {
 
 /// **Status says who is answered.** The daemon's unlock state carries the standing in each
 /// state a person reaches here: locked and not answered; open and answered until the window's
-/// end; open and not answered, read from the table and not from custody; kept with no sealed
-/// copy and answered with no end.
+/// end; open and not answered, read from the table and not from custody; here with no sealed
+/// copy and not answered.
 #[tokio::test]
 async fn status_says_who_is_answered() {
     let temp = a_base();
-    let daemon = alice_and_a_joined_bob_started(temp.path(), |label| label.ends_with(":bob")).await;
+    let daemon = alice_and_bob_with_no_copy_started(temp.path()).await;
     let ctx = daemon.agent_context();
     let state = |user: &'static str| {
         let ctx = daemon.agent_context();
@@ -352,7 +351,7 @@ async fn status_says_who_is_answered() {
     ctx.runtime.person_leaves("alice");
     assert!(ctx.runtime.custody().open_until("alice").is_some(), "the premise: custody holds her open");
     assert_eq!(state("alice").await, Some(StandingState::NotStanding), "open, and not answered");
-    assert_eq!(state("bob").await, Some(StandingState::NoEnd), "no sealed copy");
+    assert_eq!(state("bob").await, Some(StandingState::NotStanding), "no sealed copy");
 }
 
 /// **A handler serves one person.** Alice and Bob each pair one device's key; a request to
@@ -424,16 +423,9 @@ async fn a_person_whose_key_does_not_read_reads_and_does_not_pin() {
 #[tokio::test]
 async fn a_standing_no_handler_is_built_for_is_withdrawn() {
     let temp = a_base();
-    let secrets: Arc<dyn SecretsStore> =
-        Arc::new(KeepsEverything(kotton_secret::MemorySecrets::default(), |label| label.ends_with(":Zed")));
-    let runtime = DeviceRuntime::new_with_secrets(temp.path().to_path_buf(), RuntimeConfig::default(), secrets.clone())
-        .await
-        .unwrap();
-    runtime.create_user("Zed", PASSPHRASE).await.unwrap();
-    assert!(kotton_identity::provisioning::remove_sealed_copy(&runtime, "Zed").unwrap(), "the premise: no sealed copy");
-    drop(runtime);
-    let daemon = booted(temp.path(), secrets).await;
+    let daemon = created_then_booted(temp.path(), memory(), &["Zed"]).await;
     let shared = Arc::new(daemon.agent_context());
+    kotton_identity::provisioning::unlock_with_pin(&*shared.runtime, "Zed", PASSPHRASE).await.expect("Zed's keys are held");
     assert!(crate::device_users::UserId::parse("Zed").is_err(), "the premise: no handler can be built for Zed");
     assert!(shared.runtime.device_public_key("Zed").is_some(), "the premise: Zed's key reads here");
 

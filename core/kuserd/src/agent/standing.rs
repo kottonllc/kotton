@@ -163,6 +163,7 @@ pub(super) fn peer_context_for(ctx: &Arc<AgentContext>, user_id: &str) -> Option
         ),
         stores: file_host::PeerStoreHost::new(
             Arc::clone(runtime.event_bus()),
+            runtime.base_dir().to_path_buf(),
             runtime.secrets_arc(),
             ctx.users.clone(),
         ),

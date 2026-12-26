@@ -42,6 +42,7 @@ mod handlers;
 mod liveness;
 mod mailbox;
 mod message_host;
+mod mount_pins;
 pub(crate) mod network_readout;
 /// **`pub` so the suite can ask what the desk asks, through the host that answers it.**
 /// `DaemonOccupantHost` is the only answer to a desk's calls. Nothing here is authority a
@@ -602,6 +603,7 @@ impl DeviceDaemon {
             .await
             .map_err(|e| io::Error::other(e.to_string()))?
         {
+            say_where_no_sealed_copy_is(&base, &user_id);
             // At start, before any door is served: no lock (`install_at_start`).
             users.install_at_start(user_id, user_rt);
         }
@@ -881,6 +883,7 @@ impl DeviceDaemon {
             .await
             .map_err(|e| io::Error::other(e.to_string()))?
         {
+            say_where_no_sealed_copy_is(&base, &user_id);
             // At start, before any door is served: no lock (`install_at_start`).
             users.install_at_start(user_id, user_rt);
         }
@@ -2301,6 +2304,14 @@ async fn machine_runtime(
         None => DeviceRuntime::new_asking(base, config, asks).await,
     };
     runtime.map_err(|e| io::Error::other(e.to_string()))
+}
+
+/// Say, at the daemon's start, that this device records `user_id` and keeps no sealed copy
+/// of their keys, and how their keys come here again. Their keys are looked for nowhere else.
+fn say_where_no_sealed_copy_is(base: &std::path::Path, user_id: &str) {
+    if let Some(said) = kotton_identity::provisioning::no_sealed_copy(base, user_id) {
+        tracing::warn!(user_id = %user_id, "{said}");
+    }
 }
 
 /// What a key is to a person, asked of this daemon's own rows: the one answer

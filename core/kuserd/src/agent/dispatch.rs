@@ -875,11 +875,11 @@ kinds! {
     Status => ReadRunsToItsEnd("may move this device's pin settings from the drive: writes each row here, then withdraws its record"),
     ListSealed => WritesNothing,
     WriteSealed => RunsToItsEnd("writes the sealed object beside its name, then renames it over it"),
-    RemoteAdd => RunsToItsEnd("keeps the remote's credentials, makes its directory, then adds the remote"),
-    RemoteRemove => RunsToItsEnd("forgets the remote's credentials, then removes the remote"),
+    RemoteAdd => RunsToItsEnd("makes the remote's directory, then adds the remote"),
+    RemoteRemove => RunsToItsEnd("deletes the credentials an earlier build kept for the remote, then removes the remote"),
     RemoteList => WritesNothing,
     RemoteCacheClear => WritesNothing,
-    RemoteCredentialsSet => WritesOnce("one keychain entry, set in place; said again it sets the same"),
+    RemoteCredentialsSet => WritesNothing,
     StorageReload => RunsToItsEnd("rebuilds the person's mounts and puts them in place of the old"),
     SyncMount => RunsToItsEnd("may open the drive's remote, then pushes and pulls object by object"),
     PairNodeEphemeral => RunsToItsEnd("writes a new session row each time it is said"),
@@ -1677,18 +1677,8 @@ async fn answer_request(
             )
             .await
         }
-        UserRequest::RemoteCredentialsSet {
-            user_id,
-            name,
-            credentials,
-        } => {
-            kotton_device::users::files::remote_credentials_set(
-                &file_host(runtime, &**sync_resources),
-                user_id,
-                name,
-                credentials.expose().clone(),
-            )
-            .await
+        UserRequest::RemoteCredentialsSet { name, .. } => {
+            Ok(UserResponse::Error { message: kotton_device::users::files::no_credentials_kept(&name) })
         }
 
         // Sync

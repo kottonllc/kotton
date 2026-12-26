@@ -301,7 +301,7 @@ async fn section(
     // The roots and the device key, held now the rotation onto it is written, in memory
     // custody alone: nothing of them is written to the platform's store, whether or not
     // memory held the person before, and the seal below reads them from memory.
-    kotton_identity::provisioning::hold_recovered(runtime, user_id, &roots, &device_key)
+    kotton_identity::provisioning::hold_until_sealed(runtime, user_id, &roots, &device_key)
         .map_err(|e| rotated("its keys could not be held", e, false))?;
     // The copies this device keeps from here: the same two data roots, sealed under the words
     // used, beside those under words the log answers with the rotation in it. A stop before
@@ -415,6 +415,35 @@ mod tests {
         }
         held[1].release();
         let _ = admitting.await;
+    }
+
+    /// **A recovery asks no store for a key of the person's**: alice's identity is recovered
+    /// onto a device that held nothing of her, its custody as `kuserd` has it, over a store
+    /// that keeps every read and write asked of it. None is of a label but the device's own,
+    /// her keys are held, and after a restart her new passphrase opens them.
+    #[tokio::test]
+    async fn a_recovery_asks_no_store_for_a_persons_key() {
+        use crate::users::asked_store::{a_persons_device, AskedStore};
+        let temp = tempfile::tempdir().unwrap();
+        let (rt, phrase) = a_device_that_kept_its_sealed_copy(&temp).await;
+        let pool = agent_db().await;
+        let log = kel_store::load_chain(rt.base_dir(), "alice").unwrap();
+        let copy = read_recovery_bundle_raw(rt.base_dir(), "alice").unwrap().unwrap();
+        let mut fetched = fetch(&rt, &pool, "alice", &phrase, NEW_PASSPHRASE, &line_of(key(9), ADDR)).await.unwrap();
+        fetched.material = Some((log, Some(zeroize::Zeroizing::new(copy))));
+
+        let cold_dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(AskedStore::default());
+        let cold = a_persons_device(cold_dir.path(), &store).await;
+        install(&cold, &NobodyResident, &NoSessions, &NoClaims, &pool, fetched).await.map(drop).expect("the recovery installs");
+        assert_eq!(store.asked_of_a_persons(), []);
+        assert!(kotton_identity::provisioning::read_device_key(&cold, "alice").unwrap().is_some(), "her device key is held");
+        drop(cold);
+
+        let cold = a_persons_device(cold_dir.path(), &store).await;
+        kotton_identity::provisioning::unlock_with_pin(&cold, "alice", NEW_PASSPHRASE).await.unwrap();
+        assert!(cold.secrets().get_secret(&kdf_labels::identity_signing_key("alice")).unwrap().is_some());
+        assert_eq!(store.asked_of_a_persons(), []);
     }
 
     /// **A refused recovery on a device that held nothing of the person leaves nothing of

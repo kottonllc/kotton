@@ -5,9 +5,9 @@
 //! the domain a mount was pinned to and pin one, it can find a pool, and that is
 //! all. It implements [`StoreHost`], the half of the seam the sealed handlers
 //! take, and not `FileHost`: everything a device does that a vault does not —
-//! hold a remote's credentials, replicate a mount, dial a peer — is no method
+//! replicate a mount, dial a peer — is no method
 //! of this type, so no handler the vault calls can reach for it. Until the seam
-//! was split (kotton #222) those three were answered here with refusals.
+//! was split (kotton #222) those were answered here with refusals.
 
 use crate::residency::Pools;
 use kotton_common::crypto::kdf_labels;

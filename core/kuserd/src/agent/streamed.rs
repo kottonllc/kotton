@@ -1179,6 +1179,8 @@ mod tests {
             .await;
     }
 
+    use kotton_device::users::DeviceUsers as _;
+
     const ALICES_PASSPHRASE: &str = "canyon-orbit-velvet-fish-hospital";
 
     /// What the ceremonies meet and are never answered by: a relay that takes every
@@ -1318,9 +1320,10 @@ mod tests {
         let daemon = Arc::new(a_daemon(dir.path()).await);
         let ctx = daemon.agent_context();
         // A person stands, so the door has a standing served and opens a link.
+        daemon.runtime.create_user("alice", ALICES_PASSPHRASE).await.unwrap();
         assert!(daemon
             .runtime
-            .person_stands_under_a_new_key("alice", None, kotton_peer::door::PeerDoor::<(), ()>::serving(|_, ()| async {}, |_| ()))
+            .person_stands_under_a_new_key("alice", Some(ALICES_PASSPHRASE), kotton_peer::door::PeerDoor::<(), ()>::serving(|_, ()| async {}, |_| ()))
             .await
             .unwrap());
         sessions::insert(&ctx.sessions, "carrier-session".to_string(), "alice".to_string());
@@ -1420,9 +1423,10 @@ mod tests {
         let door = (daemon.runtime.reachability().doors())();
         assert!(door.keys().is_empty(), "a daemon with nobody standing holds no key in its door");
         assert_eq!(door.trials(), kotton_net::transport::relayed::MAX_DOOR_KEYS);
+        daemon.runtime.create_user("alice", ALICES_PASSPHRASE).await.unwrap();
         assert!(daemon
             .runtime
-            .person_stands_under_a_new_key("alice", None, kotton_peer::door::PeerDoor::<(), ()>::serving(|_, ()| async {}, |_| ()))
+            .person_stands_under_a_new_key("alice", Some(ALICES_PASSPHRASE), kotton_peer::door::PeerDoor::<(), ()>::serving(|_, ()| async {}, |_| ()))
             .await
             .unwrap());
         let door = (daemon.runtime.reachability().doors())();

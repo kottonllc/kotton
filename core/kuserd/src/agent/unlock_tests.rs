@@ -210,37 +210,17 @@ async fn after_a_locked_keychain_boot_the_window_asks_for_the_passphrase() {
     assert!(e.to_string().contains("no key for 'alice'"), "and say why: {e}");
 }
 
-/// **A user database that is genuinely corrupt is not said to be locked.** The keychain
-/// answers and holds the roots of a person with no sealed copy on the device, whose roots
-/// are read from it; the file is not a database.
+/// **A user database that is genuinely corrupt is not said to be locked.** Alice's unlock is
+/// open, so her keys are held; the file is not a database.
 #[tokio::test]
 async fn a_corrupt_user_database_is_not_said_to_be_locked() {
     let temp = tempfile::tempdir().unwrap();
     let keychain = Arc::new(Keychain::default());
-    {
-        let runtime = DeviceRuntime::new_with_secrets(
-            temp.path().to_path_buf(),
-            kotton_device::config::RuntimeConfig::default(),
-            keychain.clone(),
-        )
-        .await
-        .unwrap();
-        runtime.create_user("alice", PASSPHRASE).await.unwrap();
-        // The roots kept in the platform store and the sealed copy removed, as a
-        // device that joined keeps a person, so the key resolves at the next boot.
-        for label in [
-            kdf_labels::master_secret_keychain_key("alice"),
-            kdf_labels::identity_signing_key("alice"),
-            kdf_labels::operational_cek("alice"),
-        ] {
-            let value = runtime.secrets().get_secret(&label).unwrap().expect("held");
-            keychain.inner.set_secret(&label, &value).unwrap();
-        }
-        assert!(kotton_identity::provisioning::remove_sealed_copy(&runtime, "alice").unwrap(), "her copy, the premise");
-    }
+    alice_created(temp.path(), &keychain).await;
     std::fs::write(temp.path().join("users").join("alice").join("agent.db"), b"not a database at all, ever").unwrap();
     let daemon = booted(temp.path(), &keychain).await;
     let ctx = daemon.agent_context();
+    kotton_identity::provisioning::unlock_with_pin(&*ctx.runtime, "alice", PASSPHRASE).await.expect("her keys are held");
 
     let e = why_the_database_is_shut(&ctx).await;
     assert!(

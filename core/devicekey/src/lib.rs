@@ -14,7 +14,8 @@
 //! roots do: a seal and an unlock take it there (`take_device_key_from_copy`), asking no store,
 //! and delete the platform's entry under its label (`clear_device_key_on_platform`), reading
 //! nothing; it is read from memory custody alone, together with the time custody stops holding
-//! it. Where they have none it is kept in the platform's store and read from there, and the
+//! it. Where they have none it is kept in the platform's store and read from there, but on a
+//! person's device, whose custody keeps it nowhere and reads none there, and the
 //! read says so. [`Held`] carries the key with that answer, so a holder never has the key
 //! without knowing when it ends.
 //!

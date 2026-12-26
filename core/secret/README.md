@@ -122,6 +122,14 @@ are kept in this process's memory and not as plaintext in the keychain:
   meets first is kept until it is taken, once, whoever met it: one person has one pending end,
   and a person held and open again has none to take. `lock_identity` takes a pending end as it
   takes a held one.
+- Custody has two builds, and the difference is what becomes of an entry no unlock holds. On
+  **a person's device** (`on_a_persons_device`, as `kuserd` builds it) nothing of a person's
+  goes through to the store: every label but the device's own is answered from memory or not
+  at all, a write of one not held is refused, naming the kind of entry and the person and no
+  value, and a delete still reaches the store. A create, a recovery and a join therefore hold
+  the keys they make or are handed in memory and seal them in the same act. A vault's
+  (`told_who_is_sealed`) goes through, and what the rest of this list says of reading and
+  writing the platform store is said of that build.
 - A read of a root looks in memory, and then, for a person with no sealed copy on the device,
   in the platform store. For a person with one it answers what memory holds and nothing where
   memory holds none, without asking the platform store, whatever it holds. Anything that is
@@ -173,7 +181,7 @@ are kept in this process's memory and not as plaintext in the keychain:
 Custody can be built over the device's store as well (`with_the_devices_store`): a label on
 the device's list is then read, written and deleted at the device's store alone, never held in
 memory and never asked of the other store, and a device's store that is not open is that
-error, never "holds none". `new` and `told_who_is_sealed` build custody without it.
+error, never "holds none". `new`, `told_who_is_sealed` and `on_a_persons_device` build custody without it.
 
 It removes the plaintext at rest. It does not defend against code already running in the
 process that holds it.
@@ -199,7 +207,7 @@ device's store through `the_devices_store`, so the rules above are the only ones
 
 | Process | What it keeps or reads |
 | --- | --- |
-| `kuserd` | Opens the device's store and the store `secrets_for_base_dir` chooses once, when it builds its `DeviceRuntime` (`core/device/src/runtime/mod.rs`), and wraps both in `SealedCustody`, so every read in the process goes through custody: the device operational key from the device's store alone, and the roots of every user it serves from the other. A start that finds the device's store not open does not start. |
+| `kuserd` | Opens the device's store and the store `secrets_for_base_dir` chooses once, when it builds its `DeviceRuntime` (`core/device/src/runtime/mod.rs`), and wraps both in `SealedCustody`, so every read in the process goes through custody: the device operational key from the device's store alone, and the keys of every user it serves from memory alone, opened from their sealed copies. It writes nothing of a person's to the other store and reads nothing of theirs there; it deletes there what an earlier build kept. A person registered with no sealed copy is named in its log at the start, with the ways back: `kotton id recover`, or joining the device again. The key domain each mount is pinned to, which is no secret, is in the person's directory, `mount-pins.json` (`core/kuserd/src/agent/mount_pins.rs`). A start that finds the device's store not open does not start. |
 | `kctl` | The operator key, in the device's store, through one door that takes `kdeviced`'s challenge and answers the key's public half and a signature over the login message; minted only when the store holds none (`client/cli/src/kctl.rs`). `kctl daemon status` reads how the store is kept with no key, before it reaches `kdeviced`. |
 | `kotton device reset` | Removes the base directory, the device's store with it, then asks the store `secrets_for_base_dir` chooses to delete the user and device entries an install made before the device's store kept there (`client/cli/src/commands/device.rs`). |
 | `kdeviced` | None: it opens no store and hands no key to a supervised child. |

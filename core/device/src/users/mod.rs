@@ -53,6 +53,8 @@ pub mod files;
 /// object it names.
 pub mod models;
 #[cfg(test)]
+mod asked_store;
+#[cfg(test)]
 mod record_tests;
 
 /// What a verb that needs the person's device key on this device answers where none of theirs
