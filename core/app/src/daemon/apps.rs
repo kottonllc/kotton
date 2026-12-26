@@ -2204,6 +2204,10 @@ async fn prepare_launch(
     launch_args: Vec<(String, String)>,
     user_id: Option<String>,
 ) -> io::Result<PreparedLaunch> {
+    // Nothing of this app is running ([`launch_instance`]), so a `while_open` grant still
+    // here is of an instance that has ended, however it ended.
+    app_closed(user_db, &app_id).await;
+
     // Resolve the WASM path from the app registry.
     let wasm_path = ardb::get_wasm_path(user_db, &app_id)
         .await?
@@ -2739,28 +2743,29 @@ async fn end_instance(host: &dyn AppHost, mut instance: LongLivedInstance) {
     }
 }
 
-/// End every live instance launched for a person `is_over` names, the desk among them, and
-/// answer each one's app id and person. An instance launched for nobody is left.
+/// Take every live instance launched for a person `is_over` names, the desk among them, out of
+/// the map, write the close of each surface it held to the compositor, and answer the
+/// instances by app id. An instance launched for nobody is left.
 ///
-/// They leave the map together, before the first is waited on, so an instance started for
-/// the person after this is not one of them.
-pub async fn end_instances_of(
+/// No runner is waited on here. Each is the caller's to end
+/// ([`terminate_long_lived_instance`]), and nothing it writes after this is read as a frame to
+/// forward.
+pub async fn take_instances_of(
     host: &dyn AppHost,
     live_instances: &tokio::sync::Mutex<HashMap<String, LongLivedInstance>>,
     is_over: impl Fn(&str) -> bool,
-) -> Vec<(String, String)> {
-    let ending: Vec<_> = live_instances
+) -> Vec<(String, LongLivedInstance)> {
+    let mut taken: Vec<_> = live_instances
         .lock()
         .await
         .extract_if(|_, instance| instance.launched_for().is_some_and(&is_over))
         .collect();
-    let mut ended = Vec::new();
-    for (app_id, instance) in ending {
-        let person = instance.launched_for().unwrap_or_default().to_owned();
-        end_instance(host, instance).await;
-        ended.push((app_id, person));
+    for (_, instance) in &mut taken {
+        for handle in std::mem::take(&mut instance.surfaces) {
+            host.surface_close(handle).await;
+        }
     }
-    ended
+    taken
 }
 
 /// The launch arguments a *guest-requested* launch may carry.
@@ -2915,6 +2920,10 @@ pub async fn app_message(
     let app_data_path = app_data_path_for(base, &app_id).to_string_lossy().into_owned();
 
     let approved = approved_for(user_db, &app_id).await;
+    // As a launch does: a message that starts the app starts it with no `while_open` grant.
+    if !live_instances.lock().await.contains_key(&app_id) {
+        app_closed(user_db, &app_id).await;
+    }
     let envelopes = grant_db::get_envelopes_for_app(user_db, &app_id)
         .await
         .unwrap_or_default();
@@ -3962,13 +3971,14 @@ async fn exchange(
     drain_until_result(instance, host, occupant).await
 }
 
-/// Exhaust an app's `while_open` grants because its instance has exited.
+/// Exhaust an app's `while_open` grants because no instance of it is running.
 ///
-/// The window-close and terminate paths call this after tearing the instance
-/// down: a `while_open` grant is bound to the running process, so when the
-/// process is gone the grant is too, and a later launch does not inherit it
-/// (TASK-a-grant-cannot-be-once-or-while-open). Idempotent and best-effort — an
-/// app with no such grant has nothing to revoke.
+/// A `while_open` grant is bound to the running process, so when the process is gone the grant
+/// is too, and a later start does not inherit it (TASK-a-grant-cannot-be-once-or-while-open).
+/// Called where the app's last window closes, and at every start of the app before its grants
+/// are read. The start is what holds it for an instance that ended with its person locked,
+/// when their database cannot be opened. Idempotent and best-effort: an app with no such grant
+/// has nothing to revoke.
 pub async fn app_closed(user_db: &SqlitePool, app_id: &str) {
     if let Err(e) = grant_db::exhaust_while_open_for_app(user_db, app_id).await {
         tracing::warn!(%app_id, "failed to exhaust while-open grants on close: {e}");
@@ -5878,6 +5888,32 @@ desc    = "The folder this editor reads and saves files in."
         );
     }
 
+    /// **A start of an app that is not running inherits no `while_open` grant,** by a launch
+    /// or by a message, however the instance it was made for ended. A launch that hands over
+    /// a file has the grant on that file and none on the one before.
+    #[tokio::test]
+    async fn a_start_inherits_no_grant_of_an_instance_that_ended() {
+        let (tmp, db) = the_editor_installed().await;
+        let launch = |args| launch_for_the_person(tmp.path(), &db, EDITOR, args, Arc::new(EventBus::with_default_capacity()));
+        let granted = |prepared: PreparedLaunch| match prepared {
+            PreparedLaunch::Run { input, .. } => serde_json::to_string(&input.envelopes).unwrap(),
+            PreparedLaunch::Answered(_) => panic!("the editor has a body, so its launch is a runner"),
+        };
+
+        assert!(granted(launch(vec![pair("path", "/photos/trip-notes.md")]).await).contains("trip-notes.md"));
+        let second = granted(launch(vec![pair("path", "/photos/receipts.md")]).await);
+        assert!(second.contains("receipts.md") && !second.contains("trip-notes.md"), "{second}");
+        assert_eq!(granted(launch(vec![]).await), "[]");
+
+        launch(vec![pair("path", "/photos/trip-notes.md")]).await;
+        let host = a_host(tmp.path(), true);
+        let live = Arc::new(tokio::sync::Mutex::new(HashMap::new()));
+        let started =
+            app_message(&host, &db, tmp.path(), live, EDITOR.to_owned(), String::new(), Some(OWNER.to_owned())).await;
+        assert!(started.is_err(), "there is no runner to start: {started:?}");
+        assert!(grant_db::get_envelopes_for_app(&db, EDITOR).await.unwrap().is_empty());
+    }
+
     /// **A refused first `path` does not promote the second.** The first names
     /// nothing of the person's, so nothing is handed over; the second names a
     /// real file, and it goes too, because only the first is ever asked about.
@@ -6333,13 +6369,13 @@ desc    = "The folder this editor reads and saves files in."
     }
 
     /// **What was launched for a person ends with them, and nothing else does.** Ana's leaves
-    /// the map, its runner is told, and each surface it held is closed. An app launched for
-    /// nobody stays.
+    /// the map and each surface it held is closed, and its runner is not waited on. An app
+    /// launched for nobody stays.
     #[cfg(unix)]
     #[tokio::test]
     async fn what_was_launched_for_a_person_ends_and_what_was_not_stays() {
         let host = a_host_with(None);
-        let mut anas = launched_for_ana(an_instance_running("head -n 1; exec sleep 600"));
+        let mut anas = launched_for_ana(an_instance_running("exec sleep 600"));
         let held = SurfaceHandle::mint();
         anas.surfaces.push(held);
         let live = tokio::sync::Mutex::new(HashMap::from([
@@ -6347,9 +6383,9 @@ desc    = "The folder this editor reads and saves files in."
             ("nobodys".to_owned(), an_instance_running("exec sleep 600")),
         ]));
 
-        assert!(end_instances_of(&host, &live, |person| person == "bo").await.is_empty());
-        let ended = end_instances_of(&host, &live, |person| person == "ana").await;
-        assert_eq!(ended, [("anas".to_owned(), "ana".to_owned())]);
+        assert!(take_instances_of(&host, &live, |person| person == "bo").await.is_empty());
+        let taken = take_instances_of(&host, &live, |person| person == "ana").await;
+        assert_eq!(taken.iter().map(|(app_id, _)| app_id.as_str()).collect::<Vec<_>>(), ["anas"]);
         assert_eq!(live.lock().await.keys().collect::<Vec<_>>(), ["nobodys"]);
         assert_eq!(host.surface_calls(), [SurfaceCall::Closed(held)]);
     }

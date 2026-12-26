@@ -147,7 +147,7 @@ exception, and no other.
 
 **A person who is let in stays in until they lock or their session ends,** so a compositor that
 starts again is drawn the desk and asks nothing. When they are in no longer, the desk and the
-apps started for them end, and the window asks for their passphrase again. A session opened
+apps started for them end, and then the window asks for their passphrase again. A session opened
 anywhere else, at the terminal, does not open the desk: the window asks. One question is up at a
 time, and the front door's wait as long as the person takes. A question whose window went is
 asked of the next one. **Closing the window quits Kotton**, before unlock as after.
@@ -182,6 +182,17 @@ under the desk's id is an app like any other. Where there is no desk there, the 
   app starts is started for the person it was itself started for, so it ends with them. The desk
   is answered only about the person it was started for, and only while they are in. A test holds
   each.
+- The close of every surface of the desk and those apps is written to the compositor before the
+  question is, and before a new desk's surface opens, and no frame about a surface follows its
+  close. A test holds that order. The apps' processes are ended after, each beside the others: an
+  app has two seconds to finish and is then killed, and nothing waits for it. The closes, and so
+  the question, wait for one thing: a call that a running app is already answering, which the
+  runner stops at 30 seconds unless it is set otherwise. An app still starting when its person
+  locks ends within about a second of having started, unless they are in again by then, so its
+  surface can close after the question.
+- A file a person opened with an app is that app's until the instance ends, by a lock as by its
+  window closing: the app's next start ends the grant before it reads what it holds. A test holds
+  it.
 - A window that was let in on a session opened there asks again once that session ends, once the
   person is locked, and never opens the desk for a session opened at the terminal. A question the
   compositor cannot raise, or a list of people that cannot be read, is tried again every two
@@ -218,8 +229,11 @@ under the desk's id is an app like any other. Where there is no desk there, the 
   each range an app asks for, and lists and sorts a whole folder for each page, so neither is yet
   bounded in the daemon by what the app asked; and the daemon reads a runner's frame whole before
   it decodes it by kind.
-- Owed: a desk that ends while its person is in, by itself or because its surfaces were closed,
-  is started again only at the next attach of a compositor or the next unlock at the window.
+- Owed before the switch is turned on: a desk that ends while the session its window was let in on
+  is open, by itself or because its surfaces were closed, leaves that window with no desk and no
+  question until the next attach of a compositor or the next unlock at the window; and a window
+  whose own session ended while another of the person's is live asks for their passphrase over a
+  desk that stays up.
 - Owed: a set of recovery words whose window went before the person said they had them stays
   valid, though nobody may have read it. Retiring a set is decided with the You screen, where
   words are made again.

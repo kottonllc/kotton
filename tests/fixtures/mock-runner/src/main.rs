@@ -2,7 +2,8 @@
 //! Mock `kotton-runner` binary used by integration tests.
 //!
 //! Reads JSON frames from stdin and writes [`RunnerOutput`] JSON lines to
-//! stdout, then flushes. Behaviour is controlled by `MOCK_RUNNER_MODE`:
+//! stdout, then flushes. Behaviour is controlled by `MOCK_RUNNER_MODE`, or for one long-lived
+//! launch by its `mock-mode` launch argument:
 //!
 //! | Mode      | Behaviour                                              |
 //! |-----------|--------------------------------------------------------|
@@ -18,7 +19,8 @@
 //! | `window-nudge` | Launches like the default; on each message, asks for the window list and paints the message it was sent beside the list it was then told |
 //! | `window-nudge-reaches` | As `window-nudge`, and also answers each message by asking to launch `sh.kotton.editor` and to raise its own surface |
 //! | `panels`       | Asks for a top panel, a bottom panel and a window, then gives the window back |
-//! | `report-input` | Paints what the launch frame gave it: mount, designation, approvals, launch args |
+//! | `report-input` | Paints what the launch frame gave it: mount, designation, approvals, launch args, and the grants not revoked |
+//! | `slow-end` | As the default, and answers `Terminate` only after ten seconds |
 //!
 //! The last two exist for RFC-0087 stage 2 and are long-lived only: asking for a
 //! surface is a **blocked host call** — the runner writes a
@@ -461,6 +463,13 @@ fn main() {
         // The handle the daemon minted for this instance, remembered so the
         // message frames below can name it — they carry none of their own.
         let surface = surface_of(&op);
+        let mode = match &op {
+            RunnerOp::Launch { launch_args, .. } => {
+                let asked = launch_args.iter().find(|(k, _)| k == "mock-mode");
+                asked.map_or(mode, |(_, asked)| asked.clone())
+            }
+            _ => mode,
+        };
         counter += 1;
         // RFC-0087 stage 2: ask for more surfaces before answering the launch.
         // Written here rather than in `respond` because a host call is an
@@ -618,6 +627,10 @@ fn main() {
                 "occupant": input.as_ref().map(|i| i.occupant),
                 "approved": input.as_ref().map(|i| i.approved.len()),
                 "launch_args": launch_args,
+                "granted": input.as_ref().map(|i| {
+                    let standing = i.envelopes.iter().filter(|e| !i.revoked_ids.contains(&e.id));
+                    standing.flat_map(|e| e.grants.clone()).collect::<Vec<_>>()
+                }),
             });
             let mut patch = vec![0x00u8];
             patch.extend_from_slice(report.to_string().as_bytes());
@@ -652,6 +665,10 @@ fn main() {
                 .unwrap_or(RunnerOp::Message { msg: String::new() });
             let should_exit = matches!(op, RunnerOp::Terminate);
             counter += 1;
+            // Longer than the daemon waits for any app to end.
+            if should_exit && mode == "slow-end" {
+                std::thread::sleep(std::time::Duration::from_secs(10));
+            }
             // `TASK-the-docks-window-list-is-as-stale-as-its-last-repaint`: what a dock
             // does when the host nudges it — asks for the list again — with what it was
             // sent and what it was then told painted side by side, so a test can hold

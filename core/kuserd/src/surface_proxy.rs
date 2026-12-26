@@ -764,6 +764,14 @@ impl SurfaceProxy {
     /// process that a headless node never starts is a coupling refused.
     async fn send(&self, req: KuidRequest) -> io::Result<()> {
         let mut guard = self.conn.lock().await;
+        // Read under the lock the frame is written under, and [`Self::close`] forgets the
+        // holder before it takes it, so no frame about a surface follows its close.
+        if let Some(handle) = handle_of(&req) {
+            if !matches!(req, KuidRequest::SurfaceClose { .. }) && self.owner(handle).is_none() {
+                tracing::debug!(surface = %handle, variant = req.variant_name(), "SurfaceProxy: nobody holds the surface; not sent");
+                return Ok(());
+            }
+        }
         if guard.writer.is_none() {
             guard.hold(req);
             return Ok(());
@@ -1174,6 +1182,40 @@ mod tests {
     fn handle() -> (uuid::Uuid, SurfaceHandle) {
         let id = uuid::Uuid::from_u128(0x5eed);
         (id, SurfaceHandle::from_uuid(id))
+    }
+
+    /// Open `h`, since only a surface somebody holds is drawn on.
+    async fn open(proxy: &SurfaceProxy, h: SurfaceHandle) {
+        let spec = kotton_wire::SurfaceSpec {
+            role: SurfaceRole::Window,
+            edge: None,
+            title: "Kotton".into(),
+            width: 1024,
+            height: 768,
+        };
+        proxy.open(h, "sh.kotton.shell", spec).await.expect("an open does not fail the launch");
+    }
+
+    /// **No frame about a surface follows its close**: a commit, a raise and a resize that come
+    /// after are not sent, and the next surface's frames are.
+    #[tokio::test]
+    async fn nothing_about_a_surface_follows_its_close() {
+        let proxy = SurfaceProxy::new();
+        let (kuid_read, daemon_write) = tokio::io::duplex(64 * 1024);
+        let (daemon_read, kuid_write) = tokio::io::duplex(64 * 1024);
+        let mut seen = fake_compositor(kuid_read, kuid_write);
+        proxy.attach(daemon_write, daemon_read).await;
+        let (_, h) = handle();
+        open(&proxy, h).await;
+        proxy.close(h).await.unwrap();
+        proxy.commit(h, vec![1]).await.unwrap();
+        proxy.raise(h).await.unwrap();
+        proxy.resize(h, 1, 1).await.unwrap();
+        open(&proxy, SurfaceHandle::mint()).await;
+        for name in ["SurfaceOpen", "SurfaceClose", "SurfaceOpen"] {
+            let crossed = seen.recv().await.expect("the channel stays up");
+            assert!(crossed.contains(name), "{name}, and not {crossed}");
+        }
     }
 
     /// **A report that moved the stack says so, and one that did not says nothing.**
@@ -1696,6 +1738,8 @@ mod tests {
         let mut seen = fake_compositor(kuid_read, kuid_write);
         proxy.attach(daemon_write, daemon_read).await;
         let (_, h) = handle();
+        open(&proxy, h).await;
+        assert!(seen.recv().await.expect("it opened").contains("SurfaceOpen"));
 
         proxy.commit(h, vec![0; MAX_KUID_FRAME_LEN]).await.unwrap();
         proxy.commit(h, vec![1, 2, 3]).await.unwrap();
@@ -1739,14 +1783,18 @@ mod tests {
             .unwrap();
 
         let (_, h) = handle();
-        tokio::time::timeout(within, proxy.commit(h, vec![1]))
-            .await
-            .expect("a commit waited on a channel nothing reads")
-            .unwrap();
+        tokio::time::timeout(within, async {
+            open(&proxy, h).await;
+            proxy.commit(h, vec![1]).await
+        })
+        .await
+        .expect("a commit waited on a channel nothing reads")
+        .unwrap();
         let (kuid_read, daemon_write) = tokio::io::duplex(64 * 1024);
         let (daemon_read, kuid_write) = tokio::io::duplex(64 * 1024);
         let mut seen = fake_compositor(kuid_read, kuid_write);
         proxy.attach(daemon_write, daemon_read).await;
+        assert!(seen.recv().await.expect("held for the next one").contains("SurfaceOpen"));
         assert!(seen.recv().await.expect("held for the next one").contains("SurfaceCommit"));
         assert!(attachments.has_changed().unwrap(), "the next attach was not said");
     }

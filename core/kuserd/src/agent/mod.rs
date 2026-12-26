@@ -405,6 +405,9 @@ pub struct DeviceDaemon {
     /// Persistent long-lived runner processes, keyed by app_id.
     live_instances:
         Arc<tokio::sync::Mutex<HashMap<String, kotton_app::daemon::apps::LongLivedInstance>>>,
+    /// Of each person's closes ([`custody_window::PersonGates::closes`]), how many have had
+    /// what was started for them ended. Held for the whole of each ending.
+    closes_ended: tokio::sync::Mutex<HashMap<String, u64>>,
     /// Live sidecar process state, keyed by process name (e.g. `"ksyncd"`).
     ///
     /// Pre-populated at startup with a `"kuserd"` entry (self).
@@ -733,6 +736,7 @@ impl DeviceDaemon {
             sync_resources,
             vfs_watch_tx: tokio::sync::broadcast::channel(64).0,
             live_instances,
+            closes_ended: Default::default(),
             revoked_sessions,
             sidecar_states: {
                 use std::time::{SystemTime, UNIX_EPOCH};
@@ -1000,6 +1004,7 @@ impl DeviceDaemon {
             sync_resources,
             vfs_watch_tx: tokio::sync::broadcast::channel(64).0,
             live_instances,
+            closes_ended: Default::default(),
             revoked_sessions,
             sidecar_states: {
                 use std::time::{SystemTime, UNIX_EPOCH};

@@ -185,13 +185,33 @@ async fn the_next_window_is_asked_what_the_last_one_left_and_nothing_once_a_pers
     assert_eq!(people(&env).len(), 1);
 }
 
-/// **A locked person's desk has ended, and so has every app started for them, and the window
-/// asks for their passphrase.** The surfaces of both are closed. She unlocks at the terminal:
-/// no app of hers is live, and the window goes on asking, since a session opened anywhere else
-/// does not open the desk. Her passphrase at the window starts a new one.
+/// The launch argument that has the mock runner behave as `mode` for this one launch.
+fn as_the_mock(mode: &str) -> (String, String) {
+    ("mock-mode".into(), mode.into())
+}
+
+/// Install `name` for the person signed in, from the desk's own manifest under an id of its own.
+async fn install(env: &mut TestEnv, ana: &str, name: &str) -> String {
+    let manifest = std::fs::read_to_string(env.desk.join("manifest.toml")).expect("the desk's manifest");
+    let id = format!("sh.kotton.{name}");
+    let manifest = manifest.replace("\"sh.kotton.shell\"", &format!("\"{id}\""));
+    let (app, _, _) = env
+        .client
+        .app_install_approving_all(ana, manifest, b"not a component".to_vec())
+        .await
+        .expect("it installs");
+    assert_eq!(app, id);
+    app
+}
+
+/// **A locked person's desk has ended, and so has every app started for them, and then the
+/// window asks for their passphrase.** The close of every surface of theirs is written before
+/// the question, though one of the apps takes longer to end than the daemon waits. She unlocks
+/// at the terminal: no app of hers is live, and the window goes on asking, since a session
+/// opened anywhere else does not open the desk. Her passphrase at the window starts a new one.
 #[tokio::test]
 #[serial_test::serial]
-async fn a_lock_ends_the_desk_and_the_apps_and_the_window_asks_again() {
+async fn a_lock_ends_the_desk_and_the_apps_and_then_the_window_asks_again() {
     let mut env = TestEnv::spawn().await;
     put_a_desk_at(&env.desk);
     let mut window = Window::open(&env.daemon).await;
@@ -201,36 +221,65 @@ async fn a_lock_ends_the_desk_and_the_apps_and_the_window_asks_again() {
 
     let (ana, _) = people(&env).remove(0);
     env.client.unlock_with_pin(&ana, TEST_PASSPHRASE).await.expect("her own terminal unlocks");
-    let manifest = std::fs::read_to_string(env.desk.join("manifest.toml")).expect("the desk's manifest");
-    let (app, _, _) = env
-        .client
-        .app_install_approving_all(&ana, manifest, b"not a component".to_vec())
-        .await
-        .expect("it installs");
-    env.client.app_launch(&app, vec![]).await.expect("it launches");
-    let opened = window.next("SurfaceOpen").await;
-    let is_live = |apps: Vec<kotton_wire::ipc::types::InstalledApp>| apps.iter().any(|a| a.app_id == app && a.running);
-    assert!(is_live(env.client.app_list().await.expect("her apps")), "the premise: it is running");
+    let quick = install(&mut env, &ana, "quick").await;
+    let slow = install(&mut env, &ana, "slow").await;
+    let mut theirs = vec![json!(desk)];
+    env.client.app_launch(&quick, vec![]).await.expect("it launches");
+    theirs.push(window.next("SurfaceOpen").await["handle"].clone());
+    env.client.app_launch(&slow, vec![as_the_mock("slow-end")]).await.expect("it launches");
+    theirs.push(window.next("SurfaceOpen").await["handle"].clone());
+    let live = |apps: Vec<kotton_wire::ipc::types::InstalledApp>| apps.iter().filter(|a| a.running).count();
+    assert_eq!(live(env.client.app_list().await.expect("her apps")), 2, "the premise: both are running");
 
     env.client.lock_custody(&ana).await.expect("she locks");
     let (id, asked) = window.asked().await;
     assert_eq!(asked, json!({ "Unlock": { "name": "Ana", "refused": null } }));
-    let mut open = vec![json!(desk), opened["handle"].clone()];
-    let until = std::time::Instant::now() + Duration::from_secs(30);
-    while !open.is_empty() {
-        assert!(std::time::Instant::now() < until, "still on the glass of a locked person: {open:?}");
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        for frame in window.every_frame() {
-            let frame: Value = serde_json::from_str(&frame).unwrap();
-            open.retain(|held| frame["SurfaceClose"]["handle"] != *held);
-        }
+    let sent: Vec<Value> = window.every_frame().iter().map(|f| serde_json::from_str(f).unwrap()).collect();
+    let at = sent.iter().position(|f| f["PromptRaise"]["id"] == json!(id)).expect("the question is a frame");
+    for held in &theirs {
+        assert!(
+            sent[..at].iter().any(|f| f["SurfaceClose"]["handle"] == *held),
+            "asked with {held} of {theirs:?} not closed: {sent:?}"
+        );
     }
 
     env.client.unlock_with_pin(&ana, TEST_PASSPHRASE).await.expect("her own terminal unlocks again");
-    assert!(!is_live(env.client.app_list().await.expect("her apps")), "an app of hers outlived the lock");
+    assert_eq!(live(env.client.app_list().await.expect("her apps")), 0, "an app of hers outlived the lock");
     assert!(window.next_within("SurfaceOpen", A_WHILE).await.is_none(), "the terminal's session opened a desk");
     window.answer(id, typed(TEST_PASSPHRASE)).await;
     assert_ne!(window.the_desk().await, desk);
+}
+
+/// **A file a person opened with an app is the app's until that app ends, and a lock ends it.**
+/// The app started after she unlocks again, with no file picked, is started with no grant that
+/// names the one before.
+#[tokio::test]
+#[serial_test::serial]
+async fn a_file_opened_with_an_app_is_not_its_own_after_a_lock() {
+    const FILE: &str = "/notes/trip.md";
+    let mut env = TestEnv::spawn().await;
+    put_a_desk_at(&env.desk);
+    env.client.create_user("ana", TEST_PASSPHRASE).await.expect("she is made");
+    let (ana, _) = people(&env).remove(0);
+    env.client.unlock_with_pin(&ana, TEST_PASSPHRASE).await.expect("she unlocks");
+    env.client.write_file(&ana, FILE, b"packed").await.expect("she keeps a file");
+    let app = install(&mut env, &ana, "reader").await;
+
+    let granted = |launched: kotton::AppLaunchOutput| -> Value {
+        let report: Value = serde_json::from_slice(&launched.patches[0][1..]).expect("the report is a raw-json patch");
+        assert!(report["granted"].as_array().is_some_and(|all| !all.is_empty()), "what she approved stands: {report}");
+        report["granted"].clone()
+    };
+    let on_the_file = vec![as_the_mock("report-input"), ("path".into(), FILE.into())];
+    let with_the_file = env.client.app_launch(&app, on_the_file).await;
+    env.client.lock_custody(&ana).await.expect("she locks");
+    env.client.unlock_with_pin(&ana, TEST_PASSPHRASE).await.expect("and unlocks");
+    let after = env.client.app_launch(&app, vec![as_the_mock("report-input")]).await;
+
+    let before = granted(with_the_file.expect("it launches on the file"));
+    assert!(before.to_string().contains(FILE), "the premise: it is granted the file: {before}");
+    let after = granted(after.expect("it launches again"));
+    assert!(!after.to_string().contains(FILE), "the file is still its own: {after}");
 }
 
 /// **A session opened outside the window does not open the desk.** She is made and unlocked at

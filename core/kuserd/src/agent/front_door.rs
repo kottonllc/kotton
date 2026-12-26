@@ -11,7 +11,8 @@
 //! The front door is walked each time a compositor attaches. A person let in stays let in
 //! until their keys close or their session ends, so a compositor that starts again is drawn
 //! the desk again and asks nothing. When either ends, the desk and what was started for them
-//! end ([`compositor`](super::compositor)) and the window asks again. A session opened
+//! end ([`compositor`](super::compositor)), and then the window asks again: the close of
+//! every surface of theirs is written before the question is raised. A session opened
 //! anywhere else, at the terminal, lets nobody in here. A question whose compositor went
 //! before it was answered is asked again of the next one, and a question that could not be
 //! asked is asked again of the same one after a short wait.
@@ -194,6 +195,7 @@ impl DeviceDaemon {
                     _ => None,
                 },
                 Some((user_id, name)) => {
+                    self.end_what_was_started_for_a_person().await;
                     match self.ask(PlatformPrompt::Unlock { name, refused: shut.take() }).await? {
                         Some(PromptAnswer::Typed(passphrase)) => {
                             let closes = closes_of(ctx, &user_id);
@@ -240,6 +242,7 @@ impl DeviceDaemon {
         if !is_open(ctx, seat) {
             return Err(Stopped::SeatOver);
         }
+        self.end_what_was_started_for_a_person().await;
         let user_id = seat.user_id.as_str();
         let (host, occupant) = (self.app_host(), self.occupant_host());
         let started = kotton_app::daemon::apps::launch_desk(

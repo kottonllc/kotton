@@ -212,7 +212,7 @@ impl DeviceDaemon {
     /// skipped is a grant that outlives its window (#432).
     ///
     /// A database that will not open (a locked account) is logged and left:
-    /// its grants are swept by the next close of the app once it opens.
+    /// its grants end at the app's next start, before that start reads them.
     pub(super) async fn sweep_while_open(&self, app_id: &str, launched_for: Option<&str>) {
         let whose = match launched_for {
             Some(user) => vec![user.to_owned()],
@@ -234,15 +234,13 @@ impl DeviceDaemon {
     /// or who has no live session left.
     ///
     /// Woken by each close, and every
-    /// [`LIVENESS_TICK`](super::streamed::LIVENESS_TICK) for a session that ran out. A close
-    /// does not wait for it, since an app may be slow to end; what the app asks meanwhile is
-    /// refused, the desk's calls by [`is_in`](super::occupant_host::is_in) and a file's by a
-    /// store with no key. Somebody who unlocks again at once has ended all the same.
+    /// [`LIVENESS_TICK`](super::streamed::LIVENESS_TICK) for a session that ran out. An app
+    /// still starting at a close is not live yet, and ends at the first tick after it is, unless
+    /// its person is in again by then.
     pub(super) fn start_ending_what_was_started_for_a_person(self: &Arc<Self>) {
         let this = Arc::clone(self);
         tokio::spawn(async move {
             let mut closes = this.gates.closes();
-            let mut seen = closes.borrow_and_update().clone();
             let mut tick = tokio::time::interval(super::streamed::LIVENESS_TICK);
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {
@@ -250,19 +248,39 @@ impl DeviceDaemon {
                     _ = closes.changed() => {}
                     _ = tick.tick() => {}
                 }
-                let now = closes.borrow_and_update().clone();
-                let is_over = |user: &str| {
-                    now.get(user) != seen.get(user) || !super::occupant_host::is_in(&this.sessions, &this.users, user)
-                };
-                let host = this.app_host();
-                let ended = kotton_app::daemon::apps::end_instances_of(&host, &this.live_instances, is_over).await;
-                for (app_id, user) in ended {
-                    tracing::info!(%app_id, user_id = %user, "kuserd: the person it was started for is no longer in, so it ended");
-                    this.sweep_while_open(&app_id, Some(&user)).await;
-                }
-                seen = now;
+                closes.mark_unchanged();
+                this.end_what_was_started_for_a_person().await;
             }
         });
+    }
+
+    /// End every live instance of a person who has been closed since the last time this ran,
+    /// or who is not in now. When it returns, the close of each of their surfaces has been
+    /// written to the compositor; their runners are ended after, on a task of their own.
+    ///
+    /// The front door runs it before it asks for a passphrase and before it starts a desk, so
+    /// both come after those closes. One at a time: a second caller waits for the first.
+    ///
+    /// Once an instance is out of the map nothing it asks is answered. Until then the desk's
+    /// calls are refused by [`is_in`](super::occupant_host::is_in), any app's files by a store
+    /// with no key, and what else an app asks is answered. Somebody who unlocks again at once
+    /// has ended all the same.
+    pub(super) async fn end_what_was_started_for_a_person(&self) {
+        let mut seen = self.closes_ended.lock().await;
+        let now = self.gates.closes().borrow().clone();
+        let is_over = |user: &str| {
+            now.get(user) != seen.get(user) || !super::occupant_host::is_in(&self.sessions, &self.users, user)
+        };
+        let host = self.app_host();
+        let taken = kotton_app::daemon::apps::take_instances_of(&host, &self.live_instances, is_over).await;
+        *seen = now;
+        for (app_id, mut instance) in taken {
+            let user = instance.launched_for().unwrap_or_default();
+            tracing::info!(%app_id, user_id = %user, "kuserd: the person it was started for is no longer in, so it ends");
+            tokio::spawn(async move {
+                kotton_app::daemon::apps::terminate_long_lived_instance(&mut instance).await;
+            });
+        }
     }
 
     /// **The daemon's end of the compositor's pair** — where the platform's prompts are asked.
