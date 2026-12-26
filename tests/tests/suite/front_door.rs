@@ -234,11 +234,10 @@ async fn a_lock_ends_the_desk_and_the_apps_and_then_the_window_asks_again() {
     env.client.lock_custody(&ana).await.expect("she locks");
     let (id, asked) = window.asked().await;
     assert_eq!(asked, json!({ "Unlock": { "name": "Ana", "refused": null } }));
-    let sent: Vec<Value> = window.every_frame().iter().map(|f| serde_json::from_str(f).unwrap()).collect();
-    let at = sent.iter().position(|f| f["PromptRaise"]["id"] == json!(id)).expect("the question is a frame");
+    let sent = sent_before(&window, id);
     for held in &theirs {
         assert!(
-            sent[..at].iter().any(|f| f["SurfaceClose"]["handle"] == *held),
+            sent.iter().any(|f| f["SurfaceClose"]["handle"] == *held),
             "asked with {held} of {theirs:?} not closed: {sent:?}"
         );
     }
@@ -248,6 +247,65 @@ async fn a_lock_ends_the_desk_and_the_apps_and_then_the_window_asks_again() {
     assert!(window.next_within("SurfaceOpen", A_WHILE).await.is_none(), "the terminal's session opened a desk");
     window.answer(id, typed(TEST_PASSPHRASE)).await;
     assert_ne!(window.the_desk().await, desk);
+}
+
+/// The frames `window` was sent before it was asked question `id`.
+fn sent_before(window: &Window, id: u64) -> Vec<Value> {
+    let mut sent: Vec<Value> = window.every_frame().iter().map(|f| serde_json::from_str(f).unwrap()).collect();
+    let at = sent.iter().position(|f| f["PromptRaise"]["id"] == json!(id)).expect("the question is a frame");
+    sent.truncate(at);
+    sent
+}
+
+/// **The question waits on no app, and none that was starting is drawn over it.** She locks
+/// while one app of hers is answering a click and another has not answered its launch, each for
+/// longer than this gives the question. Both have their surfaces closed before it, the launch
+/// fails, and nothing is drawn after.
+#[tokio::test]
+#[serial_test::serial]
+async fn the_question_waits_on_no_app_and_one_still_starting_is_not_shown() {
+    const PROMPTLY: Duration = Duration::from_secs(12);
+    let mut env = TestEnv::spawn().await;
+    put_a_desk_at(&env.desk);
+    let mut window = Window::open(&env.daemon).await;
+    let offer = welcome_ana(&mut window).await;
+    window.answer(offer, PromptAnswer::Later).await;
+    window.the_desk().await;
+
+    let (ana, _) = people(&env).remove(0);
+    env.client.unlock_with_pin(&ana, TEST_PASSPHRASE).await.expect("her own terminal unlocks");
+    let busy = install(&mut env, &ana, "busy").await;
+    let starting = install(&mut env, &ana, "starting").await;
+    env.client.app_launch(&busy, vec![as_the_mock("slow-input")]).await.expect("it launches");
+    let clicked = window.next("SurfaceOpen").await["handle"].clone();
+    let mut other = kotton::KottonClient::connect_to(env.endpoint.clone()).await.expect("connect");
+    other.unlock_with_pin(&ana, TEST_PASSPHRASE).await.expect("another terminal of hers unlocks");
+    let launch = tokio::spawn(async move { other.app_launch(&starting, vec![as_the_mock("slow-start")]).await });
+    let opened = window.next("SurfaceOpen").await["handle"].clone();
+    let input = kotton_wire::ipc::types::InputEventPayload::Key {
+        key: "a".into(),
+        pressed: true,
+        shift: false,
+        ctrl: false,
+        alt: false,
+    };
+    let handle = serde_json::from_value(clicked.clone()).expect("a handle");
+    window.say(CompositorEvent::SurfaceInputEvent { handle, event: input }).await;
+    let mut asks = kotton::KottonClient::connect_to(env.endpoint.clone()).await.expect("connect");
+    asks.unlock_with_pin(&ana, TEST_PASSPHRASE).await.expect("a third terminal unlocks");
+    let listed = tokio::time::timeout(A_WHILE, asks.app_list()).await;
+    assert!(listed.is_err() && !launch.is_finished(), "the premise: one is answering, and one has not started");
+
+    env.client.lock_custody(&ana).await.expect("she locks");
+    let raised = window.next_within("PromptRaise", PROMPTLY).await.expect("the question waited on an app");
+    assert_eq!(raised["prompt"], json!({ "Unlock": { "name": "Ana", "refused": null } }));
+    let sent = sent_before(&window, raised["id"].as_u64().expect("a prompt has an id"));
+    for held in [&clicked, &opened] {
+        assert!(sent.iter().any(|f| f["SurfaceClose"]["handle"] == *held), "asked with {held} not closed: {sent:?}");
+    }
+    let launched = tokio::time::timeout(PROMPTLY, launch).await.expect("the launch waited on its app").unwrap();
+    assert!(launched.is_err(), "it was launched for a person who had locked");
+    assert!(window.next_within("SurfaceOpen", A_WHILE).await.is_none(), "an app was drawn over the question");
 }
 
 /// **A file a person opened with an app is the app's until that app ends, and a lock ends it.**

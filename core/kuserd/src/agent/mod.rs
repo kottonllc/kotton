@@ -238,8 +238,7 @@ pub(super) struct AgentContext {
     /// How a person comes to stand (`standing::stands`), bound to this daemon's context.
     pub(super) stands: standing::Stands,
     pub(super) sync_engine: Arc<kotton_sync::engine::SyncEngine>,
-    pub(super) live_instances:
-        Arc<tokio::sync::Mutex<HashMap<String, kotton_app::daemon::apps::LongLivedInstance>>>,
+    pub(super) live_instances: Arc<kotton_app::daemon::started::LiveInstances>,
     pub(super) revoked_sessions: Arc<RwLock<HashSet<String>>>,
     pub(super) pending_confirms: kotton_peer::daemon::nodes::PendingConfirms,
     pub(super) browser_desks: browser_channel::BrowserDesks,
@@ -403,8 +402,7 @@ pub struct DeviceDaemon {
     /// `handle_vfs_watch` per active `VfsWatch` IPC connection.
     vfs_watch_tx: tokio::sync::broadcast::Sender<kotton_sync::engine::VfsChangeFrame>,
     /// Persistent long-lived runner processes, keyed by app_id.
-    live_instances:
-        Arc<tokio::sync::Mutex<HashMap<String, kotton_app::daemon::apps::LongLivedInstance>>>,
+    live_instances: Arc<kotton_app::daemon::started::LiveInstances>,
     /// Of each person's closes ([`custody_window::PersonGates::closes`]), how many have had
     /// what was started for them ended. Held for the whole of each ending.
     closes_ended: tokio::sync::Mutex<HashMap<String, u64>>,
@@ -697,7 +695,7 @@ impl DeviceDaemon {
         // when something reads it (kotton #55).
         users.lend_packs(sync_engine.pack_source());
         let sessions: sessions::SessionMap = Arc::new(RwLock::new(HashMap::new()));
-        let live_instances = Arc::new(tokio::sync::Mutex::new(HashMap::new()));
+        let live_instances = Arc::new(kotton_app::daemon::started::LiveInstances::default());
         let pending_confirms: kotton_peer::daemon::nodes::PendingConfirms =
             Arc::new(tokio::sync::Mutex::new(HashMap::new()));
         let runner = beside_the_daemon("kotton-runner")?;
@@ -965,7 +963,7 @@ impl DeviceDaemon {
         // when something reads it (kotton #55).
         users.lend_packs(sync_engine.pack_source());
         let sessions: sessions::SessionMap = Arc::new(RwLock::new(HashMap::new()));
-        let live_instances = Arc::new(tokio::sync::Mutex::new(HashMap::new()));
+        let live_instances = Arc::new(kotton_app::daemon::started::LiveInstances::default());
         let pending_confirms: kotton_peer::daemon::nodes::PendingConfirms =
             Arc::new(tokio::sync::Mutex::new(HashMap::new()));
         let runner = beside_the_daemon("kotton-runner")?;

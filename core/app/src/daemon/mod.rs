@@ -35,3 +35,5 @@ pub mod db;
 pub mod handlers_registry;
 /// One started `kotton-runner`, confined, on every operating system.
 pub mod runner_child;
+/// What is running or starting, whom it is for, and the surfaces it holds.
+pub mod started;

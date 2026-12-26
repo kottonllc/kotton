@@ -734,7 +734,7 @@ async fn session_ended(sessions: &sessions::SessionMap, session: &SessionUser) {
 
 /// End the live instance of `app_id`, if there is one, sending it on-terminate.
 async fn end_the_live_instance(
-    live_instances: &tokio::sync::Mutex<std::collections::HashMap<String, kotton_app::daemon::apps::LongLivedInstance>>,
+    live_instances: &kotton_app::daemon::started::LiveInstances,
     app_id: &str,
 ) {
     if let Some(mut instance) = live_instances.lock().await.remove(app_id) {

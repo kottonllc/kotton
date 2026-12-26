@@ -10,7 +10,8 @@
 
 use crate::common::window::{put_a_desk_at, Window};
 use crate::common::{TestEnv, TEST_PASSPHRASE};
-use kotton_app::daemon::apps::{launch_desk, LongLivedInstance};
+use kotton_app::daemon::apps::launch_desk;
+use kotton_app::daemon::started::LiveInstances;
 use kotton_sys::ipc::IpcEndpoint;
 use kotton_wire::KuidRequest;
 use kotton_wire::{UserRequest, UserResponse};
@@ -269,11 +270,11 @@ async fn the_desk_on(host: &crate::common::NullAppHost, live: &Live) -> std::io:
     let (base, beside) = (tempfile::tempdir()?, tempfile::tempdir()?);
     crate::common::window::put_a_desk_at(beside.path());
     let live = std::sync::Arc::clone(live);
-    launch_desk(host, base.path(), beside.path(), live, "owner", &crate::common::NullOccupant).await
+    launch_desk(host, base.path(), beside.path(), live, "owner", &crate::common::NullOccupant).await.map(drop)
 }
 
 /// The instances a daemon keeps, by the name each is kept under.
-type Live = std::sync::Arc<tokio::sync::Mutex<std::collections::HashMap<String, LongLivedInstance>>>;
+type Live = std::sync::Arc<LiveInstances>;
 
 /// **An instance holds two surfaces, and each patch reaches its own.**
 ///
@@ -382,8 +383,7 @@ async fn an_instance_cannot_hold_more_surfaces_than_the_cap() {
 /// closed the launch handle and nothing closed the rest, and it read as correct
 /// because `NullAppHost::surface_close` was an empty body: a host that forgets
 /// and a host that cleans up produced identical evidence. The obligation now
-/// rides the error type — `open_long_lived_runner` hands back what it left open
-/// — so there is one place that closes rather than four that each close what
+/// is `launch_instance`'s, which ends what it recorded as started — so there is one place that closes rather than four that each close what
 /// they happen to know about.
 #[tokio::test]
 #[serial_test::serial]
@@ -499,11 +499,11 @@ async fn the_desktop_opens_a_strip_on_each_edge_and_can_give_a_window_back() {
     let live = live.lock().await;
     let instance = live.values().next().expect("the desktop is still running");
     assert_eq!(
-        instance.surfaces.len(),
+        instance.surfaces().await.len(),
         3,
         "the background and both panels, and not the window it gave back"
     );
-    assert!(!instance.surfaces.contains(&window));
+    assert!(!instance.surfaces().await.contains(&window));
 
     // What the guest was told, read back out of the patch it painted.
     let committed = host.committed.lock().unwrap().clone();

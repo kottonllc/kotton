@@ -255,7 +255,7 @@ impl DeviceDaemon {
         )
         .await;
         match started {
-            Ok(()) => {
+            Ok(_) => {
                 tracing::info!(%user_id, "kuserd: started the desk");
                 return Ok(());
             }

@@ -21,6 +21,8 @@
 //! | `panels`       | Asks for a top panel, a bottom panel and a window, then gives the window back |
 //! | `report-input` | Paints what the launch frame gave it: mount, designation, approvals, launch args, and the grants not revoked |
 //! | `slow-end` | As the default, and answers `Terminate` only after ten seconds |
+//! | `slow-start` | As the default, and answers `Launch` only after [`AS_LONG_AS_A_CALL`] |
+//! | `slow-input` | As the default, and answers each `Input` only after [`AS_LONG_AS_A_CALL`] |
 //!
 //! The last two exist for RFC-0087 stage 2 and are long-lived only: asking for a
 //! surface is a **blocked host call** — the runner writes a
@@ -63,6 +65,10 @@ fn surface_of(op: &RunnerOp) -> kotton_wire::SurfaceHandle {
         _ => kotton_wire::SurfaceHandle::mint(),
     }
 }
+
+/// How long a slow answer takes: under the thirty seconds an app has for a call, and longer than
+/// anything that does not wait for it.
+const AS_LONG_AS_A_CALL: std::time::Duration = std::time::Duration::from_secs(28);
 
 /// What the `error` mode says in its `Error`.
 const MOCK_ERROR: &str = "mock `error`\nFORGED: launched";
@@ -471,6 +477,9 @@ fn main() {
             _ => mode,
         };
         counter += 1;
+        if mode == "slow-start" {
+            std::thread::sleep(AS_LONG_AS_A_CALL);
+        }
         // RFC-0087 stage 2: ask for more surfaces before answering the launch.
         // Written here rather than in `respond` because a host call is an
         // exchange — a frame out and a reply in — and `respond` holds neither
@@ -665,6 +674,9 @@ fn main() {
                 .unwrap_or(RunnerOp::Message { msg: String::new() });
             let should_exit = matches!(op, RunnerOp::Terminate);
             counter += 1;
+            if mode == "slow-input" && matches!(op, RunnerOp::Input { .. }) {
+                std::thread::sleep(AS_LONG_AS_A_CALL);
+            }
             // Longer than the daemon waits for any app to end.
             if should_exit && mode == "slow-end" {
                 std::thread::sleep(std::time::Duration::from_secs(10));

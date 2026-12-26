@@ -199,12 +199,12 @@ under the desk's id is an app like any other. Where there is no desk there, the 
   each.
 - The close of every surface of the desk and those apps is written to the compositor before the
   question is, and before a new desk's surface opens, and no frame about a surface follows its
-  close. A test holds that order. The apps' processes are ended after, each beside the others: an
-  app has two seconds to finish and is then killed, and nothing waits for it. The closes, and so
-  the question, wait for one thing: a call that a running app is already answering, which the
-  runner stops at 30 seconds unless it is set otherwise. An app still starting when its person
-  locks ends within about a second of having started, unless they are in again by then, so its
-  surface can close after the question.
+  close. Neither the closes nor the question wait for an app. A call an app is answering is
+  dropped, and its process killed, without its moment to finish; the others are asked to finish
+  after, each beside the others, and are killed after two seconds. An app still starting when its
+  person locks is ended the same way: what it had open is closed before the question, and nothing
+  of it is opened after. Nothing the desk or an app asked to start is started once it has ended.
+  A test holds each.
 - A file a person opened with an app is that app's until the instance ends, by a lock as by its
   window closing: the app's next start ends the grant before it reads what it holds. A test holds
   it.
