@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! Trust registry and grant management IPC handlers — Step 8 (identity_model).
 //!
-//! Covers the five new request variants:
+//! Covers these request variants. `GrantRevoke` ends the app the grant names, so it is
+//! `kotton-app`'s:
 //!
 //! - `TrustAdd`    — add an org DID to the trusted-issuer registry
 //! - `TrustRemove` — remove an org DID from the trusted-issuer registry
 //! - `TrustList`   — list all trusted-issuer DIDs
-//! - `GrantRevoke` — add an envelope ID to the local revocation list
 //! - `GrantImport` — verify and store a cross-DID `GrantEnvelope`
 
 use super::db::grant_db;
@@ -37,14 +37,6 @@ pub async fn trust_remove(pool: &SqlitePool, org_did: String) -> io::Result<User
 pub async fn trust_list(pool: &SqlitePool) -> io::Result<UserResponse> {
     let dids = grant_db::list_trusted_issuers(pool).await?;
     Ok(UserResponse::TrustedIssuers { dids })
-}
-
-// ── Grant revocation ──────────────────────────────────────────────────────────
-
-/// `GrantRevoke` — add `envelope_id` to the local revocation list.
-pub async fn grant_revoke(pool: &SqlitePool, envelope_id: String) -> io::Result<UserResponse> {
-    grant_db::revoke_envelope(pool, &envelope_id).await?;
-    Ok(UserResponse::GrantRevoked)
 }
 
 // ── Grant import ──────────────────────────────────────────────────────────────

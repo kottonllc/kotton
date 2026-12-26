@@ -84,7 +84,7 @@ made in your tree is not copied back to the folder.
 What is kept is recorded in your tree, sealed as your files are, at
 /.kept/<device>.json, one file for each device. keep on a device reads
 and writes that device's record alone; every device's record is a file
-of yours, which cp and rm reach as they reach any. A name kept from a folder that is gone from this computer is
+of yours, which cp and rm reach as they reach any, and no app does. A name kept from a folder that is gone from this computer is
 taken by the next folder kept under it.
 
 With no arguments, keep lists each folder kept from this device, where in
@@ -97,7 +97,7 @@ EXAMPLES:
 
 /// The directory of the tree what is kept is recorded in, one file per device. `keep` keeps
 /// no folder under it.
-pub(crate) const KEPT_DIR: &str = "/.kept";
+pub(crate) use kotton_schemas::KEPT_DIR;
 
 /// Where in the tree the record of what this device keeps rests: [`KEPT_DIR`]`/<id>.json`,
 /// `<id>` the device's own key, `z6Mk…`, from its `did:key`.

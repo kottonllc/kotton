@@ -10,7 +10,7 @@
 //! No `kuid` is beside this daemon, so it starts no window and the app has none: what the app
 //! commits to its surface comes back in the launch's answer.
 //!
-//! The last two run a desk too, with a window that a test plays: the desk is a small component
+//! Three run a desk too, with a window that a test plays: the desk is a small component
 //! made here, and the app it asks for is the same probe, put beside the daemon and installed by
 //! nobody.
 //!
@@ -266,8 +266,9 @@ async fn let_in(window: &mut Window, asked: u64) -> SurfaceHandle {
     desk
 }
 
-/// Press a key at the desk's surface, which has it ask for the probe.
-async fn press(window: &Window, desk: SurfaceHandle) {
+/// Press a key at `surface`. At the desk's it has the desk ask for the probe, and at the probe's it
+/// has the probe list and read again what it was launched to.
+async fn press(window: &Window, surface: SurfaceHandle) {
     let event = kotton_wire::ipc::types::InputEventPayload::Key {
         key: "a".into(),
         pressed: true,
@@ -275,7 +276,7 @@ async fn press(window: &Window, desk: SurfaceHandle) {
         ctrl: false,
         alt: false,
     };
-    window.say(CompositorEvent::SurfaceInputEvent { handle: desk, event }).await;
+    window.say(CompositorEvent::SurfaceInputEvent { handle: surface, event }).await;
 }
 
 /// Give the probe what its manifest asks, by its id, as the person does at their terminal.
@@ -330,10 +331,7 @@ async fn the_desk_opens_an_app_that_ships_and_it_reads_what_its_person_keeps() {
     let [envelope] = held.envelopes.as_slice() else { panic!("one giving is one grant: {:?}", held.envelopes) };
     let revoked = cli.run(&["grant", "revoke", &envelope.id, "--user", USER]);
     assert!(revoked.status.success(), "{}", said(&revoked));
-    let handle = serde_json::from_value(opened["handle"].clone()).expect("a handle");
-    window.say(CompositorEvent::SurfaceClosed { handle }).await;
-    // Its window is closed on another task of the daemon's than the one a key is read on.
-    tokio::time::sleep(A_WHILE).await;
+    assert_eq!(window.next("SurfaceClose").await["handle"], opened["handle"], "its window stayed open");
     for _ in 0..2 {
         press(&window, desk).await;
         let refused = window.next("SurfaceOpen").await["handle"].clone();
@@ -346,6 +344,53 @@ async fn the_desk_opens_an_app_that_ships_and_it_reads_what_its_person_keeps() {
     press(&window, desk).await;
     let again = window.next("SurfaceOpen").await["handle"].clone();
     assert_eq!(reported(&mut window, &again).await["reads"][0]["bytes"], serde_json::json!(note_bytes()));
+}
+
+/// Whether the daemon has asked the window to close `surface`, by what it has sent so far.
+fn is_closed(window: &Window, surface: &Value) -> bool {
+    window.every_frame().iter().any(|frame| {
+        let frame: Value = serde_json::from_str(frame).expect("a frame is JSON");
+        frame["SurfaceClose"]["handle"] == *surface
+    })
+}
+
+/// **An app whose grant is taken back is closed when the taking back answers**, and reads nothing
+/// after. The app ships, is open at the desk, and lists its person's files again at each key. Its
+/// grant revoked at their terminal, a file kept after is listed to nobody, and no instance of it
+/// runs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_app_whose_grant_is_taken_back_closes_and_reads_nothing_after() {
+    let (mut env, cli, mut window, desk) = a_person_at_their_desk().await;
+    press(&window, desk).await;
+    let opened = window.next("SurfaceOpen").await["handle"].clone();
+    reported(&mut window, &opened).await;
+
+    let probe: SurfaceHandle = serde_json::from_value(opened.clone()).expect("a handle");
+    env.client.write_file(USER, &format!("/{GRANTED}/before.txt"), b"kept before").await.expect("the person keeps a file");
+    press(&window, probe).await;
+    let report = reported(&mut window, &opened).await;
+    assert_eq!(report["lists"][0]["entries"], serde_json::json!(["2026", "before.txt", NOTE]), "it is reading: {report}");
+
+    let held = env.client.app_grants(PROBE).await.expect("what it holds");
+    let revoked = cli.run(&["grant", "revoke", &held.envelopes[0].id, "--user", USER]);
+    assert!(revoked.status.success(), "{}", said(&revoked));
+    assert!(is_closed(&window, &opened), "the revoke answered with the app's window open");
+
+    env.client.write_file(USER, &format!("/{GRANTED}/after.txt"), b"kept after").await.expect("the person keeps a file");
+    press(&window, probe).await;
+    assert!(window.next_within("SurfaceCommit", A_WHILE).await.is_none(), "it went on, and listed what was kept after");
+}
+
+/// **An app that is uninstalled is closed when the uninstall answers.**
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_app_that_is_uninstalled_closes() {
+    let (mut env, app_id) = a_person_who_keeps_two_folders().await;
+    let mut window = Window::open(&env.daemon).await;
+    asked_to_read(&mut env, &app_id, &[NOTE]).await;
+    let opened = window.next("SurfaceOpen").await["handle"].clone();
+    assert!(!is_closed(&window, &opened));
+    env.client.app_uninstall(&app_id).await.expect("it is uninstalled");
+    assert!(is_closed(&window, &opened), "the uninstall answered with the app's window open");
 }
 
 /// **With the person locked, the app is not started**: not for the desk they had, which has

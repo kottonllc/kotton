@@ -59,6 +59,15 @@ pub async fn get_envelopes_for_app(
         .collect()
 }
 
+/// The app the envelope `envelope_id` was issued to, or `None` where no app holds it.
+pub async fn app_of_envelope(pool: &SqlitePool, envelope_id: &str) -> io::Result<Option<String>> {
+    sqlx::query_scalar("SELECT app_id FROM app_grant_envelopes WHERE id = ?")
+        .bind(envelope_id)
+        .fetch_optional(pool)
+        .await
+        .map_err(|e| io::Error::other(format!("app_of_envelope: {e}")))
+}
+
 /// Delete one grant envelope by id.
 ///
 /// Used to drop envelopes that predate the signed `app_id` binding, which are
@@ -303,6 +312,15 @@ pub async fn bind_instance(
     .await
     .map_err(|e| io::Error::other(format!("bind_instance: {e}")))?;
     Ok(())
+}
+
+/// Whether `app_id` holds a `while_open` grant.
+pub async fn holds_while_open(pool: &SqlitePool, app_id: &str) -> io::Result<bool> {
+    sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM grant_lifetime WHERE app_id = ? AND kind = 'while_open')")
+        .bind(app_id)
+        .fetch_one(pool)
+        .await
+        .map_err(|e| io::Error::other(format!("holds_while_open: {e}")))
 }
 
 /// Exhaust every `while_open` grant of an app whose instance has exited.

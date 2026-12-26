@@ -1153,7 +1153,7 @@ made in your tree is not copied back to the folder.
 What is kept is recorded in your tree, sealed as your files are, at
 /.kept/<device>.json, one file for each device. keep on a device reads
 and writes that device's record alone; every device's record is a file
-of yours, which cp and rm reach as they reach any. A name kept from a folder that is gone from this computer is
+of yours, which cp and rm reach as they reach any, and no app does. A name kept from a folder that is gone from this computer is
 taken by the next folder kept under it.
 
 With no arguments, keep lists each folder kept from this device, where in
@@ -1289,16 +1289,16 @@ Grant management (revoke, import)
 
 ###### **Subcommands:**
 
-* `revoke` — Add an envelope ID to the local revocation list
+* `revoke` — Take back a grant, by its envelope ID
 * `import` — Import a cross-DID `GrantEnvelope` issued by an org
 
 
 
 ## `Kotton grant revoke`
 
-Add an envelope ID to the local revocation list.
+Take back a grant, by its envelope ID.
 
-Any IPC calls from apps whose `GrantEnvelope` matches this ID will be denied after this point. Revocation is immediately effective and irreversible on this device.
+The app that held it closes if it is open, before this returns. Opened again, it holds what is left. Revocation is irreversible on this device.
 
 **Usage:** `Kotton grant revoke --user <USER> <ENVELOPE_ID>`
 

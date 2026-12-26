@@ -8,7 +8,7 @@
 
 use super::db::{app_registry_db as ardb, handler_registry_db as hrdb, role_db};
 use super::runner_child::{Lifetime, RunnerChild, RunnerStdin, RunnerStdout};
-use super::started::{LiveInstances, Started};
+use super::started::{LiveInstances, OpenApps, Started};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
 use chrono::Utc;
@@ -1579,6 +1579,7 @@ pub async fn app_shipped_preview(
 /// this is refused and what the app held stands.
 #[allow(clippy::too_many_arguments)]
 pub async fn app_shipped_approve(
+    open: &OpenApps<'_>,
     user_db: &Arc<SqlitePool>,
     base: &Path,
     shipped_apps: &Path,
@@ -1592,7 +1593,8 @@ pub async fn app_shipped_approve(
     let dir = shipped_to_give(user_db, shipped_apps, &app_id).await?;
     let (manifest_toml, manifest) = shipped_manifest(&dir, &app_id).await?;
     let approved = approval_of(&manifest_toml, approved, &bindings)?;
-    give_shipped(user_db, base, user_id, &manifest, &approved, secrets, GivenBy::Approval).await?;
+    let given = give_shipped(user_db, base, user_id, &manifest, &approved, secrets, GivenBy::Approval);
+    open.taking_back(&app_id, given).await?;
     Ok(UserResponse::AppInstalled {
         app_id,
         name: manifest.app.name.clone(),
@@ -1686,6 +1688,7 @@ static INSTALLING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 /// [`IDEA-install-consent-gate`]: https://kotton.sh/records/IDEA-install-consent-gate
 #[allow(clippy::too_many_arguments)]
 pub async fn app_install(
+    open: &OpenApps<'_>,
     user_db: &Arc<SqlitePool>,
     base: &Path,
     shipped_apps: &Path,
@@ -1754,7 +1757,7 @@ pub async fn app_install(
     // An app reaches what a person approved for it. The grants and the approval recorded under
     // this id go before anything is written, so an update that stops before its own approval is
     // recorded leaves an app that reaches nothing.
-    ardb::clear_reach(user_db, &app_id).await?;
+    open.taking_back(&app_id, ardb::clear_reach(user_db, &app_id)).await?;
 
     // Create per-app directory and write files
     let wasm_path = wasm_path_for(base, &app_id);
@@ -1800,7 +1803,7 @@ pub async fn app_install(
         .map_err(|e| io::Error::other(format!("bindings serialization: {e}")))?;
 
     let installed_at = now_rfc3339();
-    ardb::insert_app(
+    let recorded = ardb::insert_app(
         user_db,
         &app_id,
         &name,
@@ -1811,8 +1814,9 @@ pub async fn app_install(
         &wasm_hash,
         &approved_json,
         bindings_json.as_deref(),
-    )
-    .await?;
+    );
+    // One started since the grants went holds the body it started with, and ends too.
+    open.taking_back(&app_id, recorded).await?;
 
     // Register handler_for entries in the handler registry
     for nsid in &manifest.app.handler_for {
@@ -2325,6 +2329,17 @@ async fn rebind_legacy_envelopes(
     }
 }
 
+/// Revoke the grant `envelope_id` names. The app it was given to, where it is open for the person,
+/// has ended and its windows are closed when this answers ([`OpenApps::taking_back`]).
+pub async fn grant_revoke(open: &OpenApps<'_>, user_db: &SqlitePool, envelope_id: &str) -> io::Result<UserResponse> {
+    let revoke = grant_db::revoke_envelope(user_db, envelope_id);
+    match grant_db::app_of_envelope(user_db, envelope_id).await? {
+        Some(app_id) => open.taking_back(&app_id, revoke).await?,
+        None => revoke.await?,
+    }
+    Ok(UserResponse::GrantRevoked)
+}
+
 /// Uninstall a WASM app.
 ///
 /// Removes the app's data, then its `app_registry` row with everything else recorded under its id
@@ -2333,6 +2348,7 @@ async fn rebind_legacy_envelopes(
 /// for again. So an uninstall that takes the row leaves the app no grant under the id. That one
 /// which ships under it was given its own stays recorded, so its next opening is no first one.
 pub async fn app_uninstall(
+    open: &OpenApps<'_>,
     user_db: &Arc<SqlitePool>,
     base: &Path,
     app_id: String,
@@ -2345,7 +2361,7 @@ pub async fn app_uninstall(
     if kotton_schemas::AppId::new(app_id.as_str()).is_ok() {
         remove_app_data(base, &app_id).await?;
     }
-    ardb::delete_app(user_db, &app_id).await?;
+    open.taking_back(&app_id, ardb::delete_app(user_db, &app_id)).await?;
 
     // Remove files (best-effort — don't fail if already gone)
     let _ = fs::remove_file(wasm_path_for(base, &app_id)).await;
@@ -2451,8 +2467,9 @@ async fn launch_app(
     }
     // Not awaited here: `launch_instance` awaits it after the prior instance is
     // gone, and nothing in it runs before then.
-    let prepared = prepare_launch(host, user_db, base, app_id.clone(), body, launch_args, user_id, asked_by);
-    launch_instance(host, live_instances, app_id, prepared, None, asked_by.started(), Some(opening))
+    let prepared =
+        prepare_launch(host, user_db, base, &live_instances, app_id.clone(), body, launch_args, user_id, asked_by);
+    launch_instance(host, Arc::clone(&live_instances), app_id, prepared, None, asked_by.started(), Some(opening))
         .await
         .map(|(response, _)| response)
 }
@@ -2462,7 +2479,7 @@ async fn launch_app(
 fn refuse_for_an_asker_whose_person_is_out(asked_by: Option<&Started>, person: Option<&str>) -> io::Result<()> {
     match asked_by {
         Some(by) if by.is_over() || (by.person().is_some() && person.is_none()) => {
-            Err(io::Error::other("what asked for this launch has ended with the person it was started for"))
+            Err(io::Error::other("what asked for this launch has ended with the person it was started for, or with a grant of it taken back"))
         }
         _ => Ok(()),
     }
@@ -2521,11 +2538,12 @@ async fn launch_instance(
             input,
             user_id,
             launch_args,
+            as_of,
         } => {
             // What asked for it may have ended with its person since, and so does what it asked.
             refuse_for_an_asker_whose_person_is_out(asked_by, user_id.as_deref())?;
             // After `prepare`, which decides whether this is for a person or for nobody.
-            let started = live_instances.start(host, &app_id, user_id.as_deref())?;
+            let started = live_instances.start(host, &app_id, user_id.as_deref(), as_of)?;
             let presented = spawn_and_present(
                 host,
                 &live_instances,
@@ -2576,6 +2594,8 @@ enum PreparedLaunch {
         input: Box<RunnerInput>,
         user_id: Option<String>,
         launch_args: Vec<(String, String)>,
+        /// [`LiveInstances::taken_back`], as it was before the grants in `input` were read.
+        as_of: u64,
     },
 }
 
@@ -2587,19 +2607,21 @@ async fn prepare_launch(
     host: &dyn AppHost,
     user_db: &Arc<SqlitePool>,
     base: &Path,
+    live: &Arc<LiveInstances>,
     app_id: String,
     body: AppBody,
     launch_args: Vec<(String, String)>,
     user_id: Option<String>,
     asked_by: AskedBy<'_>,
 ) -> io::Result<PreparedLaunch> {
-    // Nothing of this app is running ([`launch_instance`]), so a `while_open` grant still
-    // here is of an instance that has ended, however it ended.
-    app_closed(user_db, &app_id).await;
-
     // Who this launch is for, as the host can vouch for it — before anything is
     // computed from the answer.
     let (user_id, keys_not_loaded) = a_person_whose_keys_are_loaded(host, user_id);
+
+    // Nothing of this app is running ([`launch_instance`]), so a `while_open` grant still
+    // here is of an instance that has ended, however it ended.
+    app_closed(&OpenApps { host, live, person: user_id.as_deref() }, user_db, &app_id).await;
+    let as_of = live.taken_back(&app_id, user_id.as_deref());
 
     // Bundle-only apps (kind = "ui") have an empty wasm_path.  For these
     // the daemon has no WASM to run — it just emits the launch event so the
@@ -2767,13 +2789,14 @@ async fn prepare_launch(
         input: Box::new(input),
         user_id,
         launch_args,
+        as_of,
     })
 }
 
 /// What the desk's instance is called where an installed app's is called by its id.
 ///
-/// It is no app id, which has a dot in it, so an app a person installs is never kept under
-/// it, whatever id its manifest declares, and no verb that takes an app id names the desk.
+/// It is no app id, which has a dot in it, so an app a person installs or a bundle they register
+/// is never kept under it, whatever id it declares, and no verb that takes an app id names the desk.
 pub const DESK: &str = "desk";
 
 /// Start the desk for `user_id`: the program at `body`, in the desk's own world.
@@ -2794,8 +2817,8 @@ pub async fn launch_desk(
     user_id: &str,
     occupant: &dyn OccupantHost,
 ) -> io::Result<Arc<Started>> {
-    let prepared = prepare_desk(host, base, body, user_id);
-    let (_, started) = launch_instance(host, live_instances, DESK.to_owned(), prepared, Some(occupant), None, None).await?;
+    let prepared = prepare_desk(host, base, body, &live_instances, user_id);
+    let (_, started) = launch_instance(host, Arc::clone(&live_instances), DESK.to_owned(), prepared, Some(occupant), None, None).await?;
     started.ok_or_else(|| io::Error::other("the desk was launched and nothing was started"))
 }
 
@@ -2804,11 +2827,13 @@ async fn prepare_desk(
     host: &dyn AppHost,
     base: &Path,
     body: &Path,
+    live: &LiveInstances,
     user_id: &str,
 ) -> io::Result<PreparedLaunch> {
     if !host.keys_loaded(user_id) {
         return Err(io::Error::other("the desk starts for a person whose store is open, and this one's holds no keys"));
     }
+    let as_of = live.taken_back(DESK, Some(user_id));
     let read = |name: &str, e: io::Error| io::Error::new(e.kind(), format!("{}: {e}", body.join(name).display()));
     let manifest_toml = fs::read_to_string(body.join("manifest.toml"))
         .await
@@ -2846,6 +2871,7 @@ async fn prepare_desk(
         input: Box::new(input),
         user_id: Some(user_id.to_owned()),
         launch_args: vec![],
+        as_of,
     })
 }
 
@@ -3213,8 +3239,9 @@ pub async fn app_message(
     let (manifest_toml, manifest) = body.manifest(base, &app_id).await?;
     // As a launch does: a message that starts the app starts it with no `while_open` grant.
     if !live_instances.lock().await.contains_key(&app_id) {
-        app_closed(user_db, &app_id).await;
+        app_closed(&OpenApps { host, live: &live_instances, person: user_id.as_deref() }, user_db, &app_id).await;
     }
+    let as_of = live_instances.taken_back(&app_id, user_id.as_deref());
     let approved = body.approved(user_db, &app_id).await;
     let wasm_path = body.wasm_path;
     let envelopes = grant_db::get_envelopes_for_app(user_db, &app_id)
@@ -3266,7 +3293,7 @@ pub async fn app_message(
                 occupant: false,
                 op: RunnerOp::Message { msg: msg.clone() },
             };
-            let started = live_instances.start(host, &app_id, user_id.as_deref())?;
+            let started = live_instances.start(host, &app_id, user_id.as_deref(), as_of)?;
             // This path opens no launch surface of its own, but the guest can still ask for one
             // while its init frame is serviced, and a start that failed closes those.
             let spawned = spawn_long_lived_runner(
@@ -3383,7 +3410,7 @@ pub async fn app_message(
         op: RunnerOp::Message { msg: msg.clone() },
     };
 
-    let started = live_instances.start(host, &app_id, user_id.as_deref())?;
+    let started = live_instances.start(host, &app_id, user_id.as_deref(), as_of)?;
     let runner_out = started.unless_over(spawn_runner(host.runner(), input)).await.inspect_err(|e| {
         let _ = host.events().publish(
             Event::with_payload(
@@ -3894,6 +3921,7 @@ async fn drain_until_result(
             // the instance's, so they are answered here for the reason the
             // surface verbs are.
             RunnerHostCall::Files { verb } => {
+                let _answering = started.answering().await?;
                 service_files_call(verb, instance.personal.as_ref(), &|uid| host.personal_tree(uid))
                     .await?
             }
@@ -4233,9 +4261,16 @@ async fn exchange(
 /// Called where the app's last window closes, and at every start of the app before its grants
 /// are read. The start is what holds it for an instance that ended with its person locked,
 /// when their database cannot be opened. Idempotent and best-effort: an app with no such grant
-/// has nothing to revoke.
-pub async fn app_closed(user_db: &SqlitePool, app_id: &str) {
-    if let Err(e) = grant_db::exhaust_while_open_for_app(user_db, app_id).await {
+/// has nothing to revoke. One that has is taken back as any grant is ([`OpenApps::taking_back`]).
+pub async fn app_closed(open: &OpenApps<'_>, user_db: &SqlitePool, app_id: &str) {
+    let ended = async {
+        if grant_db::holds_while_open(user_db, app_id).await? {
+            // Each is revoked by itself, so one that fails leaves others taken back.
+            open.taking_back(app_id, async { Ok(grant_db::exhaust_while_open_for_app(user_db, app_id).await) }).await??;
+        }
+        Ok::<_, io::Error>(())
+    };
+    if let Err(e) = ended.await {
         tracing::warn!(%app_id, "failed to exhaust while-open grants on close: {e}");
     }
 }
@@ -4265,9 +4300,10 @@ pub async fn terminate_long_lived_instance(instance: &mut LongLivedInstance) {
 ///
 /// Over an installed id it is refused, unless what is installed is a bundle of the same kind
 /// (dev or production), which it replaces: the grants stored for the id go first. An id that
-/// ships with Kotton is refused, as an install of one is.
+/// ships with Kotton is refused, as an install of one is, and so is an id that is no app id.
 #[allow(clippy::too_many_arguments)]
 pub async fn app_register_bundle(
+    open: &OpenApps<'_>,
     user_db: &Arc<SqlitePool>,
     shipped_apps: &Path,
     app_id: String,
@@ -4277,6 +4313,9 @@ pub async fn app_register_bundle(
     bundle_path: String,
     dev: bool,
 ) -> io::Result<UserResponse> {
+    kotton_schemas::AppId::new(app_id.as_str())
+        .map_err(|e| io::Error::other(format!("bundle refused: a bundle is registered under an app id: {e}")))?;
+
     // Validate that bundle_path exists and is a directory.
     let path = std::path::Path::new(&bundle_path);
     if !path.is_dir() {
@@ -4296,7 +4335,7 @@ pub async fn app_register_bundle(
             )));
         }
     }
-    ardb::clear_reach(user_db, &app_id).await?;
+    open.taking_back(&app_id, ardb::clear_reach(user_db, &app_id)).await?;
 
     let installed_at = now_rfc3339();
     ardb::insert_bundle_app(
@@ -5541,6 +5580,22 @@ mod desk_tests {
         }
     }
 
+    /// A host, and what is open on it.
+    struct Open {
+        host: LaunchHost,
+        live: Arc<LiveInstances>,
+    }
+
+    impl Open {
+        fn of<'a>(&'a self, person: &'a str) -> OpenApps<'a> {
+            OpenApps { host: &self.host, live: &self.live, person: Some(person) }
+        }
+    }
+
+    fn nothing_open(base: &Path) -> Open {
+        Open { host: a_host(base, true), live: Arc::default() }
+    }
+
     /// A machine with two apps installed: one that declares the desk's own id, and which the
     /// person gave the `shell` role, and the editor.
     async fn two_apps_installed() -> (tempfile::TempDir, Arc<SqlitePool>) {
@@ -5599,6 +5654,7 @@ mod desk_tests {
             &host,
             db,
             base,
+            &Arc::default(),
             app_id.to_owned(),
             body,
             vec![],
@@ -5626,7 +5682,7 @@ mod desk_tests {
         a_body_in(beside.path(), "long-lived");
         let did = a_chain_for_the_person(base.path());
 
-        let prepared = prepare_desk(&a_host(base.path(), true), base.path(), beside.path(), OWNER)
+        let prepared = prepare_desk(&a_host(base.path(), true), base.path(), beside.path(), &LiveInstances::default(), OWNER)
             .await
             .expect("the desk is prepared");
         let PreparedLaunch::Run { input, user_id, .. } = prepared else {
@@ -5674,7 +5730,7 @@ mod desk_tests {
         let why = |keys_loaded: bool| {
             let (base, beside) = (base.path().to_owned(), beside.path().join("desk"));
             async move {
-                prepare_desk(&a_host(&base, keys_loaded), &base, &beside, OWNER)
+                prepare_desk(&a_host(&base, keys_loaded), &base, &beside, &LiveInstances::default(), OWNER)
                     .await
                     .err()
                     .expect("no desk starts")
@@ -6027,7 +6083,7 @@ desc    = "The folder this editor reads and saves files in."
         );
 
         // And the grant is gone when the instance ends.
-        app_closed(&db, EDITOR).await;
+        app_closed(&nothing_open(tmp.path()).of(OWNER), &db, EDITOR).await;
         let after = grant_db::get_envelopes_for_app(&db, EDITOR).await.unwrap();
         assert!(
             after.is_empty(),
@@ -6117,7 +6173,7 @@ desc    = "The folder this editor reads and saves files in."
             surfaces: Default::default(),
         };
         let body = AppBody::to_open(db, host.shipped_apps(), app_id, false).await.expect("it opens");
-        prepare_launch(&host, db, tmp, app_id.to_owned(), body, args, Some(OWNER.to_owned()), AskedBy::Terminal)
+        prepare_launch(&host, db, tmp, &Arc::default(), app_id.to_owned(), body, args, Some(OWNER.to_owned()), AskedBy::Terminal)
             .await
             .expect("the launch is prepared")
     }
@@ -6703,7 +6759,7 @@ desc    = "The folder this editor reads and saves files in."
     #[cfg(unix)]
     async fn kept(live: &LiveInstances, app_id: &str, person: Option<&str>, script: &str) -> (Arc<Started>, SurfaceHandle) {
         let held = SurfaceHandle::mint();
-        let started = holding(live.start(&a_host_with(None), app_id, person).expect("it starts"), vec![held]).await;
+        let started = holding(live.start(&a_host_with(None), app_id, person, 0).expect("it starts"), vec![held]).await;
         let mut instance = an_instance_running(script);
         instance.started = Arc::clone(&started);
         live.lock().await.insert(app_id.to_owned(), instance);
@@ -6803,7 +6859,7 @@ desc    = "The folder this editor reads and saves files in."
     async fn an_app_still_starting_ends_with_its_person() {
         let host = a_host_with(None);
         let live = Arc::new(LiveInstances::default());
-        let starting = live.start(&host, EDITOR, Some("ana")).expect("ana's keys are loaded");
+        let starting = live.start(&host, EDITOR, Some("ana"), 0).expect("ana's keys are loaded");
         let spec = || kotton_wire::SurfaceSpec {
             role: SurfaceRole::Window,
             edge: None,
@@ -6819,8 +6875,141 @@ desc    = "The folder this editor reads and saves files in."
         assert_eq!(host.surface_calls(), [SurfaceCall::Opened(launched), SurfaceCall::Closed(launched)]);
 
         let locked = LaunchHost { keys_loaded: false, ..a_host_with(None) };
-        assert!(live.start(&locked, EDITOR, Some("ana")).is_err(), "her keys are not loaded");
-        assert!(live.start(&locked, EDITOR, None).is_ok(), "nobody has no keys to load");
+        assert!(live.start(&locked, EDITOR, Some("ana"), 0).is_err(), "her keys are not loaded");
+        assert!(live.start(&locked, EDITOR, None, 0).is_ok(), "nobody has no keys to load");
+    }
+
+    /// **However a grant is taken back, its app ends for the person it was taken back by, and
+    /// its windows are closed when the taking back answers**, one that is still starting among
+    /// them. Another person's, and another app of theirs, go on. A start that read what the app
+    /// holds before is refused, and one that reads it after is not.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_app_whose_grant_is_taken_back_ends_however_it_is_taken_back() {
+        for way in ["a revoke", "an uninstall", "an update", "an approval", "a bundle", "a while-open grant ending"] {
+            let (tmp, db) = a_person_and_their_database().await;
+            match way {
+                "an approval" => {
+                    the_ledger_ships(tmp.path());
+                    give_at(tmp.path(), &db, "/notes", &OneKey).await.expect("given");
+                }
+                "a bundle" => {
+                    bundle(&db, tmp.path(), "1.0.0", false).await.expect("registered");
+                    let grants = vec![CapabilityGrant::vfs(CapabilityKind::Read, "/notes")];
+                    let held = build_signed_envelope(tmp.path(), OWNER, LEDGER, grants, &OneKey, GrantLifetime::UntilRevoked);
+                    grant_db::store_envelope(db.as_ref(), LEDGER, &held.unwrap()).await.unwrap();
+                }
+                _ => {
+                    let one = ledger("1.0.0", b"one", Some(1));
+                    install_at(tmp.path(), &db, one, b"one", "/notes").await.expect("installed");
+                }
+            }
+            let envelope = grant_db::get_envelopes_for_app(&db, LEDGER).await.unwrap().remove(0);
+            let open = nothing_open(tmp.path());
+            let (Open { host, live }, open) = (&open, open.of(OWNER));
+            let (_, held) = kept(live, LEDGER, Some(OWNER), "exec sleep 600").await;
+            let starting = SurfaceHandle::mint();
+            holding(live.start(host, LEDGER, Some(OWNER), 0).unwrap(), vec![starting]).await;
+            let anothers = live.start(host, LEDGER, Some("bo"), 0).unwrap();
+            let (another, _) = kept(live, EDITOR, Some(OWNER), "exec sleep 600").await;
+
+            grant_revoke(&open, &db, "names-nothing").await.expect("it answers");
+            app_closed(&open, &db, LEDGER).await;
+            assert!(host.surface_calls().is_empty(), "{way}: ended with nothing of its taken back");
+
+            match way {
+                "a revoke" => drop(grant_revoke(&open, &db, &envelope.id).await.expect("revoked")),
+                "an uninstall" => drop(app_uninstall(&open, &db, tmp.path(), LEDGER.into()).await.expect("uninstalled")),
+                "an update" => {
+                    let approved = ApprovedCapabilities::approved_by_user(vec![]);
+                    let (beside, two) = (tmp.path().join("beside/apps"), ledger("2.0.0", b"two", Some(1)));
+                    let update = app_install(&open, &db, tmp.path(), &beside, OWNER, two, b"two".to_vec(), None, &OneKey, approved);
+                    update.await.expect("updated");
+                }
+                "an approval" => {
+                    let (beside, at) = (tmp.path().join("beside/apps"), vec![("home".to_owned(), "/journal".to_owned())]);
+                    let approve = app_shipped_approve(&open, &db, tmp.path(), &beside, OWNER, LEDGER.into(), vec![], at, &OneKey);
+                    approve.await.expect("approved");
+                }
+                "a bundle" => drop(register(&open, &db, LEDGER, tmp.path(), "2.0.0", false).await.expect("registered")),
+                _ => {
+                    grant_db::set_lifetime(&db, LEDGER, &envelope.id, GrantLifetime::WhileOpen).await.unwrap();
+                    app_closed(&open, &db, LEDGER).await;
+                }
+            }
+            assert_eq!(host.surface_calls(), [SurfaceCall::Closed(held), SurfaceCall::Closed(starting)], "{way}");
+            assert_eq!(live.lock().await.keys().collect::<Vec<_>>(), [EDITOR], "{way}");
+            assert!(!anothers.is_over() && !another.is_over(), "{way}: it ended more than the app of that person");
+
+            let now = live.taken_back(LEDGER, Some(OWNER));
+            assert!(live.start(host, LEDGER, Some(OWNER), now - 1).is_err(), "{way}: it would start with what was taken back");
+            assert!(live.start(host, LEDGER, Some(OWNER), now).is_ok(), "{way}");
+        }
+    }
+
+    /// A tree whose reads each say they began, and then wait to be let go.
+    #[cfg(unix)]
+    #[derive(Default)]
+    struct Waits {
+        began: tokio::sync::Notify,
+        go: tokio::sync::Notify,
+    }
+
+    #[cfg(unix)]
+    #[async_trait::async_trait]
+    impl PersonalTree for Waits {
+        async fn read(&self, _: &str, _: u64, _: u32) -> Result<Vec<u8>, String> {
+            self.began.notify_one();
+            self.go.notified().await;
+            Ok(vec![])
+        }
+        async fn write(&self, _: &str, _: &[u8]) -> Result<(), String> {
+            unreachable!()
+        }
+        async fn delete(&self, _: &str) -> Result<(), String> {
+            unreachable!()
+        }
+        async fn create_dir(&self, _: &str) -> Result<(), String> {
+            unreachable!()
+        }
+        async fn list(&self, _: &str, _: Option<&str>, _: usize) -> Result<Vec<RunnerDirEntry>, String> {
+            unreachable!()
+        }
+        async fn kind(&self, _: &str) -> Result<Option<RunnerPathKind>, String> {
+            unreachable!()
+        }
+    }
+
+    /// **A taking back answers once nothing the app asked of the person's files is still being
+    /// done.** What the app asked is not answered to it, and nothing it asks after is done.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_taking_back_answers_after_the_file_call_under_way() {
+        let verb = RunnerFileVerb::Read { path: "/a".to_owned(), offset: 0, length: 1 };
+        let asks = serde_json::to_string(&RunnerOutput::HostCall { call: RunnerHostCall::Files { verb } }).unwrap();
+        let mut instance = launched_for_ana(an_instance_running(&format!("echo '{asks}'; echo '{asks}'; exec sleep 600")));
+        let grants = vec![CapabilityGrant::vfs(CapabilityKind::Read, "/")];
+        instance.personal =
+            Some(PersonalReach { user_id: "ana".to_owned(), granted: kotton_schemas::CapabilitySet::new(grants) });
+        let live = Arc::new(LiveInstances::default());
+        instance.started = live.start(&a_host_with(None), EDITOR, Some("ana"), 0).unwrap();
+        let tree = Arc::new(Waits::default());
+        let host = Arc::new(a_host_with(Some(Arc::clone(&tree) as _)));
+        let answering = tokio::spawn({
+            let host = Arc::clone(&host);
+            async move { drain_until_result(&mut instance, &*host, None).await }
+        });
+        tokio::time::timeout(PROMPTLY, tree.began.notified()).await.expect("it asks for a file");
+
+        let open = OpenApps { host: &*host, live: &live, person: Some("ana") };
+        let mut taking = std::pin::pin!(open.taking_back(EDITOR, async { Ok(()) }));
+        let waited = tokio::time::timeout(Duration::from_millis(200), &mut taking).await;
+        assert!(waited.is_err(), "it answered with a read of the app's under way");
+        tree.go.notify_one();
+        tokio::time::timeout(PROMPTLY, taking).await.expect("the read is done").expect("taken back");
+        let ended = tokio::time::timeout(PROMPTLY, answering).await.expect("the app's call is dropped").unwrap();
+        assert!(ended.is_err(), "the app went on");
+        assert!(tokio::time::timeout(Duration::ZERO, tree.began.notified()).await.is_err(), "its next read was begun");
     }
 
     /// A host with `tree` for the person's files, that starts no runner.
@@ -6903,7 +7092,13 @@ desc    = "The folder this editor reads and saves files in."
     async fn install_at(base: &Path, db: &Arc<SqlitePool>, manifest: String, code: &[u8], at: &str) -> io::Result<UserResponse> {
         let shapes = AppManifest::from_toml(&manifest).unwrap().vfs_shapes();
         let approved = ApprovedCapabilities::from_bindings(&shapes, &[("home".into(), at.into())], vec![]).unwrap();
-        app_install(db, base, &base.join("beside/apps"), OWNER, manifest, code.to_vec(), None, &OneKey, approved).await
+        let open = nothing_open(base);
+        app_install(&open.of(OWNER), db, base, &base.join("beside/apps"), OWNER, manifest, code.to_vec(), None, &OneKey, approved).await
+    }
+
+    /// Uninstall the ledger, with nothing open.
+    async fn uninstall(db: &Arc<SqlitePool>, base: &Path) -> io::Result<UserResponse> {
+        app_uninstall(&nothing_open(base).of(OWNER), db, base, LEDGER.into()).await
     }
 
     /// Every file under `dir`, with its bytes.
@@ -7064,8 +7259,44 @@ desc    = "The folder this editor reads and saves files in."
 
     /// Register `at` as the ledger's bundle.
     async fn bundle(db: &Arc<SqlitePool>, at: &Path, version: &str, dev: bool) -> io::Result<UserResponse> {
+        register(&nothing_open(Path::new("")).of(OWNER), db, LEDGER, at, version, dev).await
+    }
+
+    /// Register `at` as the bundle of `app_id`, with what is `open`.
+    async fn register(open: &OpenApps<'_>, db: &Arc<SqlitePool>, app_id: &str, at: &Path, version: &str, dev: bool) -> io::Result<UserResponse> {
         let at = at.to_str().unwrap().to_owned();
-        app_register_bundle(db, Path::new("no-app-ships"), LEDGER.into(), "Ledger".into(), version.into(), "[]".into(), at, dev).await
+        app_register_bundle(open, db, Path::new("no-app-ships"), app_id.into(), "Ledger".into(), version.into(), "[]".into(), at, dev).await
+    }
+
+    /// **A bundle is registered under an app id and no other**, the desk's own above all: the
+    /// refusal says so, nothing is recorded, and the desk that is running goes on.
+    ///
+    /// **No taking back is counted against the desk's start**, of an app's grant or under the
+    /// desk's own id: it gets as far as its window, which is all it can on a host with no runner.
+    #[tokio::test]
+    async fn a_bundle_is_no_desk_and_the_desk_starts_whatever_was_taken_back() {
+        let (tmp, db) = a_person_and_their_database().await;
+        let beside = tempfile::tempdir().unwrap();
+        a_body_in(beside.path(), "long-lived");
+        let open = nothing_open(tmp.path());
+        let occupant = super::host_call_tests::Spy::new();
+        let running = open.live.start(&open.host, DESK, Some(OWNER), 0).unwrap();
+        for id in [DESK, "", "../desk", "Com.Example.Ledger"] {
+            let refused = register(&open.of(OWNER), &db, id, tmp.path(), "1.0.0", false).await.unwrap_err();
+            assert!(refused.to_string().contains("registered under an app id"), "{refused}");
+        }
+        assert_eq!(recorded(&db).await, (vec![], vec![]), "a refused bundle was recorded");
+        assert!(!running.is_over(), "a refused bundle ended the desk");
+
+        for taken_back in [None, Some(LEDGER), Some(DESK)] {
+            if let Some(id) = taken_back {
+                open.of(OWNER).taking_back(id, async { Ok(()) }).await.unwrap();
+            }
+            open.host.surfaces.lock().unwrap().clear();
+            let desk = launch_desk(&open.host, tmp.path(), beside.path(), Arc::clone(&open.live), OWNER, &occupant);
+            assert!(desk.await.is_err(), "there is no runner to start");
+            assert!(opened(&open.host), "the desk was refused after a taking back under {taken_back:?}");
+        }
     }
 
     /// **A bundle over an installed id is refused**, over an app and over a bundle of the other
@@ -7076,7 +7307,7 @@ desc    = "The folder this editor reads and saves files in."
         install_at(tmp.path(), &db, ledger("1.0.0", b"one", Some(1)), b"one", "/notes").await.expect("installed");
         for over_a_bundle in [false, true] {
             if over_a_bundle {
-                app_uninstall(&db, tmp.path(), LEDGER.into()).await.expect("uninstalled");
+                uninstall(&db, tmp.path()).await.expect("uninstalled");
                 bundle(&db, tmp.path(), "1.0.0", false).await.expect("a bundle over no app");
             }
             let before = recorded(&db).await;
@@ -7117,14 +7348,14 @@ desc    = "The folder this editor reads and saves files in."
         let neighbour = app_data_path_for(tmp.path(), EDITOR);
         std::fs::write(&neighbour, b"the editor's").unwrap();
 
-        let answer = app_uninstall(&db, tmp.path(), LEDGER.into()).await.expect("uninstalled");
+        let answer = uninstall(&db, tmp.path()).await.expect("uninstalled");
         assert!(matches!(answer, UserResponse::AppUninstalled), "{answer:?}");
         assert_eq!(files(&folder).into_keys().collect::<Vec<_>>(), vec![neighbour.clone()]);
         assert_eq!(recorded(&db).await, (vec![], vec![]));
 
         install_at(tmp.path(), &db, ledger("1.0.0", b"one", Some(2)), b"one", "/notes").await.expect("installed anew");
         assert_eq!(files(&folder).into_keys().collect::<Vec<_>>(), vec![neighbour]);
-        app_uninstall(&db, tmp.path(), LEDGER.into()).await.expect("no data file is no error");
+        uninstall(&db, tmp.path()).await.expect("no data file is no error");
     }
 
     /// How many rows each table that has an `app_id` holds under `app_id`.
@@ -7171,13 +7402,13 @@ desc    = "The folder this editor reads and saves files in."
         for table in before.keys().filter(|table| *table != STAYS) {
             let full = format!("CREATE TRIGGER stuck BEFORE DELETE ON {table} BEGIN SELECT RAISE(ABORT, 'stuck'); END");
             sqlx::query(&full).execute(db.as_ref()).await.unwrap();
-            let failed = app_uninstall(&db, tmp.path(), LEDGER.into()).await.expect_err("a row was not removed");
+            let failed = uninstall(&db, tmp.path()).await.expect_err("a row was not removed");
             assert!(failed.to_string().contains("stuck"), "{failed}");
             assert_eq!(rows_under(&db, LEDGER).await, before, "a failure at {table} removed something");
             sqlx::query("DROP TRIGGER stuck").execute(db.as_ref()).await.unwrap();
         }
 
-        app_uninstall(&db, tmp.path(), LEDGER.into()).await.expect("uninstalled");
+        uninstall(&db, tmp.path()).await.expect("uninstalled");
         let mut left = rows_under(&db, LEDGER).await;
         left.retain(|_, rows| *rows > 0);
         assert_eq!(left, [(STAYS.to_owned(), 1)].into(), "what an uninstall leaves under the id");
@@ -7198,7 +7429,7 @@ desc    = "The folder this editor reads and saves files in."
     /// Give the ledger that ships what the person approves: to read `at`.
     async fn give_at(base: &Path, db: &Arc<SqlitePool>, at: &str, secrets: &dyn SecretsStore) -> io::Result<UserResponse> {
         let bindings = vec![("home".to_owned(), at.to_owned())];
-        app_shipped_approve(db, base, &base.join("beside/apps"), OWNER, LEDGER.into(), vec![], bindings, secrets).await
+        app_shipped_approve(&nothing_open(base).of(OWNER), db, base, &base.join("beside/apps"), OWNER, LEDGER.into(), vec![], bindings, secrets).await
     }
 
     /// **An app that ships opens with no install, and its first opening gives it exactly what its
@@ -7273,7 +7504,7 @@ desc    = "The folder this editor reads and saves files in."
 
         std::fs::remove_dir_all(tmp.path().join("beside")).unwrap();
         install_at(tmp.path(), &db, ledger("1.0.0", b"one", None), b"one", "/notes").await.expect("installed");
-        app_uninstall(&db, tmp.path(), LEDGER.into()).await.expect("uninstalled");
+        uninstall(&db, tmp.path()).await.expect("uninstalled");
         the_ledger_ships(tmp.path());
 
         let (sent, _) = sent_on_launch(tmp.path(), &db, LEDGER, Some(OWNER), true).await;
@@ -7394,6 +7625,8 @@ desc    = "The folder this editor reads and saves files in."
     #[tokio::test]
     async fn an_opening_gives_nothing_to_an_installed_app_or_for_a_person_who_is_out() {
         let (tmp, db) = a_person_and_their_database().await;
+        let open = nothing_open(tmp.path());
+        let none = open.of(OWNER);
         the_ledger_ships(tmp.path());
         let (sent, _) = sent_on_launch(tmp.path(), &db, LEDGER, Some(OWNER), false).await;
         assert!(sent.approved.is_empty() && sent.envelopes.is_empty() && !sent.for_a_person, "{sent:?}");
@@ -7402,7 +7635,7 @@ desc    = "The folder this editor reads and saves files in."
         std::fs::remove_dir_all(tmp.path().join("beside")).unwrap();
         let nothing = ApprovedCapabilities::approved_by_user(vec![]);
         let (beside, manifest) = (tmp.path().join("beside/apps"), ledger("1.0.0", b"one", None));
-        app_install(&db, tmp.path(), &beside, OWNER, manifest, b"one".to_vec(), None, &OneKey, nothing).await.expect("installed");
+        app_install(&none, &db, tmp.path(), &beside, OWNER, manifest, b"one".to_vec(), None, &OneKey, nothing).await.expect("installed");
         let before = recorded(&db).await;
         let (sent, _) = sent_on_launch(tmp.path(), &db, LEDGER, Some(OWNER), true).await;
         assert!(sent.approved.is_empty() && sent.envelopes.iter().all(|e| e.grants.is_empty()), "{sent:?}");
@@ -7415,6 +7648,8 @@ desc    = "The folder this editor reads and saves files in."
     #[tokio::test]
     async fn an_app_that_ships_is_given_no_more_than_it_asks_and_only_under_a_signature() {
         let (tmp, db) = a_person_and_their_database().await;
+        let open = nothing_open(tmp.path());
+        let none = open.of(OWNER);
         a_chain_for_the_person(tmp.path());
         let dir = the_ledger_ships(tmp.path());
         let shipped_apps = tmp.path().join("beside/apps");
@@ -7422,7 +7657,7 @@ desc    = "The folder this editor reads and saves files in."
         let before = recorded(&db).await;
 
         let wider = vec![CapabilityGrant::action(CapabilityTarget::AppLaunch)];
-        let refused = app_shipped_approve(&db, tmp.path(), &shipped_apps, OWNER, LEDGER.into(), wider, vec![], &OneKey);
+        let refused = app_shipped_approve(&none, &db, tmp.path(), &shipped_apps, OWNER, LEDGER.into(), wider, vec![], &OneKey);
         assert!(refused.await.unwrap_err().to_string().contains("never declared"));
         let unsigned = give_at(tmp.path(), &db, "/journal", &NoSecrets).await.unwrap_err();
         assert!(unsigned.to_string().contains("your key is not here"), "{unsigned}");
@@ -7464,6 +7699,8 @@ desc    = "The folder this editor reads and saves files in."
     #[tokio::test]
     async fn an_id_that_is_installed_and_ships_opens_neither_until_the_installed_one_goes() {
         let (tmp, db) = a_person_and_their_database().await;
+        let open = nothing_open(tmp.path());
+        let none = open.of(OWNER);
         a_chain_for_the_person(tmp.path());
         let manifest = ledger("1.0.0", b"installed", Some(1));
         install_at(tmp.path(), &db, manifest.clone(), b"installed", "/journal").await.expect("nothing ships yet");
@@ -7485,7 +7722,7 @@ desc    = "The folder this editor reads and saves files in."
         assert!(host.surfaces.lock().unwrap().is_empty(), "something was opened or raised");
         assert_eq!(recorded(&db).await, before);
 
-        app_uninstall(&db, tmp.path(), LEDGER.into()).await.expect("uninstalled");
+        uninstall(&db, tmp.path()).await.expect("uninstalled");
         let (sent, _) = sent_on_launch(tmp.path(), &db, LEDGER, Some(OWNER), true).await;
         assert_eq!(PathBuf::from(&sent.wasm_path), dir.join("app.wasm"));
         let held: Vec<_> = sent.approved.iter().map(|g| g.display_string()).collect();
@@ -7495,7 +7732,7 @@ desc    = "The folder this editor reads and saves files in."
 
         let app = install_at(tmp.path(), &db, manifest, b"installed", "/notes").await.unwrap_err();
         let at = tmp.path().to_string_lossy().into_owned();
-        let bundle = app_register_bundle(&db, dir.parent().unwrap(), LEDGER.into(), "Ledger".into(), "1".into(), "[]".into(), at, true);
+        let bundle = app_register_bundle(&none, &db, dir.parent().unwrap(), LEDGER.into(), "Ledger".into(), "1".into(), "[]".into(), at, true);
         for refused in [app, bundle.await.unwrap_err()] {
             assert!(refused.to_string().contains("ships with Kotton"), "{refused}");
         }
@@ -7524,7 +7761,7 @@ desc    = "The folder this editor reads and saves files in."
             assert!(opened(&host), "an installed app was refused");
         }
 
-        app_uninstall(&db, tmp.path(), LEDGER.into()).await.expect("uninstalled");
+        uninstall(&db, tmp.path()).await.expect("uninstalled");
         the_ledger_ships(tmp.path());
         let _no_runner = ask_for(LEDGER, &host, (tmp.path(), &db), &live, vec![], OWNER, AskedBy::Desk(&desk)).await;
         assert!(opened(&host), "an app that ships was refused to the desk");
@@ -7580,7 +7817,7 @@ desc    = "The folder this editor reads and saves files in."
         assert_eq!(host.surface_calls(), [restored, restored, raised, restored]);
         assert!(!started.is_over() && live.lock().await.contains_key(LEDGER), "the running instance was replaced");
 
-        let unseen = live.start(&host, EDITOR, Some("ana")).unwrap();
+        let unseen = live.start(&host, EDITOR, Some("ana"), 0).unwrap();
         unseen.hold_unshown().await.unwrap();
         assert_eq!(live.window_of(EDITOR, Some("ana")).await, None);
         started.note_gone();

@@ -12,14 +12,29 @@
 //!   "lists": [ { "name": "", "entries": ["a.txt"] } ] }
 //! ```
 //!
-//! `lists` is there only where a listing was asked for.
+//! `lists` is there only where a listing was asked for. At each input event it asks all of it
+//! again, of the directories it was handed at its launch, and commits that report too.
 
 wit_bindgen::generate!({
     path: "../../../core/wasm/wit/kotton-app.wit",
     world: "app",
 });
 
+use std::cell::RefCell;
+
 use kotton::app::files::{preopens, Directory};
+
+/// What the probe was launched with, kept for as long as it runs. An app is told of no event on a
+/// surface it let go of.
+struct Launched {
+    _surface: Surface,
+    args: Vec<(String, String)>,
+    directories: Vec<Directory>,
+}
+
+thread_local! {
+    static LAUNCHED: RefCell<Option<Launched>> = const { RefCell::new(None) };
+}
 
 struct FilesProbe;
 
@@ -69,22 +84,35 @@ fn each(args: &[(String, String)], key: &str, directories: &[Directory], said: f
     names.flat_map(|(_, name)| directories.iter().map(move |d| said(d, name))).collect()
 }
 
+/// Ask everything `args` names of `directories`, and commit what each answered to `surface`.
+fn report(surface: &Surface, args: &[(String, String)], directories: &[Directory]) -> Result<(), String> {
+    let reads = each(args, "read", directories, read).join(",");
+    let lists = match each(args, "list", directories, list).join(",") {
+        none if none.is_empty() => none,
+        lists => format!(r#","lists":[{lists}]"#),
+    };
+    let report = format!(r#"{{"directories":{},"reads":[{reads}]{lists}}}"#, directories.len());
+
+    let mut patch = vec![0x00];
+    patch.extend_from_slice(report.as_bytes());
+    surface.commit(&patch)
+}
+
 impl Guest for FilesProbe {
     fn on_launch(first_surface: Surface, args: Vec<(String, String)>) -> Result<(), String> {
         let directories = preopens();
-        let reads = each(&args, "read", &directories, read).join(",");
-        let lists = match each(&args, "list", &directories, list).join(",") {
-            none if none.is_empty() => none,
-            lists => format!(r#","lists":[{lists}]"#),
-        };
-        let report = format!(r#"{{"directories":{},"reads":[{reads}]{lists}}}"#, directories.len());
-
-        let mut patch = vec![0x00];
-        patch.extend_from_slice(report.as_bytes());
-        first_surface.commit(&patch)
+        report(&first_surface, &args, &directories)?;
+        LAUNCHED.set(Some(Launched { _surface: first_surface, args, directories }));
+        Ok(())
     }
 
-    fn on_input(_surface: &Surface, _event: InputEvent) {}
+    fn on_input(surface: &Surface, _event: InputEvent) {
+        LAUNCHED.with_borrow(|launched| {
+            if let Some(launched) = launched {
+                let _ = report(surface, &launched.args, &launched.directories);
+            }
+        });
+    }
 
     fn on_message(_msg: String) -> Result<(), String> {
         Ok(())

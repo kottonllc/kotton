@@ -21,7 +21,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use kotton_app::daemon::apps::{app_install, app_launch, AppHost, PersonalTree};
-use kotton_app::daemon::started::LiveInstances;
+use kotton_app::daemon::started::{LiveInstances, OpenApps};
 use kotton_diag::service::EventBus;
 use kotton_schemas::{AppManifest, ApprovedCapabilities};
 use kotton_sys::secret::{SecretsResult, SecretsStore};
@@ -275,12 +275,6 @@ impl Desk {
 
         let asked = AppManifest::from_toml(&toml).unwrap().capabilities.iter().cloned().collect();
         let approved = ApprovedCapabilities::approved_by_user(asked);
-        let installed = app_install(&db, base.path(), Path::new("no-app-ships"), USER, toml, body, None, &NoKeys, approved)
-            .await
-            .expect("the probe installs");
-        let UserResponse::AppInstalled { app_id, .. } = installed else {
-            panic!("an install answers that the app is installed");
-        };
         let files = Files {
             kept: [(NOTE, note_bytes()), (SECRET, SECRET_BYTES.to_vec())]
                 .map(|(path, bytes)| (path.to_owned(), bytes))
@@ -292,7 +286,15 @@ impl Desk {
             runner: runner(),
             files: Arc::new(files),
         };
-        Self { base, db, host, live: Arc::default(), app_id, _alone: alone }
+        let live = Arc::default();
+        let open = OpenApps { host: &host, live: &live, person: Some(USER) };
+        let installed = app_install(&open, &db, base.path(), Path::new("no-app-ships"), USER, toml, body, None, &NoKeys, approved)
+            .await
+            .expect("the probe installs");
+        let UserResponse::AppInstalled { app_id, .. } = installed else {
+            panic!("an install answers that the app is installed");
+        };
+        Self { base, db, host, live, app_id, _alone: alone }
     }
 
     async fn launch(&self, read: &[&str]) -> std::io::Result<UserResponse> {
