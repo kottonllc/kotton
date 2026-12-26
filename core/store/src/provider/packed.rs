@@ -1745,10 +1745,21 @@ impl<S: LooseObjectSource + 'static> PackedObjectStorage<S> {
         // Live = every chunk the current files depend on, deduplicated by
         // digest. The manifest's own chunk is deliberately absent: this pass
         // writes a fresh manifest, so the old chunk is dead by construction.
+        //
+        // One that is in two packs is live in the one on this device, where
+        // only one is: what is salvaged, and what a ref is moved to, is read
+        // from here.
+        let (on_disk, packs_unadmitted) = self.listed_packs("compaction").await?;
         let mut live: BTreeMap<String, PackChunkRef> = BTreeMap::new();
+        let mut name = |r: &PackChunkRef| {
+            let held = live.entry(r.digest.clone()).or_insert_with(|| r.clone());
+            if !on_disk.contains(&held.pack_id) && on_disk.contains(&r.pack_id) {
+                *held = r.clone();
+            }
+        };
         for entry in base_manifest.files.values() {
             for r in &entry.chunks {
-                live.entry(r.digest.clone()).or_insert_with(|| r.clone());
+                name(r);
             }
         }
 
@@ -1758,7 +1769,7 @@ impl<S: LooseObjectSource + 'static> PackedObjectStorage<S> {
         for entries in base_manifest.conflicts.values() {
             for entry in entries {
                 for r in &entry.chunks {
-                    live.entry(r.digest.clone()).or_insert_with(|| r.clone());
+                    name(r);
                 }
             }
         }
@@ -1772,7 +1783,7 @@ impl<S: LooseObjectSource + 'static> PackedObjectStorage<S> {
         for entries in base_manifest.versions.values() {
             for entry in entries {
                 for r in &entry.chunks {
-                    live.entry(r.digest.clone()).or_insert_with(|| r.clone());
+                    name(r);
                 }
             }
         }
@@ -1780,20 +1791,19 @@ impl<S: LooseObjectSource + 'static> PackedObjectStorage<S> {
         // And the files deleted and still kept: what holds them until they are
         // put back, deleted for good, or expire is that they are named here.
         for r in base_manifest.deleted_entries().flat_map(|entry| &entry.chunks) {
-            live.entry(r.digest.clone()).or_insert_with(|| r.clone());
+            name(r);
         }
 
         // Packs are fixed-size, so capacity is the denominator for every live
         // fraction and no pack has to be opened to be measured.
         let capacity = crate::pack::max_payload();
-        let (on_disk, packs_unadmitted) = self.listed_packs("compaction").await?;
 
         // History segments are live too, and the manifest names them: `log` is
         // the liveness set. A segment chunk *not* listed there is collectable —
         // which is exactly how a snapshot retires the segments it subsumes,
         // by writing a shorter list.
         for r in &base_manifest.log {
-            live.entry(r.digest.clone()).or_insert_with(|| r.clone());
+            name(r);
         }
 
         let mut live_bytes: HashMap<PackId, usize> = HashMap::new();
@@ -2566,10 +2576,13 @@ impl<S: LooseObjectSource + 'static> PackedObjectStorage<S> {
         for d in &deletes {
             contents.entry(d.path).or_default().extend(d.parent);
         }
+        // The log says which paths are deleted. One it has a file at whose place
+        // is not known here yet is in no manifest, and is not one of them.
+        let live_paths: BTreeSet<&str> = state.live().map(|(path, _)| path).collect();
         let mut let_go: BTreeSet<PackId> = BTreeSet::new();
         for m in std::iter::once(&base).chain(&manifests) {
             for (path, deleted) in &contents {
-                let is_deleted = !holding.files.contains_key(*path);
+                let is_deleted = !live_paths.contains(path);
                 let nothing_held = is_deleted && !holding.deleted.contains_key(*path);
                 let versions = m.versions.get(*path).filter(|_| is_deleted).into_iter().flatten();
                 let gone = m
@@ -9958,6 +9971,113 @@ mod tests {
         assert_eq!(s.remove_owed().await.unwrap(), 0);
     }
 
+    /// The manifest of every generation `s` keeps that can be gone back to. One
+    /// whose manifest's pack was swept cannot be.
+    async fn kept_manifests(s: &TestStore) -> Vec<Manifest> {
+        let mut kept = Vec::new();
+        for (_, key) in superblock_keys(&*s.inner).await.unwrap() {
+            let Ok(sb) = read_superblock_checked(&*s.inner, &s.k_pack, &key).await.unwrap() else {
+                panic!("{key} does not open");
+            };
+            match s.read_framed_chunk(&sb.manifest).await {
+                Ok(framed) => kept.push(Manifest::from_chunk(&framed).unwrap()),
+                Err(ObjectStorageError::NotFound(_)) => {}
+                Err(e) => panic!("{key}: {e}"),
+            }
+        }
+        assert!(!kept.is_empty());
+        kept
+    }
+
+    async fn kept_generations_name(s: &TestStore, path: &str) -> bool {
+        kept_manifests(s).await.iter().any(|m| m.entries_at(path).next().is_some())
+    }
+
+    /// After removal no generation this device keeps names the file, or a pack
+    /// that held it, so none of them can bring either back.
+    #[tokio::test]
+    async fn after_removal_no_kept_generation_names_the_file() {
+        let (s, _, _) = beside_a_live_file().await;
+        s.delete_for_good(&deleted_ids(&s).await).await.unwrap();
+        assert!(kept_generations_name(&s, TRIP).await, "the generation before does not name it, so this shows nothing");
+        let packs = owed(&s).await;
+        assert!(!packs.is_empty());
+        s.remove_owed().await.unwrap();
+        assert!(!kept_generations_name(&s, TRIP).await);
+        for m in kept_manifests(&s).await {
+            assert!(packs_named(&m).is_disjoint(&packs), "generation {} names a pack that held it", m.generation);
+        }
+    }
+
+    /// A chunk that is here in a pack owed removal, and that another file names
+    /// in a pack this device does not hold, stays here: the file that read it
+    /// from here still does.
+    #[tokio::test]
+    async fn a_chunk_also_named_in_a_pack_not_here_stays_on_this_device() {
+        let (a, b) = (device("did:kel:zA"), device("did:kel:zB"));
+        let shared = noise(3_000_000, 60);
+        let ending = |tail: u64| [shared.clone(), noise(200_000, tail)].concat();
+        let (here, elsewhere) = (ending(61), ending(62));
+        b.put(Path::new(TRIP), &noise(300_000, 63)).await.unwrap();
+        b.put(Path::new("files/y.bin"), &here).await.unwrap();
+        b.pack_loose().await.unwrap();
+        b.delete_kept(&[Path::new(TRIP)]).await.unwrap();
+        let gone = chunks_kept(&b, TRIP).await;
+
+        // Of A's file, B holds the index and not the content.
+        a.put(Path::new("files/a.bin"), &elsewhere).await.unwrap();
+        a.pack_loose().await.unwrap();
+        for m in a.inner.list_sealed(Path::new(PACK_PREFIX)).await.unwrap() {
+            if !is_content_pack(&m.key) {
+                let blob = a.inner.get_sealed(Path::new(&m.key)).await.unwrap();
+                b.inner.put_sealed(Path::new(&m.key), &blob).await.unwrap();
+            }
+        }
+        b.reconcile().await.unwrap().unwrap();
+        let (theirs, ours) = (chunks_of(&b, "files/a.bin").await, chunks_of(&b, "files/y.bin").await);
+        assert!(theirs.iter().any(|c| ours.contains(c)), "the files share no chunk, so this shows nothing");
+
+        b.delete_for_good(&deleted_ids(&b).await).await.unwrap();
+        assert!(!owed(&b).await.is_empty());
+        b.remove_owed().await.unwrap();
+        assert!(!held_anywhere(&b, &gone).await);
+        holds(&b, "files/y.bin", Some(&here), "beside the removal").await;
+    }
+
+    /// A path the log has a file at is not a deleted one, though where the file
+    /// is has not arrived: what this device holds of the path stays.
+    #[tokio::test]
+    async fn a_path_whose_file_has_not_arrived_is_not_taken_for_deleted() {
+        let (a, b) = (device("did:kel:zA"), device("did:kel:zB"));
+        write_packed(&b, TRIP, &noise(200_000, 64)).await;
+        let version = chunks_of(&b, TRIP).await;
+        b.set_keep_versions(Path::new(TRIP), true).await.unwrap();
+        write_packed(&b, TRIP, b"second").await;
+        ship_packs(&b, &a).await;
+        a.reconcile().await.unwrap().unwrap();
+        a.delete_kept(&[Path::new(TRIP)]).await.unwrap();
+        write_packed(&a, TRIP, b"third").await;
+
+        // The log arrives, and no manifest.
+        let mut n = 1;
+        for m in a.inner.list_sealed(Path::new(PACK_PREFIX)).await.unwrap() {
+            if is_content_pack(&m.key) {
+                continue;
+            }
+            let plaintext = open_pack(&a.k_pack, &a.inner.get_sealed(Path::new(&m.key)).await.unwrap()).unwrap();
+            for (_, framed) in scan_chunks(&plaintext) {
+                if matches!(unframe_chunk(framed), Ok((ChunkKind::HistorySegment, _))) {
+                    plant_index_chunk(&b, n, framed).await;
+                    n += 1;
+                }
+            }
+        }
+        let read = b.reconcile().await.unwrap().unwrap();
+        assert_eq!(read.paths_pending_content, 1);
+        b.remove_owed().await.unwrap();
+        assert!(held_anywhere(&b, &version).await, "a version went with a delete the path was written after");
+    }
+
     /// Compaction alone rewrites no pack that is mostly live. Owed removal, one
     /// is rewritten; and stopped after any of the three commits, the next call
     /// finishes.
@@ -10000,9 +10120,15 @@ mod tests {
                 s.invalidate_manifest_cache();
             }
             s.remove_owed().await.unwrap();
-            s.compact().await.unwrap();
+            if commits > 2 {
+                // Nothing is owed after the last commit. What is left is a pack
+                // nothing names, which is any compaction's to sweep.
+                assert!(held_anywhere(&s, &gone).await, "the sweep had run, so this shows nothing");
+                s.compact().await.unwrap();
+            }
             assert!(!held_anywhere(&s, &gone).await, "stopped after {commits}");
             assert!(owed(&s).await.is_empty());
+            assert!(!kept_generations_name(&s, TRIP).await, "stopped after {commits}");
             holds(&s, "files/large.bin", Some(&large), "beside the removal").await;
         }
     }
