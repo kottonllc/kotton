@@ -10,7 +10,6 @@
 //! restores no key.
 
 use super::*;
-use kotton_app::daemon::apps::OccupantHost as _;
 use kotton_session::lock_policy;
 use kotton_wire::ipc::LockMode;
 
@@ -220,26 +219,11 @@ async fn a_passphrase_sealed_but_not_recorded_opens_no_session_once_the_keys_are
     }
     assert_eq!(sessions_for(&ctx, "alice"), held, "the arm kept no session");
 
-    let host = occupant_host::occupant_host(
-        &ctx.runtime,
-        &ctx.users,
-        &ctx.sessions,
-        &ctx.base,
-        &ctx.db,
-        &ctx.record_stores,
-        &ctx.ceremonies,
-        &ctx.user_dbs,
-        &ctx.event_log_tasks,
-        &ctx.gates,
-        &ctx.device_db,
-        &ctx.connected_peers,
-    );
-    let err = host
-        .unlock_with_pin("alice", OLD)
+    let err = front_door::unlock(&ctx, "alice", OLD)
         .await
-        .expect_err("the lock screen's door refuses the same unlock");
+        .expect_err("the window's door refuses the same unlock");
     assert!(format!("{err:?}").contains("does not open under it"), "and says why: {err:?}");
-    assert_eq!(sessions_for(&ctx, "alice"), held, "the lock screen's door kept no session");
+    assert_eq!(sessions_for(&ctx, "alice"), held, "the window's door kept no session");
 
     let (_, new_unlock) = unlocked(&ctx, NEW).await;
     assert!(

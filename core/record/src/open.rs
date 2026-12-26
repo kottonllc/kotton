@@ -75,7 +75,7 @@ pub struct Locked {
     pub by: LockedBy,
 }
 
-/// Why a locked account's key did not resolve. Both draw the unlock screen —
+/// Why a locked account's key did not resolve. Both ask for the credential —
 /// the distinction [`Locked`] exists to carry against a database that will not
 /// open — and they differ in what the person is told. `NoKey` is recoverable by
 /// a credential. `UnreadableStore` is recoverable only when the failure is
@@ -87,7 +87,7 @@ pub struct Locked {
 /// (`kotton id unlock <name> --repair`), restores from the copy and has the
 /// platform's store delete its entries (`kotton_identity::provisioning::repair_roots_from_vault`,
 /// `TASK-a-keychain-entry-that-fails-permanently-has-no-repair-verb-and-lockedby-says-it-is-recoverable`).
-/// The lock screen does not offer it yet
+/// The window does not offer it yet
 /// (`TASK-the-lock-screen-cannot-offer-the-repair-a-failing-keychain-entry-needs`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LockedBy {

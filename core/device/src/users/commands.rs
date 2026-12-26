@@ -259,7 +259,7 @@ pub async fn create_user(
     // credential and the OS keychain is defence-in-depth rather than the trust
     // boundary, which is what `os.rs` has always claimed it was.
     //
-    // It rests on two things: the unlock screen, and `records.db` and `agent.db`
+    // It rests on two things: the doors that take the credential, and `records.db` and `agent.db`
     // refusing when the master is unresolvable rather than opening *unencrypted*,
     // which would make a locked account read as a corrupt one.
     kotton_identity::provisioning::set_user_pin(rt, user_id, passphrase).await?;

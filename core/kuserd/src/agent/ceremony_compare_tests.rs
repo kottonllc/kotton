@@ -1,20 +1,17 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! **A contact pairing's digits reach the shell with no name beside them.**
+//! **A contact pairing's digits reach its stream with no name beside them.**
 //!
-//! The shell draws `RunnerPairingState::Compare` as the daemon maps it from the
-//! `PairShowCode` frame. A contact pairing's prompt carries no label on either
-//! side: the person compares the digits with the person who read them the code,
-//! and the contact is recorded under the name in the other side's signed
-//! identity record, read once the pairing completes. So whichever side alice is
-//! on, the `Compare` her shell would be pushed holds `peer_label: None`.
+//! A contact pairing's prompt carries no label on either side: the person
+//! compares the digits with the person who read them the code, and the contact
+//! is recorded under the name in the other side's signed identity record, read
+//! once the pairing completes. So whichever side alice is on, the
+//! `PairShowCode` on her stream holds `peer_label: None`.
 //!
 //! Through the daemon and loopback relay of [`super`]: alice's stream is opened
 //! by the streamed door's `answer`, and bob is the other half of the ceremony
 //! itself (`contact_pairing::run_joiner` or `run_issuer`), saying yes at once.
 
 use super::*;
-use crate::agent::ceremony::as_state;
-use kotton_wire::runner::RunnerPairingState;
 
 /// Alice's `ContactPairJoin` of `code`, opened through the streamed door's
 /// `answer`, as `alice_starts` opens her start.
@@ -48,27 +45,14 @@ fn bob_starts(relay_url: &str, code: &str) -> tokio::task::JoinHandle<anyhow::Re
     })
 }
 
-/// The `Compare` alice's shell would be pushed: the `PairShowCode` frame on
-/// `stream`, mapped as the ceremony maps every frame it pushes.
-async fn compared(stream: &mut mpsc::Receiver<UserResponse>) -> RunnerPairingState {
+/// The label beside the six digits alice's stream shows her.
+async fn label_shown(stream: &mut mpsc::Receiver<UserResponse>) -> Option<String> {
     loop {
         match next(stream, "the six digits").await {
-            frame @ UserResponse::PairShowCode { .. } => {
-                return as_state(frame).expect("the digits are a frame the shell is pushed");
-            }
+            UserResponse::PairShowCode { peer_label, .. } => return peer_label,
             UserResponse::PairFailed { reason } => panic!("the ceremony failed before the digits: {reason}"),
             _ => {}
         }
-    }
-}
-
-fn holds_no_label(state: RunnerPairingState, side: &str) {
-    match state {
-        RunnerPairingState::Compare { digits, peer_label } => {
-            assert_eq!(digits.len(), 6, "the digits are six, zero-padded: {digits:?}");
-            assert_eq!(peer_label, None, "a contact pairing's {side} was shown a name beside the digits");
-        }
-        other => panic!("the digits mapped to {other:?}, not Compare"),
     }
 }
 
@@ -84,7 +68,7 @@ async fn a_contact_join_compares_with_no_label() {
     let issuer = bob_starts(&relay.url, &code);
     let mut stream = alice_joins(&ctx, &conn, &code).await;
 
-    holds_no_label(compared(&mut stream).await, "joiner");
+    assert_eq!(label_shown(&mut stream).await, None, "a contact pairing's joiner was shown a name beside the digits");
     issuer.abort();
 }
 
@@ -100,6 +84,6 @@ async fn a_contact_start_compares_with_no_label() {
     let code = advertised(&mut stream).await;
     let joiner = bob_joins(&relay.url, &code);
 
-    holds_no_label(compared(&mut stream).await, "issuer");
+    assert_eq!(label_shown(&mut stream).await, None, "a contact pairing's issuer was shown a name beside the digits");
     joiner.abort();
 }

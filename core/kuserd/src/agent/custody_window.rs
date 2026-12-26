@@ -178,6 +178,8 @@ pub struct PersonGates {
     gates: Arc<std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<Person>>>>>,
     /// A shutdown has begun: no door is given a lock from now on.
     closed: Arc<std::sync::atomic::AtomicBool>,
+    /// How many times each person has been closed ([`Self::closes`]).
+    closes: Arc<tokio::sync::watch::Sender<HashMap<String, u64>>>,
     /// Where a case holds a call at a named point ([`holds`]).
     #[cfg(test)]
     pub(crate) holds: Arc<holds::Holds>,
@@ -439,6 +441,13 @@ impl PersonGates {
     pub(crate) fn close(&self) -> Vec<String> {
         self.closed.store(true, std::sync::atomic::Ordering::SeqCst);
         self.gates.lock().unwrap().keys().cloned().collect()
+    }
+
+    /// How many times each person has been closed in this daemon's life, and word of the
+    /// next: a count, so that a person closed and open again by the time it is read is still
+    /// one who was closed.
+    pub(crate) fn closes(&self) -> tokio::sync::watch::Receiver<HashMap<String, u64>> {
+        self.closes.subscribe()
     }
 
     /// Whether a lock has been made for `user_id` and not gone with them.
@@ -727,13 +736,16 @@ async fn close_held(held: &mut PersonHeld, residence: Residence<'_>, end: End) -
 /// person's lock: the person leaves their standing (`DeviceRuntime::person_leaves`),
 /// the store resident for them is rebuilt with no key and read to hold none, or
 /// taken out of the registry ([`rebuild_cold`]), and their open databases are
-/// forgotten ([`forget_open_databases`]).
+/// forgotten ([`forget_open_databases`]). Then the close is counted
+/// ([`PersonGates::closes`]), which is what ends the desk and the apps started for
+/// them and has the window ask again.
 async fn leave_and_close_stores(held: &mut PersonHeld, residence: Residence<'_>) {
     let user_id = held.user_id.clone();
     let user_id = user_id.as_str();
     residence.runtime.person_leaves(user_id);
     rebuild_cold(held, residence.runtime, residence.users).await;
     forget_open_databases(residence.user_dbs, residence.record_stores, residence.event_log_tasks, user_id).await;
+    residence.gates.closes.send_modify(|closes| *closes.entry(user_id.to_owned()).or_default() += 1);
 }
 
 /// Close custody for one identity now, on request rather than on the clock
@@ -861,7 +873,7 @@ async fn forget_open_databases(
 }
 
 /// **An unlock, one function for both doors that open a person**: the
-/// `UnlockWithPin` arm and the lock screen's `open_session`, each of which has
+/// `UnlockWithPin` arm and the window's `front_door::unlock`, each of which has
 /// verified the credential before it calls. Takes the person's lock and, under
 /// it, restores the roots from the sealed copy where memory custody does not
 /// hold them ([`restore_roots_if_absent`]) — or, with `repair`, restores them and
@@ -944,8 +956,7 @@ pub async fn open_person(
 /// it. Without this the unlock answers *ok* while every read against that
 /// person keeps being refused, and quietly: `list_members` turns its error into
 /// an empty list. Both doors reach it through [`open_person`] — the IPC
-/// `UnlockWithPin` arm and the occupant host's `open_session`, the door the lock
-/// screen uses — or the relaunch that follows a correct passphrase lands on a
+/// `UnlockWithPin` arm and the window's `front_door::unlock` — or the relaunch that follows a correct passphrase lands on a
 /// desk over a store with no key: an account row with a fingerprint, no roots,
 /// and a Networking notice saying the node holds none. One function, two doors,
 /// so the two cannot disagree. It runs under the person's lock, which it is
@@ -1084,7 +1095,7 @@ async fn rebuild_cold(held: &mut PersonHeld, runtime: &DeviceRuntime, users: &Us
 /// After a credential is proved: restore the operational roots from the sealed
 /// copy when memory custody does not hold them. The one presence check both
 /// doors make, inside [`open_person`] and under the person's lock — the
-/// `UnlockWithPin` arm and the lock screen's `open_session` — so the two cannot
+/// `UnlockWithPin` arm and the window's `front_door::unlock` — so the two cannot
 /// disagree about what "absent" means.
 ///
 /// A copy that does not open under the credential the record accepted is an
@@ -1203,12 +1214,6 @@ pub(crate) mod holds {
     pub const CLOSE_TAKING: &str = "close-taking";
     /// A request on a session, once the gate has passed it, before its verb.
     pub const ANSWERING: &str = "answering";
-    /// A ceremony's or a join's read, at its tick, of whether its person holds a session.
-    pub const PERSON_TICK: &str = "person-tick";
-    /// A ceremony's or a join's read, before it pushes a frame, of whether its person holds a
-    /// session.
-    pub const PERSON_FRAME: &str = "person-frame";
-
     /// One hold: reached once, then waits for its release.
     pub struct Hold {
         reached: watch::Sender<bool>,
@@ -2632,27 +2637,6 @@ mod tests {
             assert!(matches!(left, UserResponse::HandlerNotFound { .. }), "the handler stands: {left:?}");
         }
 
-        /// **A recovery ends the desk's join at once, not at the next read.** Alice is open,
-        /// and the desk admits for her a code whose far side answers nothing. The join's
-        /// reads of whether she holds a session, at its tick and at its first frame, are each
-        /// held before they read, so no read can end it. Her recovery ends every session of
-        /// hers: when it has answered `Recovered`, the join is entered no more.
-        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-        async fn a_recovery_ends_the_desks_join_at_once() {
-            let temp = tempfile::tempdir().unwrap();
-            let (daemon, phrase) = alice_with_a_phrase_open(temp.path(), Arc::new(kotton_secret::MemorySecrets::new())).await;
-            let ctx = daemon.agent_context();
-            let (code, _udp) = crate::agent::ceremony_ends_tests::a_code_nobody_answers().await;
-            let tick = ctx.gates.holds.hold(holds::PERSON_TICK, "alice");
-            let frame = ctx.gates.holds.hold(holds::PERSON_FRAME, "alice");
-            crate::agent::ceremony_ends_tests::the_desk_admits(&ctx, &code, &frame).await;
-            tokio::time::timeout(ENDS_WITHIN, tick.reached()).await.expect("the join's tick never read whether alice holds a session");
-
-            let recovered = send(&ctx, &conn(), recover_request(&phrase)).await;
-            assert!(matches!(recovered, UserResponse::Recovered { .. }), "she is recovered: {recovered:?}");
-            assert_eq!(ctx.ceremonies.runs_for("alice").await, (false, false), "the join is entered after her recovery");
-        }
-
         /// Where a case's store fetches a pack it does not keep: the packs it was handed,
         /// and how many times it was asked.
         struct Drive {
@@ -3204,7 +3188,6 @@ mod tests {
         use super::repair::*;
         use super::*;
         use crate::agent::*;
-        use kotton_app::daemon::apps::OccupantHost as _;
         use kotton_wire::ipc::{CustodyState, StandingState};
 
         /// Every root of alice's her copy seals, in the platform's store in the
@@ -3357,21 +3340,7 @@ mod tests {
                         other => panic!("at {door}: {other:?}"),
                     },
                     _ => {
-                        let host = occupant_host::occupant_host(
-                            &ctx.runtime,
-                            &ctx.users,
-                            &ctx.sessions,
-                            &ctx.base,
-                            &ctx.db,
-                            &ctx.record_stores,
-                            &ctx.ceremonies,
-                            &ctx.user_dbs,
-                            &ctx.event_log_tasks,
-                            &ctx.gates,
-                            &ctx.device_db,
-                            &ctx.connected_peers,
-                        );
-                        host.unlock_with_pin("alice", PASSPHRASE).await.map(drop).map_err(|e| format!("{e:?}"))
+                        front_door::unlock(&ctx, "alice", PASSPHRASE).await.map(drop).map_err(|e| format!("{e:?}"))
                     }
                 }
             })
@@ -3388,10 +3357,10 @@ mod tests {
             refused_at("UnlockWithPin").await;
         }
 
-        /// The same, in its own run, at the lock screen's door.
+        /// The same, in its own run, at the window's door.
         #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-        async fn an_unlock_whose_arm_finds_nothing_held_is_refused_at_the_lock_screen() {
-            refused_at("the lock screen").await;
+        async fn an_unlock_whose_arm_finds_nothing_held_is_refused_at_the_window() {
+            refused_at("the window").await;
         }
 
         async fn refused_at(door: &'static str) {

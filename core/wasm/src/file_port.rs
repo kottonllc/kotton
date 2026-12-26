@@ -130,20 +130,20 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::host_channel::test_daemon::{answering, names_only, created, session, CREATED, TOKEN};
+    use crate::host_channel::test_daemon::{answering, names_only, person, surface_failed, PERSON, SAID};
 
     /// A reply this port did not ask for is named, and nothing it holds is said.
     #[tokio::test]
     async fn a_reply_of_another_kind_is_named_and_not_shown() {
-        let err = StdioFilePort::new(answering(created()))
+        let err = StdioFilePort::new(answering(person()))
             .read("/notes/today.md".into(), 0, 1)
             .await
             .unwrap_err();
-        names_only(&err, "files.read", "AuthIdentity", &[CREATED]);
-        let err = StdioFilePort::new(answering(session()))
+        names_only(&err, "files.read", "AuthIdentityRead", &[PERSON]);
+        let err = StdioFilePort::new(answering(surface_failed()))
             .kind("/notes".into())
             .await
             .unwrap_err();
-        names_only(&err, "files.kind", "AuthSession", &[TOKEN]);
+        names_only(&err, "files.kind", "SurfaceFailed", &[SAID]);
     }
 }

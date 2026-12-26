@@ -9,7 +9,6 @@
 //! person's only in case.
 
 use super::*;
-use kotton_app::daemon::apps::OccupantHost as _;
 use kotton_sys::secret::{SecretsResult, SecretsStore};
 use kotton_wire::ipc::SecretText;
 
@@ -141,7 +140,7 @@ fn doors(user_id: &str) -> Vec<UserRequest> {
 /// id, before it takes a lock or reads a file.** Alice is registered and open.
 /// Each such door is asked for `Alice`: through the gate, from alice's own
 /// connection; past it, as the gate hands a verb on, where the door's own
-/// refusal is the rule's; and at the lock screen's door. Each is refused; no
+/// refusal is the rule's; and at the window's door. Each is refused; no
 /// lock is made for `Alice`, nothing under `users/Alice` exists, and the
 /// platform's store is asked nothing under that spelling. Alice is as she was.
 #[tokio::test]
@@ -173,25 +172,10 @@ async fn every_door_that_takes_a_persons_lock_refuses_a_name_that_is_not_a_user_
             other => panic!("{door} is refused by the rule: {other:?}"),
         }
     }
-    let host = super::super::occupant_host::occupant_host(
-        &ctx.runtime,
-        &ctx.users,
-        &ctx.sessions,
-        &ctx.base,
-        &ctx.db,
-        &ctx.record_stores,
-        &ctx.ceremonies,
-        &ctx.user_dbs,
-        &ctx.event_log_tasks,
-        &ctx.gates,
-        &ctx.device_db,
-        &ctx.connected_peers,
-    );
-    let err = host
-        .unlock_with_pin(SPELLED, PASSPHRASE)
+    let err = super::super::front_door::unlock(&ctx, SPELLED, PASSPHRASE)
         .await
-        .expect_err("the lock screen's door refuses the spelling");
-    assert!(format!("{err:?}").contains(&rule), "the lock screen's door refuses by the rule: {err:?}");
+        .expect_err("the window's door refuses the spelling");
+    assert!(format!("{err:?}").contains(&rule), "the window's door refuses by the rule: {err:?}");
 
     assert!(!ctx.gates.has_lock_for(SPELLED), "no lock is made for the spelling");
     assert!(!named_exactly(&ctx.base.join("users"), SPELLED), "nothing is written under users/{SPELLED}");

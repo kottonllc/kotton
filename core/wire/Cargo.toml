@@ -35,6 +35,9 @@ uuid = { version = "1.6", features = ["v4", "serde"] }
 # Error handling
 thiserror = "2.0"
 
+# `SecretText` zeroes its bytes when it is dropped. Already in the tree.
+zeroize = "1"
+
 # A recovery claim's tag is checked in constant time. Already in the tree (workspace-hack).
 subtle = "2.6"
 

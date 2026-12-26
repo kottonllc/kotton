@@ -11,7 +11,6 @@
 
 use std::sync::Arc;
 
-use kotton_app::daemon::apps::OccupantHost;
 use kotton_device::config::db::RelayChoice;
 use kotton_sys::ipc::IpcEndpoint;
 use kuserd::agent::Supervision;
@@ -83,7 +82,7 @@ async fn an_unlock_proves_the_persons_own_key_to_kdeviced() {
 
     // The unlock proves the key off its own path, so each is waited for.
     let at_austin = daemon_for(&env, &austin_did, &endpoint).await;
-    at_austin.occupant_host().unlock_with_pin("austin", TEST_PASSPHRASE).await.expect("austin unlocks");
+    at_austin.unlock_at_the_window("austin", TEST_PASSPHRASE).await.expect("austin unlocks");
     let mut operators = Vec::new();
     for _ in 0..200 {
         operators = kdeviced::db::operators_db::list(&db).await.unwrap();
@@ -97,7 +96,7 @@ async fn an_unlock_proves_the_persons_own_key_to_kdeviced() {
     assert_eq!((operators[0].did.as_str(), operators[0].person.as_deref()), (austins.as_str(), Some(austin_did.as_str())));
 
     let at_ana = daemon_for(&env, &ana_did, &endpoint).await;
-    at_ana.occupant_host().unlock_with_pin("ana", TEST_PASSPHRASE).await.expect("ana unlocks");
+    at_ana.unlock_at_the_window("ana", TEST_PASSPHRASE).await.expect("ana unlocks");
     let mut kept = None;
     for _ in 0..200 {
         kept = kdeviced::db::operators_db::kept_key(&db, &ana_did).await.unwrap();
@@ -151,7 +150,7 @@ async fn an_unlock_reaches_for_kdeviced_only_at_a_daemon_told_its_supervisor() {
     )
     .await
     .expect("an unsupervised daemon");
-    untold.occupant_host().unlock_with_pin("austin", TEST_PASSPHRASE).await.expect("austin unlocks");
+    untold.unlock_at_the_window("austin", TEST_PASSPHRASE).await.expect("austin unlocks");
     tokio::time::sleep(std::time::Duration::from_millis(500)).await;
     assert!(!holds_an_operator_key(&untold, "austin"), "an unsupervised unlock reached for kdeviced");
 
@@ -165,7 +164,7 @@ async fn an_unlock_reaches_for_kdeviced_only_at_a_daemon_told_its_supervisor() {
     )
     .await
     .expect("a daemon told its kdeviced");
-    told.occupant_host().unlock_with_pin("austin", TEST_PASSPHRASE).await.expect("austin unlocks");
+    told.unlock_at_the_window("austin", TEST_PASSPHRASE).await.expect("austin unlocks");
     let mut minted = false;
     for _ in 0..100 {
         if holds_an_operator_key(&told, "austin") {

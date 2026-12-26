@@ -37,6 +37,9 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 /// a test that plants an over-cap length header has to know where the cap is,
 /// and one that hard-codes a number of its own goes quietly stale the day the
 /// cap moves. Both ends of every inherited channel already share it.
+///
+/// It is the cap where the channel names none of its own. One that does reads with
+/// [`read_frame_within`] and writes with [`write_frame_within`].
 pub const MAX_FRAME_LEN: usize = 32 * 1024 * 1024;
 
 /// Serve requests over an inherited channel until the far end closes it.
@@ -130,12 +133,14 @@ pub enum FrameRead<T> {
 /// supervisor records what it read there.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Refusal {
-    /// The length header announced more than [`MAX_FRAME_LEN`]. Refused before
+    /// The length header announced more than the channel's cap. Refused before
     /// a byte of it is allocated, which is the whole reason the cap is checked
     /// on the header rather than after the read.
     OverLength {
         /// What the header claimed, so the report can say how far over it was.
         len: usize,
+        /// The channel's cap.
+        most: usize,
     },
     /// The body arrived whole and was not a value of the expected type.
     ///
@@ -190,9 +195,9 @@ pub enum Refusal {
 impl std::fmt::Display for Refusal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Refusal::OverLength { len } => write!(
+            Refusal::OverLength { len, most } => write!(
                 f,
-                "refused frame: length header of {len} bytes exceeds the {MAX_FRAME_LEN}-byte frame ceiling"
+                "refused frame: length header of {len} bytes exceeds the {most}-byte frame ceiling"
             ),
             Refusal::Undecodable { kind, line, column } => write!(
                 f,
@@ -231,6 +236,15 @@ where
     T: for<'de> Deserialize<'de>,
     R: AsyncRead + Unpin,
 {
+    read_frame_within(reader, MAX_FRAME_LEN).await
+}
+
+/// [`read_frame`], on a channel whose frames are at most `most` bytes.
+pub async fn read_frame_within<T, R>(reader: &mut R, most: usize) -> FrameRead<T>
+where
+    T: for<'de> Deserialize<'de>,
+    R: AsyncRead + Unpin,
+{
     // Read the length prefix by hand rather than with `read_exact`, for the one
     // thing `read_exact` cannot say: whether *any* of it arrived. It reports the
     // same `UnexpectedEof` for a peer that closed between frames and one that
@@ -258,17 +272,17 @@ where
     }
     let len = u32::from_le_bytes(len_bytes) as usize;
 
-    if len > MAX_FRAME_LEN {
+    if len > most {
         // Logged here as well as returned: this end knows the number, and the
         // caller decides what to do about it. Nothing of the body is read, so
         // the channel is desynchronised from here on and the only sound move is
         // the one every caller makes — stop.
-        tracing::warn!(len, "inherited channel: frame exceeds MAX_FRAME_LEN; refusing");
-        return FrameRead::Refused(Refusal::OverLength { len });
+        tracing::warn!(len, most, "inherited channel: frame exceeds the channel's cap; refusing");
+        return FrameRead::Refused(Refusal::OverLength { len, most });
     }
 
-    let mut buffer = vec![0u8; len];
-    if reader.read_exact(&mut buffer).await.is_err() {
+    let mut buffer = zeroize::Zeroizing::new(vec![0u8; len]);
+    if reader.read_exact(&mut buffer[..]).await.is_err() {
         tracing::warn!(len, "inherited channel: frame truncated; refusing");
         return FrameRead::Refused(Refusal::TruncatedBody { expected: len });
     }
@@ -302,19 +316,63 @@ fn category_of(e: &serde_json::Error) -> &'static str {
 }
 
 /// Write one length-prefixed JSON frame and flush it.
+///
+/// A frame over [`MAX_FRAME_LEN`] is refused as [`frame_within`] refuses it.
 pub async fn write_frame<T, W>(writer: &mut W, value: &T) -> io::Result<()>
 where
     T: Serialize,
     W: AsyncWrite + Unpin,
 {
-    let json = serde_json::to_vec(value)
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-    let mut msg = Vec::with_capacity(4 + json.len());
-    msg.extend_from_slice(&(json.len() as u32).to_le_bytes());
-    msg.extend_from_slice(&json);
+    write_frame_within(writer, value, MAX_FRAME_LEN).await
+}
 
-    writer.write_all(&msg).await?;
+/// [`write_frame`], on a channel whose frames are at most `most` bytes.
+pub async fn write_frame_within<T, W>(writer: &mut W, value: &T, most: usize) -> io::Result<()>
+where
+    T: Serialize,
+    W: AsyncWrite + Unpin,
+{
+    let frame = frame_within(value, most)?;
+    writer.write_all(&frame).await?;
     writer.flush().await
+}
+
+/// The bytes of one frame, its length prefix first, for a writer that has to tell a frame
+/// that was never sent from a channel that broke.
+///
+/// Refused over `most`, whole and naming the cap: the reader refuses such a frame by its
+/// header and has no way to go on past it, so sending one would end the channel.
+pub fn frame_within<T: Serialize>(value: &T, most: usize) -> io::Result<zeroize::Zeroizing<Vec<u8>>> {
+    // Measured before it is made: one over the cap is never built, and the buffer never
+    // grows, which would leave a copy of a secret's bytes where it was.
+    let mut measured = Measured(0);
+    serde_json::to_writer(&mut measured, value).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    let Measured(len) = measured;
+    if len > most {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("over the limit: a frame of {len} bytes, where one may be {most}"),
+        ));
+    }
+    let prefix = u32::try_from(len).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    let mut frame = zeroize::Zeroizing::new(Vec::with_capacity(4 + len));
+    frame.extend_from_slice(&prefix.to_le_bytes());
+    serde_json::to_writer(&mut *frame, value).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    Ok(frame)
+}
+
+/// How many bytes were written to it.
+struct Measured(usize);
+
+impl io::Write for Measured {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.0 += bytes.len();
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -578,7 +636,7 @@ mod tests {
         let header_bytes = (over as u32).to_le_bytes();
         let mut header: &[u8] = &header_bytes;
         match super::read_frame::<Req, _>(&mut header).await {
-            FrameRead::Refused(Refusal::OverLength { len }) => assert_eq!(len, over),
+            FrameRead::Refused(Refusal::OverLength { len, most }) => assert_eq!((len, most), (over, MAX_FRAME_LEN)),
             other => panic!("expected an over-length refusal, got {other:?}"),
         }
 
@@ -614,10 +672,38 @@ mod tests {
         }
     }
 
+    /// **A frame at the cap crosses and one a byte over does not leave the sender**, which
+    /// writes nothing, so the channel is as it was. The reader refuses the same frame by its
+    /// header.
+    #[tokio::test]
+    async fn a_frame_over_the_channels_cap_is_refused_at_both_ends() {
+        const MOST: usize = 64;
+        let at = "a".repeat(MOST - 2);
+        let over = "a".repeat(MOST - 1);
+
+        let mut sent = Vec::new();
+        let refused = write_frame_within(&mut sent, &over, MOST).await.expect_err("over the cap");
+        assert!(refused.to_string().contains("65 bytes") && refused.to_string().contains("64"), "{refused}");
+        assert!(sent.is_empty(), "a refused frame left something on the channel");
+
+        write_frame_within(&mut sent, &at, MOST).await.expect("at the cap");
+        match read_frame_within::<String, _>(&mut &sent[..], MOST).await {
+            FrameRead::Frame(read) => assert_eq!(read, at),
+            other => panic!("expected the frame, got {other:?}"),
+        }
+        match read_frame_within::<String, _>(&mut &sent[..], MOST - 1).await {
+            FrameRead::Refused(Refusal::OverLength { len, most }) => assert_eq!((len, most), (MOST, MOST - 1)),
+            other => panic!("expected an over-length refusal, got {other:?}"),
+        }
+
+        let over = "a".repeat(MAX_FRAME_LEN - 1);
+        write_frame(&mut sent, &over).await.expect_err("over the cap of a channel that names none");
+    }
+
     /// Every refusal says what it was, in words a supervisor can record.
     #[test]
     fn a_refusal_names_its_cause() {
-        assert!(Refusal::OverLength { len: 34_603_008 }
+        assert!(Refusal::OverLength { len: 34_603_008, most: MAX_FRAME_LEN }
             .to_string()
             .contains("34603008"));
         let undecodable = Refusal::Undecodable {
@@ -636,7 +722,7 @@ mod tests {
             .contains("2 of 4 length bytes"));
         // And it is `InvalidData` when it becomes an `io::Error`: the bytes
         // were the problem, not the pipe.
-        let e: io::Error = Refusal::OverLength { len: 1 }.into();
+        let e: io::Error = Refusal::OverLength { len: 1, most: 0 }.into();
         assert_eq!(e.kind(), io::ErrorKind::InvalidData);
     }
 }

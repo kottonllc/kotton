@@ -8,7 +8,6 @@ use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 
 use kotton_schemas::{CapabilityGrant, CapabilityKind};
 use kotton_wire::ipc::types::InputEventPayload;
-use kotton_wire::ipc::SecretText;
 use kotton_wire::runner::{
     RunnerFileVerb, RunnerHostCall, RunnerHostReply, RunnerMessage, RunnerNetworkVerb,
     RunnerPathKind, RunnerRoots, RunnerThisDevice,
@@ -230,12 +229,12 @@ fn an_app_is_launched_spoken_to_and_ended() {
 #[test]
 fn what_the_runner_has_no_use_for_is_named_and_not_shown() {
     let mut runner = Runner::launched(&guest::app("", ""), &[], |_| {});
-    runner.reply(RunnerHostReply::AuthSession {
-        token: SecretText::new("hunter2"),
+    runner.reply(RunnerHostReply::SurfaceFailed {
+        message: "hunter2".into(),
     });
     let said = runner.error();
     assert!(
-        said.contains("AuthSession") && !said.contains("hunter2"),
+        said.contains("SurfaceFailed") && !said.contains("hunter2"),
         "{said}"
     );
     runner.message("still here");
@@ -401,8 +400,8 @@ fn an_app_is_not_shown_a_reply_to_another_call() {
     runner.call();
     runner.reply(RunnerHostReply::FileKind { kind: None });
     runner.call();
-    runner.reply(RunnerHostReply::AuthIdentity {
-        did: "did:kel:EHarbourGateCodeIs4417".into(),
+    runner.reply(RunnerHostReply::NetworkFailed {
+        message: "did:kel:EHarbourGateCodeIs4417".into(),
     });
     let said = String::from_utf8(runner.said()).unwrap();
     assert!(

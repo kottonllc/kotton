@@ -8,10 +8,13 @@
 //! 4. `kuid` is started, and named in `sidecar_states`, only with the display server switched on.
 
 
-use crate::common::TestEnv;
+use crate::common::window::{put_a_desk_at, Window};
+use crate::common::{TestEnv, TEST_PASSPHRASE};
+use kotton_app::daemon::apps::{launch_desk, LongLivedInstance};
 use kotton_sys::ipc::IpcEndpoint;
 use kotton_wire::KuidRequest;
 use kotton_wire::{UserRequest, UserResponse};
+use base64::prelude::{Engine as _, BASE64_STANDARD};
 use kotton_ipc::IpcClient;
 
 const USER: &str = "kuid_surface_test";
@@ -254,120 +257,23 @@ async fn an_install_or_a_launch_starts_no_display_server_until_it_is_switched_on
     }
 }
 
-// ---------------------------------------------------------------------------
-// First run: a machine with no identity still has something to draw
-// ---------------------------------------------------------------------------
-
-/// The pre-identity shell path refuses to run once anybody is resident.
-///
-/// `app_launch_system_shell` grants `world occupant` — the `auth` interface,
-/// `create-identity` — to a fixed path with no designation behind it, because
-/// before an identity exists there is nobody whose designation could be
-/// consulted. That is only defensible while it *is* nobody. The moment a user
-/// exists, their `app_roles` row is the answer and this path must be closed.
-///
-/// The check lives in the function that grants the authority rather than only at
-/// the daemon call site that reads the registry, so this test calls it directly.
-#[tokio::test]
-async fn the_pre_identity_shell_refuses_once_a_user_exists() {
-    use kotton_app::daemon::apps::app_launch_system_shell;
-
-    let base = tempfile::tempdir().expect("tempdir");
-    let host = crate::common::NullAppHost::default();
-    let live = std::sync::Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new()));
-
-    let err = app_launch_system_shell(&host, base.path(), live, None, Some("alice"))
-        .await
-        .expect_err("a resident user must close this path");
-
-    let msg = err.to_string();
-    assert!(
-        msg.contains("alice") && msg.contains("app_roles"),
-        "the refusal should name who is resident and what decides instead, got: {msg}"
-    );
-}
-
-/// With nobody resident, the same call gets as far as looking for the shell.
-///
-/// The point is the *reason* it fails on an empty base dir: not "no user", not
-/// "no registry", but a named missing file. Before this path existed the failure
-/// was three layers earlier and said `no user loaded on this daemon` — a fresh
-/// machine could not get far enough to discover it had nothing to draw.
-#[tokio::test]
-async fn with_nobody_resident_the_shell_is_looked_for_on_disk() {
-    use kotton_app::daemon::apps::{app_launch_system_shell, system_shell_dir};
-
-    let base = tempfile::tempdir().expect("tempdir");
-    let host = crate::common::NullAppHost::default();
-    let live = std::sync::Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new()));
-
-    let err = app_launch_system_shell(&host, base.path(), live, None, None)
-        .await
-        .expect_err("an empty base dir has no shell staged");
-
-    let msg = err.to_string();
-    assert!(
-        msg.contains("no system shell at"),
-        "expected a named missing path, got: {msg}"
-    );
-    assert!(
-        msg.contains(&system_shell_dir(base.path()).display().to_string()),
-        "the error should name the directory it looked in, got: {msg}"
-    );
-}
-
 // ── An app may hold many surfaces (RFC-0087 stage 2) ─────────────────────────
 
-/// The system shell's manifest, as the daemon parses it.
+/// Start the desk on `host`, with the mock runner standing in for it.
 ///
-/// The shell itself is not in this repository, so its manifest is held here as a
-/// fixture (`tests/fixtures/shell-manifest/manifest.toml`). It is the one input these
-/// cases take from the shell, and it is what `app_launch_system_shell` reads: a
-/// manifest the daemon stops accepting fails here.
-fn shell_manifest() -> std::path::PathBuf {
-    std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/shell-manifest/manifest.toml")
+/// The program is a placeholder, which the mock never loads: what is under test is the
+/// **daemon's** half of `create-surface`: minting, opening, the cap, and which surface each
+/// patch reaches. The runner's half is held in `core/wasm`'s tests, at the function a
+/// component's call lands on.
+async fn the_desk_on(host: &crate::common::NullAppHost, live: &Live) -> std::io::Result<()> {
+    let (base, beside) = (tempfile::tempdir()?, tempfile::tempdir()?);
+    crate::common::window::put_a_desk_at(beside.path());
+    let live = std::sync::Arc::clone(live);
+    launch_desk(host, base.path(), beside.path(), live, "owner", &crate::common::NullOccupant).await
 }
 
-/// Stage a system shell the mock runner can be launched as, and return its base
-/// directory.
-///
-/// The wasm is a placeholder: the mock runner never loads a component, so what
-/// is under test here is the **daemon's** half of `create-surface` — minting,
-/// opening, the cap, and which surface each patch reaches. The runner's half
-/// is held in `core/wasm`'s tests, at the function a component's call lands on. The real
-/// runner and a real component are built here, and `guest_files` runs them; this test is
-/// about a wire and needs neither.
-fn stage_a_shell_for_the_mock() -> tempfile::TempDir {
-    use kotton_app::daemon::apps::system_shell_dir;
-    let manifest = shell_manifest();
-    let base = tempfile::tempdir().expect("tempdir");
-    let dir = system_shell_dir(base.path());
-    std::fs::create_dir_all(&dir).expect("stage dir");
-    std::fs::write(dir.join("app.wasm"), b"not a component").expect("stage wasm");
-    std::fs::copy(&manifest, dir.join("manifest.toml")).expect("stage manifest");
-    base
-}
-
-/// Install the system shell into `user`'s store by hand, through the person's own
-/// install verb: the fixture manifest (see [`shell_manifest`]) and a placeholder module.
-///
-/// This repository builds no shell and the daemon installs none, so these cases make the
-/// record themselves. `app_install` hashes and stores the bytes without opening them as a
-/// component, and the mock runner never loads them, so the record is the one a real shell's
-/// install makes. The by-hand step adds one thing: it sets the `shell` role when the
-/// registry has none.
-async fn install_the_shell_by_hand(client: &mut kotton::KottonClient, user: &str) {
-    use crate::common::InstallApprovingAll as _;
-    let manifest = std::fs::read_to_string(shell_manifest()).expect("read the shell's manifest");
-    let (app_id, _, _) = client
-        .app_install_approving_all(user, manifest, b"not a component".to_vec())
-        .await
-        .expect("the shell installs through the person's own verb");
-    assert_eq!(app_id, "sh.kotton.shell", "the fixture is the system shell's manifest");
-    if client.app_get_role("shell").await.expect("app_get_role").is_none() {
-        client.app_set_role("shell", &app_id).await.expect("app_set_role");
-    }
-}
+/// The instances a daemon keeps, by the name each is kept under.
+type Live = std::sync::Arc<tokio::sync::Mutex<std::collections::HashMap<String, LongLivedInstance>>>;
 
 /// **An instance holds two surfaces, and each patch reaches its own.**
 ///
@@ -385,16 +291,13 @@ async fn install_the_shell_by_hand(client: &mut kotton::KottonClient, user: &str
 #[serial_test::serial]
 #[allow(unsafe_code)] // env::set_var is unsafe in Rust 1.81+; serialised by #[serial]
 async fn two_surfaces_of_one_instance_each_get_their_own_patch() {
-    use kotton_app::daemon::apps::app_launch_system_shell;
-
-    let base = stage_a_shell_for_the_mock();
     // SAFETY: serialised by `#[serial]`; cleared before the assertions so a
     // panic cannot leave the mode set for another test.
     unsafe { std::env::set_var("MOCK_RUNNER_MODE", "two-surfaces") };
 
     let host = crate::common::NullAppHost::default();
-    let live = std::sync::Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new()));
-    let resp = app_launch_system_shell(&host, base.path(), live, None, None).await;
+    let live = Live::default();
+    let resp = the_desk_on(&host, &live).await;
     unsafe { std::env::remove_var("MOCK_RUNNER_MODE") };
     resp.expect("a guest asking for a second surface must still launch");
 
@@ -448,15 +351,12 @@ async fn two_surfaces_of_one_instance_each_get_their_own_patch() {
 #[serial_test::serial]
 #[allow(unsafe_code)] // env::set_var is unsafe in Rust 1.81+; serialised by #[serial]
 async fn an_instance_cannot_hold_more_surfaces_than_the_cap() {
-    use kotton_app::daemon::apps::app_launch_system_shell;
-
-    let base = stage_a_shell_for_the_mock();
     // SAFETY: serialised by `#[serial]`; cleared before the assertions.
     unsafe { std::env::set_var("MOCK_RUNNER_MODE", "surface-storm") };
 
     let host = crate::common::NullAppHost::default();
-    let live = std::sync::Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new()));
-    let resp = app_launch_system_shell(&host, base.path(), live, None, None).await;
+    let live = Live::default();
+    let resp = the_desk_on(&host, &live).await;
     unsafe { std::env::remove_var("MOCK_RUNNER_MODE") };
     resp.expect("a guest that asks past the cap is answered, not killed");
 
@@ -489,16 +389,13 @@ async fn an_instance_cannot_hold_more_surfaces_than_the_cap() {
 #[serial_test::serial]
 #[allow(unsafe_code)] // env::set_var is unsafe in Rust 1.81+; serialised by #[serial]
 async fn a_launch_that_fails_closes_every_surface_it_opened() {
-    use kotton_app::daemon::apps::app_launch_system_shell;
-
-    let base = stage_a_shell_for_the_mock();
     // SAFETY: serialised by `#[serial]`; cleared before the assertions so a
     // panic cannot leave the mode set for another test.
     unsafe { std::env::set_var("MOCK_RUNNER_MODE", "surface-then-fail") };
 
     let host = crate::common::NullAppHost::default();
-    let live = std::sync::Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new()));
-    let resp = app_launch_system_shell(&host, base.path(), live.clone(), None, None).await;
+    let live = Live::default();
+    let resp = the_desk_on(&host, &live).await;
     unsafe { std::env::remove_var("MOCK_RUNNER_MODE") };
     resp.expect_err("the mock failed its init, so the launch must fail");
 
@@ -552,16 +449,13 @@ async fn a_launch_that_fails_closes_every_surface_it_opened() {
 #[serial_test::serial]
 #[allow(unsafe_code)] // env::set_var is unsafe in Rust 1.81+; serialised by #[serial]
 async fn the_desktop_opens_a_strip_on_each_edge_and_can_give_a_window_back() {
-    use kotton_app::daemon::apps::app_launch_system_shell;
-
-    let base = stage_a_shell_for_the_mock();
     let host = crate::common::NullAppHost::default();
 
     // SAFETY: serialised by `#[serial]`; cleared before the assertions so a panic cannot
     // leave the mode set for another test.
     unsafe { std::env::set_var("MOCK_RUNNER_MODE", "panels") };
-    let live = std::sync::Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new()));
-    let resp = app_launch_system_shell(&host, base.path(), live.clone(), None, None).await;
+    let live = Live::default();
+    let resp = the_desk_on(&host, &live).await;
     unsafe { std::env::remove_var("MOCK_RUNNER_MODE") };
     resp.expect("the designated app opening its panels must launch");
 
@@ -639,9 +533,6 @@ async fn the_desktop_opens_a_strip_on_each_edge_and_can_give_a_window_back() {
 #[serial_test::serial]
 #[allow(unsafe_code)] // env::set_var is unsafe in Rust 1.81+; serialised by #[serial]
 async fn the_designated_app_is_told_the_windows_in_the_hosts_words() {
-    use kotton_app::daemon::apps::app_launch_system_shell;
-
-    let base = stage_a_shell_for_the_mock();
     let notes = kotton_wire::SurfaceHandle::mint();
     let messages = kotton_wire::SurfaceHandle::mint();
 
@@ -664,8 +555,8 @@ async fn the_designated_app_is_told_the_windows_in_the_hosts_words() {
     // SAFETY: serialised by `#[serial]`; cleared before the assertions so a panic cannot
     // leave the mode set for another test.
     unsafe { std::env::set_var("MOCK_RUNNER_MODE", "window-list") };
-    let live = std::sync::Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new()));
-    let resp = app_launch_system_shell(&host, base.path(), live, None, None).await;
+    let live = Live::default();
+    let resp = the_desk_on(&host, &live).await;
     unsafe { std::env::remove_var("MOCK_RUNNER_MODE") };
     resp.expect("the designated app asking about windows must launch");
 
@@ -725,9 +616,8 @@ async fn the_designated_app_is_told_the_windows_in_the_hosts_words() {
 #[serial_test::serial]
 #[allow(unsafe_code)] // env::set_var is unsafe in Rust 1.81+; serialised by #[serial]
 async fn a_window_that_opens_or_closes_reaches_the_designated_app_as_a_nudge_carrying_nothing() {
-    use kotton_app::daemon::apps::{app_launch_system_shell, app_windows_changed};
+    use kotton_app::daemon::apps::app_windows_changed;
 
-    let base = stage_a_shell_for_the_mock();
     let editor = kotton_wire::SurfaceHandle::mint();
     let files = kotton_wire::SurfaceHandle::mint();
     let window = |handle, name: &str| kotton_wire::HostWindow {
@@ -742,9 +632,8 @@ async fn a_window_that_opens_or_closes_reaches_the_designated_app_as_a_nudge_car
 
     // SAFETY: serialised by `#[serial]`; cleared as soon as the launch returns.
     unsafe { std::env::set_var("MOCK_RUNNER_MODE", "window-nudge") };
-    let live = std::sync::Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new()));
-    let launched =
-        app_launch_system_shell(&host, base.path(), std::sync::Arc::clone(&live), None, None).await;
+    let live = Live::default();
+    let launched = the_desk_on(&host, &live).await;
     // The runner read the mode when it was spawned, so it is cleared here — before any
     // `expect` below can panic and leave it set for the next serial test.
     unsafe { std::env::remove_var("MOCK_RUNNER_MODE") };
@@ -753,11 +642,7 @@ async fn a_window_that_opens_or_closes_reaches_the_designated_app_as_a_nudge_car
     // What the guest paints in answer to one nudge, read back out of its patch.
     async fn nudge_and_read(
         host: &crate::common::NullAppHost,
-        live: &std::sync::Arc<
-            tokio::sync::Mutex<
-                std::collections::HashMap<String, kotton_app::daemon::apps::LongLivedInstance>,
-            >,
-        >,
+        live: &Live,
     ) -> serde_json::Value {
         host.committed.lock().unwrap().clear();
         app_windows_changed(host, std::sync::Arc::clone(live), None)
@@ -809,15 +694,13 @@ async fn a_window_that_opens_or_closes_reaches_the_designated_app_as_a_nudge_car
 #[serial_test::serial]
 #[allow(unsafe_code)] // env::set_var is unsafe in Rust 1.81+; serialised by #[serial]
 async fn a_launch_or_raise_asked_for_in_answer_to_the_nudge_is_not_served() {
-    use kotton_app::daemon::apps::{app_launch_system_shell, app_windows_changed};
+    use kotton_app::daemon::apps::app_windows_changed;
 
-    let base = stage_a_shell_for_the_mock();
     let host = crate::common::NullAppHost::default();
     // SAFETY: serialised by `#[serial]`; cleared as soon as the launch returns.
     unsafe { std::env::set_var("MOCK_RUNNER_MODE", "window-nudge-reaches") };
-    let live = std::sync::Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new()));
-    let launched =
-        app_launch_system_shell(&host, base.path(), std::sync::Arc::clone(&live), None, None).await;
+    let live = Live::default();
+    let launched = the_desk_on(&host, &live).await;
     unsafe { std::env::remove_var("MOCK_RUNNER_MODE") };
     launched.expect("the designated app must launch");
 
@@ -841,120 +724,69 @@ async fn a_launch_or_raise_asked_for_in_answer_to_the_nudge_is_not_served() {
 /// **The compositor's report reaches the dock through `kuserd`'s own drain** — the arm, not
 /// the function it calls.
 ///
-/// A fake desk is attached where `supervise_kuid` would attach `kuid` (the pattern
-/// `vault.rs` uses for a prompt's answer), and `CompositorEvent::WindowsChanged` is written
-/// up it as the compositor writes it. So this is the whole daemon path: the event drain,
-/// `SurfaceProxy::note_windows` deciding the stack moved, the nudge to the live designated
-/// instance, its `list-windows` answered from the report just recorded, and its repaint
-/// arriving back down the same pair as a `SurfaceCommit`. A report that did not move the
-/// stack is sent in between and must produce no repaint.
+/// [`Window`] stands where `kuid` does, and `CompositorEvent::WindowsChanged` is written up it
+/// as the compositor writes it. So this is the whole daemon path: the event drain,
+/// `SurfaceProxy::note_windows` deciding the stack moved, the nudge to the live desk, its
+/// `list-windows` answered from the report just recorded, and its repaint arriving back down
+/// the same pair as a `SurfaceCommit`. A report that did not move the stack is sent in between
+/// and must produce no repaint.
 #[tokio::test]
 #[serial_test::serial]
 #[allow(unsafe_code)] // env::set_var is unsafe in Rust 1.81+; serialised by #[serial]
 async fn a_windows_report_from_the_compositor_repaints_the_designated_app_through_the_drain() {
-    use kotton_wire::{kuid_ipc::CompositorWindow, CompositorEvent, FromCompositor, KuidResponse};
-    use tokio::io::AsyncReadExt as _;
+    use kotton_wire::{ipc::SecretText, kuid_ipc::CompositorWindow, CompositorEvent, PromptAnswer};
 
-    let env = crate::common::TestEnv::spawn().await;
-    stage_a_system_shell(&env.base_dir);
-    // SAFETY: serialised by `#[serial]`; cleared as soon as the launch returns.
+    let mut env = TestEnv::spawn().await;
+    env.client.create_user("owner", TEST_PASSPHRASE).await.expect("create_user");
+    put_a_desk_at(&env.desk);
+    let mut window = Window::open(&env.daemon).await;
+    let (id, _) = window.asked().await;
+    // SAFETY: serialised by `#[serial]`; cleared once the desk has answered in that mode, so
+    // its runner has started and read it, and before the answer is looked at.
     unsafe { std::env::set_var("MOCK_RUNNER_MODE", "window-nudge") };
-    let launched = env.daemon.launch_designated_shell("boot", None).await;
-    unsafe { std::env::remove_var("MOCK_RUNNER_MODE") };
-    launched.expect("the designated shell must launch");
+    window.answer(id, PromptAnswer::Typed(SecretText::new(TEST_PASSPHRASE))).await;
+    let handle = window.the_desk().await;
 
-    // The fake desk: every request is reported to the test and answered `SurfaceOk`. It
-    // reads frames as JSON values, never as `KuidRequest` — a second acceptor of that type
-    // is what `channel-check` forbids.
-    let (kuid_read, daemon_write) = tokio::io::duplex(1 << 20);
-    let (daemon_read, kuid_write) = tokio::io::duplex(1 << 20);
-    let kuid_write = std::sync::Arc::new(tokio::sync::Mutex::new(kuid_write));
-    let (seen_tx, mut seen) = tokio::sync::mpsc::unbounded_channel::<serde_json::Value>();
-    tokio::spawn({
-        let kuid_write = std::sync::Arc::clone(&kuid_write);
-        async move {
-            let mut kuid_read = kuid_read;
-            loop {
-                let mut len = [0u8; 4];
-                if kuid_read.read_exact(&mut len).await.is_err() {
-                    break;
-                }
-                let mut body = vec![0u8; u32::from_le_bytes(len) as usize];
-                if kuid_read.read_exact(&mut body).await.is_err() {
-                    break;
-                }
-                let reply = FromCompositor::Response(KuidResponse::SurfaceOk);
-                if kotton_ipc::write_frame(&mut *kuid_write.lock().await, &reply).await.is_err() {
-                    break;
-                }
-                let _ = seen_tx.send(serde_json::from_slice(&body).unwrap_or_default());
-            }
-        }
-    });
-    env.daemon.desk().attach(daemon_write, daemon_read).await;
-
-    // The backlog is flushed on attach: the shell's launch surface is opened, which is the
-    // handle this test reports as a window — one the daemon holds an owner for.
-    let deadline = std::time::Duration::from_secs(20);
-    let handle = tokio::time::timeout(deadline, async {
-        loop {
-            let frame = seen.recv().await.expect("the desk is open");
-            if let Some(h) = frame.get("SurfaceOpen").map(|o| o["handle"].clone()) {
-                break serde_json::from_value::<kotton_wire::SurfaceHandle>(h).expect("a handle");
-            }
-        }
-    })
-    .await
-    .expect("the shell's surface was opened on the desk");
-
-    let report = |windows: Vec<CompositorWindow>| {
-        let kuid_write = std::sync::Arc::clone(&kuid_write);
-        async move {
-            let event = FromCompositor::Event(CompositorEvent::WindowsChanged { windows });
-            kotton_ipc::write_frame(&mut *kuid_write.lock().await, &event)
-                .await
-                .expect("write the report");
-        }
-    };
     // The next repaint the mock paints in answer to a nudge, or `None` if none comes.
-    async fn next_repaint(
-        seen: &mut tokio::sync::mpsc::UnboundedReceiver<serde_json::Value>,
-        within: std::time::Duration,
-    ) -> Option<serde_json::Value> {
-        tokio::time::timeout(within, async {
-            loop {
-                let frame = seen.recv().await?;
-                let Some(patch) = frame.get("SurfaceCommit").and_then(|c| c["patch"].as_array()) else {
-                    continue;
-                };
-                let bytes: Vec<u8> = patch.iter().filter_map(|b| b.as_u64()).map(|b| b as u8).collect();
-                let Ok(v) = serde_json::from_slice::<serde_json::Value>(bytes.get(1..).unwrap_or_default()) else {
-                    continue;
-                };
-                if v.get("msg").is_some() {
-                    return Some(v);
-                }
+    async fn next_repaint(window: &mut Window, within: std::time::Duration) -> Option<serde_json::Value> {
+        let until = tokio::time::Instant::now() + within;
+        loop {
+            let left = until.saturating_duration_since(tokio::time::Instant::now());
+            let commit = window.next_within("SurfaceCommit", left).await?;
+            let patch = commit["patch"].as_str().expect("a commit has a patch");
+            let bytes = BASE64_STANDARD.decode(patch).expect("a patch crosses as base64");
+            match serde_json::from_slice::<serde_json::Value>(bytes.get(1..).unwrap_or_default()) {
+                Ok(v) if v.get("msg").is_some() => return Some(v),
+                _ => continue,
             }
-        })
-        .await
-        .ok()
-        .flatten()
+        }
     }
-    let open = vec![CompositorWindow { handle, minimised: false }];
-
-    report(open.clone()).await;
-    let opened = next_repaint(&mut seen, deadline).await.expect("a window appeared: the dock repaints");
+    let deadline = std::time::Duration::from_secs(20);
+    // The surface is opened before the desk is told anything, so a report that lands between the
+    // two repaints nothing. Each round moves the stack, until one finds the desk up.
+    let mut open = vec![CompositorWindow { handle, minimised: false }];
+    let mut opened = None;
+    for _ in 0..10 {
+        window.say(CompositorEvent::WindowsChanged { windows: open.clone() }).await;
+        opened = next_repaint(&mut window, std::time::Duration::from_secs(3)).await;
+        if opened.is_some() {
+            break;
+        }
+        open[0].minimised = !open[0].minimised;
+    }
+    unsafe { std::env::remove_var("MOCK_RUNNER_MODE") };
+    let opened = opened.expect("a window appeared: the dock repaints");
     assert_eq!(opened["msg"], kotton_wire::runner::WINDOWS_CHANGED_FRAME, "{opened}");
     assert_eq!(opened["windows"].as_array().map(Vec::len), Some(1), "the list as reported: {opened}");
 
-    report(open).await;
+    window.say(CompositorEvent::WindowsChanged { windows: open }).await;
     assert!(
-        next_repaint(&mut seen, std::time::Duration::from_secs(2)).await.is_none(),
+        next_repaint(&mut window, std::time::Duration::from_secs(2)).await.is_none(),
         "the same stack again moved nothing, and must not repaint"
     );
 
-    report(Vec::new()).await;
-    let closed = next_repaint(&mut seen, deadline).await.expect("a window went: the dock repaints");
+    window.say(CompositorEvent::WindowsChanged { windows: Vec::new() }).await;
+    let closed = next_repaint(&mut window, deadline).await.expect("a window went: the dock repaints");
     assert_eq!(closed["msg"], kotton_wire::runner::WINDOWS_CHANGED_FRAME, "{closed}");
     assert_eq!(closed["windows"].as_array().map(Vec::len), Some(0), "the list as reported: {closed}");
 }
@@ -964,734 +796,10 @@ async fn a_windows_report_from_the_compositor_repaints_the_designated_app_throug
 #[tokio::test]
 async fn the_window_nudge_starts_nothing_when_no_designated_app_is_live() {
     let host = crate::common::NullAppHost::default();
-    let live = std::sync::Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new()));
+    let live = Live::default();
     kotton_app::daemon::apps::app_windows_changed(&host, std::sync::Arc::clone(&live), None)
         .await
         .expect("nothing to nudge is not an error");
     assert!(live.lock().await.is_empty(), "nothing was launched for the nudge");
     assert!(host.committed.lock().unwrap().is_empty(), "nothing was painted");
-}
-
-// ── The occupant world ends when the identity exists ─────────────────────────
-
-/// **The shell a person is looking at after the ceremony is the resident one.**
-///
-/// The welcome screen runs in the occupant world: no user, so no data mount, no
-/// grants, and `occupant: true` granted unconditionally because there is nobody
-/// whose designation could be consulted (`DEC-0050`, `app_launch_system_shell`).
-/// Until 2026-09-20 nothing ended that world — `create-identity` minted the
-/// identity, returned, and the *same* instance carried on drawing a desktop over
-/// a world with no user in it. The first thing the owner opened was the file
-/// browser, and it said *no file capability was granted to this app*, because
-/// `granted_vfs_roots` returns nothing when the sandbox has no `vfs_root` and
-/// this one had none by construction.
-///
-/// So the assertion is the mount: the instance that follows `UserCreated` must
-/// have been handed `base/users/<uid>/data`, which is what `app_launch` computes
-/// and what `app_launch_system_shell` deliberately does not.
-///
-/// **How the mount is observed.** It is sent once, in the init frame, and never
-/// mentioned again — so `MOCK_RUNNER_MODE=report-input` paints it back as the
-/// launch's patch, which `UserResponse::AppLaunched` carries. Nothing else on
-/// the daemon's surface says what an instance was given.
-///
-/// **What it does not pin.** The trigger is one layer up: `compositor_input`
-/// reads who is resident before delivering an input event and calls
-/// `end_the_occupant_world` when that answer has changed across it. Driving that
-/// needs a `CompositorEvent` on the socketpair `kuid` holds, which this harness
-/// cannot inject, so this test calls the daemon method the trigger calls and
-/// says so rather than implying coverage it does not have. It also drives the
-/// ceremony through `CreateUser` rather than through the occupant's
-/// `create-identity`, which is a wrapper over exactly this call — see
-/// `DaemonOccupantHost::create_identity`, whose whole body is `create_user`.
-#[tokio::test]
-#[serial_test::serial]
-#[allow(unsafe_code)] // env::set_var is unsafe in Rust 1.81+; serialised by #[serial]
-async fn the_shell_that_follows_the_ceremony_carries_the_users_data_mount() {
-    // SAFETY: `#[serial_test::serial]` means nothing else is running.
-    unsafe { std::env::set_var("MOCK_RUNNER_MODE", "report-input") };
-    let mut env = crate::common::TestEnv::spawn().await;
-
-    // The ceremony, to `UserCreated`.
-    env.client
-        .create_user("owner", crate::common::TEST_PASSPHRASE)
-        .await
-        .expect("create_user");
-
-    // The shell, in the person's store, through the person's own install verb.
-    install_the_shell_by_hand(&mut env.client, "owner").await;
-
-    let resp = env
-        .daemon
-        .end_the_occupant_world("sh.kotton.shell", "owner")
-        .await
-        .expect("the occupant world must end in a resident launch");
-
-    let patches = match resp {
-        kotton_wire::UserResponse::AppLaunched { patches, .. } => patches,
-        other => panic!("expected AppLaunched, got {other:?}"),
-    };
-    let report: serde_json::Value = serde_json::from_slice(&patches[0][1..])
-        .expect("the mock paints its launch frame as raw JSON (format version 0x00)");
-
-    assert_eq!(
-        report["for_a_person"], true,
-        "the shell that follows the ceremony must be launched for the person: {report}"
-    );
-
-    // And it is the *resident* launch, not the occupant one wearing a mount: the
-    // mode the host derived from the session, and the approvals the install
-    // recorded rather than the manifest read as a grant.
-    let mode = report["launch_args"]
-        .as_array()
-        .expect("launch args")
-        .iter()
-        .find(|pair| pair[0] == "mode")
-        .map(|pair| pair[1].clone());
-    assert_eq!(
-        mode.as_ref().and_then(|m| m.as_str()),
-        Some("authenticated"),
-        "a launch for a person who has just enrolled opens on their desktop: {report}"
-    );
-    assert!(
-        report["approved"].as_u64().unwrap_or(0) > 0,
-        "the resident launch runs on the grants the install recorded: {report}"
-    );
-
-    // And it ran the app the person's own registry designates, not a constant:
-    // `db/user_db.rs` seeds that row on the open path, so an identity has one
-    // from the moment it exists.
-    assert_eq!(
-        env.client.app_get_role("shell").await.expect("app_get_role"),
-        Some("sh.kotton.shell".to_string()),
-        "the resident launch runs the designated shell"
-    );
-
-    unsafe { std::env::remove_var("MOCK_RUNNER_MODE") };
-}
-
-/// **The shell that follows an unlock carries the person's data mount and DID.**
-///
-/// The owner's report, 2026-09-21: *"when I use the login path, when I use
-/// applications I get grant issues: the terminal for example says `ls: no file
-/// capability was granted to this app`. also noticing that my did is not
-/// displayed in the top status bar."* Both are one defect. The instance drawing
-/// the lock screen was launched for nobody, so it is not `for_a_person` — no
-/// app it raises can be granted a file capability — and no `did`, which is why
-/// the menubar draws an empty fingerprint. `handle_lock_input` then set
-/// `AppMode::Authenticated` on that same instance, and neither field can be
-/// filled in from inside the guest: the shell learns who it runs as from its
-/// launch args, by design.
-///
-/// So the assertion is on the *next* launch's arguments, which is the whole of
-/// what the host tells a shell about who it is running as.
-///
-/// **What this drives, and what it does not.** The unlock is driven through
-/// `DaemonOccupantHost` — the one implementation of `auth.unlock-with-pin`, the
-/// verb the lock screen calls (the shell's `handle_lock_input` →
-/// `kotton_app::session::unlock_with_pin`) — and then the
-/// door that consumes its answer. The layer above, `compositor_input`, needs a
-/// `CompositorEvent` on the socketpair `kuid` holds, which this suite cannot
-/// inject; it is the same limit
-/// `the_shell_that_follows_the_ceremony_carries_the_users_data_mount` states,
-/// and the two methods this calls are the two that path calls.
-#[tokio::test]
-#[serial_test::serial]
-#[allow(unsafe_code)] // env::set_var is unsafe in Rust 1.81+; serialised by #[serial]
-async fn the_shell_that_follows_an_unlock_carries_the_users_data_mount_and_did() {
-    // SAFETY: `#[serial_test::serial]` means nothing else is running.
-    unsafe { std::env::set_var("MOCK_RUNNER_MODE", "report-input") };
-    let mut env = crate::common::TestEnv::spawn().await;
-
-    env.client
-        .create_user("owner", crate::common::TEST_PASSPHRASE)
-        .await
-        .expect("create_user");
-
-    // The shell, in the person's store, through the person's own install verb.
-    install_the_shell_by_hand(&mut env.client, "owner").await;
-
-    // ── The unlock, through the host the lock screen calls ───────────────────
-    let unlocked_as = {
-        let host = env.daemon.occupant_host();
-        let token = kotton_app::daemon::apps::OccupantHost::unlock_with_pin(
-            &host,
-            "owner",
-            crate::common::TEST_PASSPHRASE,
-        )
-        .await
-        .expect("the credential that made this identity must open it");
-        assert!(
-            !token.is_empty(),
-            "an accepted credential answers with a session token"
-        );
-        // The one fact the exchange leaves behind: an unlock changes no record
-        // the daemon could read back afterwards, because the person was
-        // registered and loaded before they typed (`DEC-0049`).
-        host.unlocked_as()
-    };
-    assert_eq!(
-        unlocked_as.as_deref(),
-        Some("owner"),
-        "the host must report whom it let in, or the daemon has nobody to relaunch for"
-    );
-
-    // ── What the person is looking at afterwards ─────────────────────────────
-    let resp = env
-        .daemon
-        .end_the_locked_screen("sh.kotton.shell", unlocked_as.as_deref().unwrap())
-        .await
-        .expect("an accepted credential must be followed by a resident launch");
-    let report = launch_report(resp);
-
-    assert_eq!(
-        report["for_a_person"], true,
-        "the shell that follows an unlock must be launched for the person, \
-         or every app it opens says no file capability was granted: {report}"
-    );
-
-    let arg = |key: &str| {
-        report["launch_args"]
-            .as_array()
-            .expect("launch args")
-            .iter()
-            .find(|pair| pair[0] == key)
-            .and_then(|pair| pair[1].as_str())
-            .map(str::to_owned)
-    };
-    let did = arg("did");
-    assert!(
-        did.as_deref().is_some_and(|d| d.starts_with("did:")),
-        "the shell that follows an unlock must be told the person's DID, or the \
-         menubar has no fingerprint to draw: got {did:?} in {report}"
-    );
-    // **And no name beside it**, because this identity was made through the
-    // CLI's door with none. Until 2026-09-24 this line asserted `Some("owner")`:
-    // the launch copied the id into `display_name` and the desktop called the
-    // person by it. An identity with no display name is handed none, and the
-    // shell draws its own fallback rather than an id
-    // (`TASK-the-name-the-welcome-asks-for-goes-nowhere`).
-    assert_eq!(
-        arg("display_name"),
-        None,
-        "an identity with no display name must not be handed its id as one: {report}"
-    );
-    assert_eq!(
-        arg("mode").as_deref(),
-        Some("authenticated"),
-        "a launch for a person who has just unlocked opens on their desktop: {report}"
-    );
-
-    unsafe { std::env::remove_var("MOCK_RUNNER_MODE") };
-}
-
-// ── The name the welcome asks for goes somewhere ─────────────────────────────
-
-/// **The flip is tied to the occupant's instance, not to whichever app took the
-/// event.**
-///
-/// Assessed on `TASK-the-shell-that-welcomed-you-keeps-running-without-your-files`,
-/// 2026-09-20: today the ceremony door can only be reached by the occupant,
-/// because no other instance can run before a user exists — but that is a fact
-/// about the world rather than about the code. A recovery-key login over IPC
-/// flips the registry too, and the next event to *any* instance would then end
-/// it. Ending somebody else's running app because the person logged in
-/// elsewhere is the failure this pins.
-///
-/// The bystander here is an ordinary long-lived app: installed, launched, and
-/// never designated `shell`, so the host instantiated it into `world app` and
-/// its instance carries `occupant: false`.
-///
-/// **Liveness is read from the runner's own counter**, which increments inside
-/// one process and restarts at one in a fresh one — the instrument
-/// `long_lived_app_reuses_subprocess` uses. A test that asked the daemon
-/// whether an instance existed would be asking the same map the guard reads;
-/// the counter asks the process.
-///
-/// **What this cannot say, said here rather than implied.** Every instance this
-/// suite can launch belongs to a resident user, so the bystander carries a data
-/// mount too, and the door refuses it on *both* of its grounds — it is not the
-/// occupant's, and it is already mounted. Falsified 2026-09-21 by disabling the
-/// occupant arm: this test still passed, on the second ground. So what it pins
-/// is the end-to-end fact that matters to a person — a running app of theirs
-/// survives the door, process and all — and *which* ground decided is pinned
-/// beside the rule itself, in `agent::compositor::tests` (`kuserd`), where an
-/// unmounted bystander can be expressed.
-#[tokio::test]
-#[serial_test::serial]
-async fn the_screen_is_replaced_only_when_the_occupant_raised_the_event() {
-    use crate::common::InstallApprovingAll as _;
-
-    /// Distinct from the other suites' ids so install/uninstall cannot interact.
-    const BYSTANDER: &str = r#"
-[app]
-id      = "sh.kotton.test-unlock-bystander"
-name    = "Unlock Bystander"
-version = "0.1.0"
-kind    = "long-lived"
-"#;
-    const STUB_WASM: &[u8] = &[0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00];
-
-    /// The `counter:N` the mock paints into each reply.
-    fn counter(messages: &[Vec<u8>]) -> Option<u32> {
-        messages
-            .iter()
-            .filter_map(|m| m.split_first())
-            .filter(|(fmt, _)| **fmt == 0x00)
-            .filter_map(|(_, body)| serde_json::from_slice::<String>(body).ok())
-            .find(|s| s.starts_with("counter:"))
-            .and_then(|s| s.strip_prefix("counter:").unwrap().parse().ok())
-    }
-
-    let mut env = crate::common::TestEnv::spawn_with_mock_runner_authed().await;
-    let (app_id, _name, _caps) = env
-        .client
-        .app_install_approving_all("", BYSTANDER.to_string(), STUB_WASM.to_vec())
-        .await
-        .expect("app_install (the bystander)");
-    assert_ne!(
-        env.client.app_get_role("shell").await.expect("app_get_role"),
-        Some(app_id.clone()),
-        "the bystander must not be the designated shell, or this test asserts nothing"
-    );
-
-    env.client
-        .app_launch(&app_id, vec![])
-        .await
-        .expect("app_launch (the bystander)");
-    let before = counter(
-        &env.client
-            .app_message(&app_id, r#"{"seq":1}"#.to_string())
-            .await
-            .expect("app_message before"),
-    )
-    .expect("the mock reports its counter");
-
-    // The door, aimed at somebody else's app.
-    let resp = env.daemon.end_the_locked_screen(&app_id, "owner").await;
-    assert!(
-        resp.is_none(),
-        "an event to an app that is not the occupant must not relaunch the shell, got {resp:?}"
-    );
-
-    let after = counter(
-        &env.client
-            .app_message(&app_id, r#"{"seq":2}"#.to_string())
-            .await
-            .expect("app_message after"),
-    )
-    .expect("the mock reports its counter");
-    assert_eq!(
-        after,
-        before + 1,
-        "the bystander's own process must have survived the door \
-         (before={before}, after={after}); a restart would begin at one"
-    );
-}
-
-// ── The second boot ──────────────────────────────────────────────────────────
-
-/// Stage a system shell under `base`, where a desktop install puts it.
-///
-/// The manifest is the shell's (see [`shell_manifest`]): it is what
-/// `app_launch_system_shell` parses, and a manifest that stops parsing should
-/// fail here. The `app.wasm` beside it is a placeholder, because these tests
-/// are about **which launch arguments the host writes** and the mock runner never
-/// opens the module. A test of the *screen* needs the real wasm, the real runner
-/// and the window, none of which this repository builds.
-fn stage_a_system_shell(base: &std::path::Path) {
-    let dir = kotton_app::daemon::apps::system_shell_dir(base);
-    std::fs::create_dir_all(&dir).expect("stage dir");
-    let manifest = shell_manifest();
-    std::fs::copy(&manifest, dir.join("manifest.toml")).expect("stage manifest");
-    std::fs::write(dir.join("app.wasm"), b"").expect("stage a placeholder module");
-}
-
-/// A daemon constructed on `base`, not yet serving anything.
-///
-/// This is what a boot *is*, up to the point the question is asked: the process
-/// starts, reads its base directory, and decides what to draw. `run` is not
-/// called because nothing here needs the IPC listener — `launch_designated_shell`
-/// is the call `run` spawns, and it is called directly so the answer can be read.
-async fn boot_a_daemon_at(
-    base: &std::path::Path,
-    secrets: std::sync::Arc<dyn kotton_sys::secret::SecretsStore + Send + Sync>,
-) -> (std::sync::Arc<kuserd::DeviceDaemon>, crate::common::Door) {
-    let unique = uuid::Uuid::new_v4().simple().to_string();
-    #[cfg(windows)]
-    let endpoint = crate::common::Door::pipe(format!("kotton-boot-{unique}"));
-    #[cfg(unix)]
-    let endpoint = crate::common::door_in(base, &format!("boot-{unique}.sock"));
-
-    let daemon = std::sync::Arc::new(
-        kuserd::DeviceDaemon::new_with_base_and_secrets(
-            base.to_owned(),
-            endpoint.clone(),
-            secrets,
-        )
-        .await
-        .expect("DeviceDaemon::new_with_base_and_secrets")
-        .with_runner(std::path::PathBuf::from(crate::common::mock_runner_bin())),
-    );
-    (daemon, endpoint)
-}
-
-/// The full launch frame the mock painted back, as JSON.
-///
-/// The init frame is sent once and never mentioned again, so
-/// `MOCK_RUNNER_MODE=report-input` repeating it as the launch's patch is the
-/// only channel there is; [`screen_of`] reads three fields out of it.
-fn launch_report(resp: kotton_wire::UserResponse) -> serde_json::Value {
-    let patches = match resp {
-        kotton_wire::UserResponse::AppLaunched { patches, .. } => patches,
-        other => panic!("expected AppLaunched, got {other:?}"),
-    };
-    serde_json::from_slice(&patches[0][1..])
-        .expect("the mock paints its launch frame as raw JSON (format version 0x00)")
-}
-
-/// The `mode`, `users` and `names` a launch was handed, read back off the
-/// mock's report.
-///
-/// Sent once in the init frame and never mentioned again, so
-/// `MOCK_RUNNER_MODE=report-input` painting it back is the only channel there is
-/// (see [`launch_report`]).
-fn screen_of(resp: kotton_wire::UserResponse) -> (Option<String>, Option<String>, Option<String>) {
-    let report = launch_report(resp);
-    let arg = |key: &str| {
-        report["launch_args"]
-            .as_array()
-            .expect("launch args")
-            .iter()
-            .find(|pair| pair[0] == key)
-            .and_then(|pair| pair[1].as_str())
-            .map(str::to_owned)
-    };
-    (arg("mode"), arg("users"), arg("names"))
-}
-
-/// **A device that knows who lives here opens the lock screen, not the welcome.**
-///
-/// The owner reported this on 2026-09-20: an identity made in the window that
-/// morning, the window opened again that evening, and a screen offering to *create a
-/// new identity* — whose one door then refused, because `create_identity` reads
-/// `device/users.json` and `device/users.json` knew.
-///
-/// Two readers, one question. `launch_designated_shell` reached
-/// `app_launch_system_shell` — by the `Locked` arm, because a boot loads the
-/// registered user and a loaded user can be locked (`DEC-0049`) — and that
-/// function wrote `mode=welcome` as a literal. The device registry, which is
-/// what `shell_launch_mode` consults and where the guest's `LockPane` gets the
-/// names it offers, was never asked on that path.
-///
-/// So this drives a real second boot: one daemon makes the identity, that daemon
-/// stops, and a second daemon constructed on the same base is asked what it would
-/// draw. The assertion is the launch argument, because that is the whole of what
-/// the host tells the shell about which screen to open
-/// (the shell, which this repository does not hold, reads `Some("locked")` as its
-/// lock screen and `users` beside it).
-///
-/// **`KOTTON_BASE_DIR` is set to that same base**, matching what production has
-/// by construction (one base per process) — no longer load-bearing for
-/// `device_users` itself, which now reads and writes relative to the daemon's
-/// own `base` (`TASK-the-device-user-registry-is-read-from-a-process-global-base`,
-/// closed), but kept because `DeviceDaemon::new()` and anything this test spawns
-/// as a subprocess still resolve it the old way.
-#[tokio::test]
-#[serial_test::serial]
-#[allow(unsafe_code)] // env::set_var is unsafe in Rust 1.81+; serialised by #[serial]
-async fn a_second_boot_with_a_registered_identity_opens_the_lock_screen() {
-    let base = crate::common::a_base();
-    stage_a_system_shell(base.path());
-
-    // SAFETY: `#[serial_test::serial]` means nothing else is running. Restored
-    // at the end, and before the assertions so a panic cannot leave them set.
-    let prior_base = std::env::var_os("KOTTON_BASE_DIR");
-    unsafe {
-        std::env::set_var("KOTTON_BASE_DIR", base.path());
-        std::env::set_var("MOCK_RUNNER_MODE", "report-input");
-    }
-
-    // Shared across both boots, because an OS keychain survives a daemon restart
-    // and a fresh store would model a wiped one — the same reason
-    // `schema_grants::grants_persist_across_restart` shares its secrets.
-    let secrets: std::sync::Arc<dyn kotton_sys::secret::SecretsStore + Send + Sync> =
-        std::sync::Arc::new(kotton_secret::MemorySecrets::new());
-
-    // ── The first boot: the person makes their identity ──────────────────────
-    //
-    // Through the real verb rather than by writing `device/users.json` here, so
-    // that what the second boot reads is what creating an identity actually
-    // leaves behind.
-    {
-        let (daemon, endpoint) =
-            boot_a_daemon_at(base.path(), std::sync::Arc::clone(&secrets)).await;
-        let serving = tokio::spawn({
-            let daemon = std::sync::Arc::clone(&daemon);
-            async move { daemon.run().await }
-        });
-        crate::common::wait_for_daemon(&endpoint, "the first boot").await;
-        let mut client = crate::common::connect_when_ready(&endpoint, "the first boot").await;
-        client
-            .create_user("owner", crate::common::TEST_PASSPHRASE)
-            .await
-            .expect("create_user");
-        serving.abort();
-    }
-
-    let registered = kuserd::device_users::load(base.path()).expect("read the registry");
-    assert!(
-        registered.contains_key("owner"),
-        "the first boot must leave the identity in the device registry, got {:?}",
-        registered.keys().collect::<Vec<_>>()
-    );
-
-    // ── The second boot ──────────────────────────────────────────────────────
-    let (daemon, _endpoint) = boot_a_daemon_at(base.path(), secrets).await;
-
-    // **Which state the boot is in, pinned, because the two arms below differ
-    // and the answer is not the one the record was filed on.** A boot *does*
-    // load every registered user it may serve (`load_users_on_startup`, through
-    // `DeviceDaemon::new_*`), and loading is not unlocking — `DEC-0049`. So the
-    // person is resident and their database will not open, which sends this
-    // launch down `launch_designated_shell`'s `Locked` arm rather than its
-    // pre-identity one. Both arms reach `app_launch_system_shell`, and both used
-    // to be handed `mode=welcome`; if residency ever stops happening at boot the
-    // arm changes under this test and the test should say so rather than keep
-    // passing for a different reason.
-    assert_eq!(
-        daemon.users().the_one_loaded().as_deref(),
-        Some("owner"),
-        "a boot loads the registered user — loaded, and locked, are not exclusive"
-    );
-
-    let resp = daemon
-        .launch_designated_shell("boot", None)
-        .await
-        .expect("a boot with an identity on the device must launch something");
-    let (mode, users, names) = screen_of(resp);
-
-    unsafe {
-        std::env::remove_var("MOCK_RUNNER_MODE");
-        match &prior_base {
-            Some(v) => std::env::set_var("KOTTON_BASE_DIR", v),
-            None => std::env::remove_var("KOTTON_BASE_DIR"),
-        }
-    }
-
-    assert_eq!(
-        mode.as_deref(),
-        Some("locked"),
-        "a device whose registry names somebody opens the lock screen, never the welcome"
-    );
-    assert_eq!(
-        users.as_deref(),
-        Some("owner"),
-        "the lock screen is told whose device this is, or it has nobody to unlock"
-    );
-    // And what to call them: nothing, because nobody has said. The slot is
-    // there and empty — not the id copied across, which is what the screen
-    // would draw (`TASK-the-name-the-welcome-asks-for-goes-nowhere`).
-    assert_eq!(
-        names.as_deref(),
-        Some(""),
-        "an identity with no name gets an empty name slot, never its id"
-    );
-}
-
-/// **A launch for a person whose store holds no keys opens the lock screen and
-/// says why — never a desk** (`TASK-a-roots-failure-is-drawn-as-no-roots`,
-/// clause a).
-///
-/// The owner's screen of 2026-09-24: an account row with a fingerprint, an
-/// empty *Locations*, and a Networking notice saying the node held no key. The
-/// daemon had loaded the person keyless at boot; the credential was right; the
-/// relaunch that followed was for a named person and landed on a store with no
-/// CEK. Two fixes, and this drives both:
-///
-/// 1. **The cause.** The lock screen's door (`DaemonOccupantHost::open_session`)
-///    now rebuilds the keyless resident store with the key the unlock restored,
-///    as the IPC arm always did. After the unlock the resident store holds
-///    keys, and a launch for the person opens on their desk with their mount.
-/// 2. **The rule.** A launch for a named person whose store holds no keys —
-///    modelled here as the rekey having failed, by putting the keyless store
-///    back — is demoted to a launch for nobody: `mode=locked`, no mount, and a
-///    `notice` saying why in one sentence. Mutate `a_person_whose_keys_are_loaded`
-///    in `core/app` and this goes red.
-#[tokio::test]
-#[serial_test::serial]
-#[allow(unsafe_code)] // env::set_var is unsafe in Rust 1.81+; serialised by #[serial]
-async fn a_launch_for_a_person_whose_store_holds_no_keys_opens_the_lock_screen_and_says_why() {
-    let base = crate::common::a_base();
-    stage_a_system_shell(base.path());
-
-    // SAFETY: `#[serial_test::serial]` means nothing else is running.
-    let prior_base = std::env::var_os("KOTTON_BASE_DIR");
-    unsafe {
-        std::env::set_var("KOTTON_BASE_DIR", base.path());
-        std::env::set_var("MOCK_RUNNER_MODE", "report-input");
-    }
-    let secrets: std::sync::Arc<dyn kotton_sys::secret::SecretsStore + Send + Sync> =
-        std::sync::Arc::new(kotton_secret::MemorySecrets::new());
-
-    // The first boot: the person makes their identity, through the real verb.
-    {
-        let (daemon, endpoint) =
-            boot_a_daemon_at(base.path(), std::sync::Arc::clone(&secrets)).await;
-        let serving = tokio::spawn({
-            let daemon = std::sync::Arc::clone(&daemon);
-            async move { daemon.run().await }
-        });
-        crate::common::wait_for_daemon(&endpoint, "the first boot").await;
-        let mut client = crate::common::connect_when_ready(&endpoint, "the first boot").await;
-        client
-            .create_user("owner", crate::common::TEST_PASSPHRASE)
-            .await
-            .expect("create_user");
-        // The shell, in the person's store, through the person's own install verb.
-        install_the_shell_by_hand(&mut client, "owner").await;
-        serving.abort();
-    }
-
-    // The second boot loads the person, and loading is not unlocking
-    // (`DEC-0049`): the resident store holds no key.
-    let (daemon, _endpoint) = boot_a_daemon_at(base.path(), secrets).await;
-    let keyless = daemon.users().get("owner").expect("the boot loads the registered user");
-    assert!(
-        keyless.sealing_keys().is_none(),
-        "the fixture is a store loaded before the unlock, which holds no CEK"
-    );
-
-    // The unlock, through the door the lock screen calls — which is the door
-    // that did not rekey the store until 2026-09-24.
-    {
-        let host = daemon.occupant_host();
-        kotton_app::daemon::apps::OccupantHost::unlock_with_pin(
-            &host,
-            "owner",
-            crate::common::TEST_PASSPHRASE,
-        )
-        .await
-        .expect("the credential that made this identity must open it");
-    }
-    let keyed = daemon.users().get("owner").expect("still loaded");
-    assert!(
-        keyed.sealing_keys().is_some(),
-        "the lock screen's door must rebuild the keyless resident store with the restored key"
-    );
-
-    // **The rule.** Model the rekey having failed: the keyless store is back,
-    // the session and the restored secret are not. The relaunch that follows
-    // an unlock is for a named person, and it must not draw a desk over this.
-    daemon.users().install_for_a_case("owner".to_owned(), std::sync::Arc::clone(&keyless));
-    let resp = daemon
-        .launch_designated_shell("unlocked", Some("owner".to_owned()))
-        .await
-        .expect("a launch for a person with an identity launches something");
-    let report = launch_report(resp);
-    let arg = |report: &serde_json::Value, key: &str| {
-        report["launch_args"]
-            .as_array()
-            .expect("launch args")
-            .iter()
-            .find(|pair| pair[0] == key)
-            .and_then(|pair| pair[1].as_str())
-            .map(str::to_owned)
-    };
-    let over_keyless = (
-        arg(&report, "mode"),
-        arg(&report, "users"),
-        arg(&report, "notice"),
-        report["for_a_person"].clone(),
-    );
-
-    // **The cause, fixed.** With the keyed store resident the same launch is
-    // the person's desk, with their mount.
-    daemon.users().install_for_a_case("owner".to_owned(), keyed);
-    let resp = daemon
-        .launch_designated_shell("unlocked", Some("owner".to_owned()))
-        .await
-        .expect("a launch for a person with keys launches their desk");
-    let report = launch_report(resp);
-    let over_keyed = (arg(&report, "mode"), arg(&report, "notice"), report["for_a_person"].clone());
-
-    unsafe {
-        std::env::remove_var("MOCK_RUNNER_MODE");
-        match &prior_base {
-            Some(v) => std::env::set_var("KOTTON_BASE_DIR", v),
-            None => std::env::remove_var("KOTTON_BASE_DIR"),
-        }
-    }
-
-    let (mode, users, notice, for_a_person) = over_keyless;
-    assert_eq!(
-        mode.as_deref(),
-        Some("locked"),
-        "a launch for a person whose store holds no keys opens the lock screen, never a desk"
-    );
-    assert_eq!(users.as_deref(), Some("owner"), "and it is told whose device this is");
-    assert_eq!(
-        notice.as_deref(),
-        Some(kotton_app::daemon::apps::KEYS_NOT_LOADED_NOTICE),
-        "the lock screen is told why, in one sentence"
-    );
-    let notice = notice.unwrap_or_default();
-    assert_eq!(notice.matches('.').count(), 1, "{notice}");
-    assert!(notice.ends_with('.'), "{notice}");
-    assert_eq!(for_a_person, false, "a launch demoted to nobody says so, so the unlock door can replace it");
-
-    let (mode, notice, for_a_person) = over_keyed;
-    assert_eq!(mode.as_deref(), Some("authenticated"), "with keys loaded, the desk");
-    assert_eq!(notice, None, "and nothing to explain");
-    assert_eq!(for_a_person, true, "and it is launched for them");
-}
-
-/// And the welcome is still what a boot with nobody registered gets.
-///
-/// The other half of the same rule, and the one a fix aimed at the lock screen
-/// could quietly take away: `shell_launch_mode` routes on an *empty* registry,
-/// so a machine nobody has enrolled on must still reach the screen that enrols
-/// them. `users` is absent rather than empty, because the welcome has nobody to
-/// offer and an empty string in that slot is a list of one nameless person.
-#[tokio::test]
-#[serial_test::serial]
-#[allow(unsafe_code)] // env::set_var is unsafe in Rust 1.81+; serialised by #[serial]
-async fn a_boot_with_nobody_registered_still_opens_the_welcome() {
-    let base = crate::common::a_base();
-    stage_a_system_shell(base.path());
-
-    // SAFETY: `#[serial_test::serial]` means nothing else is running.
-    let prior_base = std::env::var_os("KOTTON_BASE_DIR");
-    unsafe {
-        std::env::set_var("KOTTON_BASE_DIR", base.path());
-        std::env::set_var("MOCK_RUNNER_MODE", "report-input");
-    }
-
-    let secrets: std::sync::Arc<dyn kotton_sys::secret::SecretsStore + Send + Sync> =
-        std::sync::Arc::new(kotton_secret::MemorySecrets::new());
-    let (daemon, _endpoint) = boot_a_daemon_at(base.path(), secrets).await;
-
-    let resp = daemon
-        .launch_designated_shell("boot", None)
-        .await
-        .expect("a fresh machine must still have something to draw");
-    let (mode, users, _names) = screen_of(resp);
-
-    unsafe {
-        std::env::remove_var("MOCK_RUNNER_MODE");
-        match &prior_base {
-            Some(v) => std::env::set_var("KOTTON_BASE_DIR", v),
-            None => std::env::remove_var("KOTTON_BASE_DIR"),
-        }
-    }
-
-    assert_eq!(
-        mode.as_deref(),
-        Some("welcome"),
-        "a machine nobody lives on opens the screen that enrols somebody"
-    );
-    assert_eq!(
-        users, None,
-        "the welcome screen is handed no user list: there is nobody to list"
-    );
 }

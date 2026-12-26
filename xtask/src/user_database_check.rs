@@ -80,11 +80,12 @@ pub(crate) const NAMED_FIELDS: &[(&str, &str, &str, &str)] = &[
          seals the device's copy under it; the request is not one a remote caller can send",
     ),
     (
-        "core/wire/src/runner.rs",
-        "RunnerAuthVerb",
+        "core/wire/src/kuid_ipc.rs",
+        "PromptAnswer",
         "passphrase",
-        "the device's unlock secret, carried on the device's local channel to the daemon that \
-         seals the device's copy under it; the request is not one a remote caller can send",
+        "the device's unlock secret, typed into the window's own prompt and carried up the pipe \
+         the daemon handed the compositor to the daemon that seals the device's copy under it; \
+         nobody else holds that pipe",
     ),
     (
         "core/sys/src/net/address.rs",

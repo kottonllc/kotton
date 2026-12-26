@@ -16,7 +16,8 @@ pub use client::IpcClient;
 pub use memory::MemoryConnection;
 pub mod inherited;
 pub use inherited::{
-    read_frame, serve_inherited, write_frame, FrameRead, Refusal, MAX_FRAME_LEN,
+    frame_within, read_frame, read_frame_within, serve_inherited, write_frame, write_frame_within, FrameRead,
+    Refusal, MAX_FRAME_LEN,
 };
 /// The far end of an inherited channel, for a test that has to be the peer.
 /// Gated so only a dev-dependency can reach it — see the module's header for

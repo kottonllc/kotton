@@ -319,6 +319,19 @@ mod tests {
     use wasmtime::component::{Component, ComponentNamedList, Lift, Linker, Lower};
     use wasmtime::Store;
 
+    /// **The most one call may commit crosses to the compositor in one frame**, as one
+    /// patch, with room.
+    #[test]
+    fn the_patches_of_one_call_fit_one_frame_to_the_compositor() {
+        let commit = kotton_wire::KuidRequest::SurfaceCommit {
+            handle: SurfaceHandle::mint(),
+            patch: vec![0xff; PATCHES.bytes],
+        };
+        let frame = serde_json::to_vec(&commit).unwrap().len();
+        let most = kotton_wire::kuid_ipc::MAX_KUID_FRAME_LEN;
+        assert!(frame + 1024 * 1024 < most, "{frame} bytes, past a cap of {most}");
+    }
+
     /// Each queue holds exactly its count and exactly its bytes, and refuses one more of
     /// either by name. A refused item is not held, and taking what is held makes room again.
     #[test]

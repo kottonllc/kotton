@@ -55,8 +55,8 @@ holds and what it does not.
 - **What a profile names:** the app's body to read, the folder its database is in to write,
   and for the desk each root tree it is handed. For an app that folder is `app_data\` under
   Kotton's data folder, one folder shared by every app, where each app's database sits beside
-  the others; for the shell before an identity exists it is `system\shell\`, which also holds
-  the shell's own body and manifest. A person's own files are on no profile: an app asks the
+  the others, the desk's as an app's. The desk's body is read from `desk\` beside the daemon's own
+  executable, which its profile names to read and not to write. A person's own files are on no profile: an app asks the
   daemon for each one, and the daemon checks the grant and answers from the store.
 - **What a profile does not narrow.** On every system the runner's working directory is the
   daemon's, and its environment is the daemon's less `KOTTON_USER` and `KOTTON_USER_DID`, the

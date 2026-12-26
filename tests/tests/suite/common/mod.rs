@@ -28,6 +28,7 @@ pub mod bins;
 pub mod s3;
 pub mod relay;
 pub mod cli;
+pub mod window;
 pub mod tapping_relay;
 
 /// Where a test daemon's socket goes.
@@ -42,6 +43,10 @@ enum Placement {
     CliDiscoverable,
 }
 
+use kotton_wire::runner::{
+    RunnerAdmittedBrowser, RunnerAuthError, RunnerIdentity, RunnerOperatedRelay, RunnerPairedDevice, RunnerRelay,
+    RunnerThisDevice, RunnerVault,
+};
 use kotton_device::config::db::RelayChoice;
 use kuserd::DeviceDaemon;
 use kotton_sys::ipc::IpcEndpoint;
@@ -325,6 +330,10 @@ pub struct TestEnv {
     /// Base directory for the daemon's storage.
     /// Use this to write raw fixture files into user storage.
     pub base_dir: std::path::PathBuf,
+    /// Where this daemon reads the desk from, which holds nothing until a test puts a desk
+    /// there ([`window::put_a_desk_at`]). It is outside [`Self::base_dir`], as the directory
+    /// beside an installed daemon is.
+    pub desk: std::path::PathBuf,
     /// A **gateway bootstrap token** for user `"owner"` (RFC-0043), as `khttpd`
     /// is handed at its start.
     ///
@@ -352,6 +361,8 @@ pub struct TestEnv {
     /// Temporary directory that holds the daemon's databases.
     /// Kept alive for the lifetime of `TestEnv`.
     _base: TempDir,
+    /// The directory [`Self::desk`] is in, kept as [`Self::_base`] is.
+    _beside: TempDir,
     daemon_task: JoinHandle<std::io::Result<()>>,
     /// The daemon itself, kept so [`Drop`] can close its pools.
     ///
@@ -482,6 +493,8 @@ impl TestEnv {
         secrets: Arc<dyn SecretsStore + Send + Sync>,
     ) -> Self {
         let base = a_base();
+        let beside = a_base();
+        let desk = beside.path().join("desk");
 
         // Unique IPC name per test so parallel invocations don't collide.
         let unique = Uuid::new_v4().simple().to_string();
@@ -552,6 +565,7 @@ impl TestEnv {
             let endpoint = endpoint.clone();
             let secrets = Arc::clone(&secrets);
             let kdeviced = kdeviced.clone();
+            let desk = desk.clone();
             async move {
                 let daemon = Arc::new(
                     DeviceDaemon::new_supervised(
@@ -566,7 +580,8 @@ impl TestEnv {
                     )
                     .await
                     .expect("DeviceDaemon::new_supervised")
-                    .with_runner(runner),
+                    .with_runner(runner)
+                    .with_desk(desk),
                 );
                 // Hand the caller its handle before serving, so it can mint the
                 // gateway token and reach the runtime while `run` is blocking.
@@ -614,7 +629,9 @@ impl TestEnv {
             daemon_thread_prefix,
             kdeviced,
             doors: std::sync::Mutex::new(vec![door, kdeviced_door]),
+            desk,
             _base: base,
+            _beside: beside,
             daemon_task,
         }
     }
@@ -1080,8 +1097,6 @@ pub struct NullAppHost {
     /// a launch that left a window open for a process that never ran looked
     /// exactly like one that cleaned up (RFC-0087 stage 2).
     pub closed: std::sync::Mutex<Vec<kotton_wire::SurfaceHandle>>,
-    /// What [`AppHost::registered_users`] should answer.
-    pub users: Vec<String>,
     /// Which binary [`AppHost::runner`] should name. `None` is the mock runner,
     /// which is what a launch-path test wants: it answers the protocol without
     /// compiling or running a guest.
@@ -1089,6 +1104,40 @@ pub struct NullAppHost {
     /// A test that means to run a **real** component has to set this: a launch
     /// spawns `host.runner()` and looks nowhere else.
     pub runner: Option<std::path::PathBuf>,
+}
+
+/// The desk's side of the daemon for a launch path whose guest asks nothing of it.
+pub struct NullOccupant;
+
+#[async_trait::async_trait]
+impl kotton_app::daemon::apps::OccupantHost for NullOccupant {
+    fn person_is_in(&self, _: &str) -> bool {
+        true
+    }
+    async fn set_display_name(&self, _: &str, _: &str) -> Result<(), RunnerAuthError> {
+        unreachable!("no guest here asks")
+    }
+    async fn read_identity(&self, _: &str) -> Result<RunnerIdentity, RunnerAuthError> {
+        unreachable!("no guest here asks")
+    }
+    async fn list_devices(&self, _: &str) -> Result<Vec<RunnerPairedDevice>, String> {
+        unreachable!("no guest here asks")
+    }
+    async fn list_browsers(&self, _: &str) -> Result<Vec<RunnerAdmittedBrowser>, String> {
+        unreachable!("no guest here asks")
+    }
+    async fn paired_relay(&self, _: &str) -> Result<Option<RunnerRelay>, String> {
+        unreachable!("no guest here asks")
+    }
+    async fn enrolled_vaults(&self, _: &str) -> Result<Vec<RunnerVault>, String> {
+        unreachable!("no guest here asks")
+    }
+    async fn this_device(&self) -> Result<RunnerThisDevice, String> {
+        unreachable!("no guest here asks")
+    }
+    async fn operated_relays(&self, _: &str) -> Result<Vec<RunnerOperatedRelay>, String> {
+        unreachable!("no guest here asks")
+    }
 }
 
 /// A keychain that holds nothing.
@@ -1158,16 +1207,6 @@ impl kotton_app::daemon::apps::AppHost for NullAppHost {
             .get_or_init(|| Arc::new(kotton_diag::service::EventBus::new(64)))
     }
 
-    fn registered_users(&self) -> Vec<kotton_app::daemon::apps::RegisteredUser> {
-        self.users
-            .iter()
-            .map(|user_id| kotton_app::daemon::apps::RegisteredUser {
-                user_id: user_id.clone(),
-                display_name: None,
-            })
-            .collect()
-    }
-
     async fn surface_open(
         &self,
         handle: kotton_wire::SurfaceHandle,
@@ -1198,8 +1237,7 @@ impl kotton_app::daemon::apps::AppHost for NullAppHost {
     /// Recorded **nowhere**, and deliberately.
     ///
     /// Nothing in this suite drives `surface.request-size`: the mock runner never emits
-    /// the verb, and the one test that launches the real shell reaches the welcome
-    /// screen, which has no panels to ask a width for. A recorder field no test reads is
+    /// the verb. A recorder field no test reads is
     /// a fixture pretending to be coverage, which is what this was for one commit.
     ///
     /// **The audit that decides whether this is ever reached is tested** — against a host
@@ -1215,10 +1253,7 @@ impl kotton_app::daemon::apps::AppHost for NullAppHost {
     ) {
     }
 
-    /// Recorded here, unlike the size above, because the one test that launches the real
-    /// shell does reach it: a shell window says what it is through `surface.set-title` as
-    /// it opens, so a suite that could not see the call could not tell a titled window
-    /// from an untitled one.
+    /// Recorded here, unlike the size above, so a titled window reads apart from an untitled one.
     async fn surface_set_title(&self, handle: kotton_wire::SurfaceHandle, title: String) {
         self.titled.lock().unwrap().push((handle, title));
     }

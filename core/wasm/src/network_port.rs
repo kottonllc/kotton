@@ -92,20 +92,20 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::host_channel::test_daemon::{answering, names_only, created, session, CREATED, TOKEN};
+    use crate::host_channel::test_daemon::{answering, names_only, person, surface_failed, PERSON, SAID};
 
     /// A reply this port did not ask for is named, and nothing it holds is said.
     #[tokio::test]
     async fn a_reply_of_another_kind_is_named_and_not_shown() {
-        let err = StdioNetworkPort::new(answering(created()))
+        let err = StdioNetworkPort::new(answering(person()))
             .paired_relay()
             .await
             .unwrap_err();
-        names_only(&err, "network.paired-relay", "AuthIdentity", &[CREATED]);
-        let err = StdioNetworkPort::new(answering(session()))
+        names_only(&err, "network.paired-relay", "AuthIdentityRead", &[PERSON]);
+        let err = StdioNetworkPort::new(answering(surface_failed()))
             .this_device()
             .await
             .unwrap_err();
-        names_only(&err, "network.this-device", "AuthSession", &[TOKEN]);
+        names_only(&err, "network.this-device", "SurfaceFailed", &[SAID]);
     }
 }

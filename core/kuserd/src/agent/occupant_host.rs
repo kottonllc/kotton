@@ -1,38 +1,13 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! The daemon's implementation of [`OccupantHost`] — the pre-auth verbs.
+//! The daemon's implementation of [`OccupantHost`]: what the desk may ask.
 //!
-//! This is the only place in the tree where a *guest* can cause an identity to
-//! be minted, and it is reachable exactly when the caller hands it to
-//! `apps::app_launch`/`app_input_event`, which they do only for the app the
-//! user designated `shell`.
+//! It answers only for the instance the daemon started as the desk. It reads who the person
+//! is, their devices and their network, and it changes one thing, what they are called. Each
+//! answer is about the person the desk was started for, whom the caller names from the
+//! instance, and is given only while that person is in ([`is_in`]). It makes no identity and
+//! opens none: the daemon asks for those at its window, in
+//! [`front_door`](super::front_door), before a desk is started.
 //!
-//! ## The interface and the implementation did not agree
-//!
-//! `interface auth` declares `create-identity(passphrase) -> (did, mnemonic)`
-//! and `unlock(passphrase) -> token`. The identity subsystem has neither shape:
-//! [`create_user`] takes a **user id** and no passphrase, and there is no
-//! `unlock(passphrase)` verb at all. The credential is established *after* the
-//! identity exists, by `set_user_pin`, which seals the operational roots into
-//! the at-rest vault; `unlock_with_pin` is what opens them on a cold start.
-//!
-//! So the WIT was not a stub of the real model — it was a different model,
-//! written at the interface without a backing implementation, which is why all
-//! three verbs had been erroring since they were declared. This module composes
-//! the real verbs into the declared ones rather than changing either:
-//!
-//! | WIT verb                 | What actually happens                                    |
-//! |--------------------------|----------------------------------------------------------|
-//! | `create-identity(pass)`  | `create_user(id)` → `prepare_policy(Passphrase)` → `set_user_pin(pass)` → `record` |
-//! | `unlock(pass)`           | `unlock_with_pin(the one registered user, pass)`         |
-//! | `unlock-with-pin(id,pin)`| `unlock_with_pin(id, pin)`                               |
-//!
-//! `set_user_pin`'s parameter is named `pin` but is documented as the
-//! credential — `bind_device` passes a passphrase to it — so the collapse of
-//! "PIN" and "passphrase" is one this layer inherits rather than one it
-//! introduces. The PIN is the passphrase today; separating them is the
-//! identity subsystem's to do, or nobody's.
-//!
-//! [`create_user`]: kotton_device::users::commands::create_user
 //! [`OccupantHost`]: kotton_app::daemon::apps::OccupantHost
 
 use std::path::Path;
@@ -47,14 +22,11 @@ use kotton_wire::runner::{
     RunnerThisDevice, RunnerVault,
 };
 
-use crate::agent::device_operator;
-use crate::agent::handlers;
 use crate::agent::sessions::SessionMap;
 use crate::device_users;
 use crate::residency::UserRegistry;
 use kotton_device::DeviceRuntime;
 use kotton_peer::membership::Membership;
-use kotton_session::lock_policy;
 
 pub struct DaemonOccupantHost<'a> {
     pub runtime: &'a DeviceRuntime,
@@ -64,47 +36,11 @@ pub struct DaemonOccupantHost<'a> {
     /// The per-user database handles, so a created identity can be handed its apps.
     /// Carried rather than reopened, for the same reason `db` is.
     pub user_dbs: &'a crate::db::user_db::UserDbMap,
-    /// The live per-account event-log tasks, because an unlock at this door
-    /// starts the account's log again (`custody_window::rekey_resident_store`).
-    pub event_log_tasks: &'a crate::event_log::EventLogTasks,
-    /// Each person's lock, the daemon's, because an unlock at this door is made
-    /// under the person's (`custody_window::open_person`).
-    pub gates: &'a super::custody_window::PersonGates,
-    /// The long-lived ceremony registry.
-    ///
-    /// Not built from this host's borrows: a ceremony outlives the call that
-    /// starts it, and this struct is a bundle of borrows dropped at the end of
-    /// one. See `agent::ceremony`.
-    pub ceremonies: &'a super::ceremony::Ceremonies,
     /// The machine database, where the paired-node roster lives.
     ///
     /// Carried rather than reopened: a second pool over the same file is a
     /// second writer, and the roster is the one thing a revoke must not race.
     pub db: &'a Arc<SqlitePool>,
-    /// The per-user record stores, because an unlock at this door rebuilds the
-    /// person's residence (`custody_window::open_person`).
-    pub record_stores: &'a crate::residency::RecordStores,
-    /// **Who this host let in, if anyone** — the one thing a caller must learn
-    /// from an exchange rather than from the world afterwards.
-    ///
-    /// The ceremony's trigger is a registry that answered nobody before an
-    /// input event and somebody after; the daemon can read that from its own
-    /// record of who exists. An unlock changes no such record: the person was
-    /// registered and loaded before they typed, and loaded is not unlocked.
-    /// The only new fact is that *this* call opened a session for
-    /// *that* user, and it exists for the length of this call.
-    ///
-    /// So it is written here, where the session is opened, and read by the
-    /// caller that built this host once the exchange it lent it to has
-    /// returned — `DeviceDaemon::compositor_input`. It is **not** the session
-    /// map: a process-scoped sidecar token names its user too
-    /// (`mint_gateway_bootstrap_token`), so *somebody holds a token for this
-    /// user* is not *this person just came in at this screen*.
-    ///
-    /// Private, and scoped to one host: this struct is a bundle of borrows
-    /// built per call (`occupant_host`), so nothing here outlives the exchange
-    /// that produced it and no second caller can read another's answer.
-    unlocked: std::sync::Mutex<Option<String>>,
     /// The **read-only** projection of this machine's own configuration, and
     /// deliberately not the pool behind it (`interface network`).
     ///
@@ -116,154 +52,24 @@ pub struct DaemonOccupantHost<'a> {
     machine: super::network_readout::MachineReadout,
 }
 
-impl DaemonOccupantHost<'_> {
-    /// The single identity on this device, if there is exactly one.
-    ///
-    /// `unlock(passphrase)` names no user, so one has to be resolved. With one
-    /// identity that is unambiguous and is the case first run produces. With
-    /// several it is not, and guessing would unlock *an* identity rather than
-    /// the one the person meant — so it refuses, and the surface must use
-    /// `unlock-with-pin`, which names its user.
-    fn the_only_user(&self) -> Result<String, RunnerAuthError> {
-        let mut ids: Vec<String> = device_users::load(self.base)
-            .unwrap_or_default()
-            .keys()
-            .cloned()
-            .collect();
-        match ids.len() {
-            0 => Err(RunnerAuthError::NoIdentity),
-            1 => Ok(ids.remove(0)),
-            // Typed rather than a `Daemon` message. A surface that wants to
-            // offer a picker was matching on the prose this used to carry,
-            // which is what a spelled-out error enum exists to make
-            // unnecessary. The count is not on the variant because no caller
-            // has a use for it: the answer is "ask which one" whether it is
-            // two or five.
-            _ => Err(RunnerAuthError::SeveralIdentities),
-        }
-    }
-
-    /// Verify a credential and open a session, restoring the operational roots
-    /// from the vault if this is a cold start.
-    ///
-    /// The same two steps the `UnlockWithPin` request arm performs, for the
-    /// same reason: `try_unlock_with_pin` decides whether the credential opens
-    /// a session (it reads the hash), and the vault is what a successful unlock
-    /// then uses to restore the roots.
-    async fn open_session(
-        &self,
-        user_id: &str,
-        credential: &str,
-    ) -> Result<String, RunnerAuthError> {
-        // The person's lock and files are found by their name: a name
-        // `validate_user_id` refuses is refused before either is reached, as at
-        // every door that takes a person's lock.
-        if let Err(e) = device_users::validate_user_id(user_id) {
-            return Err(RunnerAuthError::Daemon { message: e.to_string() });
-        }
-        let token =
-            match lock_policy::try_unlock_with_pin(self.base, user_id, credential, self.sessions) {
-                Ok(lock_policy::PinAttempt::Unlocked(token)) => token,
-                Ok(lock_policy::PinAttempt::Wrong { .. }) => {
-                    return Err(RunnerAuthError::WrongPassphrase)
-                }
-                Ok(lock_policy::PinAttempt::RateLimited { retry_after_secs }) => {
-                    return Err(RunnerAuthError::Daemon {
-                        message: format!(
-                            "too many attempts — try again in {retry_after_secs} seconds"
-                        ),
-                    })
-                }
-                Err(e) => {
-                    return Err(RunnerAuthError::Daemon {
-                        message: format!("{e}"),
-                    })
-                }
-            };
-
-        // The one function both doors call (`custody_window::open_person`),
-        // under the person's lock: the roots back from the vault when the store
-        // does not hold them, then the resident store rebuilt with the key the
-        // unlock restored. A store that could not say whether it holds them, or
-        // a sealed copy that does not open under the passphrase the record
-        // accepted, refuses the unlock, and the session just opened is closed
-        // again: nothing past here can read a key the store cannot. Without the
-        // rebuild the relaunch that follows lands on a desk over a store that
-        // refuses every read — no roots, and a Networking notice saying the
-        // node holds no key. The same function arms the window the person's
-        // policy sets and has the person stand, so an unlock here reaches them
-        // as an unlock at the other door does.
-        let residence = super::custody_window::Residence {
-            runtime: self.runtime,
-            users: self.users,
-            user_dbs: self.user_dbs,
-            record_stores: self.record_stores,
-            event_log_tasks: self.event_log_tasks,
-            gates: self.gates,
-            stands: &self.ceremonies.stands,
-        };
-        match super::custody_window::open_person(residence, self.base, user_id, credential, false).await {
-            Ok((held, _)) => drop(held),
-            Err(e) => {
-                self.sessions.write().unwrap().remove(&token);
-                return Err(RunnerAuthError::Daemon { message: e.to_string() });
-            }
-        }
-        // The credential opened a session for this user, which is the whole of
-        // what [`Self::unlocked_as`] reports. Recorded here rather than in each
-        // verb because both doors — `unlock`, which resolves the one registered
-        // user, and `unlock-with-pin`, which is handed one — are the same act:
-        // the person at this screen typed their credential and it was right.
-        if let Ok(mut unlocked) = self.unlocked.lock() {
-            *unlocked = Some(user_id.to_string());
-        }
-        // **This person's own operator key, made known to this machine.**
-        // Minted into their sealed store if they have none, and proved to
-        // `kdeviced`, which keeps it as theirs and grants it nothing: `kdeviced`
-        // makes a person an operator by their name, and the key that then stands is
-        // the one kept here. Off the unlock's path: a machine with no `kdeviced`
-        // running (a desktop nobody supervises) costs a line in the log, never the
-        // unlock.
-        //
-        // **Only a daemon that was told its supervisor does this.** One `kdeviced`
-        // spawned (a principal) or one handed a `kdeviced` socket knows there is a
-        // machine to speak to; a daemon told neither — a desktop nobody supervises,
-        // a test harness — would be reaching for the machine's default socket on its
-        // own, and on a machine whose `kdeviced` runs with nobody enrolled its key
-        // would become the first operator. Such a daemon does not speak to
-        // `kdeviced`.
-        let supervised = self.runtime.config().principal.is_some() || self.runtime.config().kdeviced.is_some();
-        let known = device_users::load(self.base)
-            .ok()
-            .and_then(|u| u.get(user_id).map(|r| r.did.clone()))
-            .filter(|_| supervised);
-        if let (Some(store), Some(did), Ok(at)) = (self.users.get(user_id), known, self.kdeviced()) {
-            tokio::spawn(async move {
-                if let Err(e) = device_operator::keep(&at, &store, &did).await {
-                    tracing::debug!(error = %e, "this person's own operator key is not yet known to kdeviced");
-                }
-            });
-        }
-        Ok(token)
-    }
-
-    /// Whom this host let in during the call it was built for, if anyone.
-    ///
-    /// `None` is the answer for every exchange that did not open a session,
-    /// including one whose credential was wrong — `open_session` writes only on
-    /// the path that returns a token.
-    pub fn unlocked_as(&self) -> Option<String> {
-        self.unlocked.lock().ok().and_then(|u| u.clone())
-    }
+/// Whether `user_id` is in: some live session acts as them, and the store resident for them
+/// holds their keys. A lock takes the keys and leaves the sessions; a session that ends
+/// leaves the keys.
+pub(super) fn is_in(sessions: &SessionMap, users: &UserRegistry, user_id: &str) -> bool {
+    kotton_session::service::tokens::has_live_session_for(sessions, user_id)
+        && users.get(user_id).is_some_and(|store| store.sealing_keys().is_some())
 }
 
 #[async_trait::async_trait]
 impl OccupantHost for DaemonOccupantHost<'_> {
-    async fn list_devices(&self) -> Result<Vec<RunnerPairedDevice>, String> {
-        let user_id = self.the_only_user().map_err(|e| format!("{e:?}"))?;
+    fn person_is_in(&self, person: &str) -> bool {
+        is_in(self.sessions, self.users, person)
+    }
+
+    async fn list_devices(&self, user_id: &str) -> Result<Vec<RunnerPairedDevice>, String> {
         // The same call the `NodeList` IPC arm makes, so the surface and the CLI
         // cannot disagree about what is paired.
-        let nodes = match kotton_peer::daemon::nodes::node_list(self.db, user_id.clone(), None)
+        let nodes = match kotton_peer::daemon::nodes::node_list(self.db, user_id.to_owned(), None)
             .await
             .map_err(|e| format!("reading the device roster: {e}"))?
         {
@@ -278,7 +84,7 @@ impl OccupantHost for DaemonOccupantHost<'_> {
         // The DID of the person's device key here: it is what the ceremony
         // recorded on the other device, so it is the string a row in `nodes`
         // can equal. Where no key of theirs reads, no row is this device's.
-        let this_did = self.runtime.device_did_of(&user_id);
+        let this_did = self.runtime.device_did_of(user_id);
 
         // The name comes from the membership record, which is the only store
         // holding one a person chose. Not from `paired_nodes.id`, which four
@@ -289,7 +95,7 @@ impl OccupantHost for DaemonOccupantHost<'_> {
         // dressing an internal identifier up as a name.
         let user_rt = self
             .users
-            .get(&user_id)
+            .get(user_id)
             .ok_or_else(|| format!("user runtime '{user_id}' is not loaded"))?;
 
         let mut devices = Vec::with_capacity(nodes.len());
@@ -327,14 +133,13 @@ impl OccupantHost for DaemonOccupantHost<'_> {
     /// runtime `relay set` is already in it, and `relay_readout()` is what the
     /// reservation listener knows — a live control socket on the relay, which
     /// is the only thing that can honestly answer *did it answer*.
-    async fn paired_relay(&self) -> Result<Option<RunnerRelay>, String> {
+    async fn paired_relay(&self, user_id: &str) -> Result<Option<RunnerRelay>, String> {
         let relay_url = self.runtime.reachability().nat().relay_url;
         if relay_url.trim().is_empty() {
             return Ok(None);
         }
-        let user_id = self.user()?;
-        let nodes = self.paired_nodes(&user_id).await?;
-        let handles = self.enrolled_handles(&user_id).await?;
+        let nodes = self.paired_nodes(user_id).await?;
+        let handles = self.enrolled_handles(user_id).await?;
         Ok(super::network_readout::relay_row(
             &relay_url,
             self.runtime.reachability().relay_readout(),
@@ -355,19 +160,18 @@ impl OccupantHost for DaemonOccupantHost<'_> {
     ///
     /// Not the person's `RemoteBackend::Kotton` remotes, which nothing in
     /// admission writes: a vault admitted a second ago would not be there.
-    async fn enrolled_vaults(&self) -> Result<Vec<RunnerVault>, String> {
-        let user_id = self.user()?;
+    async fn enrolled_vaults(&self, user_id: &str) -> Result<Vec<RunnerVault>, String> {
         let store = self
             .users
-            .get(&user_id)
+            .get(user_id)
             .ok_or_else(|| format!("user runtime '{user_id}' is not loaded"))?;
         let enrolled = admitted_vaults(&store).await?;
-        let nodes = self.paired_nodes(&user_id).await?;
+        let nodes = self.paired_nodes(user_id).await?;
         // A roots index that will not open costs the rows their *holds*, never
         // the rows: a vault the person enrolled is a fact about their network
         // whether or not this device can name what is kept there today.
         let roots =
-            super::app_host::user_runner_roots(self.users, self.base, &user_id).unwrap_or_default();
+            super::app_host::user_runner_roots(self.users, self.base, user_id).unwrap_or_default();
         // The vaults and relays this person operates. A credential that will
         // not open costs the rows their *yours*, never the rows.
         let held = super::operator::held(&store)
@@ -409,11 +213,10 @@ impl OccupantHost for DaemonOccupantHost<'_> {
     /// from their sealed credentials and this desktop's dated *stands-at*
     /// record, and this device's own relay by the key it recorded. Nothing is
     /// dialled.
-    async fn operated_relays(&self) -> Result<Vec<kotton_wire::runner::RunnerOperatedRelay>, String> {
-        let user_id = self.user()?;
+    async fn operated_relays(&self, user_id: &str) -> Result<Vec<kotton_wire::runner::RunnerOperatedRelay>, String> {
         let store = self
             .users
-            .get(&user_id)
+            .get(user_id)
             .ok_or_else(|| format!("user runtime '{user_id}' is not loaded"))?;
         let held = super::operator::held(&store).map_err(|e| format!("your operator keys here do not open: {e:#}"))?;
         let stands = super::operator::stands(&store).unwrap_or_default();
@@ -462,13 +265,9 @@ impl OccupantHost for DaemonOccupantHost<'_> {
     /// The browsers admitted for this person — the read `BrowserDeviceList`
     /// makes, from the same person's own database, projected to a name and two
     /// dates.
-    ///
-    /// Whose is the host's answer, not the guest's: the verb names nobody, and
-    /// the person is resolved the way `list_devices` resolves them.
-    async fn list_browsers(&self) -> Result<Vec<RunnerAdmittedBrowser>, String> {
-        let user_id = self.user()?;
-        let db = self.user_db(&user_id).await?;
-        let browsers = kotton_device::config::ops::list_browser_devices(&db, &user_id)
+    async fn list_browsers(&self, user_id: &str) -> Result<Vec<RunnerAdmittedBrowser>, String> {
+        let db = self.user_db(user_id).await?;
+        let browsers = kotton_device::config::ops::list_browser_devices(&db, user_id)
             .await
             .map_err(|e| format!("reading the admitted browsers: {e}"))?;
         Ok(browsers
@@ -481,90 +280,20 @@ impl OccupantHost for DaemonOccupantHost<'_> {
             .collect())
     }
 
-    /// Mint the first identity on this device, called `display_name`.
-    ///
-    /// **The id is minted and the name is stored beside it.** A guest may not
-    /// name users. That holds, and is not what this does:
-    /// the guest still chooses no id — `device_users::mint_user_id` draws one at
-    /// random, from neither the name nor the DID — and what the person typed is
-    /// a display name, which is theirs to say the way a phone's is. A device
-    /// enrolled with the literal `owner` as its id keeps it; nothing draws it.
-    async fn create_identity(
-        &self,
-        passphrase: &str,
-        display_name: &str,
-    ) -> Result<String, RunnerAuthError> {
-        if !device_users::load(self.base).unwrap_or_default().is_empty() {
-            return Err(RunnerAuthError::Daemon {
-                message: "this device already has an identity; create another with \
-                          `kotton id create`, which lets you name it"
-                    .to_string(),
-            });
-        }
-        // Assessed before anything is made, so a name that does not fit is a
-        // refusal with nothing created — the same order the credential gets.
-        // The registry's write normalises again; this is the early refusal,
-        // not the rule's only home.
-        let display_name = device_users::normalize_display_name(display_name)
-            .map_err(|e| RunnerAuthError::Daemon {
-                message: e.to_string(),
-            })?;
-
-        // Mint the identity. Reused rather than reimplemented so residency,
-        // device registration, the session and the audit event all happen the
-        // one way they already happen.
-        //
-        // **The credential goes with it, and nothing here checks it.** This
-        // function used to assess the passphrase and then seal the vault after,
-        // which read as thoroughness and was in fact the bug: both steps were
-        // this wrapper's, so the two CLI paths that call `create_user` directly
-        // did neither. `create_user` assesses before it creates and seals before
-        // it returns, so there is nothing left for this layer to add — and no
-        // door that reaches a created identity without passing through it.
-        let created = handlers::user::create_user(
-            self.runtime,
-            self.users,
-            self.gates,
-            self.user_dbs,
-            self.event_log_tasks,
-            self.base,
-            handlers::user::NewIdentity {
-                user_id: device_users::mint_user_id(),
-                passphrase: passphrase.to_string(),
-                display_name,
-            },
-            self.sessions,
-            &self.ceremonies.stands,
-        )
-        .await
-        .map_err(|e| RunnerAuthError::Daemon {
-            message: e.to_string(),
-        })?;
-
-        user_created(created)
-    }
-
-    async fn suggest_credential(&self) -> String {
-        kotton_crypto::daily_credential::generate()
-    }
-
-    /// Read the identity out of `device/users.json` — the same file
-    /// [`Self::the_only_user`] resolves against, and the reason this verb needed
-    /// no authority the host did not already hold.
+    /// Read the identity out of `device/users.json`, the device's list of its people.
     ///
     /// `registered_at` is stored as an ISO 8601 string and crosses the wire as
     /// unix seconds, because a surface should not be parsing timestamps to
     /// render a date. An unparseable one yields `0`, which the surface renders
     /// as no date at all — the same best-effort rule the device roster uses for
     /// a name: a field that will not load costs its field, never the reading.
-    async fn read_identity(&self) -> Result<RunnerIdentity, RunnerAuthError> {
-        let user_id = self.the_only_user()?;
+    async fn read_identity(&self, user_id: &str) -> Result<RunnerIdentity, RunnerAuthError> {
         let users = device_users::load(self.base).map_err(|e| RunnerAuthError::Daemon {
             message: format!("cannot read the device's identity registry: {e}"),
         })?;
-        let record = users.get(&user_id).ok_or(RunnerAuthError::NoIdentity)?;
+        let record = users.get(user_id).ok_or(RunnerAuthError::NoIdentity)?;
         Ok(RunnerIdentity {
-            user_id: user_id.clone(),
+            user_id: user_id.to_owned(),
             display_name: record.display_name.clone(),
             did: record.did.clone(),
             registered_at: chrono::DateTime::parse_from_rfc3339(&record.registered_at)
@@ -576,20 +305,7 @@ impl OccupantHost for DaemonOccupantHost<'_> {
     /// Change what the person is called: the name record in their own store,
     /// which every device of theirs follows, and then this device's copy in the
     /// registry `read_identity` reads.
-    ///
-    /// **Refused unless they are unlocked.** This host is the locked shell's as
-    /// much as the desktop's, so the verb is reachable from the lock screen; a
-    /// live session for the one identity is what says the person it names is
-    /// the one asking. That is the check, and what makes it necessary is that
-    /// `world occupant` is one world before and after unlock — the honest
-    /// place for it is here, at the one write, rather than a second world.
-    async fn set_display_name(&self, name: &str) -> Result<(), RunnerAuthError> {
-        let user_id = self.the_only_user()?;
-        if !kotton_session::service::tokens::has_live_session_for(self.sessions, &user_id) {
-            return Err(RunnerAuthError::Daemon {
-                message: "unlock first: a name is changed by the person it names".to_string(),
-            });
-        }
+    async fn set_display_name(&self, user_id: &str, name: &str) -> Result<(), RunnerAuthError> {
         // **The record first, the copy second**: a person's name travels with
         // their identity. The name is kept
         // in the person's own store, sealed, and their other devices follow it
@@ -597,7 +313,7 @@ impl OccupantHost for DaemonOccupantHost<'_> {
         // Both writes normalise, so a name that does not fit is refused at the
         // first with nothing written, and a record that cannot be written leaves
         // the copy as it was rather than ahead of the source.
-        let store = self.users.get(&user_id).ok_or_else(|| RunnerAuthError::Daemon {
+        let store = self.users.get(user_id).ok_or_else(|| RunnerAuthError::Daemon {
             message: "unlock first: a name is changed by the person it names".to_string(),
         })?;
         let kept = crate::own_name::write(&store, name)
@@ -605,21 +321,13 @@ impl OccupantHost for DaemonOccupantHost<'_> {
             .map_err(|e| RunnerAuthError::Daemon {
                 message: e.to_string(),
             })?;
-        device_users::set_display_name(self.base, &user_id, kept.as_deref().unwrap_or(""))
+        device_users::set_display_name(self.base, user_id, kept.as_deref().unwrap_or(""))
             .map(|_| ())
             .map_err(|e| RunnerAuthError::Daemon {
                 message: e.to_string(),
             })
     }
 
-    async fn unlock(&self, passphrase: &str) -> Result<String, RunnerAuthError> {
-        let user_id = self.the_only_user()?;
-        self.open_session(&user_id, passphrase).await
-    }
-
-    async fn unlock_with_pin(&self, user_id: &str, pin: &str) -> Result<String, RunnerAuthError> {
-        self.open_session(user_id, pin).await
-    }
 }
 
 // ── Messages ──────────────────────────────────────────────────────────────────
@@ -631,26 +339,12 @@ impl OccupantHost for DaemonOccupantHost<'_> {
 // three that were written to match.
 
 impl DaemonOccupantHost<'_> {
-    /// Where this machine's `kdeviced` listens.
-    fn kdeviced(&self) -> Result<kotton_sys::ipc::IpcEndpoint, String> {
-        device_operator::endpoint(self.runtime.config().kdeviced.as_ref())
-    }
-
     /// This person's own database, where their admitted browsers are — the
     /// one `BrowserDeviceList` reads.
     async fn user_db(&self, user_id: &str) -> Result<Arc<SqlitePool>, String> {
         super::dispatch::user_db_named(self.runtime, self.user_dbs, self.base, user_id)
             .await
             .map_err(|e| format!("opening {user_id}'s database: {e}"))
-    }
-
-    /// Whose messages these are.
-    ///
-    /// The occupant surface names no user — it is the one person at this
-    /// machine — so it resolves the same way `unlock` does, and refuses for the
-    /// same reason where there are several.
-    fn user(&self) -> Result<String, String> {
-        self.the_only_user().map_err(|e| format!("{e:?}"))
     }
 
     /// This person's paired-node roster, the same read `list_devices` makes.
@@ -731,38 +425,17 @@ pub(crate) async fn admitted_vaults(
         .map_err(|e| format!("{e:#}"))
 }
 
-// The readers below each say an answer of this device's own daemon that they
-// did not ask for by its name and no field (an answer not asked for is said by
-// its name and no field), and its `Error` as written, each in its own words.
-// They stand apart from the calls that make the answer so a test can hold the
-// words each one says.
-
 /// What a reader of the paired-node roster says of an answer other than
-/// `NodeList`: `node_list` answers nothing else, so this is named.
+/// `NodeList`: `node_list` answers nothing else, so this is said by its name and
+/// no field. Apart from the calls that make the answer so a test can hold the
+/// words.
 fn roster_unasked(said: &str, other: &UserResponse) -> String {
     format!("{said}: {}", unasked(other))
 }
 
-/// A created user's DID.
-fn user_created(created: UserResponse) -> Result<String, RunnerAuthError> {
-    match created {
-        UserResponse::UserCreated { did, .. } => Ok(did),
-        UserResponse::WeakCredential { message } => Err(RunnerAuthError::WeakCredential { message }),
-        UserResponse::Error { message } => Err(RunnerAuthError::Daemon { message }),
-        other => Err(RunnerAuthError::Daemon {
-            message: format!("unexpected response from user creation: {}", unasked(&other)),
-        }),
-    }
-}
-
-// Recording the lock policy and `set_user_pin`, the two halves of recording a
-// credential, are `create_user`'s, which is what makes them reachable from every
-// door rather than from this one.
-
 /// Build an occupant host for one dispatch arm.
 ///
-/// Callers hand the result only where the app being driven is the designated
-/// shell; everywhere else they pass `None`.
+/// Callers lend it to the instance the daemon started as the desk.
 #[allow(clippy::too_many_arguments)]
 pub fn occupant_host<'a>(
     runtime: &'a DeviceRuntime,
@@ -770,11 +443,7 @@ pub fn occupant_host<'a>(
     sessions: &'a SessionMap,
     base: &'a Path,
     db: &'a Arc<SqlitePool>,
-    record_stores: &'a crate::residency::RecordStores,
-    ceremonies: &'a super::ceremony::Ceremonies,
     user_dbs: &'a crate::db::user_db::UserDbMap,
-    event_log_tasks: &'a crate::event_log::EventLogTasks,
-    gates: &'a super::custody_window::PersonGates,
     // kdeviced's configuration pool and the live connected-peer set — **taken
     // here and never stored**, because what the host holds is the projection
     // built from them and not the two of them. One place knows the shape.
@@ -787,13 +456,7 @@ pub fn occupant_host<'a>(
         sessions,
         base,
         user_dbs,
-        event_log_tasks,
-        gates,
         db,
-        record_stores,
-        ceremonies,
-        // Nobody yet: one host, one exchange, one answer.
-        unlocked: std::sync::Mutex::new(None),
         machine: super::network_readout::MachineReadout::new(
             Arc::clone(device_db),
             Arc::clone(connected_peers),
@@ -805,35 +468,13 @@ pub fn occupant_host<'a>(
 mod an_answer_not_asked_for {
     use super::*;
 
-    /// Every reader here that builds its own words, in one table: an answer it
-    /// did not ask for is said by its name and no field, in that reader's
-    /// words; and where it reads the daemon's `Error`, the message is said as
-    /// written.
+    /// Every reader here that builds its own words, in one table: an answer it did not ask
+    /// for is said by its name and no field, in that reader's words.
     #[test]
-    fn every_reader_names_an_answer_not_asked_for_and_says_an_error_as_written() {
-        type Reader = fn(UserResponse) -> Result<(), String>;
-        let readers: Vec<(Reader, &str, bool)> = vec![
-            (|r| Err(roster_unasked("unexpected reply reading devices", &r)), "unexpected reply reading devices: ", false),
-            (|r| Err(roster_unasked("unexpected reply reading the roster", &r)), "unexpected reply reading the roster: ", false),
-            (
-                |r| match user_created(r) {
-                    Ok(_) => Ok(()),
-                    Err(RunnerAuthError::Daemon { message }) => Err(message),
-                    Err(_) => Err("another refusal".into()),
-                },
-                "unexpected response from user creation: ",
-                true,
-            ),
-        ];
-        for (read, words, reads_error) in readers {
-            let said = read(UserResponse::VaultKeepsAlready { user_id: "FIELD-91c4".into() })
-                .expect_err("an answer not asked for was taken");
-            assert_eq!(said, format!("{words}`VaultKeepsAlready`"));
-            if reads_error {
-                let said = read(UserResponse::Error { message: "the disk is full".into() })
-                    .expect_err("the daemon's error was taken");
-                assert_eq!(said, "the disk is full", "the daemon's error was not said as written");
-            }
+    fn every_reader_names_an_answer_not_asked_for() {
+        for words in ["unexpected reply reading devices", "unexpected reply reading the roster"] {
+            let said = roster_unasked(words, &UserResponse::VaultKeepsAlready { user_id: "FIELD-91c4".into() });
+            assert_eq!(said, format!("{words}: `VaultKeepsAlready`"));
         }
     }
 }

@@ -153,26 +153,6 @@ impl UserRegistry {
         only(self.runtimes.read().unwrap().keys())
     }
 
-    /// Whether anybody is loaded at all. **Presence only**: it answers `bool`,
-    /// so it cannot name a user, and nothing can act for one by it.
-    ///
-    /// This replaced `any() -> Option<String>`, "any one loaded user", which
-    /// let a caller that only meant *is anyone here* also take the answer as
-    /// *whom to act for* (#432). Its callers, each a presence check:
-    ///
-    /// - `DeviceDaemon::compositor_input` (`agent/compositor.rs`), read before
-    ///   an input event: nobody resident means the running shell is the
-    ///   pre-identity one, so a user who exists after the event was just
-    ///   created there. Who that user is comes from [`Self::the_one_loaded`].
-    /// - `DeviceDaemon::launch_designated_shell` (`agent/compositor.rs`):
-    ///   nobody resident means there is no designation to consult, so the
-    ///   system shell starts. Whose designation it is, when somebody is,
-    ///   comes from [`Self::the_one_loaded`], through
-    ///   `dispatch::user_db_for_compositor`.
-    pub fn is_any_resident(&self) -> bool {
-        !self.runtimes.read().unwrap().is_empty()
-    }
-
     /// Every loaded runtime, for a caller that must act on all of them —
     /// shutdown being the one that does.
     ///
@@ -254,7 +234,7 @@ mod tests {
         let reg = UserRegistry::new();
         assert!(reg.ids().is_empty());
         assert_eq!(reg.count(), 0);
-        assert!(!reg.is_any_resident());
+        assert!(reg.ids().is_empty());
         assert!(reg.the_one_loaded().is_none());
         assert!(reg.get("nobody").is_none());
         assert!(reg.all().is_empty());

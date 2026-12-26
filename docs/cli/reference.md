@@ -185,12 +185,12 @@ EXAMPLES:
   app new my-app
   app sideload ./apps/kotton-shell
   app sideload ./apps/kotton-shell --approve
-  app grants sh.kotton.shell
-  app launch sh.kotton.shell
+  app grants com.example.notes
+  app launch com.example.notes
   app build ./apps/kotton-shell
-  app set-role shell sh.kotton.shell
+  app set-role dock com.example.dock
   app list
-  app rm sh.kotton.shell
+  app rm com.example.notes
 ```
 
 ###### **Arguments:**

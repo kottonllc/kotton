@@ -264,7 +264,7 @@ where
 pub(crate) mod test_daemon {
     use std::sync::Arc;
 
-    use kotton_wire::ipc::SecretText;
+    use kotton_wire::runner::RunnerIdentity;
     use tokio::io::{DuplexStream, ReadHalf, WriteHalf};
 
     use super::*;
@@ -272,24 +272,27 @@ pub(crate) mod test_daemon {
     /// The channel a port under test is built on.
     pub(crate) type Channel = RunnerChannel<ReadHalf<DuplexStream>, WriteHalf<DuplexStream>>;
 
-    /// The identifier of an identity just made, which no call in the contract asks for.
-    pub(crate) const CREATED: &str = "did:kel:EHarbourGateCodeIs4417";
+    /// A person's identifier.
+    pub(crate) const PERSON: &str = "did:kel:EHarbourGateCodeIs4417";
 
-    /// A reply that holds [`CREATED`].
-    pub(crate) fn created() -> RunnerHostReply {
-        RunnerHostReply::AuthIdentity {
-            did: CREATED.into(),
+    /// A reply that holds [`PERSON`], which one call in the contract asks for.
+    pub(crate) fn person() -> RunnerHostReply {
+        RunnerHostReply::AuthIdentityRead {
+            identity: RunnerIdentity {
+                user_id: "u1".into(),
+                display_name: None,
+                did: PERSON.into(),
+                registered_at: 0,
+            },
         }
     }
 
-    /// A session token, which no call in the contract asks for either.
-    pub(crate) const TOKEN: &str = "session-7c1e9b0d4a62f835";
+    /// What the daemon said of a surface.
+    pub(crate) const SAID: &str = "the window called harbour-7c1e9b0d";
 
-    /// A reply that holds [`TOKEN`].
-    pub(crate) fn session() -> RunnerHostReply {
-        RunnerHostReply::AuthSession {
-            token: SecretText::new(TOKEN),
-        }
+    /// A reply that holds [`SAID`], which answers a surface's calls and no other.
+    pub(crate) fn surface_failed() -> RunnerHostReply {
+        RunnerHostReply::SurfaceFailed { message: SAID.into() }
     }
 
     /// One op as the daemon writes it.
@@ -355,7 +358,7 @@ pub(crate) mod test_daemon {
 
 #[cfg(test)]
 mod tests {
-    use super::test_daemon::{line, created, writing, CREATED};
+    use super::test_daemon::{line, person, writing, PERSON};
     use super::*;
     use crate::limits::{LAUNCHES, PATCHES, RAISES};
     use kotton_wire::runner::{LaunchRequest, RunnerInput, RunnerNetworkVerb, SurfacePatch};
@@ -370,16 +373,16 @@ mod tests {
 
     #[tokio::test]
     async fn a_reply_is_the_answer_to_the_call_that_asked_for_it() {
-        let (channel, asked) = writing(line(RunnerOp::HostReply { reply: created() }));
+        let (channel, asked) = writing(line(RunnerOp::HostReply { reply: person() }));
         let reply = channel.round_trip(call()).await.unwrap();
-        assert!(matches!(reply, RunnerHostReply::AuthIdentity { did } if did == CREATED));
+        assert_eq!(reply, person());
         assert_eq!(*asked.lock().unwrap(), vec![call()]);
     }
 
     /// An op that arrives while a call waits is named, and nothing it carries is said.
     #[tokio::test]
     async fn an_op_out_of_turn_is_named_without_what_it_carries() {
-        let (channel, _) = writing(line(RunnerOp::Message { msg: CREATED.into() }));
+        let (channel, _) = writing(line(RunnerOp::Message { msg: PERSON.into() }));
         let err = channel.round_trip(call()).await.unwrap_err();
         assert!(
             err.contains("expected a host reply") && err.contains("Message"),
@@ -468,7 +471,7 @@ mod tests {
     /// answer.
     #[tokio::test]
     async fn a_call_over_a_frame_is_not_sent() {
-        let (channel, asked) = writing(line(RunnerOp::HostReply { reply: created() }));
+        let (channel, asked) = writing(line(RunnerOp::HostReply { reply: person() }));
         let verb = RunnerFileVerb::Write {
             path: "/notes/a".into(),
             data: vec![0; FRAME_MAX / 4 * 3],
@@ -486,7 +489,7 @@ mod tests {
     #[tokio::test]
     async fn a_frame_over_the_cap_ends_the_channel() {
         let reply = serde_json::to_string(&RunnerMessage {
-            op: RunnerOp::HostReply { reply: created() },
+            op: RunnerOp::HostReply { reply: person() },
         })
         .unwrap();
         // Spaces before the newline, to `len` bytes with it.

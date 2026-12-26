@@ -136,9 +136,21 @@ one, and it crosses the one boundary that cannot be removed while the compositor
 keyboard. The compositor does not keep it past the answer. No key leaves the daemon for this,
 which is the clause *never carry a key across a process boundary*.
 
-Not settled here: how the words a person keeps for recovery reach the screen. They are key
-material, the clause above is in it, and the answer is a maintainer's. No app is in that path
-whatever is answered.
+**The words a person keeps for recovery cross the same boundary, once, and only when they are
+asked for.** They are key material, so that they may is the maintainer's answer and not this
+page's: Kotton's own window may show the recovery words, only when the person asks to see them
+right then. After making an identity the daemon asks *now or later*, and until the answer is
+*now* no words exist. They are made then, shown by the compositor until the person has seen
+them, kept by neither side past that, and in no app's reach. A person who answers *later* makes
+them from the terminal. The clause *never carry a key across a process boundary* has this one
+exception, and no other.
+
+**A person who is let in stays in until they lock or their session ends,** so a compositor that
+starts again is drawn the desk and asks nothing. When they are in no longer, the desk and the
+apps started for them end, and then the window asks for their passphrase again. A session opened
+anywhere else, at the terminal, does not open the desk: the window asks. One question is up at a
+time, and the front door's wait as long as the person takes. A question whose window went is
+asked of the next one. **Closing the window quits Kotton**, before unlock as after.
 
 The reason is reach, not concealment. An app that ran before unlock would have to be handed
 the authority to make and unlock identities. The compositor is already trusted with the
@@ -147,19 +159,52 @@ thing does not exist.
 
 **After unlock the desk is an app,** run behind the sandbox like any other, and a person may
 come to prefer another desk as they may another compositor. The `desk` world is given to the
-app that holds the desk's role, and a role is never given by a name an app chose for itself.
-In the preview the desk Kotton ships holds it.
+program the daemon started as the desk, and never by a name an app chose for itself. In the
+preview that is the desk Kotton ships, and nothing else can be it.
 
 **What the system runs by default it reads from where the system is installed,** the place
-and the trust of the daemon's own executable, and from nowhere else.
+and the trust of the daemon's own executable, and from nowhere else. The desk is `desk/app.wasm`
+and `desk/manifest.toml` beside that executable, read at each start. An app a person installs
+under the desk's id is an app like any other. Where there is no desk there, the window says so.
 
 ## Built today
 
 - The daemon's half of the compositor's channel and of the prompt layer, and their wire
-  types, are in this tree. The prompt layer has no variant yet for the welcome, for making an
-  identity or for unlocking.
-- `display-server.enabled` is off unless set, and nothing here sets it. It is turned on by
-  the change that lands the screens above, and not before.
+  types, are in this tree. The daemon asks the welcome, the offer of recovery words and the
+  unlock on that layer, and starts the desk after them; tests that play the compositor hold each,
+  and that no line of the daemon's log carries a passphrase or the words. The screens that draw
+  them are `kotton-compositor`'s to land.
+- One frame on that channel is at most 20 MiB each way, `MAX_KUID_FRAME_LEN` in
+  `core/wire/src/kuid_ipc.rs`, which holds the most one call commits. A frame over it is refused
+  and not cut, at the end that sends and at the end that reads.
+- A lock ends the desk and every app started for that person, as the end of their keys' window
+  and of their last session do, and an attached window is asked to unlock. What the desk or an
+  app starts is started for the person it was itself started for, so it ends with them. The desk
+  is answered only about the person it was started for, and only while they are in. A test holds
+  each.
+- The close of every surface of the desk and those apps is written to the compositor before the
+  question is, and before a new desk's surface opens, and no frame about a surface follows its
+  close. A test holds that order. The apps' processes are ended after, each beside the others: an
+  app has two seconds to finish and is then killed, and nothing waits for it. The closes, and so
+  the question, wait for one thing: a call that a running app is already answering, which the
+  runner stops at 30 seconds unless it is set otherwise. An app still starting when its person
+  locks ends within about a second of having started, unless they are in again by then, so its
+  surface can close after the question.
+- A file a person opened with an app is that app's until the instance ends, by a lock as by its
+  window closing: the app's next start ends the grant before it reads what it holds. A test holds
+  it.
+- A window that was let in on a session opened there asks again once that session ends, once the
+  person is locked, and never opens the desk for a session opened at the terminal. A question the
+  compositor cannot raise, or a list of people that cannot be read, is tried again every two
+  seconds while that compositor is attached.
+- On a device that holds several people the window asks for one: one this daemon has loaded, and
+  otherwise the first that was made. The device keeps no time a person was last here, and
+  choosing between them is not built.
+- The compositor leaving with status 0, or saying that the window was closed, stops the daemon.
+  Any other exit is a failure: the compositor is started again and the front door raised on it.
+  The rule is written in `core/wire/src/kuid_ipc.rs`, and the compositor is held to it there.
+- `display-server.enabled` is off unless set, and nothing here sets it. It is turned on once
+  `kotton-compositor` draws the screens above, and not before.
 - The sandbox host, its runner `kotton-runner` and the app contract are in this tree, in
   `core/wasm`; the contract is `core/wasm/wit/kotton-app.wit`. Besides `surface`, which every
   app has, the host links an interface into an app only when a grant or the daemon's word that
@@ -184,23 +229,29 @@ and the trust of the daemon's own executable, and from nowhere else.
   each range an app asks for, and lists and sorts a whole folder for each page, so neither is yet
   bounded in the daemon by what the app asked; and the daemon reads a runner's frame whole before
   it decodes it by kind.
+- Owed before the switch is turned on: a desk that ends while the session its window was let in on
+  is open, by itself or because its surfaces were closed, leaves that window with no desk and no
+  question until the next attach of a compositor or the next unlock at the window; and a window
+  whose own session ended while another of the person's is live asks for their passphrase over a
+  desk that stays up.
+- Owed: a set of recovery words whose window went before the person said they had them stays
+  valid, though nobody may have read it. Retiring a set is decided with the You screen, where
+  words are made again.
 - No archive packs the runner, so an installed Kotton has none.
 - The daemon's verb that starts an app, which `kotton app launch` calls, tells an app that is
   not the desk neither the person's name nor their identifier. The runner's process is given
   neither `KOTTON_USER` nor `KOTTON_USER_DID`, on every system, and what it is sent says that
   it was started for a person and not which. A test at each holds it.
   [`windows.md`](windows.md) says what the rest of that environment is.
-- The daemon answers a desk call only for the instance it started as the desk. The same call
+- The daemon answers a desk call only for the instance it started as the desk, and refuses it in
+  words while that desk's person is not in. The same call
   from any other instance ends that instance, and a test holds it.
 - Not built: the daemon alone verifying an app's grants. The runner's process verifies them, so
   it is sent the person's public keys and the grants they signed, and both carry the person's
   identifier. The app inside it is told none of it.
-- The runner's wire carries the calls the two worlds have, and no other but the pre-unlock
-  shell's: making an identity, unlocking one and suggesting a passphrase are still named on it,
-  and the daemon still answers them to the desk's app and to the shell it starts before unlock.
-  No runner here makes them. They go, with that shell, in the change that lands the screens
-  above, before the switch is turned on. A frame naming anything else is refused where it is
-  read.
+- The runner's wire carries the calls the two worlds have and no other: it has no frame that
+  makes an identity, unlocks one or suggests a passphrase. A frame naming anything else is
+  refused where it is read.
 - The daemon runs the `kotton-runner` beside its own executable, and nothing in its environment
   names another.
 - The compositor is in `kotton-compositor` and the app kit in `kotton-sdk`. The desk and Files

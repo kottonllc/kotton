@@ -904,8 +904,8 @@ async fn a_browser_can_neither_list_nor_revoke_browsers_through_its_channel() {
 /// admission minted is gone, and the next call on the channel the browser still
 /// holds is refused in the clear.
 ///
-/// The host asks for no user and is given none: it resolves the one person on
-/// this machine, as its `list-devices` does.
+/// The desk's call names nobody: the daemon names the person the desk was started for, as
+/// the case does here.
 #[tokio::test]
 async fn the_devices_screen_lists_an_admitted_browser_until_it_is_revoked() {
     use kotton_app::daemon::apps::OccupantHost;
@@ -923,7 +923,7 @@ async fn the_devices_screen_lists_an_admitted_browser_until_it_is_revoked() {
 
     // The screen sees what the terminal sees.
     let host = env.daemon.occupant_host();
-    let on_screen = host.list_browsers().await.expect("the screen's list");
+    let on_screen = host.list_browsers(USER).await.expect("the screen's list");
     assert_eq!(
         on_screen.iter().map(|b| b.name.as_str()).collect::<Vec<_>>(),
         vec!["test phone"],
@@ -941,7 +941,7 @@ async fn the_devices_screen_lists_an_admitted_browser_until_it_is_revoked() {
         0,
         "the session its admission minted is gone"
     );
-    assert!(host.list_browsers().await.expect("list").is_empty(), "off the screen's list");
+    assert!(host.list_browsers(USER).await.expect("list").is_empty(), "off the screen's list");
     assert!(
         env.client.list_browsers(USER).await.expect("list").is_empty(),
         "and off the terminal's: one row, one revoke"

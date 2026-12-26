@@ -12,7 +12,7 @@
 //!
 //! **The record is the source; the registry is a cache.** Each device keeps a
 //! copy in `device/users.json`'s `display_name` ([`crate::device_users`]),
-//! because the lock screen greets the person before anything of theirs is
+//! because the window asks for the person by name before anything of theirs is
 //! unlocked and cannot read a sealed store. That copy is written from the
 //! record — when a write here succeeds, and when a sync pass lands one another
 //! device wrote ([`refresh_cache`]) — and is never read back into it.

@@ -45,6 +45,7 @@ mod import_ics;
 mod inbox;
 mod vault;
 mod drive_sync;
+mod front_door;
 mod pins;
 mod records_drive;
 mod access_log;

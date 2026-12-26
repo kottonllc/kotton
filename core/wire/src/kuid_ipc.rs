@@ -66,10 +66,8 @@
 //! - `AppGetRole` + `AppLaunch` — kuid used these to resolve which app fills
 //!   the `shell` role and launch it, at boot and again from the tray's *Open*.
 //!   That is app-lifecycle **policy running inside the display server**. kuserd
-//!   is the one booting, it spawned kuid, and it owns the `app_roles` table, so
-//!   it launches the shell itself. The tray's *Open* became
-//!   [`CompositorEvent::ShellReopenRequested`] — an intent kuserd interprets,
-//!   not a launch kuid performs.
+//!   is the one booting and it spawned kuid, so it starts the desk itself,
+//!   after a person is unlocked.
 //! - `Authenticate` — with no client verb left there was nothing to
 //!   authenticate for.
 //!
@@ -82,11 +80,32 @@
 //! `SurfaceInputEvent` delivers a keystroke into a running app). Removing the
 //! reachability instead means the question is not answered, it stops being
 //! asked: there is no session to mint for a user who does not exist.
+//!
+//! ## How the compositor ends
+//!
+//! The status `kuid` exits with is part of this contract:
+//!
+//! - **Status 0 is the person closing Kotton's window**, and it stops the daemon, whether or
+//!   not [`CompositorEvent::QuitRequested`] came first. That event stops it by itself.
+//! - **Any other exit is the compositor failing.** The daemon starts it again after a wait,
+//!   and raises the front door again on the one that attaches.
+//!
+//! So a `kuid` that ends for any reason but the person closing the window, the end of this
+//! channel among them, exits with a status that is not 0.
 
 
 use serde::{Deserialize, Serialize};
 
+use crate::ipc::SecretText;
 use crate::surface::{SurfaceHandle, SurfaceRole};
+
+/// The most bytes one frame on this channel may be, in either direction.
+///
+/// Each end refuses to write a longer one and refuses to read one, and a frame is
+/// refused whole rather than cut. It holds the largest patch the app contract lets one
+/// call commit, in base64, with room: 12 MiB is 16 MiB there. A test in
+/// `core/wasm/src/limits.rs` holds the two together.
+pub const MAX_KUID_FRAME_LEN: usize = 20 * 1024 * 1024;
 
 /// Requests sent by `kuserd` to the `kuid` display server.
 ///
@@ -142,6 +161,8 @@ pub enum KuidRequest {
         handle: SurfaceHandle,
         /// Format: first byte is version (`0x00` = raw JSON transitional,
         /// `0x01` = full HTML string, `0x02` = reserved for Dioxus mutations).
+        /// It crosses as base64.
+        #[serde(with = "crate::base64_bytes")]
         patch: Vec<u8>,
     },
     /// Close and destroy a surface.
@@ -209,7 +230,7 @@ pub enum KuidRequest {
     /// and in a layer no guest reaches. No app's call is this request: only the
     /// daemon sends it, for an act of its own that needs the person's answer, and
     /// the answer comes back up as [`CompositorEvent::PromptAnswered`] carrying
-    /// the same `id`. No act asks one today.
+    /// the same `id`.
     ///
     /// One prompt at a time. A raise while another is up answers the older one
     /// as declined and shows the newer, so no question is ever left asked on a
@@ -225,8 +246,9 @@ pub enum KuidRequest {
 /// The facts and not the sentences: the compositor writes the question, in its
 /// own document, escaped where each fact lands — so nothing that reaches a
 /// prompt can bring markup or a look with it, including a name a guest chose.
-/// No act of the daemon asks either of these two today. The consent grant and
-/// the unlock have no variant yet.
+///
+/// The five the front door raises are [`Self::Welcome`] and what follows it here. No act
+/// of the daemon asks [`Self::DropTenant`] or [`Self::RemoveOperator`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PlatformPrompt {
     /// Drop `pool` from the vault this person operates as `vault` — their
@@ -244,6 +266,75 @@ pub enum PlatformPrompt {
     /// Their account and their data stay theirs; the machine keeps at least one
     /// operator, which the daemon checked before asking.
     RemoveOperator { name: String },
+    /// Nobody is on this device. The person gives a name and a passphrase, answered as
+    /// [`PromptAnswer::NewIdentity`]. The compositor's form asks for the passphrase
+    /// twice and answers once the two agree. `refused` is why the answer before this one
+    /// made nobody.
+    Welcome { refused: Option<WelcomeRefusal> },
+    /// Somebody is on this device and locked. `name` is the name they set, as the device
+    /// keeps it to greet them, and empty where they set none. Answered as
+    /// [`PromptAnswer::Typed`]. `refused` is why the answer before this one opened
+    /// nothing.
+    Unlock { name: String, refused: Option<UnlockRefusal> },
+    /// Asked once an identity is made: see the words that recover it
+    /// ([`PromptAnswer::Now`]), or later ([`PromptAnswer::Later`]). No words exist when
+    /// this is asked.
+    RecoveryOffer,
+    /// The words that recover the identity, shown because the person asked to see them
+    /// now, until they say they have them ([`PromptAnswer::Seen`]). The daemon keeps no
+    /// copy, and the compositor keeps none past the answer.
+    RecoveryWords { words: SecretText },
+    /// A person is unlocked and there is no desk to show them. Answered as
+    /// [`PromptAnswer::Seen`], which takes it down.
+    NoDesk,
+}
+
+impl PlatformPrompt {
+    /// Whether `answer` is of a kind this prompt takes. One it does not take is read as
+    /// declined.
+    pub fn takes(&self, answer: &PromptAnswer) -> bool {
+        match self {
+            Self::DropTenant { .. } | Self::RemoveOperator { .. } | Self::Unlock { .. } => {
+                matches!(answer, PromptAnswer::Typed(_))
+            }
+            Self::Welcome { .. } => matches!(answer, PromptAnswer::NewIdentity { .. }),
+            Self::RecoveryOffer => matches!(answer, PromptAnswer::Now | PromptAnswer::Later),
+            Self::RecoveryWords { .. } | Self::NoDesk => matches!(answer, PromptAnswer::Seen),
+        }
+    }
+}
+
+/// Why a [`PlatformPrompt::Welcome`] is raised again. Nothing was made.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum WelcomeRefusal {
+    WeakPassphrase,
+    NameNotUsable,
+    /// The daemon could not make the identity. Its log says why.
+    Failed,
+}
+
+/// Why a [`PlatformPrompt::Unlock`] is raised again. Nothing was opened.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum UnlockRefusal {
+    /// It is not their passphrase.
+    Wrong { attempts_remaining: Option<u32> },
+    /// Too many were wrong: none is checked for this long.
+    Wait { seconds: u64 },
+    /// The daemon could not open what the passphrase is for. Its log says why.
+    Failed,
+}
+
+/// What the person answered a [`PlatformPrompt`] with.
+///
+/// Which kind a prompt takes is [`PlatformPrompt::takes`]. What a person typed to unlock
+/// is a [`SecretText`], so a `{:?}` of an answer prints `<redacted>`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PromptAnswer {
+    Typed(SecretText),
+    NewIdentity { name: String, passphrase: SecretText },
+    Now,
+    Later,
+    Seen,
 }
 
 /// Replies from `kuid`.
@@ -284,10 +375,7 @@ pub struct CompositorWindow {
 ///
 /// One direction, one acceptor — the mirror of [`KuidRequest`]. These are
 /// *observations*, not requests: the compositor reports what happened at the
-/// glass and kuserd decides what it means. That framing is why the tray's
-/// *Open* is [`Self::ShellReopenRequested`] rather than a launch — deciding
-/// which app fills the `shell` role, and whether to start it, is kuserd's call
-/// on kuserd's data.
+/// glass and kuserd decides what it means.
 ///
 /// Possession of the handed descriptor is the authorisation (see the module
 /// doc). There is no token and no session, which is what lets a compositor run
@@ -333,44 +421,24 @@ pub enum CompositorEvent {
     /// server: kuserd joins these handles against its own private record to say
     /// that, exactly as it does for every other event here.
     WindowsChanged { windows: Vec<CompositorWindow> },
-    /// The user chose *Open* from the system tray.
+    /// The person closed Kotton's window: the daemon stops too.
     ///
-    /// Deliberately not "launch the shell": kuid reports the gesture and kuserd
-    /// resolves the role and starts it. Before this existed kuid did that work
-    /// itself over the named socket, which is why it needed a session, which is
-    /// why first run could not draw.
-    ShellReopenRequested,
-    /// The user chose *Quit Kotton* from the system tray: the daemon stops too.
+    /// An observation, like every other variant here. kuid does not stop the daemon: it
+    /// says what happened at the glass, and kuserd decides that it means ending its own
+    /// process. A kuid that exits with status 0 without having said this is read the
+    /// same way.
     ///
-    /// The one gesture that means *more than close this window*
-    /// (`TASK-quit-kotton-stops-the-daemon-and-closing-the-window-does-not`).
-    /// Closing the window is closing a window — kuid exits, `supervise_kuid`
-    /// reads the clean status and stops supervising, and the daemon keeps
-    /// replicating and delivering. This says the person is done with the
-    /// daemon as well.
-    ///
-    /// **An observation, like every other variant here, and that is what keeps
-    /// it inside the confinement thesis.** kuid does not stop the daemon: it
-    /// says what happened at the glass, and kuserd decides that *the person
-    /// quitting* means ending its own process. A `kill` from kuid to its parent
-    /// would be reach the compositor does not have and must not gain — the
-    /// record's *Not a signal* — and would still be reach on a machine where
-    /// the compositor is the least trusted process in the picture.
-    ///
-    /// It carries nothing. There is no user in it, no reason and no status,
-    /// because the only fact kuid holds is that a menu item was chosen; what
-    /// that costs is kuserd's to decide.
+    /// It carries nothing, because that the window was closed is the only fact kuid
+    /// holds.
     QuitRequested,
-    /// **The person answered the platform's prompt `id`** — what they typed, or
-    /// `None` when they declined it, the prompt was replaced by another, or the
-    /// desk it was drawn on went away (`DEC-0081`).
+    /// **The person answered the platform's prompt `id`**, or `None` when they declined
+    /// it or the prompt was replaced by another.
     ///
-    /// An observation like every other variant here: what was typed at the
-    /// glass, not a verdict. Whether it is the name the verb needs is decided by
-    /// the daemon's door that raised the prompt, which is the one place that
-    /// knows what was asked. The reply to a guest's verb never carries it — the
-    /// guest sees only that its verb succeeded or did not.
-    PromptAnswered { id: u64, typed: Option<String> },
+    /// An observation like every other variant here: what was answered at the glass, not
+    /// a verdict. Whether it is what the act needs is decided by the daemon's door that
+    /// raised the prompt, which is the one place that knows what was asked. An answer of
+    /// a kind the prompt does not take ([`PlatformPrompt::takes`]) is read as declined.
+    PromptAnswered { id: u64, answer: Option<PromptAnswer> },
 }
 
 impl CompositorEvent {
@@ -381,7 +449,6 @@ impl CompositorEvent {
             Self::SurfaceError { .. } => "SurfaceError",
             Self::SurfaceClosed { .. } => "SurfaceClosed",
             Self::WindowsChanged { .. } => "WindowsChanged",
-            Self::ShellReopenRequested => "ShellReopenRequested",
             Self::QuitRequested => "QuitRequested",
             Self::PromptAnswered { .. } => "PromptAnswered",
         }
@@ -562,11 +629,6 @@ mod tests {
         }
     }
 
-    /// The tray reports a gesture; it does not name an app.
-    ///
-    /// If `ShellReopenRequested` ever gains an `app_id`, the compositor is
-    /// choosing what to launch again and the reason this channel exists has
-    /// quietly reverted. The unit variant is the enforcement.
     /// A response and an event are distinguishable on the shared up wire.
     ///
     /// The whole point of [`FromCompositor`]: kuserd's reader has to tell a
@@ -594,38 +656,13 @@ mod tests {
         ));
     }
 
+    /// Closing the window crosses as a gesture and nothing else: a reason, a user or a
+    /// status would be the compositor asserting something only kuserd can know.
     #[test]
-    fn the_tray_event_carries_no_app_id() {
-        let json = serde_json::to_string(&CompositorEvent::ShellReopenRequested).unwrap();
-        assert_eq!(json, r#""ShellReopenRequested""#);
-    }
-
-    /// **The tray's two items are two different gestures on the wire.**
-    ///
-    /// `TASK-quit-kotton-stops-the-daemon-and-closing-the-window-does-not`. *Open*
-    /// and *Quit* both travel as unit variants carrying nothing, and they are
-    /// distinguishable — which is the whole of what this channel has to provide
-    /// for the daemon to give them different meanings. The round trip is
-    /// asserted because a variant that serialises and reads back as something
-    /// else would make *Quit* silently mean *Open*, and the shape of these two
-    /// (both unit, adjacent in the enum) is exactly where that goes wrong.
-    #[test]
-    fn quitting_and_reopening_are_two_gestures_on_one_wire() {
+    fn closing_the_window_says_quit_and_carries_nothing() {
         let quit = serde_json::to_string(&CompositorEvent::QuitRequested).unwrap();
-        let open = serde_json::to_string(&CompositorEvent::ShellReopenRequested).unwrap();
         assert_eq!(quit, r#""QuitRequested""#);
-        assert_ne!(quit, open);
-        assert!(matches!(
-            serde_json::from_str::<CompositorEvent>(&quit).unwrap(),
-            CompositorEvent::QuitRequested
-        ));
-        assert_eq!(
-            CompositorEvent::QuitRequested.variant_name(),
-            "QuitRequested"
-        );
-        // It says *quit*, and nothing else. A reason, a user or a status here
-        // would be the compositor asserting something only kuserd can know.
-        assert!(!quit.contains("app_id") && !quit.contains("user"));
+        assert_eq!(CompositorEvent::QuitRequested.variant_name(), "QuitRequested");
     }
 
     /// The quit gesture survives the wrapper the up wire puts it in.
@@ -667,20 +704,105 @@ mod tests {
             let back: KuidRequest = serde_json::from_str(&json).unwrap();
             assert_eq!(back.variant_name(), name);
         }
-        for typed in [Some("sam".to_owned()), None] {
+        for answer in [Some(PromptAnswer::Typed(SecretText::new("sam"))), None] {
             let framed = serde_json::to_string(&FromCompositor::Event(CompositorEvent::PromptAnswered {
                 id: 7,
-                typed: typed.clone(),
+                answer: answer.clone(),
             }))
             .unwrap();
             assert!(!framed.contains("handle") && !framed.contains("app_id"), "{framed}");
             match serde_json::from_str::<FromCompositor>(&framed).unwrap() {
-                FromCompositor::Event(CompositorEvent::PromptAnswered { id: 7, typed: back }) => {
-                    assert_eq!(back, typed)
+                FromCompositor::Event(CompositorEvent::PromptAnswered { id: 7, answer: back }) => {
+                    assert_eq!(back, answer)
                 }
                 other => panic!("the answer did not arrive as itself: {other:?}"),
             }
         }
+    }
+
+    const PASSPHRASE: &str = "velvet-orchard-passphrase-4417";
+    const WORDS: &str = "ember tundra sapphire quartz";
+
+    /// Every prompt, and which kinds of answer it takes.
+    fn every_prompt() -> Vec<(PlatformPrompt, &'static [&'static str])> {
+        vec![
+            (PlatformPrompt::DropTenant { vault: "v".into(), pool: "p".into() }, &["typed"]),
+            (PlatformPrompt::RemoveOperator { name: "n".into() }, &["typed"]),
+            (PlatformPrompt::Welcome { refused: Some(WelcomeRefusal::WeakPassphrase) }, &["new"]),
+            (
+                PlatformPrompt::Unlock {
+                    name: "Ada".into(),
+                    refused: Some(UnlockRefusal::Wrong { attempts_remaining: Some(2) }),
+                },
+                &["typed"],
+            ),
+            (PlatformPrompt::RecoveryOffer, &["now", "later"]),
+            (PlatformPrompt::RecoveryWords { words: SecretText::new(WORDS) }, &["seen"]),
+            (PlatformPrompt::NoDesk, &["seen"]),
+        ]
+    }
+
+    fn every_answer() -> [(&'static str, PromptAnswer); 5] {
+        let passphrase = SecretText::new(PASSPHRASE);
+        [
+            ("typed", PromptAnswer::Typed(passphrase.clone())),
+            ("new", PromptAnswer::NewIdentity { name: "Ada".into(), passphrase }),
+            ("now", PromptAnswer::Now),
+            ("later", PromptAnswer::Later),
+            ("seen", PromptAnswer::Seen),
+        ]
+    }
+
+    #[test]
+    fn a_prompt_takes_its_own_kinds_of_answer_and_no_other() {
+        for (prompt, kinds) in every_prompt() {
+            for (kind, answer) in every_answer() {
+                assert_eq!(prompt.takes(&answer), kinds.contains(&kind), "{prompt:?} and {kind}");
+            }
+        }
+    }
+
+    /// **Nothing on this channel that carries a passphrase or the words prints them**,
+    /// bare or in the frame it crosses in, and each is on the wire as written.
+    #[test]
+    fn no_prompt_or_answer_prints_the_secret_it_carries() {
+        fn hides<T: std::fmt::Debug + Serialize>(value: &T, secret: &str) {
+            let printed = format!("{value:?}");
+            assert!(!printed.contains(secret), "{secret:?} prints in {printed}");
+            assert!(printed.contains("<redacted>"), "{printed}");
+            assert!(serde_json::to_string(value).unwrap().contains(secret), "not on the wire as written");
+        }
+        for (prompt, _) in every_prompt() {
+            let framed = KuidRequest::PromptRaise { id: 1, prompt: prompt.clone() };
+            if matches!(prompt, PlatformPrompt::RecoveryWords { .. }) {
+                hides(&prompt, WORDS);
+                hides(&framed, WORDS);
+            }
+            let back: KuidRequest = serde_json::from_str(&serde_json::to_string(&framed).unwrap()).unwrap();
+            assert!(matches!(back, KuidRequest::PromptRaise { id: 1, prompt: p } if p == prompt));
+        }
+        for (kind, answer) in every_answer() {
+            let framed =
+                FromCompositor::Event(CompositorEvent::PromptAnswered { id: 1, answer: Some(answer.clone()) });
+            if matches!(kind, "typed" | "new") {
+                hides(&answer, PASSPHRASE);
+                hides(&framed, PASSPHRASE);
+            }
+            let back: FromCompositor = serde_json::from_str(&serde_json::to_string(&framed).unwrap()).unwrap();
+            let FromCompositor::Event(CompositorEvent::PromptAnswered { answer: back, .. }) = back else {
+                panic!("the answer did not arrive as itself")
+            };
+            assert_eq!(back, Some(answer));
+        }
+    }
+
+    /// A patch crosses as base64, and a list of numbers is not a patch.
+    #[test]
+    fn a_patch_crosses_as_base64() {
+        let handle = crate::surface::SurfaceHandle::from_uuid(uuid::Uuid::nil());
+        let json = serde_json::to_string(&KuidRequest::SurfaceCommit { handle, patch: vec![1, 2, 3] }).unwrap();
+        assert!(json.contains(r#""patch":"AQID""#), "{json}");
+        assert!(serde_json::from_str::<KuidRequest>(&json.replace(r#""AQID""#, "[1,2,3]")).is_err());
     }
 
     /// **No guest verb names the prompt layer or the dim** (`DEC-0081`,

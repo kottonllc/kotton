@@ -13,9 +13,8 @@
 //! of them. It is stated once now, in the return type — the trait's surface
 //! verbs return nothing, so a caller cannot mistake delivery for a guarantee.
 
-use crate::device_users;
 use crate::surface_proxy::SurfaceProxy;
-use kotton_app::daemon::apps::{AppHost, RegisteredUser};
+use kotton_app::daemon::apps::AppHost;
 use kotton_diag::service::EventBus;
 use kotton_wire::runner::{RootsUnread, RunnerRoot};
 use std::path::Path;
@@ -28,12 +27,6 @@ pub struct DaemonAppHost<'a> {
     pub surface: &'a Arc<SurfaceProxy>,
     /// See [`DeviceDaemon::runner`](super::DeviceDaemon) for where it comes from.
     pub runner: &'a Path,
-    /// The base directory this daemon was constructed with — what
-    /// [`registered_users`](AppHost::registered_users) reads `device/users.json`
-    /// relative to, rather than the process-global
-    /// [`kotton_common::base_dir`], so the device user registry is not read
-    /// from a process-global base.
-    pub base: &'a Path,
     /// The machine's keychain. Used at launch only to re-mint a grant envelope
     /// that predates the signed `app_id` binding.
     pub secrets: &'a dyn kotton_sys::secret::SecretsStore,
@@ -60,20 +53,6 @@ pub struct DaemonAppHost<'a> {
 impl AppHost for DaemonAppHost<'_> {
     fn events(&self) -> &Arc<EventBus> {
         self.events
-    }
-
-    /// Read from `device/users.json` at call time rather than cached: the shell
-    /// asks on launch, and a user registered since boot must appear — and a
-    /// name set since boot must be the one the next launch draws.
-    fn registered_users(&self) -> Vec<RegisteredUser> {
-        device_users::load(self.base)
-            .unwrap_or_default()
-            .into_iter()
-            .map(|(user_id, record)| RegisteredUser {
-                user_id,
-                display_name: record.display_name,
-            })
-            .collect()
     }
 
     async fn surface_open(
@@ -481,12 +460,10 @@ fn runner_roots(
 }
 
 /// Build a host for one dispatch arm.
-#[allow(clippy::too_many_arguments)]
 pub fn app_host<'a>(
     events: &'a Arc<EventBus>,
     surface: &'a Arc<SurfaceProxy>,
     runner: &'a Path,
-    base: &'a Path,
     secrets: &'a dyn kotton_sys::secret::SecretsStore,
     users: &'a crate::residency::UserRegistry,
     hand_overs: kotton_sync::engine::HandOverSignal,
@@ -495,7 +472,6 @@ pub fn app_host<'a>(
         events,
         surface,
         runner,
-        base,
         secrets,
         users,
         hand_overs,

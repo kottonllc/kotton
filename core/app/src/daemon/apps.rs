@@ -19,7 +19,7 @@ use kotton_grant::daemon::db::grant_db;
 use kotton_schemas::{AppKind, AppManifest, ApprovedCapabilities, CapabilityGrant, CapabilityKind, CapabilityTarget};
 use kotton_sys::secret::SecretsStore;
 use kotton_wire::did::Did;
-use kotton_wire::ipc::{unasked, SecretText, UserResponse};
+use kotton_wire::ipc::{unasked, UserResponse};
 use kotton_wire::note::quoted_cut;
 use kotton_wire::runner::{
     RootsUnread, RunnerAdmittedBrowser, RunnerAuthError, RunnerAuthVerb, RunnerDeviceVerb, RunnerDirEntry,
@@ -41,28 +41,10 @@ use uuid::Uuid;
 
 // ── What this domain needs from its host ──────────────────────────────────────
 
-/// One entry of the device's users registry, as a launch needs it.
-///
-/// Two facts and a rule about them (`TASK-the-name-the-welcome-asks-for-goes-nowhere`):
-/// the id is what the daemon routes on — the directory under `users/`, the
-/// value `unlock-with-pin` names — and the display name is what a surface
-/// draws. **The id is never drawn.** A launch hands the shell both, in
-/// separate arguments, and the shell's documents read only the second; when
-/// the second is absent the shell draws its no-name fallbacks rather than the
-/// first. `owner` on a device enrolled before 2026-09-24 is an id like any
-/// other under this rule.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RegisteredUser {
-    /// The local account id. Carried, never drawn.
-    pub user_id: String,
-    /// What the desktop calls the person, if they have said.
-    pub display_name: Option<String>,
-}
-
 /// The whole of what app lifecycle asks of the node it runs on.
 ///
-/// Enumerated rather than assumed: an event bus, three compositor verbs, and
-/// the list of users registered on this device.
+/// Enumerated rather than assumed: an event bus, the compositor's verbs, the keychain, the
+/// runner, and what one person's store answers.
 ///
 /// **The compositor is named by its verbs, not by its client.** These handlers
 /// used to take `&Arc<SurfaceProxy>` — `kuserd`'s IPC client for the `kuid`
@@ -70,19 +52,10 @@ pub struct RegisteredUser {
 /// about. Opening, committing and closing a surface is what apps do; *how* the
 /// bytes reach a compositor is the daemon's business, including its failure
 /// model (RFC-0018: a missing `kuid` is best-effort, not an error).
-///
-/// `registered_users` is the narrow form of a wider reach. The shell needs to
-/// route to a welcome, locked, or authenticated pane without a round-trip, and
-/// that needs *which* ids exist and what to call each — so the host returns
-/// exactly that, rather than this file reading `device/users.json` and deciding
-/// what a user record is.
 #[async_trait::async_trait]
 pub trait AppHost: Send + Sync {
     /// Where app lifecycle events are published.
     fn events(&self) -> &Arc<EventBus>;
-
-    /// Users registered on this device. Empty means an unclaimed node.
-    fn registered_users(&self) -> Vec<RegisteredUser>;
 
     /// The keychain, for the one thing a launch needs a key for: re-minting a
     /// grant envelope that predates the signed `app_id` binding (`DEC-0052`).
@@ -166,7 +139,7 @@ pub trait AppHost: Send + Sync {
     /// `handle -> app` map, which is the daemon's and never crosses a wire.
     async fn surface_windows(&self) -> Vec<kotton_wire::HostWindow>;
 
-    /// Forward the designated app's ask that a window be brought back to the person —
+    /// Forward the desk's ask that a window be brought back to the person —
     /// restored if they minimised it, and raised.
     ///
     /// Distinct from [`Self::surface_raise`], which is a guest asking about a surface it
@@ -265,71 +238,49 @@ pub trait PersonalTree: Send + Sync {
     async fn kind(&self, path: &str) -> Result<Option<RunnerPathKind>, String>;
 }
 
-/// The pre-auth verbs, as the daemon's side of the occupant channel (DEC-0045).
+/// What the desk may ask, as the daemon's side of its channel (DEC-0045).
 ///
 /// **A separate trait from [`AppHost`] on purpose.** `AppHost` is handed to
-/// every app handler in this file; putting identity creation on it would make
-/// "who can mint a user" a question about which call site remembered to check,
+/// every app handler in this file; putting a person's name and devices on it would
+/// make "who may read them" a question about which call site remembered to check,
 /// across a dozen of them. This one is handed only where an occupant's host
 /// call is being serviced. [`app_input_event`] and friends are lent it for whichever
 /// app they reach, and the daemon answers a desk call from it only for the instance
 /// it started as the desk ([`drain_until_result`]).
 ///
+/// Every read is of `person`, whom the desk was started for
+/// ([`LongLivedInstance::launched_for`]). A desk's call names nobody, and nobody is
+/// guessed for it.
+///
 /// Errors are [`RunnerAuthError`] rather than `io::Error` because the guest
-/// branches on them: a wrong passphrase asks the person to retype, no identity
-/// routes to the welcome screen. Classification is the daemon's job — it is the
-/// only side that knows — and this is where it happens.
+/// branches on them. Classification is the daemon's job — it is the only side that
+/// knows — and this is where it happens.
 #[async_trait::async_trait]
 pub trait OccupantHost: Send + Sync {
-    /// Create an identity called `display_name` on this device and return its DID.
-    ///
-    /// The name is stored beside an id the daemon mints; the guest never
-    /// learns or picks the id (`TASK-the-name-the-welcome-asks-for-goes-nowhere`).
-    /// An empty name is no name.
-    ///
-    /// No phrase crosses this boundary any more, because creation mints none: an
-    /// identity starts with a random key and no recovery authority.
-    async fn create_identity(
-        &self,
-        passphrase: &str,
-        display_name: &str,
-    ) -> Result<String, RunnerAuthError>;
+    /// Whether `person` is in: unlocked, with a session that is live. Asked before every
+    /// call a desk makes, and a desk whose person is not in is answered nothing.
+    fn person_is_in(&self, person: &str) -> bool;
 
-    /// Change what this device calls the one identity it holds. Empty clears
-    /// it. The daemon refuses it unless that person is unlocked.
-    async fn set_display_name(&self, name: &str) -> Result<(), RunnerAuthError>;
+    /// Change what this device calls the person. Empty clears it.
+    async fn set_display_name(&self, person: &str, name: &str) -> Result<(), RunnerAuthError>;
 
-    /// Unlock an existing identity, returning a session token.
-    async fn unlock(&self, passphrase: &str) -> Result<String, RunnerAuthError>;
-
-    /// A credential this device will accept. Infallible: it is a draw from a
-    /// fixed list, so there is nothing for it to fail at and nothing to refuse.
-    async fn suggest_credential(&self) -> String;
-
-    /// Which identity this device holds — readable before it is unlocked.
-    ///
-    /// Fallible where `suggest_credential` is not, because there is something to
-    /// refuse: a device with no identity yet, and a device with several, where
-    /// answering would mean picking one for the person.
-    async fn read_identity(&self) -> Result<RunnerIdentity, RunnerAuthError>;
-
-    /// Unlock a named identity with a device PIN, returning a session token.
-    async fn unlock_with_pin(&self, user_id: &str, pin: &str) -> Result<String, RunnerAuthError>;
+    /// Who the person is on this device.
+    async fn read_identity(&self, person: &str) -> Result<RunnerIdentity, RunnerAuthError>;
 
     /// Every device paired to this account.
     ///
-    /// On this trait rather than `AppHost` for the same reason identity creation
-    /// is: a device roster is the shape of the account — who may act as you —
-    /// and "who can read or revoke that" should be answered by which host was
-    /// handed over, not by which call site remembered to check.
-    async fn list_devices(&self) -> Result<Vec<RunnerPairedDevice>, String>;
+    /// On this trait rather than `AppHost` because a device roster is the shape
+    /// of the account — who may act as you — and "who can read that" should be
+    /// answered by which host was handed over, not by which call site
+    /// remembered to check.
+    async fn list_devices(&self, person: &str) -> Result<Vec<RunnerPairedDevice>, String>;
 
     /// Every browser admitted for this person, oldest first.
     ///
     /// On this trait for the reason `list_devices` is: a browser is paired
     /// *like a device* (DEC-0053), so it is part of who may act as you, and
     /// who may read that is answered by which host was handed over.
-    async fn list_browsers(&self) -> Result<Vec<RunnerAdmittedBrowser>, String>;
+    async fn list_browsers(&self, person: &str) -> Result<Vec<RunnerAdmittedBrowser>, String>;
 
     /// The relay this device is paired with, if one is named (`interface network`).
     ///
@@ -338,10 +289,10 @@ pub trait OccupantHost: Send + Sync {
     /// *who may read it* should be answered by which host was handed over. The
     /// three verbs below are reads and can express nothing else — see
     /// [`RunnerNetworkVerb`](kotton_wire::runner::RunnerNetworkVerb).
-    async fn paired_relay(&self) -> Result<Option<RunnerRelay>, String>;
+    async fn paired_relay(&self, person: &str) -> Result<Option<RunnerRelay>, String>;
 
     /// Every vault this device has enrolled (`DEC-0068`).
-    async fn enrolled_vaults(&self) -> Result<Vec<RunnerVault>, String>;
+    async fn enrolled_vaults(&self, person: &str) -> Result<Vec<RunnerVault>, String>;
 
     /// This device's own name and local reachability.
     async fn this_device(&self) -> Result<RunnerThisDevice, String>;
@@ -349,19 +300,8 @@ pub trait OccupantHost: Send + Sync {
     /// Every relay this person runs, as each card reads it — its key, its
     /// address, and who this desktop told to stand there. A read of the
     /// person's own sealed credentials and record; nothing is dialled.
-    async fn operated_relays(&self) -> Result<Vec<kotton_wire::runner::RunnerOperatedRelay>, String>;
+    async fn operated_relays(&self, person: &str) -> Result<Vec<kotton_wire::runner::RunnerOperatedRelay>, String>;
 
-}
-
-/// Whether `app_id` is the app the user designated to fill the `shell` role.
-///
-/// One reading of `app_roles`, used both to set [`RunnerInput::occupant`] at
-/// spawn and to decide whether a host call is serviced — so the two cannot
-/// disagree about who the occupant is. The designation is the *user's*, in
-/// their own database, changed with `app set-role`; nothing here is hardcoded
-/// and nothing an app declares affects it.
-async fn is_occupant(user_db: &Arc<SqlitePool>, app_id: &str) -> bool {
-    matches!(role_db::get_role(user_db, "shell").await, Ok(Some(id)) if id == app_id)
 }
 
 /// Answer one host call that is the **occupant's** to make, or refuse it.
@@ -371,12 +311,12 @@ async fn is_occupant(user_db: &Arc<SqlitePool>, app_id: &str) -> bool {
 /// is, their devices and their network. `occupant` is `None` for an instance the daemon did
 /// not start as the desk. One of those calls from it is a frame its guest's world cannot
 /// produce, so it returns `Err`, which drops the instance, rather than a reply that lets it
-/// continue.
+/// continue. With it is the person the instance was launched for, whom every answer is about.
 async fn service_host_call(
     call: RunnerHostCall,
-    occupant: Option<&dyn OccupantHost>,
+    occupant: Option<(&dyn OccupantHost, &str)>,
 ) -> io::Result<RunnerHostReply> {
-    let Some(host) = occupant else {
+    let Some((host, person)) = occupant else {
         return Err(io::Error::other(
             "a guest that is not the occupant raised an occupant call; its linker has no \
              such interface, so the runner emitted a frame it could not have been asked for",
@@ -386,15 +326,15 @@ async fn service_host_call(
         RunnerHostCall::Auth { verb } => verb,
         RunnerHostCall::Network { verb } => {
             let reply = match verb {
-                RunnerNetworkVerb::PairedRelay => match host.paired_relay().await {
+                RunnerNetworkVerb::PairedRelay => match host.paired_relay(person).await {
                     Ok(relay) => RunnerHostReply::NetworkRelay { relay },
                     Err(message) => RunnerHostReply::NetworkFailed { message },
                 },
-                RunnerNetworkVerb::OperatedRelays => match host.operated_relays().await {
+                RunnerNetworkVerb::OperatedRelays => match host.operated_relays(person).await {
                     Ok(relays) => RunnerHostReply::NetworkOperatedRelays { relays },
                     Err(message) => RunnerHostReply::NetworkFailed { message },
                 },
-                RunnerNetworkVerb::EnrolledVaults => match host.enrolled_vaults().await {
+                RunnerNetworkVerb::EnrolledVaults => match host.enrolled_vaults(person).await {
                     Ok(vaults) => RunnerHostReply::NetworkVaults { vaults },
                     Err(message) => RunnerHostReply::NetworkFailed { message },
                 },
@@ -407,11 +347,11 @@ async fn service_host_call(
         }
         RunnerHostCall::Devices { verb } => {
             let reply = match verb {
-                RunnerDeviceVerb::ListDevices => match host.list_devices().await {
+                RunnerDeviceVerb::ListDevices => match host.list_devices(person).await {
                     Ok(devices) => RunnerHostReply::Devices { devices },
                     Err(message) => RunnerHostReply::DeviceFailed { message },
                 },
-                RunnerDeviceVerb::ListBrowsers => match host.list_browsers().await {
+                RunnerDeviceVerb::ListBrowsers => match host.list_browsers(person).await {
                     Ok(browsers) => RunnerHostReply::Browsers { browsers },
                     Err(message) => RunnerHostReply::DeviceFailed { message },
                 },
@@ -426,36 +366,14 @@ async fn service_host_call(
         }
     };
     let reply = match verb {
-        RunnerAuthVerb::SuggestCredential => RunnerHostReply::AuthCredentialSuggestion {
-            credential: SecretText::new(host.suggest_credential().await),
-        },
-        RunnerAuthVerb::ReadIdentity => match host.read_identity().await {
+        RunnerAuthVerb::ReadIdentity => match host.read_identity(person).await {
             Ok(identity) => RunnerHostReply::AuthIdentityRead { identity },
             Err(error) => RunnerHostReply::AuthFailed { error },
         },
-        RunnerAuthVerb::CreateIdentity {
-            passphrase,
-            display_name,
-        } => match host.create_identity(passphrase.expose(), &display_name).await {
-            Ok(did) => RunnerHostReply::AuthIdentity { did },
-            Err(error) => RunnerHostReply::AuthFailed { error },
-        },
-        RunnerAuthVerb::SetDisplayName { name } => match host.set_display_name(&name).await {
+        RunnerAuthVerb::SetDisplayName { name } => match host.set_display_name(person, &name).await {
             Ok(()) => RunnerHostReply::AuthDisplayNameSet,
             Err(error) => RunnerHostReply::AuthFailed { error },
         },
-        // A passphrase and a PIN leave `SecretText` here, at the call that
-        // checks them, and the token that answers goes back in one.
-        RunnerAuthVerb::Unlock { passphrase } => match host.unlock(passphrase.expose()).await {
-            Ok(token) => RunnerHostReply::AuthSession { token: SecretText::new(token) },
-            Err(error) => RunnerHostReply::AuthFailed { error },
-        },
-        RunnerAuthVerb::UnlockWithPin { user_id, pin } => {
-            match host.unlock_with_pin(&user_id, pin.expose()).await {
-                Ok(token) => RunnerHostReply::AuthSession { token: SecretText::new(token) },
-                Err(error) => RunnerHostReply::AuthFailed { error },
-            }
-        }
     };
     Ok(reply)
 }
@@ -779,7 +697,8 @@ pub struct LongLivedInstance {
     /// created at launch, and so that an input path with no manifest in scope
     /// does not have to invent one.
     pub title: String,
-    /// Whether the person designated this app (`input.occupant`).
+    /// Whether the daemon started this instance as the desk (`input.occupant`), which
+    /// [`launch_desk`] alone does.
     ///
     /// **Not the authority — the audit.** The authority is that an undesignated
     /// guest has no `layer-surface` import and therefore cannot ask for a
@@ -790,16 +709,6 @@ pub struct LongLivedInstance {
     pub designated: bool,
     /// Whether this instance was launched for a person, so that its `files` calls
     /// have a tree to be answered from (`RunnerInput::for_a_person`).
-    ///
-    /// **What it is for: telling the screen a person is looking at from the
-    /// screen they should be.** A shell launched for nobody can open no file,
-    /// was told no `did`, and draws the lock screen — so when the person
-    /// unlocks at it, *this instance was launched for nobody* is the fact that
-    /// says the world they are in is the wrong one. Read by
-    /// [`instance_world`]; see `DeviceDaemon::replace_the_screen`.
-    ///
-    /// Held rather than re-derived: the instance is the only place that answer
-    /// survives the launch.
     pub for_a_person: bool,
     /// Whose tree this instance's `files` calls are answered from, and the
     /// grant they are checked against — `None` for an instance launched for
@@ -855,7 +764,7 @@ pub(crate) struct InstanceSurfaces<'a> {
     /// The name the host draws in a new surface's frame: `manifest.app.name`, as the
     /// install prompt showed it.
     pub(crate) title: &'a str,
-    /// Whether the person designated this app — the *audit*, not the authority. See
+    /// Whether this instance is the desk — the *audit*, not the authority. See
     /// [`LongLivedInstance::designated`].
     pub(crate) designated: bool,
 }
@@ -1018,11 +927,9 @@ async fn drain_stderr(stderr: impl AsyncRead + Unpin, mut log: impl FnMut(&str))
 ///   alone cannot cover a file that does not exist yet. It is created here
 ///   rather than granted loosely because a grant names an inode and one that
 ///   does not exist yet cannot be named without widening to whichever ancestor
-///   does. **That directory is wider than its reason.** For a person's app it
-///   is `app_data/`, where every app's database sits beside this one; for the
-///   shell before an identity exists it is `system/shell/`, which also holds
-///   the shell's own body and manifest. Placement, not this function, is what
-///   makes it so, and the per-app directory that would narrow it is escalated on
+///   does. **That directory is wider than its reason.** It is `app_data/`,
+///   where every app's database and the desk's sit side by side. Placement,
+///   not this function, is what makes it so, and the per-app directory that would narrow it is escalated on
 ///   `TASK-the-wasm-runner-is-confined-only-by-wasmtime`;
 /// - **not** the person's own tree. It was granted here, whole and writable,
 ///   until 2026-09-24, because the runner answered `files` calls with
@@ -1088,9 +995,7 @@ pub async fn runner_profile(
     // in `kuserd`), so this cannot grant the mount twice or the index once.
     //
     // **This widens no guest's reach.** `input.roots` is `Some` for the
-    // occupant alone — every launch path sets it through
-    // `roots_for_the_occupant`, and only for the designated app or the shell
-    // before an identity exists, each from one read of the designation — which
+    // occupant alone — `launch_desk` sets it, and no other launch does — which
     // is the same fact that keeps `kotton:app/roots` out of every other linker,
     // so an ordinary app's profile names no root tree at all.
     //
@@ -1766,10 +1671,7 @@ fn user_roots(
     user_id: Option<&str>,
 ) -> Result<Vec<RunnerRoot>, RootsUnread> {
     let Some(uid) = user_id else {
-        tracing::info!(
-            "roots: this launch is for nobody — the welcome or the lock screen — so \
-             there is no index to read"
-        );
+        tracing::info!("roots: this launch is for nobody, so there is no index to read");
         return Err(RootsUnread::Nobody);
     };
     let Some(own_aid) = user_root_did(base, uid) else {
@@ -1783,50 +1685,34 @@ fn user_roots(
     host.user_roots(base, uid, &own_aid.to_string())
 }
 
-/// The sentence the lock screen shows when a launch for a named person found
-/// their keys not loaded (`TASK-a-roots-failure-is-drawn-as-no-roots`, clause a).
+/// The sentence an app is launched with when the launch was for a person whose keys are not
+/// loaded.
 ///
 /// One sentence, one full stop, in the person's words: what is true and what
 /// to do. The operator-facing reason is in the daemon's log beside it.
 pub const KEYS_NOT_LOADED_NOTICE: &str =
     "Your files are locked on this device \u{2014} unlock to open them.";
 
-/// **A launch for a person whose keys are not loaded is a launch for nobody,
-/// and the shell is told why** (`TASK-a-roots-failure-is-drawn-as-no-roots`,
-/// clause a).
+/// **A launch for a person whose keys are not loaded is a launch for nobody**, and the app
+/// is told so in [`NOTICE_ARG`].
 ///
-/// `Some(user_id)` is a caller's claim that the person is in. The claim is
-/// threaded from the exchange that opened a session, not read from the store
-/// it opened, so it can be true of the session and false of the store: a
-/// daemon that started before this identity was unlocked holds a keyless
-/// store for them until something rebuilds it, and on 2026-09-24 the owner
-/// was shown a desk over exactly that — an account row with a fingerprint,
-/// an empty *Locations*, and a Networking notice saying the node held no key.
+/// `Some(user_id)` is a caller's claim that the person is in. The claim is threaded from
+/// the exchange that opened a session, not read from the store it opened, so it can be true
+/// of the session and false of the store: a store opened with no key refuses every read.
+/// Demoting the launch is what makes every downstream fact agree, so no app is granted a
+/// file capability over a store that answers none.
 ///
-/// Demoting the launch to nobody is what makes every downstream fact agree:
-/// no mount (so no app it raises is granted a file capability over a store
-/// that refuses every read), no `did`, `mode=locked` from the same rule the
-/// boot uses ([`push_shell_mode`]), and the roots saying *locked* rather than
-/// *none*. The instance is then one the unlock door can replace
-/// (`replace_the_screen` refuses an instance that already carries a mount),
-/// so the person types their credential once and reaches a desk with keys.
-///
-/// Returns the person the launch is now for, and the cause where it was
-/// demoted.
+/// Returns the person the launch is now for, and whether it was demoted.
 fn a_person_whose_keys_are_loaded(
     host: &dyn AppHost,
     user_id: Option<String>,
-) -> (Option<String>, Option<RootsUnread>) {
+) -> (Option<String>, bool) {
     match user_id {
         Some(uid) if !host.keys_loaded(&uid) => {
-            tracing::warn!(
-                user = %uid,
-                "launch: this person's store holds no keys, so the shell opens on the \
-                 lock screen and not on a desk over files it cannot read"
-            );
-            (None, Some(RootsUnread::Locked))
+            tracing::warn!(user = %uid, "launch: this person's store holds no keys, so the app is launched for nobody");
+            (None, true)
         }
-        other => (other, None),
+        other => (other, false),
     }
 }
 
@@ -2191,120 +2077,6 @@ pub async fn app_list(
     }
     Ok(UserResponse::AppList { apps })
 }
-/// Which screen the shell opens on: `authenticated`, `locked`, or `welcome`.
-///
-/// Three states and the order matters. A session decides it outright. With no session, the
-/// question is whether this device has anybody registered at all — nobody means first run and
-/// a welcome, somebody means a person who exists and is not currently in.
-///
-/// **`locked` is not "something went wrong".** It is the ordinary second run: a device that
-/// knows who lives here and is waiting to be told the credential. Until 2026-09-17 the
-/// compositor never reached this for a resident-but-locked user — it returned on the failure
-/// to open their database — so a screen that was built, styled and specimened in the gallery
-/// was unreachable in the state it exists for (`DEC-0077`).
-fn shell_launch_mode(has_session: bool, users: &[RegisteredUser]) -> &'static str {
-    if has_session {
-        "authenticated"
-    } else if users.is_empty() {
-        "welcome"
-    } else {
-        "locked"
-    }
-}
-
-/// Write the launch arguments that say **which screen the shell opens on**:
-/// `mode`, and — when that mode is `locked` — the `users` the screen unlocks
-/// and the `names` it calls them by.
-///
-/// **Into the shell's launch and no other.** Both callers launch the shell:
-/// [`app_launch_system_shell`] runs nothing else, and [`prepare_launch`] calls
-/// this only when the app is the one the person's `app_roles` designates. The
-/// roster is who is registered on this device, and the shell is the one app
-/// that draws a screen from it; an editor opened on the lock screen is handed
-/// none of it.
-///
-/// # Why this is a function and not two copies
-///
-/// There are two launch paths and one rule. [`app_launch`] asked
-/// [`shell_launch_mode`] for the answer; [`app_launch_system_shell`] wrote
-/// `mode=welcome` as a literal, on the reasoning that *"this path only runs when
-/// no user is resident"*. The premise was true and the conclusion was not:
-/// **no user resident is not no user registered**, and nor is it the only way
-/// here. A person's ordinary second boot arrives at that function by the *other*
-/// door — their account is loaded and locked (`DEC-0049`), their database will
-/// not open, and `launch_designated_shell` sends a locked account to the system
-/// shell precisely because it needs no database. That door was opened on
-/// 2026-09-17 to reach the unlock screen and delivered the welcome screen
-/// instead, for four days, because the constant was two hundred lines below the
-/// arm being added and nothing connected them. The one door on that screen then
-/// refused, because `create_identity` reads the device registry and the registry
-/// knew who lived here. Two readers, one question, and the screen was decided by
-/// the one that had not been asked
-/// (`TASK-a-second-boot-with-a-locked-identity-opens-the-welcome-and-not-the-lock-screen`).
-///
-/// So the rule lives in one place and both callers ask it. A path that resolves
-/// *what to run* from a fixed directory still has to resolve *which screen* from
-/// the registry, because those are different questions and only the first one
-/// has a constant for an answer.
-///
-/// `has_session` is the caller's own claim that somebody is in at this screen —
-/// `app_launch`'s `user_id`, and always `false` for the system shell, which has
-/// no user to have a session for.
-///
-/// Absent-only, like the identity args above it: an operator typing
-/// `kotton app launch <id> mode=…` is naming a screen deliberately, and a
-/// *guest* never reaches here with one because [`guest_launch_args`] drops both
-/// keys before they arrive.
-///
-/// The registry is read only when it is going to be used, because
-/// [`AppHost::registered_users`] touches the disk at every call.
-///
-/// `users` and `names` are two lists of the same length in the same order —
-/// ids joined by `,`, which an id cannot contain, and display names joined by
-/// U+001F, which a display name cannot contain — and the shell reads the id at
-/// position *n* to unlock and the name at position *n* to greet. An identity
-/// with no name has an empty entry, and the shell draws its fallback for it;
-/// it never reaches across to the id
-/// (`TASK-the-name-the-welcome-asks-for-goes-nowhere`).
-fn push_shell_mode(launch_args: &mut Vec<(String, String)>, has_session: bool, host: &dyn AppHost) {
-    if launch_args.iter().any(|(k, _)| k == "mode") {
-        return;
-    }
-    launch_args.extend(screen_args(has_session, &host.registered_users()));
-}
-
-/// The arguments [`push_shell_mode`] writes, as a function of the registry —
-/// separate so the shape can be held by a test with no host behind it.
-fn screen_args(has_session: bool, users: &[RegisteredUser]) -> Vec<(String, String)> {
-    let mode = shell_launch_mode(has_session, users);
-    let mut args = vec![("mode".to_owned(), mode.to_owned())];
-    if mode == "locked" {
-        let ids: Vec<&str> = users.iter().map(|u| u.user_id.as_str()).collect();
-        // The daemon's writer refuses a control character in a name; a file
-        // edited by hand is not that writer, so the separator is kept safe here
-        // too rather than trusted to be.
-        let names: Vec<String> = users
-            .iter()
-            .map(|u| {
-                u.display_name
-                    .as_deref()
-                    .unwrap_or("")
-                    .chars()
-                    .filter(|c| !c.is_control())
-                    .collect()
-            })
-            .collect();
-        args.push(("users".to_owned(), ids.join(",")));
-        args.push(("names".to_owned(), names.join(NAMES_SEPARATOR)));
-    }
-    args
-}
-
-/// What separates the entries of the `names` launch argument: the unit
-/// separator, a control character, which `normalize_display_name` on the
-/// daemon's side refuses in a name. The same shape as `users` and `,`.
-pub const NAMES_SEPARATOR: &str = "\u{1f}";
-
 /// Launch a WASM app.
 ///
 /// Loads the WASM module from disk, rebuilds the sandbox with all host
@@ -2319,25 +2091,20 @@ pub async fn app_launch(
     app_id: String,
     launch_args: Vec<(String, String)>,
     user_id: Option<String>,
-    // The pre-auth verbs, for the one app the user designated `shell`; `None`
-    // for every other app, and for a caller with no identity authority to lend.
-    // Passing `Some` is what makes an auth call serviceable at all — see
-    // `OccupantHost`.
-    occupant: Option<&dyn OccupantHost>,
 ) -> io::Result<UserResponse> {
     // Not awaited here: `launch_instance` awaits it after the prior instance is
     // gone, and nothing in it runs before then.
     let prepared = prepare_launch(host, user_db, base, app_id.clone(), launch_args, user_id);
-    launch_instance(host, live_instances, app_id, prepared, occupant).await
+    launch_instance(host, live_instances, app_id, prepared, None).await
 }
 
 /// **Every launch's one path**: end the instance of `app_id` that is live, then
 /// prepare the new one, then start it.
 ///
-/// [`app_launch`] and [`app_launch_system_shell`] both come through here, and
-/// nothing else reaches [`spawn_and_present`]. So a client's `AppLaunch`, the
-/// daemon starting the shell the person designated (or the system shell), and
-/// another app's `apps.launch` all replace a running instance the same way:
+/// [`app_launch`] and [`launch_desk`] both come through here, and nothing else
+/// reaches [`spawn_and_present`]. So a client's `AppLaunch`, the daemon starting
+/// the desk, and another app's `apps.launch` all replace a running instance the
+/// same way:
 /// its `on-terminate` is called and every surface it held is closed, through
 /// [`teardown_live_instance`]. `live_instances` holds one instance per app id,
 /// so a launch that stored its instance without this would drop the old one
@@ -2361,7 +2128,7 @@ pub async fn app_launch(
 ///   belong to the new instance, so the old one is gone before they exist, and
 ///   whatever ends with the old instance cannot take the new one's with it.
 ///
-/// The cost is the one `replace_the_screen` already names: a launch that then
+/// The cost is that a launch which then
 /// fails leaves nothing of `app_id` running, and between the two instances
 /// there is a moment with neither on screen.
 async fn launch_instance(
@@ -2400,7 +2167,7 @@ async fn launch_instance(
 }
 
 /// What a launch decided before it spawned anything: [`prepare_launch`]'s
-/// answer for [`app_launch`], and [`app_launch_system_shell`]'s own.
+/// answer for [`app_launch`], and [`prepare_desk`]'s for [`launch_desk`].
 ///
 /// It names no app: [`launch_instance`] holds the one `app_id`, the one its
 /// teardown ended and its spawn starts.
@@ -2437,32 +2204,18 @@ async fn prepare_launch(
     launch_args: Vec<(String, String)>,
     user_id: Option<String>,
 ) -> io::Result<PreparedLaunch> {
+    // Nothing of this app is running ([`launch_instance`]), so a `while_open` grant still
+    // here is of an instance that has ended, however it ended.
+    app_closed(user_db, &app_id).await;
+
     // Resolve the WASM path from the app registry.
-    let registry_wasm_path = ardb::get_wasm_path(user_db, &app_id)
+    let wasm_path = ardb::get_wasm_path(user_db, &app_id)
         .await?
         .ok_or_else(|| io::Error::other(format!("app not found: {app_id}")))?;
 
-    // The person's own `app_roles` designation, read **once** and used twice: here,
-    // to resolve the shell's body, and below to set `RunnerInput::occupant`. Two
-    // readings of one row is how the welcome screen and the lock screen came to
-    // disagree about which one they were (see `push_shell_mode`).
-    let designated = is_occupant(user_db, &app_id).await;
-
-    // Who this launch is for, as the host can vouch for it — before the mount,
-    // the identity args and the roots are computed from the answer.
+    // Who this launch is for, as the host can vouch for it — before anything is
+    // computed from the answer.
     let (user_id, keys_not_loaded) = a_person_whose_keys_are_loaded(host, user_id);
-
-    // **The designated shell is one artifact.** Its body is the copy the system
-    // staged, on this path as on the pre-identity one — not the second copy the
-    // registry took at install and never rewrote. Everything else the registry row
-    // holds for this app (the approval, the envelopes, the designation) is read
-    // below exactly as before; what it no longer answers is *which program*.
-    // See [`designated_shell_body`].
-    let staged_shell = designated_shell_body(base, &app_id, designated).await;
-    let wasm_path = match &staged_shell {
-        Some((wasm, _)) => wasm.clone(),
-        None => registry_wasm_path,
-    };
 
     // Bundle-only apps (kind = "ui") have an empty wasm_path.  For these
     // the daemon has no WASM to run — it just emits the launch event so the
@@ -2492,16 +2245,9 @@ async fn prepare_launch(
         }));
     }
 
-    // Read the manifest TOML from disk — from beside the body that is about to run,
-    // which for the designated shell is the staged one. A manifest read from one copy
-    // while the other runs would be the same two-bodies defect wearing a different
-    // hat: the runner is told what the app declares, and it has to be what this
-    // binary declares.
-    let manifest_path = match staged_shell {
-        Some((_, manifest)) => manifest,
-        None => manifest_path_for(base, &app_id),
-    };
-    let manifest_toml = fs::read_to_string(&manifest_path).await?;
+    // Read the manifest TOML from disk, from beside the body that is about to run: the
+    // runner is told what this binary declares.
+    let manifest_toml = fs::read_to_string(manifest_path_for(base, &app_id)).await?;
     let manifest = AppManifest::from_toml(&manifest_toml)
         .map_err(|e| io::Error::other(format!("parse manifest for {app_id}: {e}")))?;
 
@@ -2600,49 +2346,11 @@ async fn prepare_launch(
             .into_iter()
             .collect();
 
-    // **Who the person is, for their desk and for no other app.** The desk draws
-    // their name; an ordinary app is told neither the name nor the identifier.
-    //
-    // `display_name` is the name the person goes by on this device, read from
-    // the registry the host holds, and it is **absent when they have not said**:
-    // until 2026-09-24 this line wrote the user id here, which is how the
-    // desktop called the person `owner` after asking their name. The id is
-    // never drawn; a shell handed no name draws its own fallback
-    // (`TASK-the-name-the-welcome-asks-for-goes-nowhere`).
-    if let Some(uid) = user_id.as_ref().filter(|_| designated) {
-        if !launch_args.iter().any(|(k, _)| k == "display_name") {
-            let name = host
-                .registered_users()
-                .into_iter()
-                .find(|u| &u.user_id == uid)
-                .and_then(|u| u.display_name);
-            if let Some(name) = name {
-                launch_args.push(("display_name".to_owned(), name));
-            }
-        }
-        if !launch_args.iter().any(|(k, _)| k == "did") {
-            // The person's root did:kel AID (RFC-0038 8c).
-            if let Some(did) = user_root_did(base, uid) {
-                launch_args.push(("did".to_owned(), did.to_string()));
-            }
-        }
-    }
-
-    // **The screen keys are the shell's.** `mode`, and on the lock screen the
-    // `users` it unlocks and the `names` it greets them by, are written into
-    // the launch of the app the person designated their shell and into no
-    // other: that app draws the screen, and no other app reads the keys. The
-    // same `designated` that chose the body above and the world below decides
-    // it, so the app handed the roster is the app instantiated with the
-    // `auth` interface that unlocks it. See [`push_shell_mode`].
-    if designated {
-        push_shell_mode(&mut launch_args, user_id.is_some(), host);
-    }
-    // And, where the launch was for a person whose keys are not loaded, the one
-    // sentence the lock screen shows above the passphrase field. Absent-only
-    // like `mode`: this key is host-authored and `guest_launch_args` drops a
+    // **No app is told who the person is**: neither their name nor their identifier is a
+    // launch argument. Where the launch was for a person whose keys are not loaded, the app
+    // is told that. Absent-only: this key is host-authored and `guest_launch_args` drops a
     // guest's.
-    if keys_not_loaded.is_some() && !launch_args.iter().any(|(k, _)| k == NOTICE_ARG) {
+    if keys_not_loaded && !launch_args.iter().any(|(k, _)| k == NOTICE_ARG) {
         launch_args.push((NOTICE_ARG.to_owned(), KEYS_NOT_LOADED_NOTICE.to_owned()));
     }
 
@@ -2656,29 +2364,10 @@ async fn prepare_launch(
         trusted_issuers: trusted_issuers.into_iter().collect(),
         kel_keys: own_kel_keys(base, user_id.as_deref()),
         for_a_person: user_id.is_some(),
-        // The person's roots (RFC-0071 R11–R16), for the occupant alone —
-        // `kotton:app/roots` is in no other world, and the set of a person's
-        // roots with their members and their vaults is the map R14 keeps from
-        // every provider. Same `designated` that chose the world.
-        // `Some` whenever the world is the occupant's, empty if the store could
-        // not answer: the interface is the world's promise (see the locked
-        // launch below), and a store that cannot list roots is an empty list
-        // with a warning, not a component that fails to instantiate.
-        roots: designated
-            .then(|| match keys_not_loaded {
-                // The launch was for a named person and their store is locked:
-                // say so, rather than the *nobody* a demoted launch would read as.
-                Some(why) => Some(RunnerRoots::Unread(why)),
-                None => roots_for_the_occupant(user_roots(host, base, user_id.as_deref())),
-            })
-            .flatten(),
-        // The user's own designation, read once at the top of this function and
-        // used again to decide whether a host call from this instance is serviced.
-        // An app the user has not designated is instantiated into `world app`,
-        // where the `auth` interface does not exist. It is the same `designated`
-        // that chose the body above, so the program that runs and the world it
-        // runs in answer to one row.
-        occupant: designated,
+        // `kotton:app/roots`, and the calls that say who the person is, are in the desk's
+        // world and in no other ([`launch_desk`]).
+        roots: None,
+        occupant: false,
         op: RunnerOp::Launch {
             launch_args: launch_args.clone(),
             // **The daemon mints, and the guest is never asked** (RFC-0087).
@@ -2699,296 +2388,94 @@ async fn prepare_launch(
     })
 }
 
-/// Where the system shell lives: `system/shell/`, device-scoped.
+/// What the desk's instance is called where an installed app's is called by its id.
 ///
-/// Not `apps/<id>/`. That tree is the user's own app collection, indexed by a
-/// per-user registry, and before an identity exists there is no user for it to
-/// belong to. This is the other kind of thing — a system body, readable before
-/// anyone has logged in, and never listed as one of a user's apps.
-///
-/// This tree ships and stages no system shell, so nothing is there:
-/// [`app_launch_system_shell`] finds none and fails saying so, and
-/// `designated_shell_body` answers `None`.
-pub fn system_shell_dir(base: &Path) -> PathBuf {
-    base.join("system").join("shell")
-}
+/// It is no app id, which has a dot in it, so an app a person installs is never kept under
+/// it, whatever id its manifest declares, and no verb that takes an app id names the desk.
+pub const DESK: &str = "desk";
 
-/// The body the **designated shell** runs from: the system copy, when there is one
-/// and it is the app the person designated. This tree ships and stages none, so here
-/// the answer is `None` and the registry's copy runs.
+/// Start the desk for `user_id`: the program at `body`, in the desk's own world.
 ///
-/// Returns `(wasm path, manifest path)` inside [`system_shell_dir`], or `None` to
-/// leave the caller with whatever the user's app registry says.
+/// `body` is the directory beside the daemon that holds `app.wasm` and `manifest.toml`. It is
+/// the desk because the daemon read it from there, and nothing a person installs, designates
+/// or declares makes another program one. It is read at every start and copied nowhere, so
+/// what runs is what was installed with the daemon.
 ///
-/// # One artifact, and why this is not a refresh step
-///
-/// There can be two bodies of one program. `system/shell/` holds the system copy, where
-/// there is one, and [`app_launch_system_shell`] runs it for the welcome and the lock
-/// screen; `apps/sh.kotton.shell/app.wasm` is what [`app_install`] wrote into the user's
-/// collection, and nothing rewrites it when the system copy changes. Run from the
-/// second, the desk would keep the body from the day it was installed while the welcome
-/// and the lock screen moved on.
-///
-/// A refresh step is what *two bodies* make necessary. One body, resolved on every
-/// path, deletes the step and the class of bug with it. The registry row stays: it is
-/// where the approval, the grant envelopes and the designation live, and none of those
-/// are bytes. What it stops being is the answer to *which program is the shell*.
-///
-/// # The designation stays the person's
-///
-/// No app id is the shell by name — "point it at something else and that becomes the
-/// desktop" (`RFC-0087`). So this matches the `app.id` in the system copy's own manifest
-/// against the app being launched and answers `None` when they differ: a person who
-/// designates their own shell runs *their* body, out of *their* registry, and the
-/// system's copy is not substituted for it. `designated` is the caller's single reading of `app_roles` —
-/// the same one that sets [`RunnerInput::occupant`], so the two cannot disagree about
-/// who the shell is.
-///
-/// # When it answers `None` for the designated shell
-///
-/// When there is no system copy, which is what this tree leaves: no manifest at that
-/// path, or no `app.wasm` beside it. That is a machine that cannot draw a welcome
-/// screen either ([`app_launch_system_shell`] refuses on the same two conditions), and
-/// the registry copy is then the only body there is. It is not a fallback the stale case
-/// can reach — the stale case is a system copy that is *present and newer*.
-async fn designated_shell_body(
-    base: &Path,
-    app_id: &str,
-    designated: bool,
-) -> Option<(String, PathBuf)> {
-    if !designated {
-        return None;
-    }
-    let dir = system_shell_dir(base);
-    let manifest_path = dir.join("manifest.toml");
-    let manifest_toml = fs::read_to_string(&manifest_path).await.ok()?;
-    let staged_id = AppManifest::from_toml(&manifest_toml)
-        .ok()?
-        .app_id()
-        .to_owned();
-    if staged_id != app_id {
-        return None;
-    }
-    let wasm_path = dir.join("app.wasm");
-    if !wasm_path.exists() {
-        return None;
-    }
-    Some((wasm_path.to_string_lossy().into_owned(), manifest_path))
-}
-
-/// Launch the system shell for a machine that has **no user loaded** — the
-/// welcome screen before anybody exists, and the unlock screen every day after.
-///
-/// # Why this exists rather than a `None` on [`app_launch`]
-///
-/// `app_launch` resolves everything it needs from the **user's** database: the
-/// wasm path from their app registry, grants from their envelope table, and the
-/// occupant designation from their `app_roles`. A machine with no user loaded
-/// can read none of those — a fresh one has no user, and a locked one has a
-/// database that will not open (`DEC-0049`) — and threading `Option` through
-/// each would leave one function whose meaning depends on which arguments
-/// happen to be `Some`, including the one that decides whether a guest gets the
-/// identity-minting interface.
-///
-/// So this is a separate, deliberately small path with fixed answers:
-///
-/// | | `app_launch` | here |
-/// |---|---|---|
-/// | what to run | user's app registry | `system/shell/`, a fixed path |
-/// | grants | the user's envelopes | **none** |
-/// | VFS root | the user's data mount | **none** |
-/// | `world occupant` | the user's `app_roles` designation | **yes, unconditionally** |
-///
-/// **`mode` is not in that table, and used to be.** Which screen the shell opens
-/// on is read from the device registry here exactly as it is in `app_launch` —
-/// see [`push_shell_mode`], which holds the one copy of that rule and the record
-/// of what writing it twice cost.
-///
-/// # The one that matters
-///
-/// This grants `world occupant` — the `auth` interface, `create-identity` and
-/// `unlock` — with no designation behind it, because there is nobody *loaded*
-/// whose designation could be consulted. That is only defensible for the system's
-/// own body, at a path a user's app can never be installed to, and for exactly one
-/// app. The directory is fixed, nothing in this tree writes it, and there is no
-/// `app_id` parameter to point somewhere else. This tree ships and stages no system
-/// shell, so the launch finds none and fails before anything is granted.
-///
-/// **The seam, and where it is enforced.** The moment a user is loaded, their
-/// `app_roles` designation is authoritative and this path must never be taken
-/// again. `resident_user` is how that is checked *here*, in the function that
-/// grants the authority, rather than only at the call site that happens to know
-/// the answer: a caller passes what it knows about who is resident, and passing
-/// `Some` is refused.
-///
-/// **Residency is the right test for that seam, and the registry is not.** A
-/// designation lives in a user's own database; a user who is registered but not
-/// loaded has one that cannot be read, so there is nothing for this path to
-/// defer to and refusing would leave them with no window at all — which is what
-/// happened for three weeks (`TASK-a-locked-identity-cannot-be-unlocked-from-the-window`).
-/// The registry decides the *screen*, residency decides the *authority*, and the
-/// one verb that could do damage with this authority guards itself against the
-/// registry: `create_identity` refuses outright once anybody is registered.
-///
-/// The check could have lived in `launch_designated_shell` alone — it does read
-/// the registry first — but then the one function in the system that hands out
-/// `world occupant` with no designation behind it would be relying on every
-/// future caller to remember why. A guard belongs with the power it guards.
-pub async fn app_launch_system_shell(
+/// It is granted nothing, whatever its manifest asks for: what the desk may do beyond an app
+/// is in its world and not in a grant. The person's store must be open with its keys. One
+/// that is not starts nothing.
+pub async fn launch_desk(
     host: &dyn AppHost,
     base: &Path,
+    body: &Path,
     live_instances: Arc<tokio::sync::Mutex<HashMap<String, LongLivedInstance>>>,
-    occupant: Option<&dyn OccupantHost>,
-    // Whoever is resident, as the caller understands it. `Some` is a refusal:
-    // a machine with a user has a designation to consult, and consulting it is
-    // `app_launch`'s job.
-    resident_user: Option<&str>,
-) -> io::Result<UserResponse> {
-    if let Some(uid) = resident_user {
-        return Err(io::Error::other(format!(
-            "refusing to launch the system shell: user `{uid}` is resident, so their \
-             `app_roles` designation decides what the shell is. This path grants the \
-             identity-minting interface with no designation behind it and exists only \
-             for a machine that has none."
-        )));
-    }
-
-    let dir = system_shell_dir(base);
-    let manifest_toml = fs::read_to_string(dir.join("manifest.toml"))
+    user_id: &str,
+    occupant: &dyn OccupantHost,
+) -> io::Result<()> {
+    let prepared = prepare_desk(host, base, body, user_id);
+    launch_instance(host, live_instances, DESK.to_owned(), prepared, Some(occupant))
         .await
-        .map_err(|e| {
-            io::Error::other(format!(
-                "no system shell at {}: {e} — a fresh machine has nothing to draw. \
-                 This tree ships and stages no system shell.",
-                dir.display()
-            ))
-        })?;
-    let manifest = AppManifest::from_toml(&manifest_toml)
-        .map_err(|e| io::Error::other(format!("parse system shell manifest: {e}")))?;
+        .map(drop)
+}
 
-    let wasm_path = dir.join("app.wasm");
-    if !wasm_path.exists() {
-        return Err(io::Error::other(format!(
-            "system shell manifest at {} has no app.wasm beside it",
-            dir.display()
-        )));
+/// Everything [`launch_desk`] does before the spawn.
+async fn prepare_desk(
+    host: &dyn AppHost,
+    base: &Path,
+    body: &Path,
+    user_id: &str,
+) -> io::Result<PreparedLaunch> {
+    if !host.keys_loaded(user_id) {
+        return Err(io::Error::other("the desk starts for a person whose store is open, and this one's holds no keys"));
     }
-    let app_id = manifest.app.id.to_string();
-
-    // The pre-auth system shell is launched from a directory on disk, before any
-    // user exists to have approved anything — there is no registry row to read.
-    // Its capabilities are the ones its own manifest declares, which is what
-    // `ConsentSource::SystemBundled` names: nobody was at the keyboard. This tree
-    // ships and stages no system shell, and with none there the read above fails
-    // and this is not reached. Written out here rather than falling back to the
-    // manifest silently, so that the one place the declaration *is* the grant
-    // says so out loud.
-    let approved: Vec<CapabilityGrant> = manifest.capabilities.iter().cloned().collect();
-
-    // **Which screen this opens on is the registry's answer, not a constant.**
-    //
-    // *What to run* is fixed here — one directory, `system/shell/` — and that is
-    // the whole of what this path decides for itself. *Which screen it opens on*
-    // is a different question with a different reader, and until 2026-09-21 this
-    // function answered it with the literal `welcome`, twice, once in the frame
-    // the runner receives and once in the record the daemon keeps.
-    //
-    // It is reached with a registered identity on this device every time a
-    // person starts the daemon a second day: their account is loaded and locked,
-    // their database will not open, and a locked account is sent here on purpose
-    // because this path needs no database. So the second boot drew the first
-    // boot's screen. See [`push_shell_mode`] for the whole of it.
-    //
-    // No session, always. Not because there is no user — there may well be one,
-    // loaded and locked — but because a session is what an unlock produces, and
-    // this path is only reached when no database opened.
-    let mut launch_args: Vec<(String, String)> = Vec::new();
-    push_shell_mode(&mut launch_args, false, host);
+    let read = |name: &str, e: io::Error| io::Error::new(e.kind(), format!("{}: {e}", body.join(name).display()));
+    let manifest_toml = fs::read_to_string(body.join("manifest.toml"))
+        .await
+        .map_err(|e| read("manifest.toml", e))?;
+    let manifest = AppManifest::from_toml(&manifest_toml)
+        .map_err(|e| io::Error::other(format!("parse the desk's manifest: {e}")))?;
+    if manifest.kind != AppKind::LongLived {
+        return Err(io::Error::other("the desk's manifest does not say `kind = \"long-lived\"`, and a desk stays up"));
+    }
+    let wasm_path = body.join("app.wasm");
+    fs::metadata(&wasm_path).await.map_err(|e| read("app.wasm", e))?;
 
     let input = RunnerInput {
-        approved,
         manifest_toml,
         wasm_path: wasm_path.to_string_lossy().into_owned(),
-        // Device-scoped, like the shell itself. A per-user app_data path would
-        // name a user who does not exist.
-        app_data_path: dir.join("shell.db").to_string_lossy().into_owned(),
-        // No grants, and none obtainable: a grant is a user's delegation and
-        // there is no user *loaded*. Neither screen this path draws needs one —
-        // both draw, read keystrokes, and call an `auth` verb (`create-identity`
-        // on the welcome, `unlock` on the lock screen), which the occupant world
-        // carries rather than a capability a grant confers.
+        app_data_path: app_data_path_for(base, DESK).to_string_lossy().into_owned(),
         envelopes: vec![],
+        approved: vec![],
         revoked_ids: vec![],
         trusted_issuers: vec![],
         kel_keys: vec![],
-        // Launched for nobody. The shell cannot read files here, and there are
-        // none of anybody's to read.
-        for_a_person: false,
-        // **Unread, for nobody — not `None`, and not an empty set.** A root is
-        // a person's and there is no person loaded, so there is no index to
-        // read — but the *interface* is the occupant world's promise, and this
-        // launch instantiates into that world. `None` here left
-        // `kotton:app/roots` out of the linker, and the day the shell first
-        // imported it (the drawn file browser, 2026-09-21) the lock screen
-        // failed to instantiate on every boot: *component imports instance
-        // `kotton:app/roots`, but a matching implementation was not found*.
-        // The world decides which interfaces exist; a launch into it supplies
-        // every one. It answered *nothing yet* with an empty set until
-        // 2026-09-24, which is the same value as *a person with no roots*
-        // (`TASK-a-roots-failure-is-drawn-as-no-roots`); it now says which.
-        roots: roots_for_the_occupant(Err(RootsUnread::Nobody)),
+        for_a_person: true,
+        // `Some`, always: the interface is the world's promise, and a store that cannot
+        // list the roots says why in it.
+        roots: roots_for_the_occupant(user_roots(host, base, Some(user_id))),
         occupant: true,
         op: RunnerOp::Launch {
-            launch_args: launch_args.clone(),
-            // The pre-identity shell gets a minted surface like anything else.
-            // It is the *first* screen anyone ever sees, and the one place the
-            // whole handle path has to work before a user exists.
+            // It asks who the person is (`identity.read-identity`); it is not told here.
+            launch_args: vec![],
             surface: SurfaceHandle::mint(),
         },
     };
-
-    // Named rather than "no identity yet", which was a guess this function is
-    // not entitled to make: it knows no user is *loaded*, and the registry is
-    // what knows whether one exists.
-    let mode = launch_args
-        .iter()
-        .find(|(k, _)| k == "mode")
-        .map(|(_, v)| v.as_str())
-        .unwrap_or("welcome");
-    tracing::info!(
-        %app_id, %mode, dir = %dir.display(),
-        "launching the system shell — no user is loaded"
-    );
-
-    // Built above rather than inside the future: nothing in it mints, consumes
-    // or starts anything, so it is the same value before the teardown as after.
-    let prepared = PreparedLaunch::Run {
+    Ok(PreparedLaunch::Run {
         title: manifest.app.name.clone(),
         kind: manifest.kind,
         input: Box::new(input),
-        user_id: None,
-        launch_args,
-    };
-    launch_instance(
-        host,
-        live_instances,
-        app_id,
-        std::future::ready(Ok(prepared)),
-        occupant,
-    )
-    .await
+        user_id: Some(user_id.to_owned()),
+        launch_args: vec![],
+    })
 }
 
 /// Spawn a runner for `input`, then open and paint its surface.
 ///
-/// Shared by [`app_launch`] and [`app_launch_system_shell`], and reached only
-/// through [`launch_instance`], which has ended any instance of `app_id` that
-/// was live before this stores the new one. The two differ
-/// entirely in how they *resolve* what to run — a user's app registry versus a
-/// device-scoped system directory — and not at all in what happens once a
-/// `RunnerInput` exists. Extracted when the second caller appeared, rather than
-/// copied, because the copy is where the pre-identity path would quietly stop
-/// getting fixes the normal one got.
+/// Shared by [`app_launch`] and [`launch_desk`], and reached only through
+/// [`launch_instance`], which has ended any instance of `app_id` that was live before this
+/// stores the new one. The two differ entirely in how they *resolve* what to run — a user's
+/// app registry versus the directory beside the daemon — and not at all in what happens once
+/// a `RunnerInput` exists.
 #[allow(clippy::too_many_arguments)]
 async fn spawn_and_present(
     host: &dyn AppHost,
@@ -3030,19 +2517,11 @@ async fn spawn_and_present(
         }
     };
 
-    // What it opens as, from the one designation the launch already read.
-    // `input.occupant` is the person's own `app_roles` row — the same row that
-    // decides `world occupant` — so the desktop is the app they designated
-    // rather than a constant compiled into the display server, which is where
-    // that decision lived until RFC-0087 took the app id off the compositor
-    // wire and left `kuid` nothing to compare.
+    // What it opens as, from what the launch already decided: `input.occupant` is the same
+    // value that decides the world, so the desk is what the daemon started as one and not a
+    // constant compiled into the display server.
     //
-    // **The seam RFC-0087 leaves open**: it says a greeter and a desktop should
-    // eventually be separate rows, because they are separable the way `gdm` and
-    // `gnome-shell` are. Today there is one row and this reads it; when the row
-    // splits, this is the line that chooses between them.
-    //
-    // **`Background`, not a fourth "system" role.** The designated app's launch
+    // **`Background`, not a fourth "system" role.** The desk's launch
     // surface *is* the screen's base — the document `kuid` paints first, below
     // every composited layer — which is precisely what `Background` means. Stage
     // 1 called this `SurfaceTier::System` because stage 1 had no roles yet; the
@@ -3225,49 +2704,12 @@ async fn abandon_launch(
     }
 }
 
-/// What the host instantiated a live instance into — the two facts a caller
-/// needs before it replaces the screen somebody is looking at.
-///
-/// Read together rather than as two queries, because they are one reading of
-/// one instance and a caller that asked twice could be told about two.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct InstanceWorld {
-    /// `world occupant`: the app the person designated `shell`, the only one
-    /// whose linker carries the `auth` interface. [`LongLivedInstance::designated`].
-    pub occupant: bool,
-    /// Whether it was launched for a person, whose files it may ask for.
-    pub mounted: bool,
-}
-
-/// What the live instance of `app_id` was launched into, or `None` if nothing
-/// of `app_id` is live.
-///
-/// **The question is about the instance, never about the app id.** An app id is
-/// a name; two launches of it are two worlds, and the one that matters is the
-/// one the event in hand was delivered to. `None` is not `false`: it says there
-/// is no instance to have an opinion about, which is what a caller sees when an
-/// exchange dropped the instance it was talking to.
-pub async fn instance_world(
-    live_instances: &Arc<tokio::sync::Mutex<HashMap<String, LongLivedInstance>>>,
-    app_id: &str,
-) -> Option<InstanceWorld> {
-    live_instances
-        .lock()
-        .await
-        .get(app_id)
-        .map(|instance| InstanceWorld {
-            occupant: instance.designated,
-            mounted: instance.for_a_person,
-        })
-}
-
 /// End the live instance of `app_id`: kill its process and close every surface
 /// it held. `true` if there was one.
 ///
 /// **The one teardown, so a relaunch cannot diverge from an abandonment.** Every
 /// launch ends the instance it replaces here ([`launch_instance`]), a launch that
-/// had to be taken back ends here ([`abandon_launch`]), and so does the occupant
-/// world when the resident shell replaces it. Three copies of *what it means for
+/// had to be taken back ends here ([`abandon_launch`]). Two copies of *what it means for
 /// an instance to stop* is how one of them comes to close the first surface
 /// instead of all of them.
 ///
@@ -3285,15 +2727,45 @@ pub async fn teardown_live_instance(
     app_id: &str,
 ) -> bool {
     let prior = live_instances.lock().await.remove(app_id);
-    let Some(mut instance) = prior else {
+    let Some(instance) = prior else {
         return false;
     };
+    end_instance(host, instance).await;
+    true
+}
+
+/// End `instance`, which is out of the map: its process, and every surface it held.
+async fn end_instance(host: &dyn AppHost, mut instance: LongLivedInstance) {
     let surfaces = std::mem::take(&mut instance.surfaces);
     terminate_long_lived_instance(&mut instance).await;
     for handle in surfaces {
         host.surface_close(handle).await;
     }
-    true
+}
+
+/// Take every live instance launched for a person `is_over` names, the desk among them, out of
+/// the map, write the close of each surface it held to the compositor, and answer the
+/// instances by app id. An instance launched for nobody is left.
+///
+/// No runner is waited on here. Each is the caller's to end
+/// ([`terminate_long_lived_instance`]), and nothing it writes after this is read as a frame to
+/// forward.
+pub async fn take_instances_of(
+    host: &dyn AppHost,
+    live_instances: &tokio::sync::Mutex<HashMap<String, LongLivedInstance>>,
+    is_over: impl Fn(&str) -> bool,
+) -> Vec<(String, LongLivedInstance)> {
+    let mut taken: Vec<_> = live_instances
+        .lock()
+        .await
+        .extract_if(|_, instance| instance.launched_for().is_some_and(&is_over))
+        .collect();
+    for (_, instance) in &mut taken {
+        for handle in std::mem::take(&mut instance.surfaces) {
+            host.surface_close(handle).await;
+        }
+    }
+    taken
 }
 
 /// The launch arguments a *guest-requested* launch may carry.
@@ -3302,32 +2774,26 @@ pub async fn teardown_live_instance(
 /// happens** (`CLAUDE.md`, the pen principle). A guest asking for another app
 /// to be opened may say what to open it *on* — a `path`, a file in the
 /// person's own tree, which the launched app is handed as the file's name —
-/// and may not say anything about who that app is running as or which screen
-/// it opens on. Those keys are the host's, written
-/// in [`app_launch`] from the daemon's own knowledge of the session.
+/// and may not say anything about who that app is running as or what the host has to
+/// say to it. Those keys are the host's.
 ///
-/// It matters because [`app_launch`] writes `notice`, and into the designated
-/// shell's launch `did`, `display_name` and `mode`, only when they are *absent*
-/// (`if !launch_args.iter().any(|(k, _)| k == "mode")`), and the shell's `users`
-/// and `names` beside whatever is there, which is right for the
-/// operator typing `kotton app launch` and wrong for a confined caller: a guest
-/// that could pass `mode=welcome` would put the first-run screen in front of a
-/// person who already has an identity, and one that could pass `did=` would
-/// tell another app it is somebody else. This is the one place a guest's words
-/// enter that list, so it is the one place that has to refuse them.
+/// No app is told who the person is in its launch, so a `did` or a `display_name` from a
+/// guest would tell another app it is somebody else, in words that read as the host's. And
+/// [`app_launch`] writes `notice` only when it is *absent*, which is right for the operator
+/// typing `kotton app launch` and wrong for a confined caller. This is the one place a
+/// guest's words enter that list, so it is the one place that has to refuse them.
 ///
 /// Dropped rather than rejected: the launch is the person's, the extra key is
 /// the caller's, and refusing the whole launch would let a guest deny a person
 /// their own editor by asking wrongly.
 ///
-/// # `path` is the occupant's word, and nobody else's
+/// # `path` is the desk's word, and nobody else's
 ///
 /// Since `TASK-a-file-the-person-opens-is-handed-to-the-app-that-opens-it`, a
 /// `path` that survives this function is not a hint — it is a **grant**:
 /// [`hand_over_picked_file`] mints the launched app a while-open capability on
-/// that one file. So the key is taken only from the app the person designated
-/// their shell, whose surface is where the person picked the file. From any
-/// other guest it is dropped here.
+/// that one file. So the key is taken only from the desk, whose surface is where the
+/// person picked the file. From any other guest it is dropped here.
 ///
 /// **Stripped here rather than refused at the mint**, and the choice matters
 /// enough to state. Both would stop a confined app minting itself a
@@ -3344,9 +2810,9 @@ pub async fn teardown_live_instance(
 fn guest_launch_args(
     name: Option<String>,
     asked: Vec<(String, String)>,
-    from_occupant: bool,
+    from_the_desk: bool,
 ) -> Vec<(String, String)> {
-    /// Keys `app_launch` authors from the session. Never taken from a guest.
+    /// Keys that speak for the host. Never taken from a guest.
     const HOST_AUTHORED: [&str; 7] =
         ["name", "mode", "users", "names", "did", "display_name", NOTICE_ARG];
 
@@ -3359,9 +2825,9 @@ fn guest_launch_args(
             tracing::warn!(key = %k, "apps.launch: dropping a host-authored launch argument");
             continue;
         }
-        if k == PICKED_FILE_ARG && !from_occupant {
+        if k == PICKED_FILE_ARG && !from_the_desk {
             tracing::warn!(
-                "apps.launch: dropping a `path` from a guest that is not the occupant; \
+                "apps.launch: dropping a `path` from a guest that is not the desk; \
                  only the surface the person picks a file in may hand one over"
             );
             continue;
@@ -3385,10 +2851,10 @@ fn guest_launch_args(
 /// self-relaunch therefore ends the caller, after the call that asked has
 /// returned.
 ///
-/// `caller_app_id` is **who asked**, and it is read for one thing: whether this
-/// caller is the app the person designated their shell. Only that app's launch
-/// may carry the file the person picked ([`guest_launch_args`]), because only
-/// its surface is the one the person picked it in.
+/// `from_the_desk` is whether the caller is the desk, read off its own instance. Only the
+/// desk's launch may carry the file the person picked ([`guest_launch_args`]), because only
+/// its surface is the one the person picked it in. What it launches is an app like any
+/// other, and never a desk.
 #[allow(clippy::too_many_arguments)]
 async fn process_pending_launches(
     host: &dyn AppHost,
@@ -3396,23 +2862,12 @@ async fn process_pending_launches(
     base: &Path,
     live_instances: &Arc<tokio::sync::Mutex<HashMap<String, LongLivedInstance>>>,
     launches: Vec<kotton_wire::runner::LaunchRequest>,
-    caller_app_id: &str,
+    from_the_desk: bool,
     user_id: Option<String>,
-    // Threaded rather than dropped: `app_launch` sets `RunnerInput::occupant`
-    // from the user's `app_roles` designation whatever the caller is, so
-    // passing `None` here would instantiate the designated shell into
-    // `world occupant` and then refuse the first call it made — a torn state
-    // worse than either consistent answer.
-    //
-    // That a confined app can make the login surface appear at a time of its
-    // choosing is a trusted-path question, not an authority one, and it is
-    // `IDEA-replaceable-system-ui-needs-two-integrities`'s to answer.
-    occupant: Option<&dyn OccupantHost>,
 ) {
-    let from_occupant = is_occupant(user_db, caller_app_id).await;
     for launch in launches {
         let app_nsid = launch.app_nsid;
-        let launch_args = guest_launch_args(launch.name, launch.args, from_occupant);
+        let launch_args = guest_launch_args(launch.name, launch.args, from_the_desk);
         tracing::info!(%app_nsid, "apps.launch: launching separate confined guest");
         if let Err(e) = app_launch(
             host,
@@ -3422,7 +2877,6 @@ async fn process_pending_launches(
             app_nsid.clone(),
             launch_args,
             user_id.clone(),
-            occupant,
         )
         .await
         {
@@ -3433,10 +2887,8 @@ async fn process_pending_launches(
 
 /// Deliver one string to an app's `on-message` export, unchanged.
 ///
-/// Two callers: the daemon's own ceremony pushes (`push_frame` in
-/// `kuserd`'s `agent::ceremony`, for contact pairing and network joining, to
-/// the app holding the `shell` role), and a client's `AppMessage`. The
-/// window-list nudge does not come through here; see [`app_windows_changed`].
+/// For a client's `AppMessage`. What the daemon itself has to say to the desk goes through
+/// [`app_windows_changed`].
 ///
 /// If the app manifest declares `kind = "long-lived"`, the runner subprocess
 /// is kept alive between calls via `live_instances`, and spawned by the first
@@ -3451,11 +2903,6 @@ pub async fn app_message(
     app_id: String,
     msg: String,
     user_id: Option<String>,
-    // The pre-auth verbs, for the one app the user designated `shell`; `None`
-    // for every other app, and for a caller with no identity authority to lend.
-    // Passing `Some` is what makes an auth call serviceable at all — see
-    // `OccupantHost`.
-    occupant: Option<&dyn OccupantHost>,
 ) -> io::Result<UserResponse> {
     let wasm_path = ardb::get_wasm_path(user_db, &app_id)
         .await?
@@ -3473,6 +2920,10 @@ pub async fn app_message(
     let app_data_path = app_data_path_for(base, &app_id).to_string_lossy().into_owned();
 
     let approved = approved_for(user_db, &app_id).await;
+    // As a launch does: a message that starts the app starts it with no `while_open` grant.
+    if !live_instances.lock().await.contains_key(&app_id) {
+        app_closed(user_db, &app_id).await;
+    }
     let envelopes = grant_db::get_envelopes_for_app(user_db, &app_id)
         .await
         .unwrap_or_default();
@@ -3509,13 +2960,6 @@ pub async fn app_message(
         // The init op delivers this same message, so its patches are returned
         // directly and we skip the redundant second send below.
         if !instances.contains_key(&app_id) {
-            // **One read of the designation**, for both fields below. They were
-            // two reads of the role table, and `runner_profile` grants root
-            // trees on `roots` while the world is chosen on `occupant`: a
-            // re-designation landing between the reads could send an input whose
-            // roots and world disagree. One read makes them one fact
-            // (`TASK-a-member-writes-in-a-roots-tree`).
-            let designated = is_occupant(user_db, &app_id).await;
             let init_input = RunnerInput {
                 approved: approved.clone(),
                 manifest_toml: manifest_toml.clone(),
@@ -3526,15 +2970,8 @@ pub async fn app_message(
                 trusted_issuers: trusted_issuers.clone().into_iter().collect(),
                 kel_keys: own_kel_keys(base, user_id.as_deref()),
                 for_a_person: user_id.is_some(),
-                roots: if designated {
-                    // `Some` for the occupant, always: the interface is the
-                    // world's promise, an empty set is the answer when the
-                    // store has none (see the launch paths above).
-                    roots_for_the_occupant(user_roots(host, base, user_id.as_deref()))
-                } else {
-                    None
-                },
-                occupant: designated,
+                roots: None,
+                occupant: false,
                 op: RunnerOp::Message { msg: msg.clone() },
             };
             // `?` and nothing else: an init that failed here has already had its
@@ -3549,7 +2986,7 @@ pub async fn app_message(
                 &title,
                 init_input,
                 user_id.as_deref(),
-                occupant,
+                None,
             )
             .await?;
             instances.insert(app_id.clone(), instance);
@@ -3573,9 +3010,8 @@ pub async fn app_message(
                         base,
                         &live_instances,
                         launches,
-                        &app_id,
+                        false,
                         user_id,
-                        occupant,
                     )
                     .await;
                 }
@@ -3596,7 +3032,7 @@ pub async fn app_message(
             &mut instance,
             op,
             host,
-            occupant,
+            None,
         )
         .await?;
 
@@ -3621,9 +3057,8 @@ pub async fn app_message(
                         base,
                         &live_instances,
                         launches,
-                        &app_id,
+                        false,
                         user_id,
-                        occupant,
                     )
                     .await;
                 }
@@ -3650,12 +3085,7 @@ pub async fn app_message(
         trusted_issuers: trusted_issuers.into_iter().collect(),
         kel_keys: own_kel_keys(base, user_id.as_deref()),
         for_a_person: user_id.is_some(),
-        // One-shot refuses the occupant below, and `kotton:app/roots` is the
-        // occupant's alone, so there is nothing to send.
         roots: None,
-        // One-shot: the runner reads stdin to EOF before running, so no host
-        // call could be answered. The occupant is long-lived by manifest, and
-        // the runner refuses this combination explicitly rather than hanging.
         occupant: false,
         op: RunnerOp::Message { msg: msg.clone() },
     };
@@ -3720,9 +3150,8 @@ pub async fn app_message(
                     base,
                     &live_instances,
                     launches,
-                    &app_id,
+                    false,
                     user_id,
-                    occupant,
                 )
                 .await;
             }
@@ -3756,13 +3185,8 @@ pub async fn app_message(
 #[allow(clippy::too_many_arguments)]
 pub async fn app_input_event(
     host: &dyn AppHost,
-    // `None` before anybody has enrolled. Input delivery does not read the user's
-    // database — only a launch the guest *raises* does, and a machine with no
-    // user has no app registry to launch out of. Demanding it up front is what
-    // deadlocked first run: the pre-identity shell is handed `world occupant` and
-    // `create-identity` precisely so a person can enrol by clicking, and every
-    // click was dropped because the routing asked for the user that clicking was
-    // going to create (`TASK-first-run-input-needs-the-user-it-creates`).
+    // `None` where no one person's database is open here. Input delivery does not read
+    // it — only a launch the guest *raises* does.
     user_db: Option<&Arc<SqlitePool>>,
     base: &Path,
     live_instances: Arc<tokio::sync::Mutex<HashMap<String, LongLivedInstance>>>,
@@ -3777,10 +3201,9 @@ pub async fn app_input_event(
     surface: kotton_wire::SurfaceHandle,
     event: kotton_wire::ipc::types::InputEventPayload,
     user_id: Option<String>,
-    // The pre-auth verbs, for the one app the user designated `shell`; `None`
-    // for every other app, and for a caller with no identity authority to lend.
-    // Passing `Some` is what makes an auth call serviceable at all — see
-    // `OccupantHost`.
+    // The calls the desk's world alone has. Lent for whichever app the event reaches, and
+    // answered only for the instance the daemon started as the desk
+    // ([`drain_until_result`]).
     occupant: Option<&dyn OccupantHost>,
 ) -> io::Result<UserResponse> {
     let mut instances = live_instances.lock().await;
@@ -3794,10 +3217,8 @@ pub async fn app_input_event(
     // Take ownership; on any I/O error the instance is dropped (not re-inserted)
     // so a future launch respawns it.
     let mut instance = instances.remove(&app_id).unwrap();
+    let from_the_desk = instance.designated;
 
-    // Input is the occupant's primary path: a person typing a passphrase and
-    // pressing a button arrives here, and the auth call it raises is serviced
-    // inside this exchange.
     let runner_out = exchange(
         &mut instance,
         op,
@@ -3832,20 +3253,17 @@ pub async fn app_input_event(
                             base,
                             &live_instances,
                             launches,
-                            &app_id,
+                            from_the_desk,
                             user_id,
-                            occupant,
                         )
                         .await;
                     }
-                    // A guest asking to launch another app before any user
-                    // exists. There is no registry to resolve the request
-                    // against, so this is not a case to serve quietly — the
-                    // pre-identity shell should be enrolling, not launching.
+                    // There is no registry to resolve the request against, so this is
+                    // not a case to serve quietly.
                     None => tracing::warn!(
                         %app_id,
                         count = launches.len(),
-                        "launch requested before any user exists; ignored"
+                        "launch requested where no one person's apps are open; ignored"
                     ),
                 }
             }
@@ -3858,7 +3276,7 @@ pub async fn app_input_event(
     }
 }
 
-/// Tell the designated app its window list is out of date
+/// Tell the desk its window list is out of date
 /// (`TASK-the-docks-window-list-is-as-stale-as-its-last-repaint`).
 ///
 /// **What is sent is [`kotton_wire::runner::WINDOWS_CHANGED_FRAME`], a constant.** No
@@ -3867,22 +3285,18 @@ pub async fn app_input_event(
 /// at the moment it is asked from what the compositor last reported — the pull RFC-0087
 /// stage 3b chose, with a moment to pull at.
 ///
-/// **Who it goes to is [`nudged`]'s answer**, and it is addressing rather than a guard:
-/// the instance the person designated, which is the only one whose linker has
-/// `layer-surface` and therefore the only one with a list to ask for. *Now* is the one
-/// thing the frame carries, and delivered to anybody else it would be the one thing a
-/// guest should not have — when some other app's window opened or closed, as a clock
-/// it could read. That is why the recipient is chosen and not merely allowed.
+/// *Now* is the one thing the frame carries, and delivered to anybody but the desk it would
+/// be the one thing a guest should not have — when some other app's window opened or closed,
+/// as a clock it could read. That is why the recipient is chosen and not merely allowed, by
+/// [`nudged`]: the instance the daemon started as the desk, and no app, whatever its id.
 ///
-/// **Only a live instance is nudged.** Nothing is launched for it: a designated app
-/// that is not running has no dock to be stale, and `app_message`'s spawn-on-demand is
-/// the wrong verb for a notice that means nothing to an instance that has not yet
-/// asked.
+/// **Only a live instance is told.** Nothing is started for it: a desk that is not running
+/// has nothing on screen for a word from the daemon to change.
 ///
-/// A launch or a raise the guest asks for while answering is **dropped with a line**, not
-/// served. The person did nothing; the host did, and an app that answers the host's *ask
-/// again* by opening a window, or by bringing one to the front, is acting on a gesture
-/// nobody made. Its patches are served — repainting is what the nudge is for.
+/// A launch or a raise the desk asks for while answering is **dropped with a line**, not
+/// served. The person did nothing; the host did, and a program that answers the host by
+/// opening a window, or by bringing one to the front, is acting on a gesture nobody made.
+/// Its patches are served — repainting is what it is told for.
 pub async fn app_windows_changed(
     host: &dyn AppHost,
     live_instances: Arc<tokio::sync::Mutex<HashMap<String, LongLivedInstance>>>,
@@ -3895,14 +3309,12 @@ pub async fn app_windows_changed(
         Err(claimants) => {
             tracing::error!(
                 claimants,
-                "more than one live instance is marked designated; the window-list nudge goes to none of them"
+                "more than one live instance is marked as the desk; what the daemon has to say goes to none of them"
             );
             return Ok(());
         }
     };
-    let op = op_frame(RunnerOp::Message {
-        msg: kotton_wire::runner::WINDOWS_CHANGED_FRAME.to_string(),
-    })?;
+    let op = op_frame(RunnerOp::Message { msg: kotton_wire::runner::WINDOWS_CHANGED_FRAME.to_string() })?;
     // Take ownership, as every exchange does: on an I/O error the instance is not
     // put back, so the next launch respawns it.
     let mut instance = instances.remove(&app_id).unwrap();
@@ -3928,25 +3340,24 @@ pub async fn app_windows_changed(
                     %app_id,
                     launches = launches.len(),
                     raises = raises.len(),
-                    "a launch or raise asked for in answer to the window-list nudge; nobody made the gesture, ignored"
+                    "a launch or raise asked for in answer to the daemon; nobody made the gesture, ignored"
                 );
             }
             Ok(())
         }
         RunnerOutput::Error { message } => Err(runner_failed("runner", &message)),
-        _ => Err(io::Error::other("unexpected runner output for the window-list nudge")),
+        _ => Err(io::Error::other("unexpected runner output for a word from the daemon")),
     }
 }
 
-/// Which live instance the window-list nudge is addressed to: the designated one, or
-/// nobody — and `Err` with the count when more than one claims the designation.
+/// Which live instance the daemon's own words are addressed to: the desk, or nobody — and
+/// `Err` with the count when more than one is marked as it.
 ///
 /// A free function over `(app_id, designated)` so the addressing can be read and tested
 /// without a running process — the same reason [`needs_the_designation`] is one.
 ///
 /// **Two claimants is a bug elsewhere, and it is refused rather than resolved.** It cannot
-/// happen today — the designation is one row, and a re-designation tears the old occupant
-/// down. Picking one of two would hide that bug, and fanning out to both would turn it
+/// happen today — the desk is one entry of the map, under [`DESK`]. Picking one of two would hide that bug, and fanning out to both would turn it
 /// into a clock handed to a second app. Nudging neither keeps the failure a stale dock and
 /// a line in the log saying why.
 fn nudged<'a>(instances: impl Iterator<Item = (&'a str, bool)>) -> Result<Option<&'a str>, usize> {
@@ -4093,8 +3504,8 @@ async fn open_long_lived_runner(
         surfaces: vec![surface],
         app_id: app_id.to_string(),
         title: title.to_string(),
-        // The person's own `app_roles` row, as the launch already read it. Not a
-        // second source: `input.occupant` is the same value the runner was told,
+        // Whether the daemon started this as the desk. Not a second source:
+        // `input.occupant` is the same value the runner was told,
         // so the daemon and the guest's world cannot disagree about it.
         designated: init_input.occupant,
         // Not a second source either: it is the same value the runner was told,
@@ -4133,8 +3544,8 @@ async fn init_long_lived_runner(
     instance.write(&input_frame(&init_input)?).await?;
 
     // Read the response to the init op. `on-launch` may itself raise a host
-    // call — the occupant's welcome screen asks nothing on launch today, but a
-    // single-read here would desync the stream the first time one did.
+    // call, as a desk asking who the person is does, and a single read here would
+    // desync the stream.
     //
     // A runner that exits without writing anything (e.g. MOCK_RUNNER_MODE=exit)
     // surfaces as EOF, so the caller never stores a dead instance.
@@ -4213,7 +3624,15 @@ async fn drain_until_result(
         // the instance's. `service_host_call` is handed verbs and no instance,
         // by design — every other frame it answers is about the *user*.
         let failed = failure_of(&call);
+        // Whom the desk's calls are answered about, for the instance the daemon started as
+        // the desk and for no other.
+        let person = instance.launched_for().map(str::to_owned);
+        let desk = occupant.zip(person.as_deref()).filter(|_| instance.designated);
         let reply = match call {
+            // The one check of every call a desk makes, whichever port it comes by.
+            _ if desk.is_some_and(|(host, person)| !host.person_is_in(person)) => {
+                failed(PERSON_NOT_IN.to_string())
+            }
             RunnerHostCall::Surface { verb } => {
                 service_surface_call(verb, &mut instance.surface_view(), host).await?
             }
@@ -4224,8 +3643,7 @@ async fn drain_until_result(
                 service_files_call(verb, instance.personal.as_ref(), &|uid| host.personal_tree(uid))
                     .await?
             }
-            // The daemon answers a desk call only for the instance it started as the desk.
-            call => service_host_call(call, occupant.filter(|_| instance.designated)).await?,
+            call => service_host_call(call, desk).await?,
         };
         let what = reply.name();
         let reply = match runner_frame(&RunnerMessage { op: RunnerOp::HostReply { reply } })? {
@@ -4238,6 +3656,9 @@ async fn drain_until_result(
         instance.write(&reply).await?;
     }
 }
+
+/// What a desk is told of any call it makes while the person it was started for is not in.
+const PERSON_NOT_IN: &str = "unlock first: the person this desk was started for is not in";
 
 /// How `call` is answered when it fails: the reply its port in the runner reads as an error,
 /// with the words the app is told.
@@ -4289,7 +3710,7 @@ async fn service_surface_call(
 ) -> io::Result<RunnerHostReply> {
     // **The audit, at the process boundary the linker is inside of.** Every verb below the
     // first is reachable only through `layer-surface`, which is added to a runner's linker
-    // only for the app the person designated — so an undesignated instance emitting one is
+    // only for the desk — so an undesignated instance emitting one is
     // a runner making a call its world cannot make. That is a bug in the confinement
     // boundary and it fails loudly rather than being serviced, exactly as `RunnerHostCall::
     // Auth` does. See the note on `LongLivedInstance::designated` for why this is not the
@@ -4411,10 +3832,10 @@ fn bounded_title(title: &str) -> String {
     title.chars().take(kotton_wire::MAX_TITLE_CHARS).collect()
 }
 
-/// Whether a verb is one only the **designated** app's world can make.
+/// Whether a verb is one only the **desk's** world can make.
 ///
 /// The list of what `layer-surface` carries, which is the interface the host adds to a
-/// runner's linker only for the app the person designated. A free function so the rule can
+/// runner's linker only for the desk. A free function so the rule can
 /// be read, and tested, without a running instance — and so that adding a verb to that
 /// interface without adding it here is a visible omission rather than a silent one.
 fn needs_the_designation(verb: &RunnerSurfaceVerb) -> bool {
@@ -4550,13 +3971,14 @@ async fn exchange(
     drain_until_result(instance, host, occupant).await
 }
 
-/// Exhaust an app's `while_open` grants because its instance has exited.
+/// Exhaust an app's `while_open` grants because no instance of it is running.
 ///
-/// The window-close and terminate paths call this after tearing the instance
-/// down: a `while_open` grant is bound to the running process, so when the
-/// process is gone the grant is too, and a later launch does not inherit it
-/// (TASK-a-grant-cannot-be-once-or-while-open). Idempotent and best-effort — an
-/// app with no such grant has nothing to revoke.
+/// A `while_open` grant is bound to the running process, so when the process is gone the grant
+/// is too, and a later start does not inherit it (TASK-a-grant-cannot-be-once-or-while-open).
+/// Called where the app's last window closes, and at every start of the app before its grants
+/// are read. The start is what holds it for an instance that ended with its person locked,
+/// when their database cannot be opened. Idempotent and best-effort: an app with no such grant
+/// has nothing to revoke.
 pub async fn app_closed(user_db: &SqlitePool, app_id: &str) {
     if let Err(e) = grant_db::exhaust_while_open_for_app(user_db, app_id).await {
         tracing::warn!(%app_id, "failed to exhaust while-open grants on close: {e}");
@@ -4653,13 +4075,6 @@ pub async fn app_get_bundle_path(
 /// The target app must declare all of these in its manifest.
 fn role_required_caps(role: &str) -> &'static [&'static str] {
     match role {
-        // The `shell` role denotes **surface ownership** only (which app draws the screen)
-        // — not a data-access privilege (RFC-0028). A shell is an ordinary confined app; its
-        // power is the user-approved breadth of its `files`/`schema` grants, identical to what
-        // any app could request, never a role-gated bypass. So the role has no required
-        // capability. Seam: when the role system can express path-grant contracts, this could
-        // require e.g. `files.read` over the user's namespace.
-        "shell" => &[],
         "dock" => &["events.subscribe"],
         _ => &[],
     }
@@ -4794,9 +4209,6 @@ mod host_call_tests {
         fn events(&self) -> &Arc<EventBus> {
             unreachable!("not exercised by these tests")
         }
-        fn registered_users(&self) -> Vec<RegisteredUser> {
-            Vec::new()
-        }
         fn secrets(&self) -> &dyn SecretsStore {
             unreachable!("not exercised by these tests")
         }
@@ -4827,80 +4239,6 @@ mod host_call_tests {
 
     use super::*;
 
-    /// The second run is `locked`, and it is an ordinary state rather than a failure.
-    ///
-    /// Pinned because the screen it selects was unreachable for three weeks while being
-    /// fully built: `components/lock.rs` was written, styled and given a gallery specimen on
-    /// 2026-08-29, and the compositor returned before any launch whenever a resident user's
-    /// database would not open — which is exactly what a locked account does (`DEC-0049`:
-    /// loaded and locked are not exclusive). Nothing failed; a person just got no window.
-    #[test]
-    fn a_device_that_knows_who_lives_here_opens_locked_not_welcome() {
-        let nobody: Vec<RegisteredUser> = vec![];
-        let somebody = vec![RegisteredUser {
-            user_id: "austin".to_owned(),
-            display_name: None,
-        }];
-
-        // No session and nobody registered: first run.
-        assert_eq!(super::shell_launch_mode(false, &nobody), "welcome");
-        // No session but somebody lives here: the unlock screen, not the welcome flow.
-        assert_eq!(super::shell_launch_mode(false, &somebody), "locked");
-        // A session decides it outright, whoever else is registered.
-        assert_eq!(super::shell_launch_mode(true, &somebody), "authenticated");
-        assert_eq!(super::shell_launch_mode(true, &nobody), "authenticated");
-    }
-
-    /// The lock screen is told whom to unlock and what to call them, in two
-    /// lists that line up — and the id is in the first alone.
-    ///
-    /// The case that matters is the middle one: an identity with no display
-    /// name (an `owner` device, or one the CLI made) gets an **empty** entry in
-    /// `names`, never its id copied across, because the shell draws a fallback
-    /// for an empty name and would draw an id it was handed
-    /// (`TASK-the-name-the-welcome-asks-for-goes-nowhere`).
-    #[test]
-    fn the_lock_screen_is_told_ids_to_unlock_and_names_to_draw_and_never_an_id_to_draw() {
-        let users = vec![
-            RegisteredUser {
-                user_id: "u3f9c0a1b2c3d4e5f60718293a4b5c6d7".to_owned(),
-                display_name: Some("Austin".to_owned()),
-            },
-            RegisteredUser {
-                user_id: "owner".to_owned(),
-                display_name: None,
-            },
-            RegisteredUser {
-                user_id: "sam".to_owned(),
-                // A separator smuggled into a name by a hand-edited file does
-                // not become a fourth slot.
-                display_name: Some("Sam \u{2014} \u{1f}work".to_owned()),
-            },
-        ];
-        let args = super::screen_args(false, &users);
-        let arg = |k: &str| args.iter().find(|(key, _)| key == k).map(|(_, v)| v.as_str());
-        assert_eq!(arg("mode"), Some("locked"));
-        assert_eq!(
-            arg("users"),
-            Some("u3f9c0a1b2c3d4e5f60718293a4b5c6d7,owner,sam")
-        );
-        assert_eq!(arg("names"), Some("Austin\u{1f}\u{1f}Sam \u{2014} work"));
-        let names: Vec<&str> = arg("names").unwrap().split(super::NAMES_SEPARATOR).collect();
-        assert_eq!(names.len(), users.len(), "one name slot per id, empty or not");
-        for u in &users {
-            assert!(
-                !names.contains(&u.user_id.as_str()),
-                "an id must never stand in for a missing name: {args:?}"
-            );
-        }
-
-        // A session, or nobody registered, writes neither list.
-        for (session, users) in [(true, users.clone()), (false, vec![])] {
-            let args = super::screen_args(session, &users);
-            assert!(!args.iter().any(|(k, _)| k == "users" || k == "names"), "{args:?}");
-        }
-    }
-
     /// An occupant host that records what it was asked and answers predictably.
     ///
     /// The point of the tests below is the **routing**, not the daemon's
@@ -4909,12 +4247,14 @@ mod host_call_tests {
     /// is new here, and therefore what is tested here, is that each verb lands
     /// on its own method and that each answer becomes the right reply.
     pub(super) struct Spy {
+        pub(super) person_is_in: bool,
         asked: std::sync::Mutex<Vec<String>>,
     }
 
     impl Spy {
         pub(super) fn new() -> Self {
             Self {
+                person_is_in: true,
                 asked: std::sync::Mutex::new(Vec::new()),
             }
         }
@@ -4928,28 +4268,19 @@ mod host_call_tests {
 
     #[async_trait::async_trait]
     impl OccupantHost for Spy {
-        async fn create_identity(&self, _p: &str, _n: &str) -> Result<String, RunnerAuthError> {
+        fn person_is_in(&self, _: &str) -> bool {
+            self.person_is_in
+        }
+        async fn set_display_name(&self, _: &str, _n: &str) -> Result<(), RunnerAuthError> {
             unreachable!("not exercised by these tests")
         }
-        async fn set_display_name(&self, _n: &str) -> Result<(), RunnerAuthError> {
+        async fn read_identity(&self, _: &str) -> Result<RunnerIdentity, RunnerAuthError> {
             unreachable!("not exercised by these tests")
         }
-        async fn unlock(&self, _p: &str) -> Result<String, RunnerAuthError> {
+        async fn list_devices(&self, _: &str) -> Result<Vec<RunnerPairedDevice>, String> {
             unreachable!("not exercised by these tests")
         }
-        async fn suggest_credential(&self) -> String {
-            unreachable!("not exercised by these tests")
-        }
-        async fn read_identity(&self) -> Result<RunnerIdentity, RunnerAuthError> {
-            unreachable!("not exercised by these tests")
-        }
-        async fn unlock_with_pin(&self, _u: &str, _p: &str) -> Result<String, RunnerAuthError> {
-            unreachable!("not exercised by these tests")
-        }
-        async fn list_devices(&self) -> Result<Vec<RunnerPairedDevice>, String> {
-            unreachable!("not exercised by these tests")
-        }
-        async fn list_browsers(&self) -> Result<Vec<RunnerAdmittedBrowser>, String> {
+        async fn list_browsers(&self, _: &str) -> Result<Vec<RunnerAdmittedBrowser>, String> {
             self.note("list-browsers");
             Ok(vec![RunnerAdmittedBrowser {
                 name: "Austin's phone".into(),
@@ -4958,7 +4289,7 @@ mod host_call_tests {
             }])
         }
 
-        async fn paired_relay(&self) -> Result<Option<RunnerRelay>, String> {
+        async fn paired_relay(&self, _: &str) -> Result<Option<RunnerRelay>, String> {
             self.note("paired-relay");
             Ok(Some(RunnerRelay {
                 name: "droplet.austin.dev:7700".into(),
@@ -4966,7 +4297,7 @@ mod host_call_tests {
                 relays_for: 2,
             }))
         }
-        async fn enrolled_vaults(&self) -> Result<Vec<RunnerVault>, String> {
+        async fn enrolled_vaults(&self, _: &str) -> Result<Vec<RunnerVault>, String> {
             self.note("enrolled-vaults");
             Ok(vec![RunnerVault {
                 label: Some("Vault \u{00b7} droplet".into()),
@@ -4984,7 +4315,7 @@ mod host_call_tests {
                 told_at: Some(1_790_000_000),
             }])
         }
-        async fn operated_relays(&self) -> Result<Vec<kotton_wire::runner::RunnerOperatedRelay>, String> {
+        async fn operated_relays(&self, _: &str) -> Result<Vec<kotton_wire::runner::RunnerOperatedRelay>, String> {
             self.note("operated-relays");
             Ok(vec![kotton_wire::runner::RunnerOperatedRelay {
                 name: "droplet".into(),
@@ -5016,7 +4347,7 @@ mod host_call_tests {
     #[tokio::test]
     async fn the_browser_list_reaches_the_occupant_host_and_nothing_else() {
         let spy = Spy::new();
-        let ask = |verb| service_host_call(RunnerHostCall::Devices { verb }, Some(&spy));
+        let ask = |verb| service_host_call(RunnerHostCall::Devices { verb }, Some((&spy, "ana")));
 
         match ask(RunnerDeviceVerb::ListBrowsers).await.unwrap() {
             RunnerHostReply::Browsers { browsers } => {
@@ -5043,7 +4374,7 @@ mod host_call_tests {
     #[tokio::test]
     async fn the_occupant_reads_its_relay_its_vaults_and_this_device() {
         let spy = Spy::new();
-        let ask = |verb| service_host_call(RunnerHostCall::Network { verb }, Some(&spy));
+        let ask = |verb| service_host_call(RunnerHostCall::Network { verb }, Some((&spy, "ana")));
 
         match ask(RunnerNetworkVerb::PairedRelay).await.expect("serviced") {
             RunnerHostReply::NetworkRelay { relay } => {
@@ -5384,9 +4715,6 @@ mod host_call_tests {
     #[async_trait::async_trait]
     impl AppHost for SurfaceSpy {
         fn events(&self) -> &Arc<EventBus> {
-            unreachable!("not exercised by these tests")
-        }
-        fn registered_users(&self) -> Vec<RegisteredUser> {
             unreachable!("not exercised by these tests")
         }
         fn secrets(&self) -> &dyn SecretsStore {
@@ -5767,158 +5095,38 @@ mod host_call_tests {
 }
 
 // ---------------------------------------------------------------------------
-// One shell, one body
+// The desk, and every other launch
 // ---------------------------------------------------------------------------
 
-/// The designated shell runs from the copy the system staged, and from nothing else.
-///
-/// The defect these pin
-/// (`TASK-the-drawn-ground-shows-for-a-second-and-the-relaunched-desk-is-flat`) was two
-/// bodies of one program: `system/shell/`, replaced by every staging, and
-/// `apps/sh.kotton.shell/app.wasm`, written into the user's collection the day their
-/// identity was born and never rewritten. The welcome and the lock screen ran the first;
-/// the relaunch as the person ran the second. What the owner saw was a desk painting the
-/// previous day's stylesheet, and what the tests saw was a rule that drew correctly in a
-/// document nobody's desk was made of.
+/// The desk is the program beside the daemon, and an app a person installs is an ordinary app
+/// whatever its manifest says.
 #[cfg(test)]
-mod one_shell_tests {
+mod desk_tests {
     use super::*;
     use kotton_sys::secret::SecretsResult;
 
-    const SHELL: &str = "sh.kotton.shell";
+    /// The desk's own id, which an installed app may also declare.
+    const DESKS_ID: &str = "sh.kotton.shell";
 
-    /// A manifest for `id`, distinguishable by `version`.
-    fn manifest(id: &str, version: &str) -> String {
+    /// A manifest for `id` that asks for every app's events.
+    fn manifest(id: &str, kind: &str) -> String {
         format!(
             "[app]\n\
              id      = \"{id}\"\n\
              name    = \"Kotton\"\n\
-             version = \"{version}\"\n\
-             kind    = \"long-lived\"\n\
-             role    = \"shell\"\n\
+             version = \"0.1.0\"\n\
+             kind    = \"{kind}\"\n\
              \n\
              [capabilities]\n\
              \"events.subscribe\" = [\"*\"]\n"
         )
     }
 
-    /// A base directory with a **stale** registry body and a **fresh** staged one —
-    /// the machine the owner was looking at.
-    fn two_bodies(app_id: &str) -> tempfile::TempDir {
-        let tmp = tempfile::tempdir().expect("tempdir");
-        let base = tmp.path();
-
-        let staged = base.join("system").join("shell");
-        std::fs::create_dir_all(&staged).expect("staged dir");
-        std::fs::write(staged.join("app.wasm"), b"the shell that was just built")
-            .expect("staged wasm");
-        std::fs::write(staged.join("manifest.toml"), manifest(app_id, "0.2.0"))
-            .expect("staged manifest");
-
-        let installed = base.join("apps").join(app_id);
-        std::fs::create_dir_all(&installed).expect("registry dir");
-        std::fs::write(
-            installed.join("app.wasm"),
-            b"the shell from the day the identity was born",
-        )
-        .expect("registry wasm");
-        std::fs::write(installed.join("manifest.toml"), manifest(app_id, "0.1.0"))
-            .expect("registry manifest");
-
-        tmp
-    }
-
-    #[tokio::test]
-    async fn the_designated_shell_resolves_to_the_body_the_system_staged() {
-        let tmp = two_bodies(SHELL);
-        let (wasm, manifest_path) = designated_shell_body(tmp.path(), SHELL, true)
-            .await
-            .expect("the staged shell is the designated app, so it is the body");
-
-        assert_eq!(
-            PathBuf::from(&wasm),
-            system_shell_dir(tmp.path()).join("app.wasm"),
-            "the body is the staged copy"
-        );
-        assert_eq!(
-            manifest_path,
-            system_shell_dir(tmp.path()).join("manifest.toml"),
-            "and the manifest is the one beside it — a manifest read from the other copy \
-             would tell the runner what a different binary declared"
-        );
-        assert_ne!(
-            PathBuf::from(&wasm),
-            wasm_path_for(tmp.path(), SHELL),
-            "which is not the second body in the user's app collection"
-        );
-    }
-
-    /// The designation is the person's, and a shell they chose is not swapped for ours.
-    ///
-    /// `RFC-0087`: `sh.kotton.shell` holds the role because it ships as the default,
-    /// "point it at something else and that becomes the desktop". Matching the staged
-    /// manifest's own `app.id` is what keeps *one artifact* from quietly meaning *our
-    /// artifact*.
-    #[tokio::test]
-    async fn a_shell_the_person_chose_themselves_keeps_its_own_body() {
-        let tmp = two_bodies("com.acme.desktop");
-        // The staged copy is ours; the designated app is theirs.
-        std::fs::write(
-            system_shell_dir(tmp.path()).join("manifest.toml"),
-            manifest(SHELL, "0.2.0"),
-        )
-        .expect("staged manifest");
-
-        assert!(
-            designated_shell_body(tmp.path(), "com.acme.desktop", true)
-                .await
-                .is_none(),
-            "the app the person designated is not the app the system staged, so the \
-             system's body must not be substituted for theirs"
-        );
-    }
-
-    #[tokio::test]
-    async fn an_app_that_holds_no_designation_is_never_redirected() {
-        let tmp = two_bodies(SHELL);
-        assert!(
-            designated_shell_body(tmp.path(), SHELL, false)
-                .await
-                .is_none(),
-            "the redirect is the shell's, and `designated` is the one reading of \
-             `app_roles` that says whether this launch is the shell's"
-        );
-        assert!(
-            designated_shell_body(tmp.path(), "sh.kotton.editor", true)
-                .await
-                .is_none(),
-            "and a different app id finds no staged copy of itself"
-        );
-    }
-
-    /// A machine that staged nothing keeps the only body it has.
-    ///
-    /// Not a fallback the stale case can reach: the stale case is a staged copy that is
-    /// present and *newer*. This is a machine with no welcome screen either —
-    /// [`app_launch_system_shell`] refuses on the same two conditions.
-    #[tokio::test]
-    async fn nothing_staged_leaves_the_registrys_body_alone() {
-        let tmp = two_bodies(SHELL);
-        std::fs::remove_file(system_shell_dir(tmp.path()).join("app.wasm")).expect("rm wasm");
-        assert!(
-            designated_shell_body(tmp.path(), SHELL, true)
-                .await
-                .is_none(),
-            "a manifest with no binary beside it is a half-staged install, not a body"
-        );
-
-        std::fs::remove_dir_all(system_shell_dir(tmp.path())).expect("rm staged");
-        assert!(
-            designated_shell_body(tmp.path(), SHELL, true)
-                .await
-                .is_none(),
-            "and a machine that staged nothing has one body, which is the registry's"
-        );
+    /// `dir` holding a program whose manifest names [`DESKS_ID`].
+    fn a_body_in(dir: &Path, kind: &str) {
+        std::fs::create_dir_all(dir).expect("the body's directory");
+        std::fs::write(dir.join("app.wasm"), b"a program").expect("its wasm");
+        std::fs::write(dir.join("manifest.toml"), manifest(DESKS_ID, kind)).expect("its manifest");
     }
 
     // ── The launch itself ────────────────────────────────────────────────────
@@ -5946,7 +5154,7 @@ mod one_shell_tests {
     ///
     /// `keys_loaded` is whether the person's store holds their keys; `false`
     /// stands for a session whose store was opened without them, the launch
-    /// that is demoted to the lock screen with a `notice`.
+    /// that is demoted to nobody with a `notice`.
     ///
     /// `surfaces` is every surface it was asked to open or close, in order.
     struct LaunchHost {
@@ -5955,8 +5163,6 @@ mod one_shell_tests {
         runner: PathBuf,
         tree: Option<Arc<dyn PersonalTree>>,
         keys_loaded: bool,
-        /// What the person is called on this device.
-        name: Option<&'static str>,
         surfaces: std::sync::Mutex<Vec<SurfaceCall>>,
     }
 
@@ -5980,12 +5186,6 @@ mod one_shell_tests {
     impl AppHost for LaunchHost {
         fn events(&self) -> &Arc<EventBus> {
             &self.events
-        }
-        fn registered_users(&self) -> Vec<RegisteredUser> {
-            vec![RegisteredUser {
-                user_id: "owner".to_owned(),
-                display_name: self.name.map(str::to_owned),
-            }]
         }
         fn secrets(&self) -> &dyn SecretsStore {
             self.secrets.as_ref()
@@ -6026,9 +5226,8 @@ mod one_shell_tests {
         async fn surface_restore(&self, _handle: SurfaceHandle) {}
     }
 
-    /// A user database holding what the relaunch reads: the shell installed, and the
-    /// person's own `app_roles` row designating it.
-    async fn registry_with_stale_shell(stale_wasm: &Path) -> Arc<SqlitePool> {
+    /// A user database whose app registry is empty.
+    async fn a_registry() -> Arc<SqlitePool> {
         let pool = SqlitePool::connect(":memory:").await.expect("in-memory db");
         sqlx::query(
             "CREATE TABLE app_registry (
@@ -6050,172 +5249,61 @@ mod one_shell_tests {
             .execute(&pool)
             .await
             .expect("create app_roles");
-
-        let db = Arc::new(pool);
-        ardb::insert_app(
-            &db,
-            SHELL,
-            "Kotton",
-            "0.1.0",
-            "[]",
-            &stale_wasm.to_string_lossy(),
-            "2026-09-01T00:00:00Z",
-            "deadbeef",
-            "[]",
-            None,
-        )
-        .await
-        .expect("install the shell the way an identity's birth did");
-        role_db::set_role(&db, "shell", SHELL)
-            .await
-            .expect("the person designates their shell");
-        db
+        Arc::new(pool)
     }
 
-    /// **The relaunch as the person runs the staged body, not the registry's.**
-    ///
-    /// The whole record in one assertion: a base with a stale registry body and a fresh
-    /// staged one, `app_launch` driven for the app the person designated `shell`, and the
-    /// `wasm_path` the runner is handed read back. Before this change it was
-    /// `apps/sh.kotton.shell/app.wasm` — the copy no rebuild reaches — and the launch
-    /// succeeded, which is why no test caught it.
-    ///
-    /// Read off [`prepare_launch`], the value `app_launch` hands `spawn_and_present`,
-    /// rather than off a runner double's stdin. It was a `/bin/sh` script until
-    /// 2026-09-23, when the runner came to be spawned under the operating system's
-    /// confinement (`confine_runner`, `DEC-0074`): a script's interpreter is outside the
-    /// runner's profile, so the double could no longer start, and on a platform with a
-    /// sandbox the double is not the thing to widen.
-    #[tokio::test]
-    async fn app_launch_hands_the_runner_the_staged_shell() {
-        let tmp = two_bodies(SHELL);
-        let base = tmp.path();
-
-        let db = registry_with_stale_shell(&wasm_path_for(base, SHELL)).await;
-        let host = LaunchHost {
-            events: Arc::new(EventBus::with_default_capacity()),
-            secrets: Box::new(NoSecrets),
-            runner: base.join("no-runner-is-spawned"),
-            tree: None,
-            keys_loaded: true,
-            name: None,
-            surfaces: Default::default(),
-        };
-
-        // The relaunch after the unlock: the person is in, and the app is theirs.
-        let prepared = prepare_launch(
-            &host,
-            &db,
-            base,
-            SHELL.to_owned(),
-            vec![],
-            Some("owner".to_owned()),
-        )
-        .await
-        .expect("the launch is prepared");
-        let PreparedLaunch::Run { input, .. } = prepared else {
-            panic!("the shell has a body, so its launch is a runner and not a bare event");
-        };
-
-        assert_eq!(
-            PathBuf::from(&input.wasm_path),
-            system_shell_dir(base).join("app.wasm"),
-            "the designated shell runs the staged body — the one a rebuild reaches"
-        );
-        assert_ne!(
-            PathBuf::from(&input.wasm_path),
-            wasm_path_for(base, SHELL),
-            "and never the registry's second copy, which is where the desk's stylesheet \
-             came from for as long as the identity had existed"
-        );
-        assert!(
-            input.manifest_toml.contains("0.2.0"),
-            "the manifest is the staged one too: the runner is told what the binary it \
-             is about to run declares, not what the other copy declared"
-        );
-        assert!(
-            input.occupant,
-            "and it is instantiated as the occupant, from the same `app_roles` reading \
-             that chose the body"
-        );
-    }
-
-    // ── The screen keys are the shell's ──────────────────────────────────────
-
-    /// A machine whose shell is staged and designated, with the editor installed
-    /// beside it and one person registered (`LaunchHost`'s `owner`).
-    async fn the_shell_and_the_editor_installed() -> (tempfile::TempDir, Arc<SqlitePool>) {
-        let tmp = two_bodies(SHELL);
-        let base = tmp.path();
-        let db = registry_with_stale_shell(&wasm_path_for(base, SHELL)).await;
-        let dir = base.join("apps").join(EDITOR);
-        std::fs::create_dir_all(&dir).expect("the editor's directory");
-        std::fs::write(dir.join("app.wasm"), b"the editor").expect("its body");
-        std::fs::write(dir.join("manifest.toml"), EDITOR_MANIFEST).expect("its manifest");
-        ardb::insert_app(
-            &db,
-            EDITOR,
-            "Editor",
-            "0.1.0",
-            "[]",
-            &wasm_path_for(base, EDITOR).to_string_lossy(),
-            "2026-09-25T00:00:00Z",
-            "",
-            "[]",
-            None,
-        )
-        .await
-        .expect("the editor is installed");
-        (tmp, db)
-    }
-
-    /// The arguments the runner is told to call `app_id`'s `on-launch` with,
-    /// for a launch for `user_id` on a host whose person's keys are or are not
-    /// loaded.
-    async fn told_on_launch(
-        base: &Path,
-        db: &Arc<SqlitePool>,
-        app_id: &str,
-        user_id: Option<&str>,
-        keys_loaded: bool,
-    ) -> Vec<(String, String)> {
-        told_on_launch_as(base, db, app_id, user_id, keys_loaded, None).await
-    }
-
-    /// [`told_on_launch`], with what the person is called.
-    async fn told_on_launch_as(
-        base: &Path,
-        db: &Arc<SqlitePool>,
-        app_id: &str,
-        user_id: Option<&str>,
-        keys_loaded: bool,
-        name: Option<&'static str>,
-    ) -> Vec<(String, String)> {
-        let input = input_on_launch(base, db, app_id, user_id, keys_loaded, name).await;
-        let RunnerOp::Launch { launch_args, .. } = input.op else {
-            panic!("a launch is a launch op");
-        };
-        launch_args
-    }
-
-    /// The whole of what the runner is sent for that launch.
-    async fn input_on_launch(
-        base: &Path,
-        db: &Arc<SqlitePool>,
-        app_id: &str,
-        user_id: Option<&str>,
-        keys_loaded: bool,
-        name: Option<&'static str>,
-    ) -> RunnerInput {
-        let host = LaunchHost {
+    fn a_host(base: &Path, keys_loaded: bool) -> LaunchHost {
+        LaunchHost {
             events: Arc::new(EventBus::with_default_capacity()),
             secrets: Box::new(NoSecrets),
             runner: base.join("no-runner-is-spawned"),
             tree: None,
             keys_loaded,
-            name,
             surfaces: Default::default(),
-        };
+        }
+    }
+
+    /// A machine with two apps installed: one that declares the desk's own id, and which the
+    /// person gave the `shell` role, and the editor.
+    async fn two_apps_installed() -> (tempfile::TempDir, Arc<SqlitePool>) {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let base = tmp.path();
+        let db = a_registry().await;
+        a_body_in(&base.join("apps").join(DESKS_ID), "long-lived");
+        let dir = base.join("apps").join(EDITOR);
+        std::fs::create_dir_all(&dir).expect("the editor's directory");
+        std::fs::write(dir.join("app.wasm"), b"the editor").expect("its body");
+        std::fs::write(dir.join("manifest.toml"), EDITOR_MANIFEST).expect("its manifest");
+        for app in [DESKS_ID, EDITOR] {
+            ardb::insert_app(
+                &db,
+                app,
+                "An app",
+                "0.1.0",
+                "[]",
+                &wasm_path_for(base, app).to_string_lossy(),
+                "2026-09-25T00:00:00Z",
+                "",
+                "[]",
+                None,
+            )
+            .await
+            .expect("installed");
+        }
+        role_db::set_role(&db, "shell", DESKS_ID).await.expect("the role is given");
+        (tmp, db)
+    }
+
+    /// The whole of what the runner is sent for a launch of `app_id` for `user_id`, on a host
+    /// whose person's keys are or are not loaded, and what `on-launch` is called with.
+    async fn sent_on_launch(
+        base: &Path,
+        db: &Arc<SqlitePool>,
+        app_id: &str,
+        user_id: Option<&str>,
+        keys_loaded: bool,
+    ) -> (RunnerInput, Vec<(String, String)>) {
+        let host = a_host(base, keys_loaded);
         let prepared = prepare_launch(
             &host,
             db,
@@ -6233,110 +5321,129 @@ mod one_shell_tests {
             panic!("a launch is a launch op");
         };
         assert_eq!(told, &launch_args, "the runner and the presenter are told the same list");
-        *input
+        (*input, launch_args)
+    }
+
+    /// **The desk is the program beside the daemon**, in the desk's world, granted nothing
+    /// its manifest asks for, told nothing of who the person is, and keeping what it keeps
+    /// where every app does.
+    #[tokio::test]
+    async fn the_desk_is_the_program_beside_the_daemon_and_is_granted_nothing() {
+        let (base, beside) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        a_body_in(beside.path(), "long-lived");
+        let did = a_chain_for_the_person(base.path());
+
+        let prepared = prepare_desk(&a_host(base.path(), true), base.path(), beside.path(), OWNER)
+            .await
+            .expect("the desk is prepared");
+        let PreparedLaunch::Run { input, user_id, .. } = prepared else {
+            panic!("the desk is a runner");
+        };
+        assert_eq!(Path::new(&input.wasm_path), beside.path().join("app.wasm"));
+        assert!(input.occupant && input.roots.is_some(), "the desk's world, whole");
+        assert!(input.approved.is_empty() && input.envelopes.is_empty(), "the desk was granted something");
+        assert_eq!(user_id.as_deref(), Some(OWNER));
+        assert_eq!(Path::new(&input.app_data_path), base.path().join("app_data").join("desk.db"));
+        let sent = serde_json::to_string(&input).unwrap();
+        for word in [OWNER, did.as_str()] {
+            assert!(!sent.contains(word), "the desk's runner was sent `{word}`: {sent}");
+        }
+    }
+
+    /// **No program is made the desk by its id, its role or its place.** An installed app that
+    /// declares the desk's own id, and holds the `shell` role, is launched from the registry
+    /// into an app's world. The body a base directory holds at `system/shell` is not run, and
+    /// neither is one at the desk's data's name.
+    #[tokio::test]
+    async fn an_app_with_the_desks_id_and_the_shell_role_is_an_ordinary_app() {
+        let (tmp, db) = two_apps_installed().await;
+        let base = tmp.path();
+        for placed in [base.join("system").join("shell"), base.join("apps").join(DESK)] {
+            a_body_in(&placed, "long-lived");
+        }
+        let (input, _) = sent_on_launch(base, &db, DESKS_ID, Some(OWNER), true).await;
+        assert_eq!(PathBuf::from(&input.wasm_path), wasm_path_for(base, DESKS_ID));
+        assert!(!input.occupant, "an installed app was launched into the desk's world");
+        assert!(input.roots.is_none(), "an installed app was handed the person's roots");
+
+        let refused = prepare_launch(&a_host(base, true), &db, base, DESK.to_owned(), vec![], Some(OWNER.to_owned()))
+            .await
+            .err()
+            .expect("no app is called what the desk's instance is");
+        assert!(refused.to_string().contains("app not found"), "{refused}");
+        assert!(kotton_schemas::app_id::AppId::new(DESK).is_err(), "an app may be installed under the desk's key");
+    }
+
+    /// **A desk that is not whole does not start**, and one that is not there is told apart
+    /// from one that is there and wrong. A person whose keys are not loaded is started none.
+    #[tokio::test]
+    async fn a_desk_that_is_not_there_or_not_whole_does_not_start() {
+        let (base, beside) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let why = |keys_loaded: bool| {
+            let (base, beside) = (base.path().to_owned(), beside.path().join("desk"));
+            async move {
+                prepare_desk(&a_host(&base, keys_loaded), &base, &beside, OWNER)
+                    .await
+                    .err()
+                    .expect("no desk starts")
+            }
+        };
+        assert_eq!(why(true).await.kind(), io::ErrorKind::NotFound);
+
+        a_body_in(&beside.path().join("desk"), "long-lived");
+        assert!(why(false).await.to_string().contains("holds no keys"));
+
+        std::fs::remove_file(beside.path().join("desk").join("app.wasm")).unwrap();
+        assert_eq!(why(true).await.kind(), io::ErrorKind::NotFound);
+
+        a_body_in(&beside.path().join("desk"), "one-shot");
+        assert!(why(true).await.to_string().contains("long-lived"));
     }
 
     fn value<'a>(args: &'a [(String, String)], key: &str) -> Option<&'a str> {
         args.iter().find(|(k, _)| k == key).map(|(_, v)| v.as_str())
     }
 
-    /// **The lock screen's roster is handed to the shell and to no other app.**
-    ///
-    /// Nobody holds a session and somebody is registered: the screen is the lock
-    /// screen. The designated shell's launch carries `mode=locked`, the `users`
-    /// it unlocks and the `names` it greets them by. The editor, launched on the
-    /// same screen, is told none of the three: who is registered on this device
-    /// is not an argument to an app that does not draw the screen. With a
-    /// session, the shell is told `authenticated` and the editor still no
-    /// `mode`.
+    /// **No app is told who the person is.** Launched for a person with their keys loaded and
+    /// an identifier on this device, an app is handed no name and no identifier: no key, and
+    /// no argument that holds one. Nothing else its runner is sent holds the person's id
+    /// either, `kel_keys` and `envelopes` excepted, which the runner's process still holds:
+    /// it verifies grants with the one and the grants are the other.
     #[tokio::test]
-    async fn the_lock_screens_roster_is_handed_to_the_shell_and_to_no_other_app() {
-        let (tmp, db) = the_shell_and_the_editor_installed().await;
-        let base = tmp.path();
-
-        let shell = told_on_launch(base, &db, SHELL, None, true).await;
-        assert_eq!(value(&shell, "mode"), Some("locked"), "{shell:?}");
-        assert_eq!(value(&shell, "users"), Some("owner"), "{shell:?}");
-        assert_eq!(
-            value(&shell, "names"),
-            Some(""),
-            "one empty name for the one person with none: {shell:?}"
-        );
-
-        let editor = told_on_launch(base, &db, EDITOR, None, true).await;
-        for key in ["mode", "users", "names"] {
-            assert_eq!(
-                value(&editor, key),
-                None,
-                "an app that is not the shell was handed `{key}`: {editor:?}"
-            );
-        }
-
-        let shell = told_on_launch(base, &db, SHELL, Some(OWNER), true).await;
-        assert_eq!(value(&shell, "mode"), Some("authenticated"), "{shell:?}");
-        let editor = told_on_launch(base, &db, EDITOR, Some(OWNER), true).await;
-        assert_eq!(value(&editor, "mode"), None, "{editor:?}");
-    }
-
-    /// **An app that is not the desk is not told who the person is.** Launched for the same
-    /// person, with their keys loaded and a name and an identifier on this device, the desk is
-    /// handed both and the editor neither: no key, and no argument that holds one. Nothing
-    /// else the editor's runner is sent holds the person's id or name either, `kel_keys`
-    /// excepted, which the runner verifies grants with.
-    #[tokio::test]
-    async fn only_the_desk_is_handed_the_persons_name_and_identifier() {
-        const NAME: &str = "Quillon Ybarra";
-        let (tmp, db) = the_shell_and_the_editor_installed().await;
+    async fn no_app_is_handed_the_persons_name_or_identifier() {
+        let (tmp, db) = two_apps_installed().await;
         let did = a_chain_for_the_person(tmp.path());
-        let told = |app: &'static str| told_on_launch_as(tmp.path(), &db, app, Some(OWNER), true, Some(NAME));
-
-        let desk = told(SHELL).await;
-        assert_eq!(value(&desk, "display_name"), Some(NAME), "{desk:?}");
-        assert_eq!(value(&desk, "did"), Some(did.as_str()), "{desk:?}");
-
-        let editor = told(EDITOR).await;
-        for word in ["display_name", "did", NAME, did.as_str(), OWNER] {
-            assert!(
-                !editor.iter().any(|(k, v)| k == word || v.contains(word)),
-                "an app that is not the desk was handed `{word}`: {editor:?}"
-            );
-        }
-
-        let mut sent = input_on_launch(tmp.path(), &db, EDITOR, Some(OWNER), true, Some(NAME)).await;
-        assert!(sent.for_a_person, "the runner is told that it is for a person, and not which");
-        // Excepted: the runner verifies the app's grants with the person's public keys, and
-        // each is sent beside their identifier.
-        sent.kel_keys.clear();
-        let sent = serde_json::to_string(&sent).unwrap();
-        for word in [OWNER, NAME, did.as_str()] {
-            assert!(!sent.contains(word), "an ordinary app's runner was sent `{word}`: {sent}");
+        for app in [DESKS_ID, EDITOR] {
+            let (mut sent, told) = sent_on_launch(tmp.path(), &db, app, Some(OWNER), true).await;
+            for word in ["display_name", "did", did.as_str(), OWNER] {
+                assert!(
+                    !told.iter().any(|(k, v)| k == word || v.contains(word)),
+                    "{app} was handed `{word}`: {told:?}"
+                );
+            }
+            assert!(sent.for_a_person, "the runner is told that it is for a person, and not which");
+            // Excepted: the runner verifies the app's grants with the person's public keys, and
+            // both name their identifier.
+            sent.kel_keys.clear();
+            sent.envelopes.clear();
+            let sent = serde_json::to_string(&sent).unwrap();
+            for word in [OWNER, did.as_str()] {
+                assert!(!sent.contains(word), "{app}'s runner was sent `{word}`: {sent}");
+            }
         }
     }
 
-    /// **The `notice` is written as it was, into any launch for a person whose
-    /// keys are not loaded.** The launch is demoted to the lock screen: the
-    /// shell is told `locked`, the roster and the sentence; the editor is told
-    /// the sentence and still none of the screen keys.
+    /// **A launch for a person whose keys are not loaded is for nobody, and says so** in the
+    /// `notice`. With them loaded there is none.
     #[tokio::test]
-    async fn a_launch_whose_keys_are_not_loaded_carries_the_notice_and_only_the_shell_the_roster() {
-        let (tmp, db) = the_shell_and_the_editor_installed().await;
-        let base = tmp.path();
-
-        let shell = told_on_launch(base, &db, SHELL, Some(OWNER), false).await;
-        assert_eq!(value(&shell, NOTICE_ARG), Some(KEYS_NOT_LOADED_NOTICE), "{shell:?}");
-        assert_eq!(value(&shell, "mode"), Some("locked"), "{shell:?}");
-        assert_eq!(value(&shell, "users"), Some("owner"), "{shell:?}");
-        assert_eq!(value(&shell, "names"), Some(""), "{shell:?}");
-
-        let editor = told_on_launch(base, &db, EDITOR, Some(OWNER), false).await;
-        assert_eq!(value(&editor, NOTICE_ARG), Some(KEYS_NOT_LOADED_NOTICE), "{editor:?}");
-        for key in ["mode", "users", "names"] {
-            assert_eq!(
-                value(&editor, key),
-                None,
-                "an app that is not the shell was handed `{key}`: {editor:?}"
-            );
-        }
+    async fn a_launch_whose_keys_are_not_loaded_is_for_nobody_and_carries_the_notice() {
+        let (tmp, db) = two_apps_installed().await;
+        let (sent, told) = sent_on_launch(tmp.path(), &db, EDITOR, Some(OWNER), false).await;
+        assert_eq!(value(&told, NOTICE_ARG), Some(KEYS_NOT_LOADED_NOTICE), "{told:?}");
+        assert!(!sent.for_a_person);
+        let (sent, told) = sent_on_launch(tmp.path(), &db, EDITOR, Some(OWNER), true).await;
+        assert_eq!(value(&told, NOTICE_ARG), None, "{told:?}");
+        assert!(sent.for_a_person);
     }
 
     // ── The powerbox: the file the person picked ─────────────────────────────
@@ -6714,7 +5821,6 @@ desc    = "The folder this editor reads and saves files in."
             runner: tmp.join("no-runner-is-spawned"),
             tree: Some(Arc::new(SeededTree(tmp.to_path_buf()))),
             keys_loaded: true,
-            name: None,
             surfaces: Default::default(),
         };
         prepare_launch(&host, db, tmp, app_id.to_owned(), args, Some(OWNER.to_owned()))
@@ -6780,6 +5886,32 @@ desc    = "The folder this editor reads and saves files in."
             !caps.allows(&CapabilityKind::Read, &at("/photos/receipts.md")),
             "the second `path` was granted"
         );
+    }
+
+    /// **A start of an app that is not running inherits no `while_open` grant,** by a launch
+    /// or by a message, however the instance it was made for ended. A launch that hands over
+    /// a file has the grant on that file and none on the one before.
+    #[tokio::test]
+    async fn a_start_inherits_no_grant_of_an_instance_that_ended() {
+        let (tmp, db) = the_editor_installed().await;
+        let launch = |args| launch_for_the_person(tmp.path(), &db, EDITOR, args, Arc::new(EventBus::with_default_capacity()));
+        let granted = |prepared: PreparedLaunch| match prepared {
+            PreparedLaunch::Run { input, .. } => serde_json::to_string(&input.envelopes).unwrap(),
+            PreparedLaunch::Answered(_) => panic!("the editor has a body, so its launch is a runner"),
+        };
+
+        assert!(granted(launch(vec![pair("path", "/photos/trip-notes.md")]).await).contains("trip-notes.md"));
+        let second = granted(launch(vec![pair("path", "/photos/receipts.md")]).await);
+        assert!(second.contains("receipts.md") && !second.contains("trip-notes.md"), "{second}");
+        assert_eq!(granted(launch(vec![]).await), "[]");
+
+        launch(vec![pair("path", "/photos/trip-notes.md")]).await;
+        let host = a_host(tmp.path(), true);
+        let live = Arc::new(tokio::sync::Mutex::new(HashMap::new()));
+        let started =
+            app_message(&host, &db, tmp.path(), live, EDITOR.to_owned(), String::new(), Some(OWNER.to_owned())).await;
+        assert!(started.is_err(), "there is no runner to start: {started:?}");
+        assert!(grant_db::get_envelopes_for_app(&db, EDITOR).await.unwrap().is_empty());
     }
 
     /// **A refused first `path` does not promote the second.** The first names
@@ -6911,7 +6043,6 @@ desc    = "The folder this editor reads and saves files in."
             runner: tmp.path().join("no-runner-is-spawned"),
             tree: None,
             keys_loaded: true,
-            name: None,
             surfaces: Default::default(),
         };
 
@@ -6923,7 +6054,6 @@ desc    = "The folder this editor reads and saves files in."
             EDITOR.to_owned(),
             vec![],
             Some(OWNER.to_owned()),
-            None,
         )
         .await;
         assert!(
@@ -7189,13 +6319,75 @@ desc    = "The folder this editor reads and saves files in."
         }
         assert!(spy.asked().is_empty(), "the desk's host was asked: {:?}", spy.asked());
 
-        let mut desk = raising(browsers());
+        let mut desk = launched_for_ana(raising(browsers()));
         desk.designated = true;
         let ended = drain_until_result(&mut desk, &host, Some(&spy)).await.expect("the desk is answered");
         assert!(matches!(ended, RunnerOutput::SurfaceErrorHandled));
         assert_eq!(spy.asked(), ["list-browsers"]);
         let heard: RunnerMessage = serde_json::from_str(&std::fs::read_to_string(&heard).unwrap()).unwrap();
         assert!(matches!(heard.op, RunnerOp::HostReply { reply: RunnerHostReply::Browsers { .. } }));
+    }
+
+    /// `instance`, as one launched for a person.
+    #[cfg(unix)]
+    fn launched_for_ana(mut instance: LongLivedInstance) -> LongLivedInstance {
+        let granted = kotton_schemas::CapabilitySet::default();
+        instance.personal = Some(PersonalReach { user_id: "ana".to_owned(), granted });
+        instance
+    }
+
+    /// **A desk is answered nothing while the person it was started for is not in.** One call
+    /// by each port it has is answered that they are to unlock first, the desk's host and the
+    /// daemon's own list of windows are asked nothing, and the desk goes on.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_desk_whose_person_is_not_in_is_answered_nothing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let heard = tmp.path().join("heard");
+        let host = a_host_with(None);
+        let mut spy = super::host_call_tests::Spy::new();
+        spy.person_is_in = false;
+        for call in [
+            RunnerHostCall::Auth { verb: RunnerAuthVerb::ReadIdentity },
+            RunnerHostCall::Devices { verb: RunnerDeviceVerb::ListDevices },
+            RunnerHostCall::Network { verb: RunnerNetworkVerb::ThisDevice },
+            RunnerHostCall::Surface { verb: RunnerSurfaceVerb::ListWindows },
+        ] {
+            let mut desk = launched_for_ana(an_instance_running(&format!(
+                "echo '{}'; head -n 1 > '{}'; echo '{}'; exec sleep 600",
+                serde_json::to_string(&RunnerOutput::HostCall { call: call.clone() }).unwrap(),
+                heard.display(),
+                serde_json::to_string(&RunnerOutput::SurfaceErrorHandled).unwrap()
+            )));
+            desk.designated = true;
+            drain_until_result(&mut desk, &host, Some(&spy)).await.expect("the desk goes on");
+            let heard: RunnerMessage = serde_json::from_str(&std::fs::read_to_string(&heard).unwrap()).unwrap();
+            let expected = RunnerOp::HostReply { reply: failure_of(&call)(PERSON_NOT_IN.to_string()) };
+            assert_eq!(serde_json::to_value(&heard.op).unwrap(), serde_json::to_value(&expected).unwrap());
+        }
+        assert!(spy.asked().is_empty(), "the desk's host was asked: {:?}", spy.asked());
+    }
+
+    /// **What was launched for a person ends with them, and nothing else does.** Ana's leaves
+    /// the map and each surface it held is closed, and its runner is not waited on. An app
+    /// launched for nobody stays.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn what_was_launched_for_a_person_ends_and_what_was_not_stays() {
+        let host = a_host_with(None);
+        let mut anas = launched_for_ana(an_instance_running("exec sleep 600"));
+        let held = SurfaceHandle::mint();
+        anas.surfaces.push(held);
+        let live = tokio::sync::Mutex::new(HashMap::from([
+            ("anas".to_owned(), anas),
+            ("nobodys".to_owned(), an_instance_running("exec sleep 600")),
+        ]));
+
+        assert!(take_instances_of(&host, &live, |person| person == "bo").await.is_empty());
+        let taken = take_instances_of(&host, &live, |person| person == "ana").await;
+        assert_eq!(taken.iter().map(|(app_id, _)| app_id.as_str()).collect::<Vec<_>>(), ["anas"]);
+        assert_eq!(live.lock().await.keys().collect::<Vec<_>>(), ["nobodys"]);
+        assert_eq!(host.surface_calls(), [SurfaceCall::Closed(held)]);
     }
 
     /// A host with `tree` for the person's files, that starts no runner.
@@ -7207,7 +6399,6 @@ desc    = "The folder this editor reads and saves files in."
             runner: PathBuf::from("no-runner-is-spawned"),
             tree,
             keys_loaded: true,
-            name: None,
             surfaces: Default::default(),
         }
     }

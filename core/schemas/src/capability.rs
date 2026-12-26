@@ -349,9 +349,9 @@ pub enum ConsentSource {
     /// their session. The only source that may mint authority for an app the
     /// user chose to install.
     User,
-    /// An app compiled into the Kotton binary, installed at boot before any user
-    /// has logged in. Nobody is at the keyboard, and no envelope is signed on
-    /// this path — the app runs on its declared set until a user approves it.
+    /// Installed by the daemon itself, with nobody at the keyboard. No install
+    /// is made this way; a record that says so is read as what it says, and
+    /// never as a user's decision.
     SystemBundled,
 }
 
@@ -396,14 +396,6 @@ impl ApprovedCapabilities {
     /// "consent is proven". What this removes is the path where nobody named one.
     pub fn approved_by_user(grants: Vec<CapabilityGrant>) -> Self {
         Self { grants, source: ConsentSource::User, bindings: None }
-    }
-
-    /// An app compiled into the binary, installed at boot with no user present.
-    ///
-    /// Named separately so that a reader of the install path can see, at the call
-    /// site, that no human approved this and no user key signs it.
-    pub fn system_bundled(grants: Vec<CapabilityGrant>) -> Self {
-        Self { grants, source: ConsentSource::SystemBundled, bindings: None }
     }
 
     /// The approved grants.
@@ -1066,19 +1058,6 @@ version = "0.1.0"
             "installing an app and granting it nothing must be expressible"
         );
         assert!(none.grants().is_empty());
-    }
-
-    #[test]
-    fn a_bundled_install_says_so_in_its_source() {
-        let bundled = ApprovedCapabilities::system_bundled(vec![CapabilityGrant::vfs(
-            CapabilityKind::Read,
-            "/",
-        )]);
-        assert_eq!(
-            bundled.source(),
-            ConsentSource::SystemBundled,
-            "a boot-time install must not read back as a user decision"
-        );
     }
 
     // ── Binding (RFC-0021) ────────────────────────────────────────────────

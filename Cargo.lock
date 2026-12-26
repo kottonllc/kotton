@@ -3295,6 +3295,7 @@ dependencies = [
  "tracing",
  "windows-sys 0.61.2",
  "workspace-hack",
+ "zeroize",
 ]
 
 [[package]]
@@ -3764,6 +3765,7 @@ dependencies = [
  "ts-rs",
  "uuid",
  "workspace-hack",
+ "zeroize",
 ]
 
 [[package]]

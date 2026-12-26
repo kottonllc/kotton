@@ -32,7 +32,6 @@ use super::custody_window;
 use super::file_host::file_host;
 use super::handlers;
 use super::message_host::msg_host;
-use super::occupant_host::occupant_host;
 use super::read_mark_host::read_marks;
 use super::{ConnSessionData, UserRequest, UserResponse};
 use hex;
@@ -601,7 +600,7 @@ pub(super) enum Entry {
 
 /// The live session user the gate read and passed, handed on to the verb.
 ///
-/// Only [`session_entry`] makes one, so a verb holding one holds the user the
+/// Only [`session_entry`] makes one for a request, so a verb holding one holds the user the
 /// session guard checked: never a second read, never a name taken from the
 /// request, and never "whichever user is loaded". It is what
 /// [`user_db_for_session`] takes, and that takes nothing else.
@@ -624,6 +623,12 @@ impl std::fmt::Debug for SessionUser {
 }
 
 impl SessionUser {
+    /// The user a session the daemon itself opened is live for, by the gate's own read: for
+    /// the front door, which is asked nothing by a client. `None` where it has ended.
+    pub(super) fn live_on(sessions: &sessions::SessionMap, token: &str) -> Option<Self> {
+        Some(Self { user: sessions::live_user(sessions, token)?, token: token.to_owned() })
+    }
+
     pub(super) fn as_str(&self) -> &str {
         &self.user
     }
@@ -1202,7 +1207,6 @@ async fn answer_request(
         browser_desks: _,
         browser_channels: _,
         carrier_links: _,
-        ceremonies,
         web_shell_setting,
     } = ctx;
     let started_at = *started_at;
@@ -1219,7 +1223,7 @@ async fn answer_request(
     // once the lock is given (`custody_window::Asking`), or none.
     let asking = custody_window::Asking::of(session_user.as_ref(), sessions);
     // What a removal of a person lets go of (`handlers::user::remove_person`).
-    let holders = handlers::user::Holders { runtime, users, record_stores, user_dbs, event_log_tasks, sessions, db, gates, ceremonies };
+    let holders = handlers::user::Holders { runtime, users, record_stores, user_dbs, event_log_tasks, sessions, db, gates };
     // Where a case holds a request on a session once the gate has passed it, before its verb.
     #[cfg(test)]
     if let Some(user) = session_user.as_ref() {
@@ -1245,7 +1249,7 @@ async fn answer_request(
                 base,
                 handlers::user::NewIdentity {
                     user_id,
-                    passphrase: passphrase.expose().to_owned(),
+                    passphrase,
                     display_name: None,
                 },
                 sessions,
@@ -2647,32 +2651,11 @@ async fn answer_request(
         } => {
             let user_id = Some(handed(&session_user)?.as_str().to_owned());
             let user_db = session_db().await?;
-            // The occupant host is built unconditionally and handed to every
-            // one of these arms. It is not the gate: `apps.rs` reads the
-            // user's own `app_roles` designation to decide whether *this* app
-            // is instantiated into `world occupant`, and an app that is not
-            // has no `auth` import to call. Deciding it twice, here and there,
-            // is how the two answers would come to differ.
-            let occupant = occupant_host(
-                runtime,
-                users,
-                sessions,
-                base,
-                db,
-                record_stores,
-                ceremonies,
-                user_dbs,
-                event_log_tasks,
-                gates,
-                device_db,
-                connected_peers,
-            );
             kotton_app::daemon::apps::app_launch(
                 &app_host(
                     runtime.event_bus(),
                     surface_proxy,
                     &ctx.runner,
-                    base,
                     runtime.secrets(),
                     users,
                     sync_engine.hand_over_signal(),
@@ -2683,39 +2666,17 @@ async fn answer_request(
                 app_id,
                 launch_args,
                 user_id,
-                Some(&occupant),
             )
             .await
         }
         UserRequest::AppMessage { app_id, msg } => {
             let user_id = Some(handed(&session_user)?.as_str().to_owned());
             let user_db = session_db().await?;
-            // The occupant host is built unconditionally and handed to every
-            // one of these arms. It is not the gate: `apps.rs` reads the
-            // user's own `app_roles` designation to decide whether *this* app
-            // is instantiated into `world occupant`, and an app that is not
-            // has no `auth` import to call. Deciding it twice, here and there,
-            // is how the two answers would come to differ.
-            let occupant = occupant_host(
-                runtime,
-                users,
-                sessions,
-                base,
-                db,
-                record_stores,
-                ceremonies,
-                user_dbs,
-                event_log_tasks,
-                gates,
-                device_db,
-                connected_peers,
-            );
             kotton_app::daemon::apps::app_message(
                 &app_host(
                     runtime.event_bus(),
                     surface_proxy,
                     &ctx.runner,
-                    base,
                     runtime.secrets(),
                     users,
                     sync_engine.hand_over_signal(),
@@ -2726,7 +2687,6 @@ async fn answer_request(
                 app_id,
                 msg,
                 user_id,
-                Some(&occupant),
             )
             .await
         }

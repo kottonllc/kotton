@@ -248,16 +248,6 @@ async fn open_user_agent_db(
 
     hydrate_schema_registry(&pool, user_id, schema_registry).await;
 
-    // Seed the default shell role, after the drain so a user's own override
-    // wins. Lives on the open path rather than in a boot pass so a user
-    // created after boot gets it the moment their database first opens.
-    sqlx::query(
-        "INSERT OR IGNORE INTO app_roles (role, app_id) VALUES ('shell', 'sh.kotton.shell')",
-    )
-    .execute(&pool)
-    .await
-    .map_err(db_err)?;
-
     Ok(pool)
 }
 
@@ -874,6 +864,27 @@ mod tests {
 
         let again = open_at(&path, Some(&key)).await.unwrap();
         assert_eq!(count(&again).await, 1);
+    }
+
+    /// The last migration takes out the shell role the daemon wrote for everyone, and leaves
+    /// one a person gave to an app of theirs, and every other role.
+    #[tokio::test]
+    async fn the_shell_role_the_daemon_wrote_is_removed_and_a_persons_own_stays() {
+        let at = USER_MIGRATOR.iter().position(|m| m.description.contains("no default shell role")).unwrap();
+        for (shell, kept) in [("sh.kotton.shell", vec!["dock"]), ("com.example.mine", vec!["dock", "shell"])] {
+            let dir = tempfile::tempdir().unwrap();
+            let pool = open_at(&dir.path().join("agent.db"), None).await.unwrap();
+            for before in USER_MIGRATOR.iter().take(at) {
+                sqlx::raw_sql(&before.sql).execute(&pool).await.unwrap();
+            }
+            for (role, app) in [("shell", shell), ("dock", "sh.kotton.shell")] {
+                sqlx::query("INSERT INTO app_roles (role, app_id) VALUES (?, ?)").bind(role).bind(app).execute(&pool).await.unwrap();
+            }
+            sqlx::raw_sql(&USER_MIGRATOR.iter().nth(at).unwrap().sql).execute(&pool).await.unwrap();
+            let roles: Vec<String> =
+                sqlx::query_scalar("SELECT role FROM app_roles ORDER BY role").fetch_all(&pool).await.unwrap();
+            assert_eq!(roles, kept);
+        }
     }
 
     /// Legacy rows drain once: into the user db, out of the machine db, and a
