@@ -77,6 +77,7 @@ constants in `core/wasm/src/limits.rs`; the daemon's are beside `MAX_RUNNER_STDI
 | Handles an app holds at once: surfaces, directories, roots, streams | 4096 | the call answers an error, or stops the app where the contract has none to give |
 | Bytes one file read asks for | 4 MiB | `read` answers an error |
 | Entries one listing asks for | 1024, and 4 MiB of names | `list-entries` answers an error, and so does `list-deleted`, which has the same cap |
+| Deleted files one call puts back or lets go of | 1024 | `put-back` or `delete-now` answers an error |
 | A file not yet packed that a read opens | 64 MiB | `read` answers an error until the file is packed |
 | Files not yet packed beneath a folder that a listing opens | 4096, and 512 MiB in all | `list-entries` answers an error until they are packed |
 | A path an app passes | 4096 bytes, beneath the folder it was granted | the call answers an error |
@@ -151,13 +152,14 @@ that was there; `write` over a file keeps nothing. The thirty days run on each d
 first held the delete. This device's own store keeps what is deleted from it. On any other mount a
 file is deleted as that mount deletes, and a folder on a paired device's mount is not deleted.
 
-**What was deleted is answered to an app that may read and write the person's whole tree, and to
-no other.** `list-deleted` gives each file's id, where it was, its size, when it was deleted and
-when this device lets it go, newest first and a page at a time. `put-back` returns a file to its
-place, or under another name in the same folder; where a file or a folder is at that place, it
-answers an error and changes nothing. `delete-now` lets go of one for good. Any other grant is
-refused in the same words whatever was deleted, by the sandbox host and by the daemon from its own
-record of the grant. A list of what a person deleted is a linked history of theirs, and what was
+**What was deleted is listed to an app that may read the person's whole tree, and put back or let
+go of by one that may read and write it, and by no other.** `list-deleted` gives each file's id,
+where it was, its size, when it was deleted and when this device lets it go, newest first and a page
+at a time. `put-back` returns files to their places, or one under another name in the same folder,
+and `delete-now` lets go of files for good. Each takes at most 1024 ids, and does all of them in one
+step or none: where a file or a folder is at a place, or a file is no longer kept, it answers an
+error that names it and changes nothing. Any other grant is refused in the same words whatever was
+deleted, by the sandbox host and by the daemon from its own record of the grant. A list of what a person deleted is a linked history of theirs, and what was
 deleted from a folder is not in the folder, so a grant on the folder is not a grant on it. This holds
 the clause *never weaken capability confinement*. An id is the name of one delete, the same on
 each of the person's devices; it opens nothing, and it is given only where the path is given too.

@@ -11,7 +11,7 @@ use super::kotton::app::files::{DeletedEntry, DirEntry, Host, HostDirectory};
 use super::AppState;
 use crate::file_port::FilePort;
 use crate::limits::{
-    over_listing, over_names, over_path, over_read, LISTING_MAX, PATH_MAX, READ_MAX,
+    over_ids, over_listing, over_names, over_path, over_read, LISTING_MAX, PATH_MAX, READ_MAX,
 };
 
 /// A directory an app holds, made from a grant the host checked.
@@ -84,16 +84,31 @@ impl DirHandle {
         self.resolve(name)
     }
 
-    /// Refuse unless this handle reads and writes the person's whole tree. What was deleted
-    /// from a folder is no longer in it, so a handle on the folder does not reach it.
-    fn to_what_was_deleted(&self) -> Result<(), String> {
-        if self.root == "/" && self.only.is_none() && self.readable && self.writable {
+    /// Refuse unless this handle reads the person's whole tree. What was deleted from a folder
+    /// is no longer in it, so a handle on the folder does not reach it.
+    fn to_list_deleted(&self) -> Result<(), String> {
+        if self.root == "/" && self.only.is_none() && self.readable {
             return Ok(());
         }
         Err(format!(
-            "permission denied: '{}' does not read and write all of the person's files",
+            "permission denied: '{}' is not all of the person's files, to read",
             self.label
         ))
+    }
+
+    /// Refuse unless this handle reads and writes the person's whole tree, and `ids` are no
+    /// more than one call may name.
+    fn to_change_deleted(&self, ids: &[String]) -> Result<(), String> {
+        if self.to_list_deleted().is_err() || !self.writable {
+            return Err(format!(
+                "permission denied: '{}' is not all of the person's files, to read and to write",
+                self.label
+            ));
+        }
+        if ids.len() > LISTING_MAX as usize {
+            return Err(over_ids());
+        }
+        Ok(())
     }
 }
 
@@ -116,6 +131,16 @@ fn failed(verb: &str, name: &str, promised: &[&str], words: String) -> String {
     }
     tracing::warn!(%verb, %words, "a files call failed");
     format!("files.{verb} '{name}': the host could not do this")
+}
+
+/// [`failed`], of a call on deleted files. The contract has its refusals name a file, which
+/// tells the app nothing: its handle is on the whole tree, so it was listed that file there.
+fn failed_of_deleted(verb: &str, words: String) -> String {
+    let promised = ["not found: ", "already exists: "];
+    if promised.iter().any(|start| words.starts_with(start)) {
+        return words;
+    }
+    failed(verb, "", &[], words)
 }
 
 impl AppState {
@@ -364,7 +389,7 @@ impl HostDirectory for AppState {
         limit: u32,
     ) -> Result<Vec<DeletedEntry>, String> {
         let handle = self.directory(&this)?;
-        handle.to_what_was_deleted()?;
+        handle.to_list_deleted()?;
         if limit == 0 || limit > LISTING_MAX {
             return Err(over_listing());
         }
@@ -402,12 +427,15 @@ impl HostDirectory for AppState {
     async fn put_back(
         &mut self,
         this: Resource<DirHandle>,
-        id: String,
+        ids: Vec<String>,
         other_name: Option<String>,
     ) -> Result<(), String> {
         let handle = self.directory(&this)?;
-        handle.to_what_was_deleted()?;
+        handle.to_change_deleted(&ids)?;
         if let Some(name) = &other_name {
+            if ids.len() != 1 {
+                return Err("'other-name' is for one file".into());
+            }
             if name.len() > PATH_MAX {
                 return Err(over_path());
             }
@@ -417,19 +445,23 @@ impl HostDirectory for AppState {
         }
         handle
             .port
-            .put_back(id.clone(), other_name)
+            .put_back(ids, other_name)
             .await
-            .map_err(|e| failed("put-back", &id, &["not found", "already exists"], e))
+            .map_err(|e| failed_of_deleted("put-back", e))
     }
 
-    async fn delete_now(&mut self, this: Resource<DirHandle>, id: String) -> Result<(), String> {
+    async fn delete_now(
+        &mut self,
+        this: Resource<DirHandle>,
+        ids: Vec<String>,
+    ) -> Result<(), String> {
         let handle = self.directory(&this)?;
-        handle.to_what_was_deleted()?;
+        handle.to_change_deleted(&ids)?;
         handle
             .port
-            .delete_now(id.clone())
+            .delete_now(ids)
             .await
-            .map_err(|e| failed("delete-now", &id, &["not found"], e))
+            .map_err(|e| failed_of_deleted("delete-now", e))
     }
 
     async fn drop(&mut self, this: Resource<DirHandle>) -> wasmtime::Result<()> {

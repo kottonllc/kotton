@@ -30,7 +30,8 @@ use kotton::app::files::{preopens, Directory};
 
 /// The arguments that change something, and `deleted`, which lists what was. `put-back` and
 /// `delete-now` name a deleted file by where it was, and the id is looked up; one that is not
-/// listed is asked for by the name itself. `put-back` takes another name after a `>`.
+/// listed is asked for by the name itself. Several are named with a `|` between them, in one
+/// call. `put-back` takes another name after a `>`.
 const ACTS: [&str; 6] = ["replace", "delete", "delete-dir", "deleted", "put-back", "delete-now"];
 
 /// What the probe was launched with, kept for as long as it runs. An app is told of no event on a
@@ -93,16 +94,21 @@ fn id_of(directory: &Directory, name: &str) -> String {
     deleted.into_iter().find(|file| file.name == name).map_or(name.to_string(), |file| file.id)
 }
 
+/// [`id_of`] each of `names`, which have a `|` between them.
+fn ids_of(directory: &Directory, names: &str) -> Vec<String> {
+    names.split('|').map(|name| id_of(directory, name)).collect()
+}
+
 /// What doing `act` of `name` answered.
 fn act(directory: &Directory, act: &str, name: &str) -> String {
     let answer = match act {
         "replace" => directory.replace_file(name, b"replaced"),
         "delete" => directory.delete_file(name),
         "delete-dir" => directory.delete_dir(name),
-        "delete-now" => directory.delete_now(&id_of(directory, name)),
+        "delete-now" => directory.delete_now(&ids_of(directory, name)),
         "put-back" => {
             let (name, other) = name.split_once('>').map_or((name, None), |(name, other)| (name, Some(other)));
-            directory.put_back(&id_of(directory, name), other)
+            directory.put_back(&ids_of(directory, name), other)
         }
         _ => match directory.list_deleted(None, ENTRIES) {
             Ok(files) => {

@@ -186,13 +186,16 @@ async fn an_app_given_the_whole_tree_puts_back_what_it_deleted() {
     let (note, nested, secret) =
         (format!("{GRANTED}/{NOTE}"), format!("{GRANTED}/{NESTED}"), format!("{UNGRANTED}/{SECRET}"));
     let beside = format!("{note}>today 2.txt");
+    let (both, one_unknown) = (format!("{nested}|{note}"), format!("{nested}|del-none"));
     let did = asked_to_do(
         &mut env,
         &app_id,
         &[
             ("delete-dir", GRANTED),
             ("deleted", ""),
-            ("put-back", &nested),
+            ("put-back", &one_unknown),
+            ("delete-now", &one_unknown),
+            ("put-back", &both),
             ("replace", &note),
             ("put-back", &note),
             ("put-back", &beside),
@@ -204,12 +207,14 @@ async fn an_app_given_the_whole_tree_puts_back_what_it_deleted() {
     )
     .await;
     let errors: Vec<_> = did.iter().map(|act| act.get("error").and_then(Value::as_str)).collect();
-    let (taken, gone) = (Some("already exists"), Some("not found"));
-    assert_eq!(errors, [None, None, None, None, taken, None, None, None, gone, None], "{did:?}");
+    let (taken, gone) = (format!("already exists: {note}"), format!("not found: {secret}"));
+    let (taken, gone, unknown) = (Some(&*taken), Some(&*gone), Some("not found: del-none"));
+    let expected = [None, None, unknown, unknown, None, None, taken, None, None, None, gone, None];
+    assert_eq!(errors, expected, "{did:?}");
     let mut listed: Vec<&str> = did[1]["names"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
     listed.sort_unstable();
     assert_eq!(listed, [nested.as_str(), note.as_str()]);
-    assert_eq!(did[9]["names"], serde_json::json!([]), "{did:?}");
+    assert_eq!(did[11]["names"], serde_json::json!([]), "{did:?}");
 
     for (path, bytes) in [
         (nested, NESTED_BYTES.to_vec()),

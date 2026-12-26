@@ -398,16 +398,17 @@ pub enum RunnerFileVerb {
     Kind { path: String },
     /// At most `limit` of the files deleted and still kept, newest first: those
     /// after the one whose id is `after`, or from the first. This verb and the
-    /// two below name no path, and are answered for a grant to read and to write
-    /// the whole tree and for no other.
+    /// two below name no path. This one is answered for a grant to read the
+    /// whole tree, and they for one to read and to write it, and for no other.
     ListDeleted { after: Option<String>, limit: u32 },
-    /// Put a deleted file back at its place, or under another name in the folder
-    /// it was deleted from. `already exists` when something is there, `not
-    /// found` when the file is no longer kept.
-    PutBack { id: String, other_name: Option<String> },
-    /// Let go of a deleted file now, for good. `not found` when it is no longer
-    /// kept.
-    DeleteNow { id: String },
+    /// Put deleted files back at their places, all or none; or one, under
+    /// another name in the folder it was deleted from. `already exists: ` and
+    /// the place when something is there, `not found: ` and the id when a file
+    /// is no longer kept. The daemon holds a cap on how many of its own.
+    PutBack { ids: Vec<String>, other_name: Option<String> },
+    /// Let go of deleted files now, for good, all or none. `not found: ` and the
+    /// id when one is no longer kept. Capped as [`Self::PutBack`] is.
+    DeleteNow { ids: Vec<String> },
 }
 
 /// One file deleted and still kept: `files.deleted-entry` on the wire.
@@ -1450,7 +1451,7 @@ mod frame_max_tests {
             (files(RunnerFileVerb::Write { path: path(), data: vec![7; 500] }), WRITE_FRAME_MAX),
             (files(RunnerFileVerb::Replace { path: path(), data: vec![7; 500] }), WRITE_FRAME_MAX),
             (files(RunnerFileVerb::Read { path: path(), offset: 0, length: 1 }), CALL_FRAME_MAX),
-            (files(RunnerFileVerb::PutBack { id: path(), other_name: Some(path()) }), CALL_FRAME_MAX),
+            (files(RunnerFileVerb::PutBack { ids: vec![path()], other_name: Some(path()) }), CALL_FRAME_MAX),
             (files(RunnerFileVerb::Kind { path: path() }), CALL_FRAME_MAX),
             (RunnerOutput::Launched { patches: vec![], launches: vec![], raises: vec![] }, ANSWER_FRAME_MAX),
             (RunnerOutput::MessageHandled { patches: vec![], launches: vec![], raises: vec![] }, ANSWER_FRAME_MAX),

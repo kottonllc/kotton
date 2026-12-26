@@ -54,12 +54,13 @@ pub trait FilePort: Send + Sync {
     /// At most `limit` of the files deleted and still kept, those after the id `after`.
     /// `Err("not found")` when that one is no longer kept.
     async fn list_deleted(&self, after: Option<String>, limit: u32) -> Result<DeletedPage, String>;
-    /// Put a deleted file back, under `other_name` in its folder where one is given.
-    /// `Err("already exists")` when something is there, `Err("not found")` when the file is
-    /// no longer kept.
-    async fn put_back(&self, id: String, other_name: Option<String>) -> Result<(), String>;
-    /// Let go of a deleted file for good. `Err("not found")` when it is no longer kept.
-    async fn delete_now(&self, id: String) -> Result<(), String>;
+    /// Put deleted files back, all or none; or one, under `other_name` in its folder.
+    /// `Err("already exists: ...")` names a place that is taken, and `Err("not found: ...")` an
+    /// id that is no longer kept.
+    async fn put_back(&self, ids: Vec<String>, other_name: Option<String>) -> Result<(), String>;
+    /// Let go of deleted files for good, all or none. `Err("not found: ...")` names an id that
+    /// is no longer kept.
+    async fn delete_now(&self, ids: Vec<String>) -> Result<(), String>;
 }
 
 /// The files calls over the runner's wire: `RunnerHostCall::Files`.
@@ -167,13 +168,13 @@ where
         }
     }
 
-    async fn put_back(&self, id: String, other_name: Option<String>) -> Result<(), String> {
-        self.done("files.put-back", RunnerFileVerb::PutBack { id, other_name })
+    async fn put_back(&self, ids: Vec<String>, other_name: Option<String>) -> Result<(), String> {
+        self.done("files.put-back", RunnerFileVerb::PutBack { ids, other_name })
             .await
     }
 
-    async fn delete_now(&self, id: String) -> Result<(), String> {
-        self.done("files.delete-now", RunnerFileVerb::DeleteNow { id })
+    async fn delete_now(&self, ids: Vec<String>) -> Result<(), String> {
+        self.done("files.delete-now", RunnerFileVerb::DeleteNow { ids })
             .await
     }
 }

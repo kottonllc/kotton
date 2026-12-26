@@ -119,6 +119,11 @@ pub(crate) fn over_listing() -> String {
     format!("over the limit: one listing may ask for 1 to {LISTING_MAX} entries")
 }
 
+/// What an app is told of a call that names more deleted files than a listing may give.
+pub(crate) fn over_ids() -> String {
+    format!("over the limit: one call may name {LISTING_MAX} deleted files")
+}
+
 /// What an app is told of a listing whose names are over [`READ_MAX`] bytes together.
 pub(crate) fn over_names() -> String {
     format!("over the limit: the names of one listing may be {READ_MAX} bytes; ask for fewer")

@@ -409,42 +409,54 @@ impl kotton_app::daemon::apps::PersonalTree for DaemonPersonalTree {
             .collect())
     }
 
-    async fn put_back(&self, id: &str, other_name: Option<&str>) -> Result<(), String> {
-        let name = self.deleted_from(id).await?;
-        let other = other_name.map(|other| match name.rsplit_once('/') {
-            Some((folder, _)) => format!("{folder}/{other}"),
-            None => other.to_string(),
-        });
-        if let Some(other) = &other {
-            if is_the_record_of_what_is_kept(other) {
+    async fn put_back(&self, ids: &[String], other_name: Option<&str>) -> Result<(), String> {
+        let places = self.deleted_from(ids).await?;
+        let mut back = Vec::new();
+        for (id, place) in ids.iter().zip(places) {
+            let Some(other) = other_name else {
+                back.push((id, place, false));
+                continue;
+            };
+            let other = match place.rsplit_once('/') {
+                Some((folder, _)) => format!("{folder}/{other}"),
+                None => other.to_string(),
+            };
+            if is_the_record_of_what_is_kept(&other) {
                 return Err(THE_RECORD_IS_KOTTONS.to_string());
             }
             // The name was measured by itself, and what it makes is a path an app is to name.
             if other.len() > MAX_FILE_PATH {
                 return Err(format!("over the limit: a path may be {MAX_FILE_PATH} bytes"));
             }
+            back.push((id, other, true));
         }
-        let left = self.store.put_back(&[(id.to_string(), other)]).await.map_err(|e| format!("{e:#}"))?;
-        if left.is_empty() {
+        let asked: Vec<_> = back.iter().map(|(id, to, named)| (id.to_string(), named.then(|| to.clone()))).collect();
+        let left = self.store.put_back(&asked).await.map_err(|e| format!("{e:#}"))?;
+        let Some((id, place, _)) = left.first().and_then(|left| back.iter().find(|(id, ..)| *id == left)) else {
             return Ok(());
-        }
-        // The store says that it was left. It is still kept where its place is taken.
-        self.deleted_from(id).await?;
-        Err("already exists".to_string())
+        };
+        // The store says which was left. It is still kept where its place is taken.
+        self.deleted_from(std::slice::from_ref(*id)).await?;
+        Err(format!("already exists: {place}"))
     }
 
-    async fn delete_now(&self, id: &str) -> Result<(), String> {
-        self.deleted_from(id).await?;
-        self.store.delete_now(&[id.to_string()]).await.map_err(|e| format!("{e:#}"))
+    async fn delete_now(&self, ids: &[String]) -> Result<(), String> {
+        self.deleted_from(ids).await?;
+        if ids.is_empty() {
+            return Ok(());
+        }
+        self.store.delete_now(ids).await.map_err(|e| format!("{e:#}"))
     }
 }
 
 impl DaemonPersonalTree {
-    /// Where the deleted file `id` was, or `not found` where an app is shown no such file.
-    async fn deleted_from(&self, id: &str) -> Result<String, String> {
+    /// Where each deleted file of `ids` was, or `not found: ` and the first of them that an app
+    /// is shown no file by.
+    async fn deleted_from(&self, ids: &[String]) -> Result<Vec<String>, String> {
         use kotton_app::daemon::apps::PersonalTree as _;
-        let kept = self.deleted().await?;
-        kept.into_iter().find(|file| file.id == id).map(|file| file.name).ok_or_else(|| "not found".to_string())
+        let kept: std::collections::HashMap<String, String> =
+            self.deleted().await?.into_iter().map(|file| (file.id, file.name)).collect();
+        ids.iter().map(|id| kept.get(id).cloned().ok_or_else(|| format!("not found: {id}"))).collect()
     }
 }
 
@@ -1159,11 +1171,12 @@ mod tests {
         tree.store.delete_file(&record).await.unwrap();
         let [hidden] = &tree.store.deleted_files().await.unwrap()[..] else { panic!("it was not kept") };
         assert_eq!(tree.deleted().await.unwrap(), []);
-        assert_eq!(tree.put_back(&hidden.id, None).await, Err("not found".to_string()));
-        assert_eq!(tree.delete_now(&hidden.id).await, Err("not found".to_string()));
+        let (hidden, unknown) = (std::slice::from_ref(&hidden.id), format!("not found: {}", hidden.id));
+        assert_eq!(tree.put_back(hidden, None).await, Err(unknown.clone()));
+        assert_eq!(tree.delete_now(hidden).await, Err(unknown));
         assert_eq!(tree.store.deleted_files().await.unwrap().len(), 1);
         tree.delete("/z").await.unwrap();
-        let z = tree.deleted().await.unwrap().remove(0).id;
+        let z = [tree.deleted().await.unwrap().remove(0).id];
         tree.put_back(&z, Some(".kept")).await.expect_err("an app put a file there");
         tree.put_back(&z, Some("z 2")).await.expect("another name is theirs");
     }
@@ -1185,7 +1198,8 @@ mod tests {
         .unwrap();
         let (_engine_dir, engine, tree) = a_tree_with_its_engine(store).await;
         let not_found = || Err("not found".to_string());
-        let taken = || Err("already exists".to_string());
+        let taken = |place: &str| Err(format!("already exists: {place}"));
+        let unknown = |id: &str| Err(format!("not found: {id}"));
         let names = || async { tree.deleted().await.unwrap().into_iter().map(|f| f.name).collect::<Vec<_>>() };
         let the_one = |name: &'static str| {
             let tree = &tree;
@@ -1204,19 +1218,32 @@ mod tests {
         let a = the_one("trip/a.md").await;
         assert_eq!(a.size, 5);
         assert!(a.expires >= a.deleted + 30 * 24 * 60 * 60, "{a:?}");
+        let a = [a.id];
 
         tree.write("/trip/a.md", b"written since").await.unwrap();
-        assert_eq!(tree.put_back(&a.id, None).await, taken());
-        assert_eq!(tree.put_back(&a.id, Some("a.md")).await, taken());
+        assert_eq!(tree.put_back(&a, None).await, taken("trip/a.md"));
+        assert_eq!(tree.put_back(&a, Some("a.md")).await, taken("trip/a.md"));
         let long = "a".repeat(super::MAX_FILE_PATH);
-        assert!(tree.put_back(&a.id, Some(&long)).await.unwrap_err().starts_with("over the limit: "));
+        assert!(tree.put_back(&a, Some(&long)).await.unwrap_err().starts_with("over the limit: "));
         assert_eq!(tree.read("/trip/a.md", 0, 99).await.unwrap(), b"written since");
-        tree.put_back(&a.id, Some("a 2.md")).await.unwrap();
+        // One place that is taken, or one id not known, and nothing is put back or let go of.
+        let b = [the_one("trip/day/b.md").await.id];
+        let both = [b[0].clone(), a[0].clone()];
+        assert_eq!(tree.put_back(&both, None).await, taken("trip/a.md"));
+        let one_unknown = [b[0].clone(), "del-none".to_string()];
+        assert_eq!(tree.put_back(&one_unknown, None).await, unknown("del-none"));
+        assert_eq!(tree.delete_now(&one_unknown).await, unknown("del-none"));
+        assert_eq!(names().await, ["trip/a.md", "trip/day/b.md"]);
+        assert_eq!(tree.kind("/trip/day").await, Ok(None));
+        tree.put_back(&[], None).await.unwrap();
+        tree.delete_now(&[]).await.unwrap();
+        assert_eq!(names().await.len(), 2);
+
+        tree.put_back(&a, Some("a 2.md")).await.unwrap();
         assert_eq!(tree.read("/trip/a 2.md", 0, 99).await.unwrap(), b"first");
         assert_eq!(tree.read("/trip/a.md", 0, 99).await.unwrap(), b"written since");
-        assert_eq!(tree.put_back(&a.id, None).await, not_found());
+        assert_eq!(tree.put_back(&a, None).await, unknown(&a[0]));
 
-        let b = the_one("trip/day/b.md").await.id;
         tree.put_back(&b, None).await.unwrap();
         assert_eq!(tree.read("/trip/day/b.md", 0, 99).await.unwrap(), b"b");
         assert!(names().await.is_empty());
@@ -1232,11 +1259,24 @@ mod tests {
         tree.replace("/Inbox/a.md", b"handed over").await.unwrap();
         assert!(engine.hand_over_waiting("alice"), "a replace into Inbox is a hand-over");
 
-        tree.delete_now(&replaced.id).await.unwrap();
+        // Many go back in one commit, and two that were at one place do not.
+        tree.write("/trip-2.md", b"again").await.unwrap();
+        tree.delete("/trip-2.md").await.unwrap();
+        tree.delete_dir("/trip").await.unwrap();
+        let kept = tree.deleted().await.unwrap();
+        let ids = |wanted: &str| kept.iter().filter(|f| f.name.starts_with(wanted)).map(|f| f.id.clone()).collect::<Vec<_>>();
+        assert_eq!(ids("trip-2.md").len(), 2);
+        assert_eq!(tree.put_back(&ids("trip"), None).await, taken("trip-2.md"));
+        assert_eq!(tree.deleted().await.unwrap(), kept);
+        tree.put_back(&ids("trip/"), None).await.unwrap();
+        assert_eq!(names().await, ["trip-2.md", "trip-2.md"]);
+        assert_eq!(tree.read("/trip/day/b.md", 0, 99).await.unwrap(), b"b");
+
+        tree.delete_now(&ids("trip-2.md")).await.unwrap();
         assert!(names().await.is_empty());
-        for unknown in [replaced.id.as_str(), "del-none", ""] {
-            assert_eq!(tree.put_back(unknown, None).await, not_found(), "{unknown}");
-            assert_eq!(tree.delete_now(unknown).await, not_found(), "{unknown}");
+        for id in [replaced.id.as_str(), ""] {
+            assert_eq!(tree.put_back(&[id.to_string()], None).await, unknown(id));
+            assert_eq!(tree.delete_now(&[id.to_string()]).await, unknown(id));
         }
     }
 

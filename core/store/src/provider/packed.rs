@@ -5270,7 +5270,8 @@ impl<S: LooseObjectSource + 'static> PackedObjectStorage<S> {
                 change.made_from.insert(to.clone(), MadeFrom { parent, written_from });
                 change.written.push(to.clone());
             }
-            if change.written.is_empty() {
+            // All of them, or none.
+            if !left.is_empty() || change.written.is_empty() {
                 return Ok(left);
             }
             match self.commit_change(&mut writer, (base_gen, &reading, &base), change, intact).await? {
@@ -9514,6 +9515,16 @@ mod tests {
             assert_eq!(s.put_back(&[at_its_place(&ids[0])]).await.unwrap(), ids);
             holds(&s, TRIP, Some(b"second"), "left").await;
             assert_eq!(deleted_ids(&s).await, ids);
+            // Nor is what was asked for with it, though its place is free.
+            s.put(Path::new("files/free"), b"free").await.unwrap();
+            s.delete_kept(&[Path::new("files/free")]).await.unwrap();
+            let all = deleted_ids(&s).await;
+            let back: Vec<PutBack> = all.iter().map(|id| at_its_place(id)).collect();
+            assert_eq!(s.put_back(&back).await.unwrap(), ids);
+            holds(&s, "files/free", None, "asked for beside one that was left").await;
+            assert_eq!(deleted_ids(&s).await, all);
+            let free = all.iter().find(|id| **id != ids[0]).unwrap();
+            assert!(s.put_back(&[at_its_place(free)]).await.unwrap().is_empty());
 
             let to = |key: &str| [PutBack { id: ids[0].clone(), to: Some(key.into()) }];
             assert!(matches!(

@@ -886,13 +886,13 @@ pub trait SealedObjectAccess: ObjectStorage {
         Ok(Vec::new())
     }
 
-    /// Put deleted files back, in one step, each at its place or at the other
-    /// key in the same folder it is asked at. Its content is not written
+    /// Put deleted files back, in one step, all or none, each at its place or at
+    /// the other key in the same folder it is asked at. Its content is not written
     /// again. The file returns without the versions it had kept.
     ///
-    /// Returns the ids not put back: one whose place holds a file, which is
-    /// untouched and the deleted one still kept, and one no longer kept. Two
-    /// asked at one place are taken in the order given. A folder at its place
+    /// Returns the ids that could not be, in the order given, and where there is
+    /// one nothing was put back: one whose place holds a file, one no longer
+    /// kept, and the later of two asked at one place. A folder at its place
     /// holds it as a file does. A key outside the
     /// folder the file was deleted from is refused, and nothing is put back.
     async fn put_back(&self, back: &[PutBack]) -> ObjectStorageResult<Vec<String>> {

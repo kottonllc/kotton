@@ -121,23 +121,29 @@ interface files {
     /// `limit` is the last. `limit` and the names of one list are bounded as they
     /// are for `list-entries`.
     ///
-    /// This, `put-back` and `delete-now` are answered only by a handle that reads
-    /// and writes the person's whole tree. Any other answers
-    /// `err("permission denied: ...")`, whatever was deleted.
+    /// Answered only by a handle that reads the person's whole tree, and
+    /// `put-back` and `delete-now` only by one that reads and writes it. Any other
+    /// answers `err("permission denied: ...")`, whatever was deleted.
     list-deleted: func(after: option<string>, limit: u32) -> result<list<deleted-entry>, string>;
 
-    /// Put a deleted file back where it was or, with `other-name`, in the same
-    /// folder under that name, which is how it is kept beside a file now at its
-    /// place. `other-name` is one name, with no separator in it.
+    /// Put deleted files back where they were, in one step: all of `ids`, or on an
+    /// `err` none. At most 1024 ids, and an empty list does nothing.
     ///
-    /// `err("already exists")` if a file or a folder is there: it is untouched,
-    /// and the deleted file is still kept. `err("not found")` if the file is no
-    /// longer kept.
-    put-back: func(id: string, other-name: option<string>) -> result<_, string>;
+    /// With `other-name` there is exactly one id, and its file is put back in the
+    /// folder it was in under that name, which is how it is kept beside a file now
+    /// at its place. `other-name` is one name, with no separator in it.
+    ///
+    /// `err("already exists: ...")` names the first place that a file or a folder
+    /// is at, or that two of `ids` would take. `err("not found: ...")` names the
+    /// first id that is no longer kept.
+    put-back: func(ids: list<string>, other-name: option<string>) -> result<_, string>;
 
-    /// Delete a deleted file for good, now. There is no way back.
-    /// `err("not found")` if it is no longer kept.
-    delete-now: func(id: string) -> result<_, string>;
+    /// Delete deleted files for good, now, in one step. There is no way back. At
+    /// most 1024 ids, and an empty list does nothing.
+    ///
+    /// `err("not found: ...")` names the first id that is no longer kept, and none
+    /// is then deleted.
+    delete-now: func(ids: list<string>) -> result<_, string>;
   }
 
   /// The roots this app holds, one handle each. Empty means the app was granted
