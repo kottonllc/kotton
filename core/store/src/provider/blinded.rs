@@ -382,6 +382,15 @@ impl<S: ObjectStorage + 'static> ObjectStorage for BlindedObjectStorage<S> {
         Ok(meta)
     }
 
+    /// An object here is one envelope, opened whole for any range of it.
+    async fn opened_whole(&self, key: &Path) -> ObjectStorageResult<Option<u64>> {
+        match self.metadata(key).await {
+            Ok(meta) => Ok(Some(meta.size)),
+            Err(ObjectStorageError::NotFound(_)) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
     fn backend_name(&self) -> &str {
         self.inner.backend_name()
     }

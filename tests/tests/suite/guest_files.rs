@@ -8,8 +8,8 @@
 //! platform's store, and the person is made, and the app installed and launched, through the
 //! client library.
 //!
-//! The display server is off, as it is unless a person sets it, so the app has no window: what
-//! it commits to its surface comes back in the launch's answer.
+//! No `kuid` is beside this daemon, so it starts no window and the app has none: what the app
+//! commits to its surface comes back in the launch's answer.
 //!
 //! These hold the clause *never weaken capability confinement*.
 

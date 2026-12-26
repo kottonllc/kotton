@@ -135,8 +135,9 @@ one sealed whole, with its name inside the seal. So each range of it opens all o
 page of a folder opens every such file beneath the folder to read its name. Both have a cap for
 that, in the table above, and a call past it is refused before any file is opened. Files are
 packed about once an hour. The cap on one file is over the most an app can write in one call, so
-an app reads back what it wrote. A mount that is another kind of store, as a paired device is,
-reads a file whole for each range up to the same cap, and lists its folder whole for each page.
+an app reads back what it wrote. These caps hold for every mount that is a sealed store of this
+device's own. Any other store, as a paired device is, cannot say what a call would cost: `read`
+and `list-entries` on such a mount answer an error, and nothing is asked of it.
 Making a folder, and a delete that names one, list what is beneath it whole.
 
 ## Before unlock
@@ -225,8 +226,10 @@ under the desk's id is an app like any other. Where there is no desk there, the 
   `WAYLAND_DISPLAY`, and on Windows and macOS always. Where something is missing it runs without the
   window, and one line of its log names what. The terminal works beside the window as without it.
   `display-server.enabled` recorded `false` starts none; recorded `true` it says what is missing as
-  an error, in `kotton sidecars` too. No command records it yet. Tests hold each. Nothing here
-  builds the window or the desk, so a daemon built here runs without one.
+  an error, in `kotton sidecars` too, until a window is started. A daemon that `kdeviced` started
+  for one person on a device starts a window only where the switch is recorded and is not `false`.
+  No command records it yet. Tests hold each. Nothing here builds the window or the desk, so a
+  daemon built here runs without one.
 - The sandbox host, its runner `kotton-runner` and the app contract are in this tree, in
   `core/wasm`; the contract is `core/wasm/wit/kotton-app.wit`. Besides `surface`, which every
   app has, the host links an interface into an app only when a grant or the daemon's word that

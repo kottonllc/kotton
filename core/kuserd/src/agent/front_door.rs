@@ -302,7 +302,7 @@ impl DeviceDaemon {
         let started = kotton_app::daemon::apps::launch_desk(
             &host,
             &self.base,
-            &self.desk_body,
+            &self.window.desk,
             Arc::clone(&self.live_instances),
             user_id,
             &occupant,

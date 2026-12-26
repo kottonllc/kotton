@@ -440,12 +440,12 @@ pub struct DeviceDaemon {
     /// says otherwise. The suite names another to a daemon it builds with
     /// `with_runner`, which is compiled for tests alone.
     runner: PathBuf,
-    /// The desk: the directory `desk/`, holding `app.wasm` and `manifest.toml`.
+    /// What Kotton's window is started from, the desk among it.
     ///
     /// Beside the daemon's own executable for the reason [`Self::runner`] is, and *the
     /// program there is the desk* is a fact of the same kind. It may not be there, which
-    /// the window says when a person is let in. The suite names another with `with_desk`.
-    desk_body: PathBuf,
+    /// the window says when a person is let in. The suite names another desk with `with_desk`.
+    window: WindowParts,
 }
 
 impl DeviceDaemon {
@@ -465,7 +465,15 @@ impl DeviceDaemon {
     /// reason, and with the reach, of [`Self::with_runner`].
     #[cfg(any(test, feature = "test-support"))]
     pub fn with_desk(mut self, body: PathBuf) -> Self {
-        self.desk_body = body;
+        self.window.desk = body;
+        self
+    }
+
+    /// Start the window from these parts instead of the ones beside the daemon. For the reason
+    /// of [`Self::with_runner`], and for this crate's own tests alone.
+    #[cfg(all(test, unix))]
+    fn with_window(mut self, parts: WindowParts) -> Self {
+        self.window = parts;
         self
     }
 
@@ -699,7 +707,7 @@ impl DeviceDaemon {
         let pending_confirms: kotton_peer::daemon::nodes::PendingConfirms =
             Arc::new(tokio::sync::Mutex::new(HashMap::new()));
         let runner = beside_the_daemon("kotton-runner")?;
-        let desk_body = dir_of(std::env::current_exe(), "the desk")?.join("desk");
+        let window = WindowParts::here()?;
         let device_db = Arc::new(device_db);
         let connected_peers: Arc<RwLock<HashSet<String>>> = Arc::new(RwLock::new(HashSet::new()));
         // Each person's lock, one set for this daemon.
@@ -764,7 +772,7 @@ impl DeviceDaemon {
             infer_proxy: Arc::new(InferProxy::new()),
             window_registry: kotton_surface::InMemoryWindowRegistry::new(),
             runner,
-            desk_body,
+            window,
             device_log_task: std::sync::Mutex::new(Some(device_log_task)),
             quit: Arc::new(tokio::sync::watch::channel(false).0),
         };
@@ -967,7 +975,7 @@ impl DeviceDaemon {
         let pending_confirms: kotton_peer::daemon::nodes::PendingConfirms =
             Arc::new(tokio::sync::Mutex::new(HashMap::new()));
         let runner = beside_the_daemon("kotton-runner")?;
-        let desk_body = dir_of(std::env::current_exe(), "the desk")?.join("desk");
+        let window = WindowParts::here()?;
         let device_db = Arc::new(device_db);
         let connected_peers: Arc<RwLock<HashSet<String>>> = Arc::new(RwLock::new(HashSet::new()));
         // Each person's lock, one set for this daemon.
@@ -1032,7 +1040,7 @@ impl DeviceDaemon {
             infer_proxy: Arc::new(InferProxy::new()),
             window_registry: kotton_surface::InMemoryWindowRegistry::new(),
             runner,
-            desk_body,
+            window,
             device_log_task: std::sync::Mutex::new(Some(device_log_task)),
             quit: Arc::new(tokio::sync::watch::channel(false).0),
         };
@@ -1455,7 +1463,8 @@ impl DeviceDaemon {
         // descriptor it is handed.
         ensure_kuid_running(
             this.device_db.as_ref(),
-            WindowParts::here(&this.desk_body),
+            this.window.clone(),
+            this.runtime.config().principal.is_some(),
             &this.sidecar_states,
             &this.surface_proxy,
             &this.quit,
@@ -1479,7 +1488,7 @@ impl DeviceDaemon {
         // closure hands it to `ensure_kuid_running`, which needs somewhere to
         // attach the surface channel when it starts kuid.
         let surface_proxy_for_kuid = Arc::clone(&this.surface_proxy);
-        let desk_for_kuid = this.desk_body.clone();
+        let window_for_kuid = this.window.clone();
         // **The one way out of serving that is not a failure.**
         //
         // Closing Kotton's window stops the daemon.
@@ -1505,7 +1514,7 @@ impl DeviceDaemon {
                 let ctx = ctx.clone();
                 let surface_proxy_for_kuid = Arc::clone(&surface_proxy_for_kuid);
                 let quit_for_kuid = Arc::clone(&quit_for_kuid);
-                let desk_for_kuid = desk_for_kuid.clone();
+                let window_for_kuid = window_for_kuid.clone();
                 let sessions = Arc::clone(&sessions);
                 let sidecar_states = Arc::clone(&sidecar_states);
                 let pending_confirms = Arc::clone(&pending_confirms);
@@ -1569,7 +1578,8 @@ impl DeviceDaemon {
                     ) {
                         ensure_kuid_running(
                             ctx.device_db.as_ref(),
-                            WindowParts::here(&desk_for_kuid),
+                            window_for_kuid.clone(),
+                            ctx.runtime.config().principal.is_some(),
                             &sidecar_states,
                             &surface_proxy_for_kuid,
                             &quit_for_kuid,
@@ -3569,9 +3579,10 @@ async fn supervise_khttpd(
 // -- kuid supervision ---------------------------------------------------------
 
 /// What Kotton's window is started from. Read where the daemon runs, and handed in by a test.
+#[derive(Clone)]
 struct WindowParts {
     /// Where `kuid` is looked for: beside the daemon's own executable.
-    kuid: io::Result<PathBuf>,
+    kuid: PathBuf,
     /// The directory that holds the desk, beside the daemon too.
     desk: PathBuf,
     /// Whether this machine has a display.
@@ -3579,26 +3590,25 @@ struct WindowParts {
 }
 
 impl WindowParts {
-    fn here(desk: &Path) -> Self {
+    fn here() -> io::Result<Self> {
         let set = |name: &str| std::env::var_os(name).is_some_and(|value| !value.is_empty());
-        Self {
-            kuid: beside_the_daemon("kuid"),
-            desk: desk.to_owned(),
+        Ok(Self {
+            kuid: beside_the_daemon("kuid")?,
+            desk: dir_of(std::env::current_exe(), "the desk")?.join("desk"),
             display: a_display_is_there(cfg!(target_os = "linux"), set),
-        }
+        })
     }
 
     /// The compositor to start, or what is missing for a window.
     fn whole(self) -> Result<PathBuf, String> {
-        let kuid = self.kuid.map_err(|e| e.to_string())?;
-        let files = [kuid.clone(), self.desk.join("app.wasm"), self.desk.join("manifest.toml")];
+        let files = [self.kuid.clone(), self.desk.join("app.wasm"), self.desk.join("manifest.toml")];
         let mut missing: Vec<_> =
             files.iter().filter(|file| !file.is_file()).map(|file| format!("no {}", file.display())).collect();
         if !self.display {
             missing.push("no display: neither DISPLAY nor WAYLAND_DISPLAY is set".to_string());
         }
         if missing.is_empty() {
-            Ok(kuid)
+            Ok(self.kuid)
         } else {
             Err(missing.join("; "))
         }
@@ -3633,12 +3643,17 @@ fn kuid_not_started() -> SidecarState {
 /// started. Any other value asks for one, so what is missing is an error, on the sidecars'
 /// readout too, and the daemon runs on without it.
 ///
+/// `for_one_person` is a daemon that was started for one named person, as `kdeviced` starts one
+/// for each on a device. With nothing recorded it starts no window, and its line of the log says
+/// that.
+///
 /// Called `at_boot`, and at an app's install and launch, so a window whose parts were put there
 /// since is there for the next app. Safe to call repeatedly: a `kuid` that is supervised already,
 /// or that said this machine cannot show a window, is not started again.
 async fn ensure_kuid_running(
     device_db: &SqlitePool,
     parts: WindowParts,
+    for_one_person: bool,
     sidecar_states: &Arc<RwLock<HashMap<String, SidecarState>>>,
     surface_proxy: &Arc<SurfaceProxy>,
     quit: &Arc<tokio::sync::watch::Sender<bool>>,
@@ -3655,6 +3670,16 @@ async fn ensure_kuid_running(
     if recorded.as_deref() == Some("false") {
         return;
     }
+    if recorded.is_none() && for_one_person {
+        if at_boot {
+            tracing::info!("Kotton runs without its window: this daemon was started for one person, and no window was asked for");
+        }
+        return;
+    }
+    // Before the parts are looked at, so what a running window says of itself is left as it is.
+    if sidecar_states.read().unwrap().get("kuid").is_some_and(|kuid| kuid.running || !kuid.enabled) {
+        return;
+    }
     let kuid_bin = match parts.whole() {
         Ok(kuid_bin) => kuid_bin,
         Err(missing) if recorded.is_some() => {
@@ -3669,9 +3694,6 @@ async fn ensure_kuid_running(
             return;
         }
     };
-    if sidecar_states.read().unwrap().get("kuid").is_some_and(|kuid| kuid.running || !kuid.enabled) {
-        return;
-    }
     tokio::spawn(supervise_kuid(
         kuid_bin,
         Arc::clone(sidecar_states),
@@ -3732,6 +3754,8 @@ async fn supervise_kuid(
             entry.pid = None;
             entry.restart_count = restart_count;
             entry.started_at = Some(now);
+            // Why an earlier one was not started, which is no longer so.
+            entry.failed = None;
         }
 
         // The surface channel is a pair of pipes made here, by the spawn. kuid
@@ -4154,6 +4178,8 @@ mod ceremony_ends_tests;
 #[cfg(test)]
 mod what_the_daemon_starts {
     use super::*;
+    #[cfg(unix)]
+    use super::front_door_tests::Log;
 
     /// The one place a binary is looked for is the daemon's own directory, by its
     /// name with the platform's suffix, whether or not a file is there: a search
@@ -4253,7 +4279,7 @@ mod what_the_daemon_starts {
         for part in ["app.wasm", "manifest.toml"] {
             std::fs::write(desk.join(part), b"").unwrap();
         }
-        WindowParts { kuid: Ok(kuid), desk, display: true }
+        WindowParts { kuid, desk, display: true }
     }
 
     /// How many times the `kuid` of [`a_window_in`] ran.
@@ -4283,7 +4309,7 @@ mod what_the_daemon_starts {
         let surface = Arc::new(SurfaceProxy::new());
         let quit = Arc::new(tokio::sync::watch::Sender::new(false));
         let WindowParts { kuid, .. } = a_window_in(dir.path(), kotton_wire::kuid_ipc::KUID_NO_WINDOW);
-        let supervised = supervise_kuid(kuid.unwrap(), Arc::clone(&states), Arc::clone(&surface), Arc::clone(&quit));
+        let supervised = supervise_kuid(kuid, Arc::clone(&states), Arc::clone(&surface), Arc::clone(&quit));
         tokio::time::timeout(std::time::Duration::from_secs(30), supervised).await.expect("it was started again");
         assert!(!*quit.borrow(), "the daemon was stopped, and nobody closed a window");
         {
@@ -4294,7 +4320,7 @@ mod what_the_daemon_starts {
         }
 
         let parts = a_window_in(dir.path(), 0);
-        ensure_kuid_running(&settings(None).await, parts, &states, &surface, &quit, false).await;
+        ensure_kuid_running(&settings(None).await, parts, false, &states, &surface, &quit, false).await;
         assert!(!states.read().unwrap()["kuid"].running, "a launch started it again");
         assert_eq!(runs(dir.path()), 1);
     }
@@ -4310,7 +4336,7 @@ mod what_the_daemon_starts {
         let quit = Arc::new(tokio::sync::watch::Sender::new(false));
         let waits = surface.supervise().expect("none is supervised yet");
         let again = || {
-            let kuid = a_window_in(dir.path(), 0).kuid.unwrap();
+            let kuid = a_window_in(dir.path(), 0).kuid;
             supervise_kuid(kuid, Arc::clone(&states), Arc::clone(&surface), Arc::clone(&quit))
         };
         again().await;
@@ -4335,7 +4361,7 @@ mod what_the_daemon_starts {
             let db = settings(switch).await;
             let quit = Arc::new(tokio::sync::watch::Sender::new(false));
             let mut closed = quit.subscribe();
-            ensure_kuid_running(&db, a_window_in(dir.path(), 0), &states, &surface, &quit, true).await;
+            ensure_kuid_running(&db, a_window_in(dir.path(), 0), false, &states, &surface, &quit, true).await;
             if starts {
                 let ran = closed.wait_for(|closed| *closed);
                 tokio::time::timeout(std::time::Duration::from_secs(30), ran).await.expect("it was started").unwrap();
@@ -4354,7 +4380,7 @@ mod what_the_daemon_starts {
                     "DISPLAY" => parts.display = false,
                     part => std::fs::remove_file(parts.desk.join(part)).unwrap(),
                 }
-                ensure_kuid_running(&settings(switch).await, parts, &states, &surface, &quit, true).await;
+                ensure_kuid_running(&settings(switch).await, parts, false, &states, &surface, &quit, true).await;
                 assert_eq!(runs(dir.path()), 0, "{switch:?} without {missing}");
                 let states = states.read().unwrap();
                 let said = states.get("kuid").and_then(|kuid| kuid.failed.as_deref());
@@ -4364,6 +4390,137 @@ mod what_the_daemon_starts {
             }
         }
         assert!(!*quit.borrow());
+    }
+
+    /// **A daemon started for one named person starts a window only where one is asked for.** With
+    /// nothing recorded it starts none and says so in its log; with `true` it starts one.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_daemon_for_one_person_starts_a_window_only_where_one_is_asked_for() {
+        for (switch, starts) in [(None, false), (Some("true"), true), (Some("false"), false)] {
+            let dir = tempfile::tempdir().unwrap();
+            let log = Log::default();
+            let _logging = log.subscribe();
+            let states: Arc<RwLock<HashMap<String, SidecarState>>> = Default::default();
+            let surface = Arc::new(SurfaceProxy::new());
+            let quit = Arc::new(tokio::sync::watch::Sender::new(false));
+            let mut closed = quit.subscribe();
+            let parts = a_window_in(dir.path(), 0);
+            ensure_kuid_running(&settings(switch).await, parts, true, &states, &surface, &quit, true).await;
+            if starts {
+                let ran = closed.wait_for(|closed| *closed);
+                tokio::time::timeout(std::time::Duration::from_secs(30), ran).await.expect("it was started").unwrap();
+            }
+            assert_eq!(runs(dir.path()), usize::from(starts), "{switch:?}");
+            assert_eq!(states.read().unwrap().contains_key("kuid"), starts, "{switch:?}");
+            let said = log.read();
+            assert_eq!(said.contains("this daemon was started for one person"), switch.is_none(), "{switch:?}: {said}");
+        }
+    }
+
+    /// A switch that cannot be read may say `false`, so no window is started, and the log says why.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_switch_that_cannot_be_read_starts_no_window() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = Log::default();
+        let _logging = log.subscribe();
+        let states: Arc<RwLock<HashMap<String, SidecarState>>> = Default::default();
+        let quit = Arc::new(tokio::sync::watch::Sender::new(false));
+        let surface = Arc::new(SurfaceProxy::new());
+        let no_settings = SqlitePool::connect("sqlite::memory:").await.unwrap();
+        ensure_kuid_running(&no_settings, a_window_in(dir.path(), 0), false, &states, &surface, &quit, true).await;
+        assert!(surface.supervise().is_some(), "a window was started");
+        assert!(states.read().unwrap().is_empty());
+        assert!(log.read().contains("whether to start the window cannot be read, so it is not started"), "{}", log.read());
+    }
+
+    /// **What the readout says of a window that was not started goes once one is.** Its parts are
+    /// missing at first and are there at a later launch; and a launch that finds one of them gone
+    /// says nothing of the window that is running.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_window_that_is_started_is_no_longer_said_not_to_have_been() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let states: Arc<RwLock<HashMap<String, SidecarState>>> = Default::default();
+        let surface = Arc::new(SurfaceProxy::new());
+        let mut attachments = surface.attachments();
+        let quit = Arc::new(tokio::sync::watch::Sender::new(false));
+        let mut closed = quit.subscribe();
+        let db = settings(Some("true")).await;
+        let kuid_now = || {
+            let states = states.read().unwrap();
+            (states["kuid"].running, states["kuid"].failed.clone())
+        };
+
+        let mut parts = a_window_in(dir.path(), 0);
+        // It runs until its channel ends or `stop` is there.
+        let stop = dir.path().join("stop");
+        std::fs::write(&parts.kuid, format!("#!/bin/sh\nuntil [ -e '{}' ]; do sleep 0.05; done\n", stop.display())).unwrap();
+        std::fs::set_permissions(&parts.kuid, std::fs::Permissions::from_mode(0o700)).unwrap();
+        parts.display = false;
+        ensure_kuid_running(&db, parts.clone(), false, &states, &surface, &quit, true).await;
+        assert!(matches!(kuid_now(), (false, Some(why)) if why.contains("was not started")));
+
+        parts.display = true;
+        ensure_kuid_running(&db, parts.clone(), false, &states, &surface, &quit, false).await;
+        let attached = attachments.wait_for(|attached| *attached == 1);
+        tokio::time::timeout(std::time::Duration::from_secs(30), attached).await.expect("it was started").unwrap();
+        assert_eq!(kuid_now(), (true, None));
+
+        parts.display = false;
+        ensure_kuid_running(&db, parts, false, &states, &surface, &quit, false).await;
+        assert_eq!(kuid_now(), (true, None), "a running window was said not to have been started");
+
+        std::fs::write(stop, b"").unwrap();
+        let ended = closed.wait_for(|closed| *closed);
+        tokio::time::timeout(std::time::Duration::from_secs(30), ended).await.expect("it ended").unwrap();
+    }
+
+    /// **A daemon starts its window as it starts, asked by nobody**, and one that has none to
+    /// start, or that serves one named person, says so in its log and serves on.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_daemon_starts_its_window_as_it_starts_and_says_where_it_runs_without_one() {
+        use std::os::unix::fs::PermissionsExt as _;
+        for (display, person, without) in [
+            (true, None, None),
+            (false, None, Some("no display")),
+            (true, Some("did:key:z6MkAna"), Some("this daemon was started for one person")),
+        ] {
+            // Short, so a socket in it fits, and this user's alone, or none is bound in it.
+            let dir = tempfile::tempdir_in("/tmp").unwrap();
+            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+            let log = Log::default();
+            let _logging = log.subscribe();
+            let mut parts = a_window_in(dir.path(), 0);
+            parts.display = display;
+            let door = IpcEndpoint::UnixSocket(dir.path().join("kuserd.sock"));
+            let secrets = Arc::new(kotton_secret::MemorySecrets::new());
+            let supervision = Supervision { principal: person.map(str::to_string), kdeviced: None };
+            let daemon =
+                DeviceDaemon::new_supervised(dir.path().to_owned(), door, secrets, RelayChoice::None, supervision)
+                    .await
+                    .unwrap();
+            let daemon = Arc::new(daemon.with_window(parts));
+            let mut serving = tokio::spawn(Arc::clone(&daemon).run());
+            // The window that is there closes at once, which stops the daemon.
+            let stopped = tokio::time::timeout(std::time::Duration::from_secs(60), async {
+                loop {
+                    tokio::select! {
+                        ended = &mut serving => break ended.unwrap().unwrap(),
+                        () = tokio::time::sleep(std::time::Duration::from_millis(20)) => {}
+                    }
+                    if without.is_some_and(|why| log.read().contains(&format!("Kotton runs without its window: {why}"))) {
+                        daemon.quit();
+                    }
+                }
+            });
+            stopped.await.expect("no window was started as the daemon started, or its log does not say why");
+            assert_eq!(runs(dir.path()), usize::from(without.is_none()), "{without:?}");
+            assert_eq!(log.read().contains("Kotton runs without its window"), without.is_some(), "{without:?}");
+        }
     }
 
     /// A display is one of two variables set to something on Linux, and is taken to be there on

@@ -5,7 +5,8 @@
 //! 1. The kuserd→kuid variants are absent from the user channel's wire surface.
 //! 2. An external client cannot express one to kuserd at all.
 //! 3. kuid has no socket name, because it has no socket.
-//! 4. `kuid` is started, and named in `sidecar_states`, only with the display server switched on.
+//! 4. `kuid` is named in `sidecar_states` where a window was started, or was asked for and could
+//!    not be; with none beside the daemon and nothing recorded it is not.
 
 
 use crate::common::window::{put_a_desk_at, Window};

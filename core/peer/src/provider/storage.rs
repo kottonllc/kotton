@@ -391,20 +391,17 @@ impl ObjectStorage for KottonPeerObjectStorage {
     }
 
     async fn metadata(&self, key: &Path) -> ObjectStorageResult<ObjectMetadata> {
-        // The current IPC protocol does not have a dedicated metadata call.
-        // Approximate: attempt a read and return metadata if successful.
-        // TODO: add HeadFile IPC variant for efficient metadata.
-        match self.get(key).await {
-            Ok(data) => Ok(ObjectMetadata {
-                key: Self::path_str(key),
-                is_dir: false,
-                size: data.len() as u64,
-                modified: None,
-            }),
-            Err(ObjectStorageError::NotFound(_)) => {
-                Err(ObjectStorageError::NotFound(Self::path_str(key)))
+        // The wire has no call for a file's size alone, and the answer to a read of none of
+        // its bytes carries it.
+        let path = Self::path_str(key);
+        let req = UserRequest::ReadFile { user_id: self.user_id.clone(), path: path.clone(), offset: 0, length: 0 };
+        match self.send(&req).await.map_err(Self::io_err)? {
+            UserResponse::FileData { total_size, .. } => {
+                Ok(ObjectMetadata { key: path, is_dir: false, size: total_size, modified: None })
             }
-            Err(e) => Err(e),
+            // As `get`: an error is a failure, never absence (kotton #412).
+            UserResponse::Error { message } | UserResponse::NotPairedAs { message, .. } => Err(Self::answered(&message)),
+            other => Err(Self::unexpected(&other)),
         }
     }
 
@@ -909,6 +906,29 @@ mod tests {
         let entries = storage.list(Path::new("/notes")).await.unwrap();
         assert_eq!(entries.len(), 2);
         assert_eq!(entries[0].key, "/notes/a.md");
+    }
+
+    // -- what a call costs ----------------------------------------------------
+
+    /// **A paired device's store refuses a bounded read or page and asks the device nothing**,
+    /// because it cannot say what either costs. A file's size is asked for with none of its bytes.
+    #[tokio::test]
+    async fn a_bounded_read_or_page_is_refused_and_a_size_fetches_no_bytes() {
+        let sized = mock_response(&UserResponse::FileData { data: vec![], total_size: 1 << 40 });
+        let ch = Arc::new(MockPeerChannel::new(vec![sized]));
+        let storage = make_storage(ch.clone());
+
+        let refused = storage.opened_whole(Path::new("/film")).await.unwrap_err().to_string();
+        assert!(refused.contains("cannot bound"), "{refused}");
+        let refused = storage.list_page(Path::new("/"), None, 1).await.unwrap_err().to_string();
+        assert!(refused.contains("cannot bound"), "{refused}");
+        assert!(ch.take_received().is_empty(), "the device was asked");
+
+        assert_eq!(storage.metadata(Path::new("/film")).await.unwrap().size, 1 << 40);
+        let sent = ch.take_received();
+        assert_eq!(sent.len(), 1);
+        let req: UserRequest = serde_json::from_slice(&sent[0]).unwrap();
+        assert!(matches!(req, UserRequest::ReadFile { offset: 0, length: 0, .. }), "{req:?}");
     }
 
     // -- a peer mounted in the person's tree ----------------------------------

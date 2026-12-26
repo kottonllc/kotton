@@ -1029,6 +1029,39 @@ mod tests {
         assert_eq!(tree.read("/film", 7, 5).await.unwrap(), b"bytes");
     }
 
+    /// **An app's read or listing of a mount that cannot bound what it costs is refused**, and the
+    /// device's own store beside it answers. What such a mount is asked for, which is nothing, is
+    /// held where a paired device's store is.
+    #[tokio::test]
+    async fn a_mount_that_cannot_bound_a_read_or_a_page_answers_neither() {
+        use kotton_app::daemon::apps::PersonalTree as _;
+        use kotton_store::runtime::{StorageMountEntry, StorageMountsFile};
+
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().join("users").join("alice");
+        let shelves = kotton_store::LocalShelves(kotton_fs::OsFilesystem);
+        let store =
+            UserStore::create("alice", "did:key:z6MkAliceDevice", base.clone(), UserKeys::new(Some([7u8; 32])), &shelves).unwrap();
+        let config = kotton_wire::remote::RemoteConfig {
+            backend: kotton_wire::remote::RemoteBackend::Kotton { peer_did: "did:key:z6MkPhone".into(), label: "phone".into() },
+            cache_dir: None,
+            key_format: Default::default(),
+        };
+        store.add_remote("phone".into(), std::sync::Arc::new(kotton_store::MemoryObjectStorage::new()), config).unwrap();
+        StorageMountsFile { mounts: vec![StorageMountEntry { path: "/phone".into(), remote: "phone".into() }] }.save(&base).unwrap();
+        store.invalidate_mount_router();
+        let (_engine_dir, _engine, tree) = a_tree_with_its_engine(store).await;
+
+        tree.write("/phone/film", b"kept").await.unwrap();
+        let read = tree.read("/phone/film", 0, 1).await.unwrap_err();
+        let listed = tree.list("/phone", None, 1).await.unwrap_err();
+        for why in [read, listed] {
+            assert!(why.contains("cannot bound what a read or a page"), "{why}");
+        }
+        tree.write("/here", b"kept").await.unwrap();
+        assert_eq!(tree.read("/here", 0, 4).await.unwrap(), b"kept", "this device's own store answers");
+    }
+
     /// A person's tree as the daemon builds one, over `store`, and the real sync
     /// engine its hand-over signal reaches — built on the daemon's own host
     /// (`DaemonUserResources`) with `store` resident in it, as an unlock leaves

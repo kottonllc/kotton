@@ -103,8 +103,9 @@ which GitHub's runner is:
 - **A release archive.** The release workflow produces no Windows archive today; the
   PowerShell installer kotton-dist will ship has nothing to install until it does
   (kotton #59). A Windows build of the tree has been run by hand and is not a release.
-- **The window.** This repository ships no window: the desktop is built elsewhere, nothing
-  here builds it on any platform, and no gate here exercises it.
+- **The window.** On Windows the daemon starts one, as [`window.md`](window.md) says, where
+  `kuid.exe` and the desk are beside `kuserd.exe`. This repository ships neither: the desktop
+  is built elsewhere, nothing here builds it on any platform, and no gate here exercises it.
 - **That a daemon-started runner is in the container, seen from inside.** No test on the job
   shows it; today it rests on the single start path and the refusal case.
 - **The kill of a long-lived runner over its frame cap, what the daemon does in place of a frame

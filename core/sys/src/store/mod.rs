@@ -370,29 +370,35 @@ pub trait ObjectStorage: Send + Sync {
     /// The size of the object a ranged read of `key` opens whole, or `None` where it opens
     /// only the pieces the range touches. `None` too where nothing is kept at `key`.
     ///
-    /// For a caller that bounds what one range may cost. It reads no object. The default is
-    /// [`get_range`](Self::get_range)'s: every object is opened whole.
+    /// For a caller that bounds what one range may cost. It reads no object. The default
+    /// refuses, and asks the store nothing: only a store that can say what a range costs may
+    /// answer.
     async fn opened_whole(&self, key: &Path) -> ObjectStorageResult<Option<u64>> {
-        match self.metadata(key).await {
-            Ok(meta) => Ok(Some(meta.size)),
-            Err(ObjectStorageError::NotFound(_)) => Ok(None),
-            Err(e) => Err(e),
-        }
+        let _ = key;
+        Err(self.unbounded())
     }
 
     /// The first `limit` immediate children of `dir` whose names come after `after`, in the
     /// order of the bytes of their names, each under its own name as [`children_of`] folds it.
     ///
-    /// The default lists `dir` whole and cuts it. A store that keeps its names in order
-    /// overrides it.
+    /// The default refuses, and asks the store nothing: only a store that can hold a page to
+    /// what it asks for may answer.
     async fn list_page(
         &self,
         dir: &Path,
         after: Option<&str>,
         limit: usize,
     ) -> ObjectStorageResult<Vec<ObjectMetadata>> {
-        let children = children_of(&dir.to_string_lossy(), self.list(dir).await?);
-        Ok(names_after(&children, after).take(limit).cloned().collect())
+        let _ = (dir, after, limit);
+        Err(self.unbounded())
+    }
+
+    /// The refusal of a store that cannot say what a range or a page of it would cost.
+    fn unbounded(&self) -> ObjectStorageError {
+        ObjectStorageError::BackendError(format!(
+            "this store ({}) cannot bound what a read or a page of a folder costs, so it answers neither",
+            self.backend_name()
+        ))
     }
 
     /// Begin writing an object as a **stream**, or report that this store has

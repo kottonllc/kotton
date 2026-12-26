@@ -259,7 +259,8 @@ impl UserStore {
     }
 
     /// The size of the file a ranged read of `path` opens whole, or `None` where the read opens
-    /// only the pieces its range touches, as it does of a packed file. It opens nothing.
+    /// only the pieces its range touches, as it does of a packed file. It opens nothing. An
+    /// error on a mount that is not a sealed store of this device's own, which cannot say.
     pub async fn opened_whole(&self, path: &str) -> Result<Option<u64>> {
         let door = self.person_door(path);
         let key = door.fs().key(path);
@@ -376,7 +377,7 @@ impl UserStore {
     ///
     /// In the store on this device a page costs what it asks for of what is packed, and is
     /// refused where more than [`LOOSE_IN_A_PAGE`](crate::packed::LOOSE_IN_A_PAGE) beneath
-    /// `dir` is not packed yet. A mount that is another kind of store lists the folder whole.
+    /// `dir` is not packed yet. A mount that is another kind of store refuses, and lists nothing.
     pub async fn list_children_page(&self, dir: &str, after: Option<&str>, limit: usize) -> Result<Vec<DirChild>> {
         let door = self.person_door(dir);
         let key = door.fs().key(dir);
