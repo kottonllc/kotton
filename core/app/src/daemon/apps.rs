@@ -1570,19 +1570,7 @@ pub async fn app_shipped_approve(
     let dir = shipped_to_give(user_db, shipped_apps, &app_id).await?;
     let (manifest_toml, manifest) = shipped_manifest(&dir, &app_id).await?;
     let approved = approval_of(&manifest_toml, approved, &bindings)?;
-    refuse_a_wider_approval(&manifest, &approved)?;
-    let envelope = build_signed_envelope(
-        base,
-        user_id,
-        &app_id,
-        approved.grants().to_vec(),
-        secrets,
-        GrantLifetime::UntilRevoked,
-    )
-    .ok_or_else(|| io::Error::other(format!("{app_id} was given nothing: your key is not here to sign the grant")))?;
-    ardb::clear_reach(user_db, &app_id).await?;
-    grant_db::store_envelope(user_db, &app_id, &envelope).await?;
-    tracing::info!(%app_id, "an app that ships with Kotton was given what a person approved");
+    give_shipped(user_db, base, user_id, &manifest, &approved, secrets).await?;
     Ok(UserResponse::AppInstalled {
         app_id,
         name: manifest.app.name.clone(),
@@ -1593,9 +1581,49 @@ pub async fn app_shipped_approve(
     })
 }
 
-/// Held by an install, the registering of a bundle and an uninstall from the first read of
-/// the registry to the last write, so what one read of an id is still so when it writes. One
-/// for every id: each is a person's own rare act.
+/// Sign `approved` for the app that ships with Kotton as `manifest`, and record it: **the one way
+/// such an app is given anything**, by the person's approval or at its first opening. Held to
+/// what the manifest asks, and refused with nothing recorded where the person's key is not at
+/// hand. The caller holds [`INSTALLING`].
+async fn give_shipped(
+    user_db: &Arc<SqlitePool>,
+    base: &Path,
+    user_id: &str,
+    manifest: &AppManifest,
+    approved: &ApprovedCapabilities,
+    secrets: &dyn SecretsStore,
+) -> io::Result<()> {
+    let app_id = manifest.app_id();
+    refuse_a_wider_approval(manifest, approved)?;
+    let grants = approved.grants().to_vec();
+    let envelope = build_signed_envelope(base, user_id, app_id, grants, secrets, GrantLifetime::UntilRevoked)
+        .ok_or_else(|| io::Error::other(format!("{app_id} was given nothing: your key is not here to sign the grant")))?;
+    ardb::give_shipped(user_db, app_id, &envelope).await?;
+    tracing::info!(%app_id, "an app that ships with Kotton was given grants");
+    Ok(())
+}
+
+/// Give the app that ships with Kotton as `manifest` all that it asks, without a question, where
+/// the person was never given anything for its id. Where they were, by an opening or by their own
+/// approval, this gives nothing: what they took back stays taken back.
+async fn give_at_first_opening(
+    user_db: &Arc<SqlitePool>,
+    base: &Path,
+    user_id: &str,
+    manifest: &AppManifest,
+    secrets: &dyn SecretsStore,
+) -> io::Result<()> {
+    let _installing = INSTALLING.lock().await;
+    if ardb::shipped_was_given(user_db, manifest.app_id()).await? {
+        return Ok(());
+    }
+    let asked = ApprovedCapabilities::approved_by_user(manifest.capabilities.iter().cloned().collect());
+    give_shipped(user_db, base, user_id, manifest, &asked, secrets).await
+}
+
+/// Held by a giving to an app that ships, an install, the registering of a bundle and an
+/// uninstall from the first read of what is recorded to the last write, so what one read of an id
+/// is still so when it writes. One for every id: each is rare.
 static INSTALLING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// Install a WASM app from manifest TOML + compiled bytes.
@@ -1788,7 +1816,7 @@ pub async fn app_install(
         secrets,
         install_lifetime,
     ) {
-        if let Err(e) = grant_db::store_envelope(user_db, &app_id, &envelope).await {
+        if let Err(e) = grant_db::store_envelope(user_db.as_ref(), &app_id, &envelope).await {
             tracing::warn!(%app_id, "failed to store grant envelope: {e}");
         }
         // Record the counted lifetime (Uses / WhileOpen); a no-op for the two a
@@ -2196,7 +2224,7 @@ async fn hand_over_picked_file(
         drop_it(launch_args);
         return None;
     };
-    if let Err(e) = grant_db::store_envelope(user_db, app_id, &envelope).await {
+    if let Err(e) = grant_db::store_envelope(user_db.as_ref(), app_id, &envelope).await {
         tracing::warn!(%app_id, "apps.launch: could not store the hand-off grant: {e}");
         drop_it(launch_args);
         return None;
@@ -2267,7 +2295,7 @@ async fn rebind_legacy_envelopes(
         secrets,
         GrantLifetime::UntilRevoked,
     ) {
-        if let Err(e) = grant_db::store_envelope(user_db, app_id, &envelope).await {
+        if let Err(e) = grant_db::store_envelope(user_db.as_ref(), app_id, &envelope).await {
             tracing::warn!(%app_id, "could not store the re-minted envelope: {e}");
         }
     }
@@ -2519,7 +2547,8 @@ enum PreparedLaunch {
 }
 
 /// Everything [`app_launch`] does before the spawn of `body`: mint the picked
-/// file's grant, consume `Uses` grants, and build the [`RunnerInput`].
+/// file's grant, give an app that ships what it asks where this is its first opening for the
+/// person, consume `Uses` grants, and build the [`RunnerInput`].
 async fn prepare_launch(
     host: &dyn AppHost,
     user_db: &Arc<SqlitePool>,
@@ -2568,6 +2597,12 @@ async fn prepare_launch(
     // Read the manifest TOML from disk, from beside the body that is about to run: the
     // runner is told what this binary declares.
     let (manifest_toml, manifest) = body.manifest(base, &app_id).await?;
+
+    // An app that ships is given what it asks at its first opening for a person. An installed
+    // one never is: what it holds is what its person approved.
+    if let (Some(_), Some(uid)) = (&body.ships_in, user_id.as_deref()) {
+        give_at_first_opening(user_db, base, uid, &manifest, host.secrets()).await?;
+    }
 
     // What the user approved at install. Not `manifest.capabilities` — that is
     // what the app asked for, and reading the request as the grant is the defect
@@ -5461,7 +5496,7 @@ mod desk_tests {
     fn a_host(base: &Path, keys_loaded: bool) -> LaunchHost {
         LaunchHost {
             events: Arc::new(EventBus::with_default_capacity()),
-            secrets: Box::new(NoSecrets),
+            secrets: Box::new(OneKey),
             runner: base.join("no-runner-is-spawned"),
             shipped_apps: base.join("beside/apps"),
             tree: None,
@@ -7011,7 +7046,7 @@ desc    = "The folder this editor reads and saves files in."
             let grants = vec![CapabilityGrant::vfs(CapabilityKind::Read, "/notes")];
             let envelope =
                 build_signed_envelope(tmp.path(), OWNER, LEDGER, grants, &OneKey, GrantLifetime::UntilRevoked).unwrap();
-            grant_db::store_envelope(&db, LEDGER, &envelope).await.unwrap();
+            grant_db::store_envelope(db.as_ref(), LEDGER, &envelope).await.unwrap();
             bundle(&db, tmp.path(), "2.0.0", dev).await.expect("registered again");
             let (rows, grants) = recorded(&db).await;
             assert_eq!((rows.len(), rows[0].1.as_str(), grants), (1, "2.0.0", vec![]));
@@ -7071,7 +7106,7 @@ desc    = "The folder this editor reads and saves files in."
         for app_id in [LEDGER, EDITOR] {
             let grants = vec![CapabilityGrant::vfs(CapabilityKind::Read, "/notes")];
             let envelope = build_signed_envelope(tmp.path(), OWNER, app_id, grants, &OneKey, GrantLifetime::Uses(2)).unwrap();
-            grant_db::store_envelope(&db, app_id, &envelope).await.unwrap();
+            ardb::give_shipped(&db, app_id, &envelope).await.unwrap();
             grant_db::set_lifetime(&db, app_id, &envelope.id, GrantLifetime::Uses(2)).await.unwrap();
             kotton_grant::daemon::db::schema_grants_db::set_grant(&db, app_id, "com.example.entry", true, true, true).await.unwrap();
             hrdb::upsert_handler(&db, app_id, "com.example.entry", 0).await.unwrap();
@@ -7112,10 +7147,10 @@ desc    = "The folder this editor reads and saves files in."
         app_shipped_approve(db, base, &base.join("beside/apps"), OWNER, LEDGER.into(), vec![], bindings, secrets).await
     }
 
-    /// **An app that ships opens with no install, and holds what the person's grants for its id
-    /// give.** Opened before any is given, it is linked nothing its manifest asks, and nothing is
-    /// recorded for it. Given one folder it holds that; given another, that one alone; and once
-    /// the grant is revoked, nothing.
+    /// **An app that ships opens with no install, and its first opening gives it exactly what its
+    /// manifest asks.** A second records nothing more. Given another folder at the terminal it
+    /// holds that one alone. **Once the grant is revoked it holds nothing, and a later opening
+    /// gives nothing**, until the person gives it at the terminal again.
     #[tokio::test]
     async fn an_app_that_ships_opens_with_no_install_and_holds_what_its_grants_give() {
         let (tmp, db) = a_person_and_their_database().await;
@@ -7136,22 +7171,112 @@ desc    = "The folder this editor reads and saves files in."
 
         let (sent, _) = sent_on_launch(tmp.path(), &db, LEDGER, Some(OWNER), true).await;
         assert_eq!(Path::new(&sent.wasm_path), dir.join("app.wasm"));
-        assert!(sent.approved.is_empty() && sent.envelopes.is_empty() && !sent.occupant, "{sent:?}");
-        assert_eq!((recorded(&db).await, held().await), ((vec![], vec![]), None), "opening it recorded something");
+        assert_eq!((said(sent.approved), sent.envelopes.len(), sent.occupant), (reads("/notes"), 1, false));
+        assert_eq!((sent.envelopes[0].app_id.as_deref(), sent.envelopes[0].expires_at), (Some(LEDGER), None));
+        assert_eq!(held().await, Some(reads("/notes")));
+        let given = recorded(&db).await;
+        assert_eq!((given.0.len(), given.1.len()), (0, 1), "one grant, and nothing installed");
+        sent_on_launch(tmp.path(), &db, LEDGER, Some(OWNER), true).await;
+        assert_eq!(recorded(&db).await, given, "a second opening recorded something");
 
-        for at in ["/notes", "/journal"] {
+        for at in ["/journal", "/diary"] {
             give_at(tmp.path(), &db, at, &OneKey).await.expect("it is given");
             let (sent, _) = sent_on_launch(tmp.path(), &db, LEDGER, Some(OWNER), true).await;
             assert_eq!((said(sent.approved), sent.envelopes.len()), (reads(at), 1));
             assert_eq!(held().await, Some(reads(at)));
-        }
-        assert!(recorded(&db).await.0.is_empty(), "giving it a grant installed it");
 
+            let envelope = grant_db::get_envelopes_for_app(&db, LEDGER).await.unwrap().remove(0);
+            grant_db::revoke_envelope(&db, &envelope.id).await.unwrap();
+            let before = recorded(&db).await;
+            let (sent, _) = sent_on_launch(tmp.path(), &db, LEDGER, Some(OWNER), true).await;
+            assert!(sent.approved.is_empty() && sent.revoked_ids == [envelope.id], "{sent:?}");
+            assert_eq!((recorded(&db).await, held().await), (before, Some(vec![])), "what was taken back was given again");
+        }
+    }
+
+    /// **An approval at the terminal before the first opening is the giving**: with it taken back,
+    /// that opening gives nothing.
+    #[tokio::test]
+    async fn a_first_opening_gives_nothing_back_that_was_given_and_revoked_before_it() {
+        let (tmp, db) = a_person_and_their_database().await;
+        the_ledger_ships(tmp.path());
+        give_at(tmp.path(), &db, "/journal", &OneKey).await.expect("it is given");
         let envelope = grant_db::get_envelopes_for_app(&db, LEDGER).await.unwrap().remove(0);
         grant_db::revoke_envelope(&db, &envelope.id).await.unwrap();
         let (sent, _) = sent_on_launch(tmp.path(), &db, LEDGER, Some(OWNER), true).await;
-        assert!(sent.approved.is_empty() && sent.revoked_ids == [envelope.id], "{sent:?}");
-        assert_eq!(held().await, Some(vec![]));
+        assert!(sent.approved.is_empty() && sent.envelopes.len() == 1, "{sent:?}");
+    }
+
+    /// **What was given to an app that ships before the giving was recorded counts as given**, and
+    /// what an installed app holds does not.
+    #[tokio::test]
+    async fn a_grant_kept_for_an_app_that_is_not_installed_is_recorded_as_given() {
+        let (tmp, db) = a_person_and_their_database().await;
+        install_at(tmp.path(), &db, ledger("1.0.0", b"one", None), b"one", "/notes").await.expect("installed");
+        let envelope = build_signed_envelope(tmp.path(), OWNER, EDITOR, vec![], &OneKey, GrantLifetime::UntilRevoked).unwrap();
+        grant_db::store_envelope(db.as_ref(), EDITOR, &envelope).await.unwrap();
+        let migration = include_str!("../../../kuserd/migrations_user/0015_shipped_apps_given.sql");
+        sqlx::raw_sql(migration).execute(db.as_ref()).await.unwrap();
+        let given = (ardb::shipped_was_given(&db, EDITOR).await.unwrap(), ardb::shipped_was_given(&db, LEDGER).await.unwrap());
+        assert_eq!(given, (true, false));
+    }
+
+    /// **A first opening that cannot give what the manifest asks fails, says why, and records
+    /// nothing**: where the approval would refuse what is asked, where no app may ask it, where
+    /// there is no key to sign with, and where the record of the giving cannot be written. The
+    /// next opening is still the first.
+    #[tokio::test]
+    async fn a_first_opening_that_cannot_give_what_is_asked_fails_and_records_nothing() {
+        let (tmp, db) = a_person_and_their_database().await;
+        let manifest = the_ledger_ships(tmp.path()).join("manifest.toml");
+        let live = Arc::new(LiveInstances::default());
+        let app = format!("[app]\nid = \"{LEDGER}\"\nname = \"Ledger\"\nversion = \"1\"\n\n[capabilities]\n");
+        let twice = format!("{app}\"files.read\" = [\"/notes\", \"/notes\"]\n");
+        let kept = kotton_schemas::CoreSchema::all().iter().find(|schema| schema.is_kept_from_apps()).unwrap().id();
+        let kept = format!("{app}\"schema.read\" = [\"{kept}\"]\n");
+        let good = std::fs::read_to_string(&manifest).unwrap();
+
+        let no_key = || LaunchHost { secrets: Box::new(NoSecrets), ..a_host(tmp.path(), true) };
+        let any = || a_host(tmp.path(), true);
+        for (toml, host, stuck, why) in [
+            (&twice, any(), false, "never declared"),
+            (&kept, any(), false, "kept from every app"),
+            (&good, no_key(), false, "your key is not here"),
+            (&good, any(), true, "stuck"),
+        ] {
+            std::fs::write(&manifest, toml).unwrap();
+            if stuck {
+                let full = "CREATE TRIGGER stuck BEFORE INSERT ON shipped_apps_given BEGIN SELECT RAISE(ABORT, 'stuck'); END";
+                sqlx::query(full).execute(db.as_ref()).await.unwrap();
+            }
+            let ask = ask_for(LEDGER, &host, (tmp.path(), &db), &live, vec![], OWNER, AskedBy::Terminal);
+            let refused = ask.await.unwrap_err().to_string();
+            assert!(refused.contains(why) && !opened(&host), "{refused}");
+            assert_eq!(recorded(&db).await, (vec![], vec![]), "{why}: something was recorded");
+        }
+        sqlx::query("DROP TRIGGER stuck").execute(db.as_ref()).await.unwrap();
+        let (sent, _) = sent_on_launch(tmp.path(), &db, LEDGER, Some(OWNER), true).await;
+        assert_eq!((sent.approved.len(), sent.envelopes.len()), (1, 1), "a refused opening counted as the first");
+    }
+
+    /// **Opening gives nothing to an app a person installed, and nothing for a person whose keys
+    /// are not loaded.**
+    #[tokio::test]
+    async fn an_opening_gives_nothing_to_an_installed_app_or_for_a_person_who_is_out() {
+        let (tmp, db) = a_person_and_their_database().await;
+        the_ledger_ships(tmp.path());
+        let (sent, _) = sent_on_launch(tmp.path(), &db, LEDGER, Some(OWNER), false).await;
+        assert!(sent.approved.is_empty() && sent.envelopes.is_empty() && !sent.for_a_person, "{sent:?}");
+        assert_eq!(recorded(&db).await, (vec![], vec![]));
+
+        std::fs::remove_dir_all(tmp.path().join("beside")).unwrap();
+        let nothing = ApprovedCapabilities::approved_by_user(vec![]);
+        let (beside, manifest) = (tmp.path().join("beside/apps"), ledger("1.0.0", b"one", None));
+        app_install(&db, tmp.path(), &beside, OWNER, manifest, b"one".to_vec(), None, &OneKey, nothing).await.expect("installed");
+        let before = recorded(&db).await;
+        let (sent, _) = sent_on_launch(tmp.path(), &db, LEDGER, Some(OWNER), true).await;
+        assert!(sent.approved.is_empty() && sent.envelopes.iter().all(|e| e.grants.is_empty()), "{sent:?}");
+        assert_eq!(recorded(&db).await, before, "opening an installed app gave it something");
     }
 
     /// **An app that ships is given no more than its manifest asks**, and where the person's key
@@ -7205,13 +7330,13 @@ desc    = "The folder this editor reads and saves files in."
     /// **Nothing is installed under an id that ships**, an app or a bundle, and the refusal says
     /// why. An id that was installed before one shipped under it **opens neither, whoever asks**,
     /// and is given nothing; what is said names the way out. With the installed one uninstalled
-    /// the one that ships opens, and holds none of the grants the other was given.
+    /// the one that ships opens, and holds what it asks itself and nothing the other was given.
     #[tokio::test]
     async fn an_id_that_is_installed_and_ships_opens_neither_until_the_installed_one_goes() {
         let (tmp, db) = a_person_and_their_database().await;
         a_chain_for_the_person(tmp.path());
         let manifest = ledger("1.0.0", b"installed", Some(1));
-        install_at(tmp.path(), &db, manifest.clone(), b"installed", "/notes").await.expect("nothing ships yet");
+        install_at(tmp.path(), &db, manifest.clone(), b"installed", "/journal").await.expect("nothing ships yet");
         let dir = the_ledger_ships(tmp.path());
         let before = recorded(&db).await;
 
@@ -7233,7 +7358,10 @@ desc    = "The folder this editor reads and saves files in."
         app_uninstall(&db, tmp.path(), LEDGER.into()).await.expect("uninstalled");
         let (sent, _) = sent_on_launch(tmp.path(), &db, LEDGER, Some(OWNER), true).await;
         assert_eq!(PathBuf::from(&sent.wasm_path), dir.join("app.wasm"));
-        assert!(sent.approved.is_empty() && sent.envelopes.is_empty(), "the installed one's grants outlived it: {sent:?}");
+        let held: Vec<_> = sent.approved.iter().map(|g| g.display_string()).collect();
+        let asks = CapabilityGrant::vfs(CapabilityKind::Read, "/notes").display_string();
+        assert_eq!((held, sent.envelopes.len()), (vec![asks], 1), "the installed one's grants outlived it");
+        let before = recorded(&db).await;
 
         let app = install_at(tmp.path(), &db, manifest, b"installed", "/notes").await.unwrap_err();
         let at = tmp.path().to_string_lossy().into_owned();
@@ -7241,7 +7369,7 @@ desc    = "The folder this editor reads and saves files in."
         for refused in [app, bundle.await.unwrap_err()] {
             assert!(refused.to_string().contains("ships with Kotton"), "{refused}");
         }
-        assert_eq!(recorded(&db).await, (vec![], vec![]));
+        assert_eq!(recorded(&db).await, before);
     }
 
     /// **The desk opens an app that ships, and no other.** An app that is installed and does not
@@ -7329,22 +7457,22 @@ desc    = "The folder this editor reads and saves files in."
         assert_eq!(live.window_of(LEDGER, Some("ana")).await, None, "its runner has ended");
     }
 
-    /// **A window that is open for somebody else is not raised**: Ana's ask, at her desk or at
-    /// her terminal, opens a window of her own.
+    /// **A window that is open for somebody else is not raised**: the owner's ask, at their desk or
+    /// at their terminal, opens a window of their own.
     #[cfg(unix)]
     #[tokio::test]
     async fn an_app_that_is_open_for_somebody_else_is_not_raised() {
         let (tmp, db) = a_person_and_their_database().await;
         the_ledger_ships(tmp.path());
-        let desk = Started::new(DESK, Some("ana"));
+        let desk = Started::new(DESK, Some(OWNER));
         for asked_by in [AskedBy::Desk(&desk), AskedBy::Terminal] {
             let host = a_host(tmp.path(), true);
             let live = Arc::new(LiveInstances::default());
             let (_, bos) = kept(&live, LEDGER, Some("bo"), "cat > /dev/null").await;
-            let _no_runner = ask_for(LEDGER, &host, (tmp.path(), &db), &live, vec![], "ana", asked_by).await;
+            let _no_runner = ask_for(LEDGER, &host, (tmp.path(), &db), &live, vec![], OWNER, asked_by).await;
             let calls = host.surface_calls();
             assert!(!calls.contains(&SurfaceCall::Raised(bos)) && !calls.contains(&SurfaceCall::Restored(bos)), "{calls:?}");
-            assert!(opened(&host), "she was opened none of her own: {calls:?}");
+            assert!(opened(&host), "they were opened none of their own: {calls:?}");
         }
     }
 

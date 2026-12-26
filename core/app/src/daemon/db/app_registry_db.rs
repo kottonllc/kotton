@@ -6,6 +6,7 @@
 use super::{db_err, handler_registry_db, role_db};
 use kotton_grant::daemon::db::{grant_db, schema_grants_db};
 use kotton_wire::ipc::InstalledApp;
+use kotton_wire::GrantEnvelope;
 use sqlx::{Row, SqlitePool};
 use std::io;
 use std::sync::Arc;
@@ -62,11 +63,17 @@ pub async fn get_wasm_hash(db: &Arc<SqlitePool>, app_id: &str) -> io::Result<Opt
 }
 
 /// Delete an app's row and everything else recorded under its id, all or none: its grants and
-/// how long each lasts, its schema grants, the schemas it handles, and its roles.
+/// how long each lasts, that it was given any while it shipped, its schema grants, the schemas it
+/// handles, and its roles.
 pub async fn delete_app(db: &Arc<SqlitePool>, app_id: &str) -> io::Result<()> {
     let mut tx = db.begin().await.map_err(db_err)?;
     grant_db::delete_envelopes_for_app(&mut *tx, app_id).await?;
     grant_db::delete_lifetimes_for_app(&mut *tx, app_id).await?;
+    sqlx::query("DELETE FROM shipped_apps_given WHERE app_id = ?")
+        .bind(app_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(db_err)?;
     schema_grants_db::delete_all_for_app(&mut *tx, app_id).await?;
     handler_registry_db::delete_all_for_app(&mut *tx, app_id).await?;
     role_db::delete_all_for_app(&mut *tx, app_id).await?;
@@ -91,6 +98,30 @@ pub async fn clear_reach(db: &Arc<SqlitePool>, app_id: &str) -> io::Result<()> {
     .await
     .map_err(db_err)?;
     tx.commit().await.map_err(db_err)
+}
+
+/// Record `envelope` as what the app that ships as `app_id` holds, in place of any before it, and
+/// that the app was given it ([`shipped_was_given`]): all or none.
+pub async fn give_shipped(db: &Arc<SqlitePool>, app_id: &str, envelope: &GrantEnvelope) -> io::Result<()> {
+    let mut tx = db.begin().await.map_err(db_err)?;
+    grant_db::delete_envelopes_for_app(&mut *tx, app_id).await?;
+    grant_db::store_envelope(&mut *tx, app_id, envelope).await?;
+    sqlx::query("INSERT OR IGNORE INTO shipped_apps_given (app_id) VALUES (?)")
+        .bind(app_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(db_err)?;
+    tx.commit().await.map_err(db_err)
+}
+
+/// Whether the person was ever given grants for the app that ships as `app_id`, whatever has
+/// become of them since.
+pub async fn shipped_was_given(db: &Arc<SqlitePool>, app_id: &str) -> io::Result<bool> {
+    sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM shipped_apps_given WHERE app_id = ?)")
+        .bind(app_id)
+        .fetch_one(db.as_ref())
+        .await
+        .map_err(db_err)
 }
 
 /// Retrieve a single app. Returns `None` if not found.
