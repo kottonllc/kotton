@@ -702,10 +702,6 @@ pub(crate) async fn load_users_on_startup(
 
     let mut loaded = Vec::new();
     for user_record in registry.users.iter().filter(|u| serving(u)) {
-        // No device keeps a share of the identity's key: the names written for a
-        // share, a package, a join's key and its delegation are deleted as the
-        // person is loaded, and nothing reads or writes them.
-        kotton_identity::provisioning::delete_what_an_earlier_build_wrote(rt.secrets(), &user_record.user_id);
         let user_dir = rt.base_dir().join("users").join(&user_record.user_id);
         // Keys the store could not read load the user **keyless** — the state a
         // locked account boots into, and nothing in it writes or
@@ -982,20 +978,18 @@ fn add_recovery_phrase_proved_by(
 /// would otherwise be kept by nobody.
 ///
 /// **The key it retires is read once.** For a person with a vault it is read
-/// from memory custody alone ([`ProvisioningHost::held_identity_key`]), whatever
-/// the platform's store holds, and that read is the proof the person is held;
+/// from memory custody ([`ProvisioningHost::held_identity_key`]), and that read is
+/// the proof the person is held;
 /// a person with none is refused, with nothing changed: this device would have
 /// nowhere sealed to keep the new key. It is handed to
-/// [`rotate_identity_to_key`], which keeps it sealed to the new key and reads no
-/// store for it. **The new key of a person with a vault goes to memory custody
-/// alone**, replaced in their entry where custody still holds them
+/// [`rotate_identity_to_key`], which keeps it sealed to the new key. **The new key
+/// of a person with a vault goes to memory custody alone**, replaced in their entry where custody still holds them
 /// ([`NewKeyGoes::MemoryWhereHeld`]), and written nowhere where it does not:
 /// their staged vault seals it, the key log decides that vault is the vault, and
 /// the next unlock restores it. So whenever custody ends the person's unlock, the
 /// rotation is either refused with nothing changed, where the end comes before
-/// the staged vault is written, or lands with the key it retired kept, its
-/// vault sealing the new key, and nothing of the person's in the platform's
-/// store.
+/// the staged vault is written, or lands with the key it retired kept and its
+/// vault sealing the new key.
 ///
 /// **The recovery copies follow the log.** Once the rotation is in the key log, the file of
 /// sealed copies is written with the copy under the words used and those under words the log
@@ -1088,7 +1082,6 @@ pub async fn rotate_identity_via_mnemonic(
 
     let rotated = rotate_identity_to_key(
         rt.base_dir(),
-        rt.secrets(),
         user_id,
         recovery_key,
         &new_sk,
@@ -1194,7 +1187,6 @@ pub(crate) fn key_being_retired(text: &str) -> Result<ed25519_dalek::SigningKey>
 /// read that could not answer has already refused the rotation.
 pub async fn rotate_identity_to_key(
     base_dir: &Path,
-    secrets: &dyn SecretsStore,
     user_id: &str,
     recovery_key: &str,
     new_sk: &ed25519_dalek::SigningKey,
@@ -1261,12 +1253,6 @@ pub async fn rotate_identity_to_key(
     // behind is one no current key reads, and the next rotation drops it.
     if let Err(e) = kotton_identity::retired_keys::settle(base_dir, user_id, new_sk) {
         tracing::warn!(user_id = %user_id, "could not settle retired identity keys: {e}");
-    }
-
-    // What an earlier build wrote under for this person is deleted here too, as
-    // at a load, an unlock and a removal: nothing reads or writes it.
-    for label in kdf_labels::written_by_an_earlier_build(user_id) {
-        let _ = secrets.delete_secret(&label);
     }
 
     Ok(Rotation { event: rotation, words_retired })
@@ -1350,7 +1336,7 @@ fn remove_what_is_kept(rt: &dyn ProvisioningHost, user_id: &str) -> Result<()> {
     let copy_secrets = kotton_identity::provisioning::copy_secrets_of(rt.base_dir(), user_id);
     remove_the_directory(&user_dir)?;
 
-    // Purge EVERY per-user secret from the keychain, so removing a user leaves no
+    // Remove EVERY per-user secret custody keeps, so removing a user leaves no
     // trace (the PIN vault + recovery bundle are files in the user dir, removed
     // above): their device key by its own removal, and then the list. Best-effort
     // per label of the list — a missing entry is not an error. The device-level
@@ -1372,9 +1358,9 @@ fn remove_what_is_kept(rt: &dyn ProvisioningHost, user_id: &str) -> Result<()> {
 /// refused it, after the list has run.
 ///
 /// What a person's removal calls, here and at a vault, with the copy secrets their copies name
-/// read from their directory now. A device with no runtime makes the same removals by
-/// [`kotton_identity::provisioning::remove_person_secrets_at_rest`], and its wipe removes the
-/// device's store, and every copy secret in it, with the base directory.
+/// read from their directory now. A whole device's wipe (`kotton device reset`) removes the base
+/// directory, and with it the device's store and every copy secret in it: nothing is kept
+/// outside.
 pub fn remove_person_secrets(rt: &dyn ProvisioningHost, user_id: &str) -> Result<()> {
     remove_person_secrets_named(rt, user_id, kotton_identity::provisioning::copy_secrets_of(rt.base_dir(), user_id))
 }
@@ -1411,8 +1397,6 @@ mod tests {
 
     async fn make_runtime(temp: &TempDir) -> DeviceRuntime {
         let config = crate::config::RuntimeConfig::default();
-        // MemorySecrets avoids touching the OS keychain (macOS Keychain requires
-        // interactive auth in CI, causing indefinite hangs).
         let secrets = std::sync::Arc::new(kotton_secret::MemorySecrets::new());
         DeviceRuntime::new_with_secrets(temp.path().to_path_buf(), config, secrets)
             .await
@@ -1489,48 +1473,6 @@ mod tests {
         assert_eq!(ids, ["alice"], "matching by DID works, and scopes just as tightly");
     }
 
-    /// No device keeps a share of the identity's key (decision e): what an earlier build
-    /// wrote for a person's share, package, join key and delegation is deleted, by name,
-    /// when the person is loaded, from the platform's store and from what the running
-    /// store reads; an entry under any other name is left as it is.
-    #[tokio::test]
-    async fn what_an_earlier_build_wrote_for_a_share_is_deleted_when_the_person_is_loaded() {
-        let temp = TempDir::new().unwrap();
-        let platform: std::sync::Arc<dyn kotton_sys::secret::SecretsStore + Send + Sync> =
-            std::sync::Arc::new(kotton_secret::MemorySecrets::new());
-        {
-            let rt = DeviceRuntime::new_with_secrets(
-                temp.path().to_path_buf(),
-                crate::config::RuntimeConfig::default(),
-                std::sync::Arc::clone(&platform),
-            )
-            .await
-            .unwrap();
-            create_user(&rt, "alice", TEST_PASSPHRASE).await.unwrap();
-        }
-        let earlier = kotton_common::crypto::kdf_labels::written_by_an_earlier_build("alice");
-        for label in &earlier {
-            platform.set_secret(label, &"5e".repeat(32)).unwrap();
-        }
-        let other = "kotton:an_entry_of_another_name:alice";
-        platform.set_secret(other, "kept").unwrap();
-
-        let rt = DeviceRuntime::new_with_secrets(
-            temp.path().to_path_buf(),
-            crate::config::RuntimeConfig::default(),
-            std::sync::Arc::clone(&platform),
-        )
-        .await
-        .unwrap();
-        let loaded = rt.load_users().await.unwrap();
-        assert!(loaded.iter().any(|(id, _)| id == "alice"), "alice is loaded");
-        for label in &earlier {
-            assert_eq!(platform.get_secret(label).unwrap(), None, "the platform's store keeps {label}");
-            assert_eq!(rt.secrets().get_secret(label).unwrap(), None, "the running store reads {label}");
-        }
-        assert_eq!(platform.get_secret(other).unwrap().as_deref(), Some("kept"), "only the four names are deleted");
-    }
-
     /// A principal-scoped process does not mint other users.
     /// Creating its own (first boot of a supervised daemon) still works.
     #[tokio::test]
@@ -1588,15 +1530,12 @@ mod tests {
     }
 
     /// The sealed-replication domain gate is only truthful if the advertised domain derives
-    /// from the key the stores actually seal with. OS keychain entries are
-    /// keyed by user_id alone and machine-global, so a second daemon on the
-    /// same machine re-creating the same user_id rewrites them under a live
-    /// runtime. If the domain id followed the keychain, this node would
-    /// advertise one domain while sealing in another — its blobs would pass a
-    /// receiver's domain gate and land unopenable, the exact failure
-    /// `two_node_transfer` surfaced.
+    /// from the key the stores actually seal with. If it followed what custody
+    /// answers and a live runtime sealed under another key, this node would
+    /// advertise one domain while sealing in another: its blobs would pass a
+    /// receiver's domain gate and land unopenable.
     #[tokio::test]
-    async fn domain_id_follows_the_live_runtime_not_the_keychain() {
+    async fn domain_id_follows_the_live_runtime_not_custody() {
         let temp = TempDir::new().unwrap();
         let rt = make_runtime(&temp).await;
         let (_, alice_rt) = create_user(&rt, "alice", TEST_PASSPHRASE).await.unwrap();
@@ -1940,10 +1879,8 @@ mod tests {
     /// **The full cold-start cycle.** Create with a credential, lose every
     /// plaintext root, unlock with the credential, and read the data back.
     ///
-    /// Written to settle whether `create_user` may purge the platform's
-    /// plaintext copies the way `set_user_pin` does. The worry was that purging
-    /// makes a restart need an unlock that nothing can perform — so this drives
-    /// the mechanism directly rather than reasoning about it.
+    /// A person's roots are in memory and their sealed copy alone, so a restart
+    /// needs an unlock; this drives that unlock.
     #[tokio::test]
     async fn a_purged_account_comes_back_with_its_credential() {
         let temp = TempDir::new().unwrap();
@@ -2000,44 +1937,36 @@ mod tests {
 
     /// **A create and a change of passphrase ask no store for a key of hers.** Alice is created
     /// and her passphrase changed over a store that keeps every read and write asked of it:
-    /// none is of a label but the device's own, on custody as `kuserd` has it and on custody
-    /// that would let one through. Started again with nobody unlocked, the install holds,
-    /// outside her sealed copy, the device's own entry alone, a write of an entry of hers is
-    /// refused, and the new passphrase opens her keys, the ones made at the create.
+    /// none is asked, custody taking hers into memory and the device's own to the device's
+    /// store. Started again with nobody unlocked, the store holds nothing, a write of an entry
+    /// of hers is refused, and the new passphrase opens her keys, the ones made at the create.
     #[tokio::test]
     async fn a_create_and_a_passphrase_change_ask_no_store_for_a_persons_key() {
         use crate::users::asked_store::{a_persons_device, AskedStore};
         const CHANGED: &str = "velvet-hospital-canyon-fish-orbit";
-        for as_kuserd in [true, false] {
-            let temp = TempDir::new().unwrap();
-            let store = Arc::new(AskedStore::default());
-            let rt = if as_kuserd {
-                a_persons_device(temp.path(), &store).await
-            } else {
-                DeviceRuntime::new_with_secrets(temp.path().to_path_buf(), Default::default(), Arc::clone(&store) as _).await.unwrap()
-            };
-            create_user(&rt, "alice", TEST_PASSPHRASE).await.unwrap();
-            kotton_identity::provisioning::set_user_pin(&rt, "alice", CHANGED).await.unwrap();
-            assert_eq!(store.asked_of_a_persons(), [], "as kuserd: {as_kuserd}");
-            let made = held_roots(&rt, "alice");
-            drop(rt);
+        let temp = TempDir::new().unwrap();
+        let store = Arc::new(AskedStore::default());
+        let rt = a_persons_device(temp.path(), &store).await;
+        create_user(&rt, "alice", TEST_PASSPHRASE).await.unwrap();
+        kotton_identity::provisioning::set_user_pin(&rt, "alice", CHANGED).await.unwrap();
+        assert_eq!(store.asked_of_a_persons(), []);
+        let made = held_roots(&rt, "alice");
+        drop(rt);
 
-            let rt = a_persons_device(temp.path(), &store).await;
-            assert_eq!(rt.load_users().await.unwrap().len(), 1);
-            assert_eq!(store.holds(), [kdf_labels::device_operational_key()], "as kuserd: {as_kuserd}");
-            assert_eq!(store.asked_of_a_persons(), [], "a start asked: as kuserd: {as_kuserd}");
-            for (label, value) in &made {
-                assert_eq!(rt.secrets().get_secret(label).unwrap(), None, "{label} reads with nobody unlocked");
-                assert!(rt.secrets().set_secret(label, value).is_err(), "{label} was kept with nobody unlocked");
-            }
-            assert!(kotton_identity::provisioning::store_device_key(&rt, "alice", &kotton_identity::provisioning::make_device_key()).is_err());
-            assert_eq!(store.holds(), [kdf_labels::device_operational_key()]);
-
-            assert!(kotton_identity::provisioning::unlock_with_pin(&rt, "alice", TEST_PASSPHRASE).await.is_err(), "the old one opens");
-            kotton_identity::provisioning::unlock_with_pin(&rt, "alice", CHANGED).await.unwrap();
-            assert_eq!(held_roots(&rt, "alice"), made, "other keys than the create's");
-            assert!(kotton_identity::provisioning::read_device_key(&rt, "alice").unwrap().is_some());
+        let rt = a_persons_device(temp.path(), &store).await;
+        assert_eq!(rt.load_users().await.unwrap().len(), 1);
+        assert_eq!(store.holds(), Vec::<String>::new());
+        assert_eq!(store.asked_of_a_persons(), [], "a start asked");
+        for (label, value) in &made {
+            assert_eq!(rt.secrets().get_secret(label).unwrap(), None, "{label} reads with nobody unlocked");
+            assert!(rt.secrets().set_secret(label, value).is_err(), "{label} was kept with nobody unlocked");
         }
+        assert_eq!(store.holds(), Vec::<String>::new());
+
+        assert!(kotton_identity::provisioning::unlock_with_pin(&rt, "alice", TEST_PASSPHRASE).await.is_err(), "the old one opens");
+        kotton_identity::provisioning::unlock_with_pin(&rt, "alice", CHANGED).await.unwrap();
+        assert_eq!(held_roots(&rt, "alice"), made, "other keys than the create's");
+        assert!(kotton_identity::provisioning::read_device_key(&rt, "alice").unwrap().is_some());
     }
 
     /// **A create that fails leaves no person and no key**: where the seal cannot be written,
@@ -2552,86 +2481,8 @@ mod tests {
         assert_nothing_written(&before, &what_a_phrase_login_could_write(&rt, "alice"));
     }
 
-    /// **A phrase login for a resident user whose master secret the store cannot
-    /// read refuses, and writes no root over it.** Taking the unreadable read
-    /// for "locked" sent this branch to the recovery bundle and
-    /// `store_operational_roots`, which writes all three labels — a write under
-    /// the label it could not read. A person with no sealed copy on the device,
-    /// whose roots are read from the platform's store.
-    #[tokio::test]
-    async fn a_resident_phrase_login_that_cannot_read_the_master_secret_writes_no_root() {
-        use kotton_sys::secret::{SecretsError, SecretsResult, SecretsStore};
-        use std::sync::atomic::{AtomicBool, Ordering};
-        use std::sync::Mutex;
-
-        /// A platform store whose master-secret read fails once `broken` is set,
-        /// and which records every root label written after that.
-        #[derive(Default)]
-        struct MasterUnreadable {
-            inner: kotton_secret::MemorySecrets,
-            broken: AtomicBool,
-            written: Mutex<Vec<String>>,
-        }
-        impl SecretsStore for MasterUnreadable {
-            fn get_secret(&self, key: &str) -> SecretsResult<Option<String>> {
-                if self.broken.load(Ordering::SeqCst) && key == kdf_labels::master_secret_keychain_key("alice") {
-                    return Err(SecretsError::Storage("the keychain did not answer".into()));
-                }
-                self.inner.get_secret(key)
-            }
-            fn set_secret(&self, key: &str, value: &str) -> SecretsResult<()> {
-                if self.broken.load(Ordering::SeqCst) {
-                    self.written.lock().unwrap().push(key.to_string());
-                }
-                self.inner.set_secret(key, value)
-            }
-            fn delete_secret(&self, key: &str) -> SecretsResult<()> {
-                self.inner.delete_secret(key)
-            }
-        }
-
-        let temp = TempDir::new().unwrap();
-        let platform = std::sync::Arc::new(MasterUnreadable::default());
-        let rt = DeviceRuntime::new_with_secrets(
-            temp.path().to_path_buf(),
-            crate::config::RuntimeConfig::default(),
-            platform.clone(),
-        )
-        .await
-        .unwrap();
-        let (_, alice) = create_user(&rt, "alice", TEST_PASSPHRASE).await.unwrap();
-        let phrase = add_recovery_phrase(rt.base_dir(), rt.secrets(), "alice")
-            .await
-            .expect("adding a recovery phrase");
-        let identity_key = rt
-            .secrets()
-            .get_secret(&kdf_labels::identity_signing_key("alice"))
-            .unwrap()
-            .expect("the identity key is held");
-        // Out of memory custody and with no sealed copy, so every read reaches the
-        // platform; the identity key kept there, as a keychain holds it, and the
-        // master secret's read failing — a keychain that answers for one entry and
-        // not another.
-        assert!(rt.custody().lock_identity("alice"));
-        assert!(kotton_identity::provisioning::remove_sealed_copy(&rt, "alice").unwrap(), "her copy, the premise");
-        platform.inner.set_secret(&kdf_labels::identity_signing_key("alice"), &identity_key).unwrap();
-        platform.broken.store(true, Ordering::SeqCst);
-
-        let refused = login_with_recovery_key(&rt, &phrase, None, None, Some(alice)).await;
-        let err = match refused {
-            Ok(_) => panic!("a master secret the store cannot read must refuse the login"),
-            Err(e) => format!("{e:#}"),
-        };
-        assert!(err.contains("the keychain did not answer"), "the read's error is named: {err}");
-        assert_eq!(
-            *platform.written.lock().unwrap(),
-            Vec::<String>::new(),
-            "a root was written over a master secret the store could not read"
-        );
-    }
-
     /// What memory custody holds of `user_id`'s three roots, by label, read
-    /// through custody's own read of what it holds, which never asks the platform.
+    /// through custody's own read of what it holds.
     fn held_roots(rt: &DeviceRuntime, user_id: &str) -> Vec<(String, String)> {
         [
             kdf_labels::master_secret_keychain_key(user_id),
@@ -2646,14 +2497,12 @@ mod tests {
         .collect()
     }
 
-    /// **A store loaded for a person with a sealed copy holds a key only while
-    /// custody holds their roots.** Alice has a sealed copy, and bob, whose copy
-    /// is removed, as a device that joined him keeps none; both people's three
-    /// roots are in the platform's store and memory holds none. A store loaded at
-    /// start and one reloaded hold no key for alice and one for bob, from the
-    /// platform, as before; once alice's roots are held in memory, hers hold one.
+    /// **A store loaded for a person holds a key only while custody holds their roots.**
+    /// Alice has a sealed copy, and bob, whose copy is removed, none; both are locked, and a
+    /// store beneath custody holds both people's three roots. A store loaded at start and one
+    /// reloaded hold no key for either; once alice's roots are held in memory, hers hold one.
     #[tokio::test]
-    async fn a_store_is_keyed_for_a_person_with_a_sealed_copy_only_while_custody_holds_their_roots() {
+    async fn a_store_is_keyed_for_a_person_only_while_custody_holds_their_roots() {
         use kotton_sys::secret::SecretsStore as _;
         let temp = TempDir::new().unwrap();
         let platform = std::sync::Arc::new(kotton_secret::MemorySecrets::new());
@@ -2677,10 +2526,10 @@ mod tests {
         };
 
         let loaded = rt.load_users().await.unwrap();
-        assert!(!keyed_at_load(&loaded, "alice"), "alice's store loaded at start holds a key from the platform");
-        assert!(keyed_at_load(&loaded, "bob"), "bob's store loaded at start holds no key");
-        assert!(rt.reload_user_runtime("alice").await.unwrap().sealing_keys().is_none(), "alice's reload holds a key");
-        assert!(rt.reload_user_runtime("bob").await.unwrap().sealing_keys().is_some(), "bob's reload holds none");
+        for who in ["alice", "bob"] {
+            assert!(!keyed_at_load(&loaded, who), "{who}'s store loaded at start holds a key from beneath custody");
+            assert!(rt.reload_user_runtime(who).await.unwrap().sealing_keys().is_none(), "{who}'s reload holds a key");
+        }
 
         for (label, value) in &alice {
             rt.custody().take_from_copy(label, value).unwrap();
@@ -2691,7 +2540,7 @@ mod tests {
     }
 
     /// **A login by recovery key opens no store for a locked person with a sealed
-    /// copy.** Alice is locked, with her roots in the platform's store and a copy
+    /// copy.** Alice is locked, with her roots in the store beneath custody and a copy
     /// sealed under her phrase on the device. The login, with her store resident
     /// and with none, refuses, writes no root label and returns no store.
     #[tokio::test]
@@ -2710,7 +2559,7 @@ mod tests {
         }
     }
 
-    /// A platform store that records every root label written to it.
+    /// A store beneath custody that records every root label written to it.
     #[derive(Default)]
     struct RecordsRoots {
         inner: kotton_secret::MemorySecrets,
@@ -2817,9 +2666,7 @@ mod tests {
 
     /// **A login by recovery key keeps no key for a resident person whose roots are
     /// not open.** Alice is resident, her phrase proves, and her master secret is not
-    /// held: with a sealed copy standing, and, in a run of its own, with no copy and
-    /// her identity key and content key in the platform's store as a keychain keeps
-    /// them. Each login refuses, writes no root label, takes nothing into custody,
+    /// held: with a sealed copy standing, and, in a run of its own, with no copy. Each login refuses, writes no root label, takes nothing into custody,
     /// makes no store and changes nothing else a login could write. The first names
     /// the unlock and the recovery, the second the recovery alone.
     #[tokio::test]
@@ -2832,16 +2679,10 @@ mod tests {
         refused_keeping_nothing("a copy stands", &rt, &platform, &before, &directory, refused, what, &[UNLOCK, RECOVER], &[SET_PASSPHRASE]);
 
         let temp = TempDir::new().unwrap();
-        let (rt, platform, resident, phrase, roots) = alice_locked_on_a_recording_store(&temp).await;
+        let (rt, platform, resident, phrase, _) = alice_locked_on_a_recording_store(&temp).await;
         assert!(kotton_identity::provisioning::remove_sealed_copy(&rt, "alice").unwrap(), "her copy, the premise");
-        for (label, value) in &roots {
-            if *label != kdf_labels::master_secret_keychain_key("alice") {
-                platform.inner.set_secret(label, value).unwrap();
-            }
-        }
-        platform.written.lock().unwrap().clear();
         let (before, directory) = (what_a_phrase_login_could_write(&rt, "alice"), their_directory(&rt, "alice"));
-        assert!(before[0].1.is_none() && before[2].1.is_some(), "no master secret reads and the identity key does");
+        assert!(before.iter().take(3).all(|(_, v)| v.is_none()), "nothing of her roots reads");
         assert!(before[5].1.is_some(), "a copy sealed under her phrase is on the device");
         let refused = login_with_recovery_key(&rt, &phrase, None, None, Some(resident)).await;
         refused_keeping_nothing("no copy", &rt, &platform, &before, &directory, refused, what, &[RECOVER], &[UNLOCK, SET_PASSPHRASE]);
@@ -2849,12 +2690,10 @@ mod tests {
 
     /// **A login by recovery key keeps no key for a person who is not resident.**
     /// Alice is registered here and not resident, and her phrase proves: with a sealed
-    /// copy standing; with no copy and her three roots in the platform's store, as an
-    /// install made before a passphrase was asked at create keeps them; and with no
-    /// copy and nothing of hers readable. Each login refuses, writes no root label,
+    /// copy standing, and with no copy and nothing of hers readable. Each login refuses, writes no root label,
     /// takes nothing into custody, makes no store and changes nothing else a login
     /// could write, and says she is not loaded here. The first names the unlock and
-    /// the recovery, the other two the recovery alone.
+    /// the recovery, the second the recovery alone.
     #[tokio::test]
     async fn a_login_by_recovery_key_for_a_person_not_resident_keeps_no_key() {
         let what = "'alice' is not loaded on this device";
@@ -2865,23 +2704,14 @@ mod tests {
         let refused = login_with_recovery_key(&rt, &phrase, Some("alice"), None, None).await;
         refused_keeping_nothing("a copy stands", &rt, &platform, &before, &directory, refused, what, &[UNLOCK, RECOVER], &[SET_PASSPHRASE]);
 
-        for unsealed in [true, false] {
-            let how = if unsealed { "three roots unsealed" } else { "nothing readable" };
-            let temp = TempDir::new().unwrap();
-            let (rt, platform, resident, phrase, roots) = alice_locked_on_a_recording_store(&temp).await;
-            drop(resident);
-            assert!(kotton_identity::provisioning::remove_sealed_copy(&rt, "alice").unwrap(), "her copy, the premise");
-            if unsealed {
-                for (label, value) in &roots {
-                    platform.inner.set_secret(label, value).unwrap();
-                }
-            }
-            platform.written.lock().unwrap().clear();
-            let (before, directory) = (what_a_phrase_login_could_write(&rt, "alice"), their_directory(&rt, "alice"));
-            assert!(before.iter().take(3).all(|(_, v)| v.is_some() == unsealed), "{how}: what reads of her roots");
-            let refused = login_with_recovery_key(&rt, &phrase, Some("alice"), None, None).await;
-            refused_keeping_nothing(how, &rt, &platform, &before, &directory, refused, what, &[RECOVER], &[UNLOCK, SET_PASSPHRASE]);
-        }
+        let temp = TempDir::new().unwrap();
+        let (rt, platform, resident, phrase, _) = alice_locked_on_a_recording_store(&temp).await;
+        drop(resident);
+        assert!(kotton_identity::provisioning::remove_sealed_copy(&rt, "alice").unwrap(), "her copy, the premise");
+        let (before, directory) = (what_a_phrase_login_could_write(&rt, "alice"), their_directory(&rt, "alice"));
+        assert!(before.iter().take(3).all(|(_, v)| v.is_none()), "nothing of her roots reads");
+        let refused = login_with_recovery_key(&rt, &phrase, Some("alice"), None, None).await;
+        refused_keeping_nothing("no copy", &rt, &platform, &before, &directory, refused, what, &[RECOVER], &[UNLOCK, SET_PASSPHRASE]);
     }
 
     /// **A login by recovery key claims a name this device holds nothing under and
@@ -3011,34 +2841,17 @@ mod tests {
             self.call("replace_held_identity_key");
             self.rt().replace_held_identity_key(user_id, value)
         }
-        fn clear_on_platform(&self, label: &str) -> Result<()> {
-            self.call("clear_on_platform");
-            ProvisioningHost::clear_on_platform(self.rt(), label)
-        }
         fn read_device_key_root(
             &self,
             label: &str,
-            from: kotton_secret::ReadsFrom,
             token: &kotton_identity::provisioning::ReadFromProvisioning,
         ) -> Result<Option<kotton_secret::DeviceKeyRoot>> {
             self.call("read_device_key_root");
-            self.rt().read_device_key_root(label, from, token)
-        }
-        fn keep_device_key_root(&self, label: &str, value: &str, token: &kotton_identity::provisioning::FromProvisioning) -> Result<()> {
-            self.call("keep_device_key_root");
-            self.rt().keep_device_key_root(label, value, token)
-        }
-        fn adopt_device_key_root(&self, label: &str, token: &kotton_identity::provisioning::FromProvisioning) -> Result<bool> {
-            self.call("adopt_device_key_root");
-            self.rt().adopt_device_key_root(label, token)
+            self.rt().read_device_key_root(label, token)
         }
         fn take_device_key_from_copy(&self, label: &str, value: &str, token: &kotton_identity::provisioning::FromProvisioning) -> Result<()> {
             self.call("take_device_key_from_copy");
             self.rt().take_device_key_from_copy(label, value, token)
-        }
-        fn clear_device_key_on_platform(&self, label: &str, token: &kotton_identity::provisioning::FromProvisioning) -> Result<()> {
-            self.call("clear_device_key_on_platform");
-            self.rt().clear_device_key_on_platform(label, token)
         }
         fn remove_device_key_root(&self, label: &str, token: &kotton_identity::provisioning::FromProvisioning) -> Result<()> {
             self.call("remove_device_key_root");
@@ -3078,7 +2891,7 @@ mod tests {
         }
     }
 
-    /// A runtime over a platform's store the case keeps, alice created in it with a
+    /// A runtime over a store beneath custody the case keeps, alice created in it with a
     /// recovery phrase; with her copy in the listed form where `listed`.
     async fn alice_with_a_sealed_copy(
         temp: &TempDir,
@@ -3116,9 +2929,9 @@ mod tests {
         (rt, platform, phrase)
     }
 
-    /// What the platform's store holds of `user`'s identity key, master secret, data
-    /// key and device key, read beneath custody.
-    fn on_the_platform(platform: &kotton_secret::MemorySecrets, user: &str) -> Vec<String> {
+    /// What the store beneath custody holds of `user`'s identity key, master secret,
+    /// data key and device key.
+    fn beneath_custody(platform: &kotton_secret::MemorySecrets, user: &str) -> Vec<String> {
         [
             kdf_labels::identity_signing_key(user),
             kdf_labels::master_secret_keychain_key(user),
@@ -3132,12 +2945,12 @@ mod tests {
 
     /// **A rotation keeps the key it retires whenever the person's unlock ends.**
     /// Alice has a sealed copy, in each form, a recovery phrase and an open
-    /// unlock, and the platform's store holds nothing of hers. One run with no end
+    /// unlock, and the store beneath custody holds nothing of hers. One run with no end
     /// counts the calls that reach custody, `n`; then, for each `k` from 1 to `n`,
     /// on a device made new, her deadline is set into the past before call `k`.
     /// Each run is refused with nothing changed, or rotated with the key it
     /// retired kept, the sealed copy opening to the key the log installs and an
-    /// unlock holding it; in both, the platform's store holds nothing of hers and
+    /// unlock holding it; in both, the store beneath custody holds nothing of hers and
     /// her end is named once. Every `k` at or before the read of the key it
     /// retires is refused, every `k` from the placing of the new key on is
     /// rotated, and both occur.
@@ -3166,7 +2979,7 @@ mod tests {
                 let run = format!("{form}, the end before call {k} ({})", names[k - 1]);
                 let temp = TempDir::new().unwrap();
                 let (rt, platform, phrase) = alice_with_a_sealed_copy(&temp, listed).await;
-                assert_eq!(on_the_platform(&platform, "alice"), Vec::<String>::new(), "{run}: the premise");
+                assert_eq!(beneath_custody(&platform, "alice"), Vec::<String>::new(), "{run}: the premise");
                 let held_before = held_signing_key(&rt, "alice");
                 let chain_before = kel_store::load_chain(rt.base_dir(), "alice").unwrap().len();
                 let user_dir = rt.base_dir().join("users").join("alice");
@@ -3174,7 +2987,7 @@ mod tests {
                 let answer =
                     rotate_identity_via_mnemonic(&CaseHost::over(&ends), "alice", &phrase, Some(TEST_PASSPHRASE)).await;
 
-                assert_eq!(on_the_platform(&platform, "alice"), Vec::<String>::new(), "{run}: the platform's store");
+                assert_eq!(beneath_custody(&platform, "alice"), Vec::<String>::new(), "{run}: the store beneath custody");
                 assert_eq!(rt.custody().ending(kotton_common::time::now_secs()), vec!["alice".to_string()], "{run}: her end");
                 match answer {
                     Err(_) => {
@@ -3198,7 +3011,7 @@ mod tests {
                         assert_eq!(sealed.identity_key, held.to_bytes(), "{run}: the sealed copy");
                         let kept = kotton_identity::retired_keys::open(rt.base_dir(), "alice", &held).unwrap();
                         assert!(kept.iter().any(|key| key.to_bytes() == held_before.to_bytes()), "{run}: the key it retired is kept");
-                        assert_eq!(on_the_platform(&platform, "alice"), Vec::<String>::new(), "{run}: after the unlock");
+                        assert_eq!(beneath_custody(&platform, "alice"), Vec::<String>::new(), "{run}: after the unlock");
                     }
                 }
             }
@@ -3206,17 +3019,17 @@ mod tests {
         }
     }
 
-    /// **A locked person whose platform's store kept an identity key is refused a
-    /// rotation.** Alice is locked, and the platform's store beneath custody holds a
+    /// **A locked person is refused a rotation, whatever lies beneath custody.**
+    /// Alice is locked, and the store beneath custody holds a
     /// key under her identity key's label. The rotation is refused as locked, the
     /// key log and the sealed copy are as they were, and the rotation asked the
-    /// platform's store nothing under that label.
+    /// store beneath custody nothing under that label.
     #[tokio::test]
-    async fn a_locked_person_whose_platform_kept_an_identity_key_is_refused_a_rotation() {
+    async fn a_locked_person_is_refused_a_rotation_whatever_lies_beneath_custody() {
         use kotton_sys::secret::{SecretsResult, SecretsStore};
         use std::sync::Mutex;
 
-        /// A platform's store that records the label of every call.
+        /// A store beneath custody that records the label of every call.
         #[derive(Default)]
         struct Recording {
             inner: kotton_secret::MemorySecrets,
@@ -3261,14 +3074,14 @@ mod tests {
 
         let err = refused.expect_err("a locked person is refused a rotation");
         assert!(err.to_string().contains("locked"), "the refusal names the lock: {err}");
-        assert!(!platform.asked.lock().unwrap().contains(&label), "the platform's store was asked under her identity key's label");
+        assert!(!platform.asked.lock().unwrap().contains(&label), "the store beneath custody was asked under her identity key's label");
         assert_eq!(kel_store::load_chain(rt.base_dir(), "alice").unwrap().len(), chain_before, "the key log");
         assert_eq!(std::fs::read(&vault).unwrap(), vault_before, "the sealed copy");
-        assert_eq!(platform.inner.get_secret(&label).unwrap(), Some(hex::encode(held.to_bytes())), "the platform's key");
+        assert_eq!(platform.inner.get_secret(&label).unwrap(), Some(hex::encode(held.to_bytes())), "the key beneath custody");
     }
 
-    /// Alice with no sealed copy, locked, her three roots in the platform's store
-    /// beneath custody, as a device holds a person who never set a credential here.
+    /// Alice with no sealed copy, locked, her three roots in the store
+    /// beneath custody, which no read of hers asks.
     async fn alice_with_no_sealed_copy(temp: &TempDir) -> (DeviceRuntime, std::sync::Arc<kotton_secret::MemorySecrets>, String) {
         let (rt, platform, phrase) = alice_with_a_sealed_copy(temp, false).await;
         let roots = held_roots(&rt, "alice");
@@ -3496,7 +3309,6 @@ mod tests {
         .unwrap();
         rotate_identity_to_key(
             rt.base_dir(),
-            rt.secrets(),
             "alice",
             &phrase,
             &new_sk,
@@ -3547,7 +3359,6 @@ mod tests {
         .unwrap();
         rotate_identity_to_key(
             rt.base_dir(),
-            rt.secrets(),
             "alice",
             &phrase,
             &new_sk,
@@ -3612,7 +3423,6 @@ mod tests {
         .unwrap();
         rotate_identity_to_key(
             rt.base_dir(),
-            rt.secrets(),
             "alice",
             &phrase,
             &installed,
@@ -3958,7 +3768,7 @@ mod tests {
         );
     }
 
-    /// Removing a user leaves NO trace in the keychain — every per-user label is
+    /// Removing a user leaves NO trace in what custody keeps — every per-user label is
     /// purged, not just the four the old code handled.
     #[tokio::test]
     async fn logout_user_purges_every_per_user_secret() {
@@ -3966,7 +3776,11 @@ mod tests {
         let rt = make_runtime(&temp).await;
         create_user(&rt, "alice", TEST_PASSPHRASE).await.unwrap();
 
-        // Seed the labels enrollment/join/pin would set beyond what create_user does.
+        // The labels a join holds beyond what create_user does, and one beneath custody.
+        for l in [kdf_labels::seed32_keychain_key("alice"), kdf_labels::operational_cek_epoch("alice")] {
+            rt.custody().take_from_copy(&l, "sensitive").unwrap();
+        }
+        rt.secrets().set_secret(&kdf_labels::user_records_db("alice"), "sensitive").unwrap();
         let labels = [
             kdf_labels::seed32_keychain_key("alice"),
             kdf_labels::identity_signing_key("alice"),
@@ -3975,9 +3789,8 @@ mod tests {
             kdf_labels::operational_cek_epoch("alice"),
             kdf_labels::user_records_db("alice"),
         ];
-        let labels: Vec<String> = labels.into_iter().chain(kdf_labels::written_by_an_earlier_build("alice")).collect();
         for l in &labels {
-            rt.secrets().set_secret(l, "sensitive").unwrap();
+            assert!(rt.secrets().get_secret(l).unwrap().is_some(), "the premise: '{l}' reads");
         }
 
         logout_user(&rt, "alice").await.unwrap();
@@ -4274,14 +4087,13 @@ mod tests {
             assert_eq!(words.len(), 2, "{case}: the premise");
             for (n, phrase) in words.iter().enumerate() {
                 let temp = TempDir::new().unwrap();
-                let secrets = kotton_secret::MemorySecrets::new();
                 kel_store::save_chain(temp.path(), "alice", &log).unwrap();
                 kotton_identity::provisioning::write_recovery_bundle_raw(temp.path(), "alice", &copies).unwrap();
                 let new_sk = ed25519_dalek::SigningKey::from_bytes(&[9; 32]);
                 let onto = |words: String| {
-                    let (base, secrets, new_sk) = (temp.path(), &secrets, &new_sk);
+                    let (base, new_sk) = (temp.path(), &new_sk);
                     async move {
-                        rotate_identity_to_key(base, secrets, "alice", &words, new_sk, None, NewKeyGoes::WithTheRoots).await.map(|_| ())
+                        rotate_identity_to_key(base, "alice", &words, new_sk, None, NewKeyGoes::WithTheRoots).await.map(|_| ())
                     }
                 };
 

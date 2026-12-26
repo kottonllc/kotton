@@ -81,7 +81,7 @@ async fn install_with_user_stores_app() {
     let mut env = TestEnv::spawn_authed().await;
     let (_, recovery_key) = setup_user(&mut env).await;
 
-    // User must be logged in so the identity key is in the keychain.
+    // User must be logged in so the identity key is in custody.
     env.client
         .login_with_recovery_key(&recovery_key, Some(USER.to_string()), None)
         .await

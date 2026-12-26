@@ -116,7 +116,7 @@ impl Cli {
     ///
     /// Every other constructor here hands the child a daemon to find, because
     /// every other command needs one. `device reset` is the exception by design:
-    /// it acts on the base directory and the keychain entries scoped to it, so it
+    /// it acts on the base directory alone, so it
     /// must work for the person whose install will not start — and it *refuses*
     /// while a daemon is up. A harness that always spawns one could only ever
     /// exercise the refusal.

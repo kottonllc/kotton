@@ -92,7 +92,6 @@ async fn a_device_joins_across_two_nodes_and_is_reached_as_one_of_the_persons_ow
     let op_port_n = crate::common::peer_port(&daemon_n.runtime());
     let daemon_n =
         Arc::try_unwrap(daemon_n).unwrap_or_else(|_| panic!("sole arc owner for daemon_n"));
-    let runtime_n = daemon_n.runtime();
 
     // Kept as an `Arc`, so the test can dial from E in process.
     let daemon_e = Arc::new(daemon_e);
@@ -124,21 +123,6 @@ async fn a_device_joins_across_two_nodes_and_is_reached_as_one_of_the_persons_ow
         did_e,
         "the joined device adopts the issuer's did:kel AID as its user identity"
     );
-
-    // A join hands no share, and no device keeps one: neither side holds anything
-    // under the names written for a share, a package, a join's key or its
-    // delegation, in its platform's store or in its running store.
-    let runtime_e = daemon_e.runtime();
-    for label in kotton_common::crypto::kdf_labels::written_by_an_earlier_build("alice") {
-        for (side, store) in [
-            ("the issuer's platform store", secrets_e.as_ref() as &dyn SecretsStore),
-            ("the issuer's running store", runtime_e.secrets()),
-            ("the joiner's platform store", secrets_n.as_ref() as &dyn SecretsStore),
-            ("the joiner's running store", runtime_n.secrets()),
-        ] {
-            assert!(store.get_secret(&label).unwrap().is_none(), "{side} holds nothing under {label}");
-        }
-    }
 
     // ── 3. Provide N's operational address to E (loopback harness stand-in for
     //       presence/relay), keyed by the exact DID enrollment recorded. ───────
@@ -943,7 +927,6 @@ async fn a_blind_storage_receives_ciphertext_it_cannot_read() {
                 peer_did: did_b_dev.clone(),
                 label: "blind-vps".to_string(),
             },
-            None,
         )
         .await
         .expect("remote_add B on E");
@@ -1057,12 +1040,6 @@ async fn blind_enroll_delivers_the_chain_but_no_key_material_e2e() {
             .is_none(),
         "blind node holds no operational CEK"
     );
-    for label in kdf_labels::written_by_an_earlier_build("alice") {
-        assert!(
-            secrets_n.get_secret(&label).unwrap().is_none(),
-            "the blind node holds nothing under {label}"
-        );
-    }
 
     // ── …and it DOES hold the chain (RFC-0081 criterion 1) ───────────────────
     //
@@ -1317,7 +1294,6 @@ async fn a_user_who_loses_every_device_recovers_everything_from_the_phrase() {
                     peer_did: did_b_dev.clone(),
                     label: "blind-vps".to_string(),
                 },
-                None,
             )
             .await
             .expect("remote_add B on E");
@@ -1390,7 +1366,6 @@ async fn a_user_who_loses_every_device_recovers_everything_from_the_phrase() {
                 peer_did: did_b_dev.clone(),
                 label: "vault".to_string(),
             },
-            None,
         )
         .await
         .expect("remote_add B on C");

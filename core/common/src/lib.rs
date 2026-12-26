@@ -34,7 +34,7 @@ pub mod time;
 
 // Re-export commonly used items
 pub use paths::{
-    base_dir, default_base_dir, kdeviced_ipc_name, kuserd_ipc_name, sessions_dir,
+    base_dir, kdeviced_ipc_name, kuserd_ipc_name, sessions_dir,
     user_apps_dir,
     user_config_dir,
     user_contracts_dir, user_daemon_dir, user_dir, user_identity_file, user_vfs_dir, users_dir,

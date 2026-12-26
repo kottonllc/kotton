@@ -100,12 +100,10 @@ pub enum IdCommand {
     Unlock {
         /// Username / identity ID
         username: String,
-        /// Unlock from your vault and have this device's platform store delete
-        /// its copies of your root keys, and be told whether it did: the keys
-        /// are restored from the vault your passphrase opens, no root key is
-        /// read from the platform's store, and a delete it refuses is answered,
-        /// naming the key. Your device key is restored as a plain unlock
-        /// restores it.
+        /// Unlock from your vault and be told which of your keys were restored
+        /// from it. Where this device's sealed copy is not the one your key log
+        /// installs, the unlock is refused, and the answer names the recovery
+        /// that brings the copy up to date.
         #[arg(long)]
         repair: bool,
     },
@@ -403,32 +401,19 @@ impl IdCommand {
                 match unlock {
                     PinUnlock::Unlocked if *repair => match repaired {
                         Some(labels) => {
-                            // The three root labels come first and the device key's, where
-                            // the copy seals one, after them (`UnlockOk::repaired`): that key
-                            // is adopted as a plain unlock adopts it, and the repair does not
-                            // carry the platform's answer for its entry.
-                            let (roots, device) = labels.split_at(labels.len().min(3));
                             println!(
-                                "✓ Unlocked '{username}' from your vault; this device's platform store was \
-                                 asked to delete its entry under each of these, and under your older seed's \
-                                 label, and said it did; each was then restored from your vault into memory:"
+                                "✓ Unlocked '{username}'; each of these was restored from this device's sealed copy \
+                                 of your keys into memory:"
                             );
-                            for label in roots {
+                            for label in &labels {
                                 println!("    {label}");
-                            }
-                            for label in device {
-                                println!(
-                                    "  Your device key ({label}) was restored from your vault as a plain unlock \
-                                     restores it; whether this device's platform store let go of its own entry \
-                                     for it is said in the daemon's log, not here."
-                                );
                             }
                         }
                         // A daemon that predates `--repair` ignores it and
-                        // answers a plain unlock: say that, not that keys were cleared.
+                        // answers a plain unlock: say that, not that keys were restored.
                         None => println!(
                             "✓ Unlocked '{username}' — but this device's daemon did not run a repair \
-                             (it predates `--repair`), so its platform store was not asked to delete anything"
+                             (it predates `--repair`)"
                         ),
                     },
                     PinUnlock::Unlocked => println!("✓ Unlocked '{}'", username),

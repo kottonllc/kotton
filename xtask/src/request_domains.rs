@@ -96,7 +96,6 @@ const DOMAINS: &[(&str, &[&str])] = &[
             "RemoteRemove",
             "RemoteList",
             "RemoteCacheClear",
-            "RemoteCredentialsSet",
             "StorageReload",
             "MountPath",
             "MountList",

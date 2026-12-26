@@ -1,16 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! A secrets store that is a file — for a machine with no keychain, and for
-//! a vault's entries that are not the device's.
+//! The file a vault keeps its entries in that are not the device's.
 //!
-//! A gateway on a host or a node in a container has no keychain, Secret
-//! Service, or kernel keyring a sandbox lets it reach, and keeps here what is
-//! not the device's: the device's own keys are in the device's store
-//! (`device_store.rs`) on every install. A node chooses this file explicitly
-//! (`KOTTON_SECRETS=file`), never by falling back: a device that has a keychain
-//! and lands here by accident has lost a protection, and that must be a
-//! decision someone made. A vault reads no setting: `kvaultd` keeps its
-//! mount-domain pins, which name its tenants and are no key, in this file on
-//! every host, and its own key in the device's store.
+//! `kvaultd` keeps its mount-domain pins here, which name its tenants and are no
+//! key, on every host; its own key is in the device's store (`device_store.rs`).
+//! A person's device keeps no such file, and no setting chooses one.
 
 use kotton_sys::secret::{SecretsError, SecretsResult, SecretsStore};
 use std::collections::BTreeMap;
@@ -18,10 +11,8 @@ use std::path::{Path, PathBuf};
 
 /// A store over one file, which several processes may hold at once.
 ///
-/// **The file is the store; this holds only its path.** Under
-/// `KOTTON_SECRETS=file` one `system/secrets.json` is opened by `kuserd` for
-/// its lifetime and by `device reset`, and on every host a vault's is opened
-/// by `kvaultd` for its lifetime
+/// **The file is the store; this holds only its path.** A vault's is opened by
+/// `kvaultd` for its lifetime, and by any process that reads it beside one
 /// (`TASK-several-processes-each-hold-a-whole-map-of-one-secrets-file-and-the-last-write-drops-the-others-keys`).
 /// A store that kept the map it read at open and renamed the whole of it over
 /// the file on every write dropped whatever any other process had written in
@@ -231,10 +222,7 @@ impl SecretsStore for FileSecrets {
     /// **A delete brings nothing into being.** A write makes `system/`, the
     /// base directory above it, the file and its lock when they are not
     /// there ([`Self::update`]) — right for a set, which has something to
-    /// keep, and wrong for a delete, which has nothing to keep. `device reset`
-    /// removes the base directory and then deletes every label it names, and a
-    /// delete that wrote would put back the directory it had just removed,
-    /// holding an empty store and a lock. So a label the file does not hold —
+    /// keep, and wrong for a delete, which has nothing to keep. So a label the file does not hold —
     /// and every label, when there is no file — is deleted by writing nothing.
     ///
     /// The read that finds the label absent takes no lock, as no read does: a

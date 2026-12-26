@@ -1751,7 +1751,7 @@ fn own_kel_keys(base: &Path, user_id: Option<&str>) -> Vec<(String, [u8; 32])> {
 
 /// Build and sign a self-issued `GrantEnvelope` for `app_id`.
 ///
-/// Reads the user's identity signing key from the OS keychain, resolves the DID
+/// Reads the user's identity signing key from custody, resolves the DID
 /// (`user_root_did`), and produces a signed envelope with the given `lifetime`.
 ///
 /// The lifetime is a parameter rather than a literal because an install

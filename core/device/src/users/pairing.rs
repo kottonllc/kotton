@@ -296,13 +296,10 @@ pub async fn finalize_joined_node(
         }
         (Handed::Nothing, _, _) => None,
     };
-    // Nothing to seal, and a key made for this join: a person's device keeps it nowhere, so the
+    // Nothing to seal, and a key made for this join: it would be kept nowhere, so the
     // join is refused here, before anything is written. A vault's join, which makes no person
     // a key, does not come this way.
-    if sealed.is_none()
-        && matches!(device_key, Some(kotton_identity::provisioning::JoinedUnder::Made(_)))
-        && (passphrase.is_some() || runtime.custody().is_on_a_persons_device())
-    {
+    if sealed.is_none() && matches!(device_key, Some(kotton_identity::provisioning::JoinedUnder::Made(_))) {
         return Ok(not_joined(
             "this device was handed none of your keys and has nothing sealed to keep the key it made for you \
              in; unlock here first if this device already keeps your keys",
@@ -377,56 +374,43 @@ pub async fn finalize_joined_node(
         });
     }
 
-    // What the join handed is sealed with the device key it joined under, or, where it
-    // seals nothing, the key made for it is kept; the store is reloaded so the delivered CEK
-    // applies at once, and the reloaded store installed: one act the host answers under the
+    // What the join handed is sealed with the device key it joined under; the store is
+    // reloaded so the delivered CEK applies at once, and the reloaded store installed: one act the host answers under the
     // person's lock (`Residency::reload_and_install`), so no close, unlock or removal of the
     // person falls between the reload and its install. The seal is first, now that nothing of
     // the join is refused, because the reload builds the store whose history it writes; a
-    // join whose person held a key here and sealed nothing, and a node's, keep nothing, and on
-    // a person's device a join with a key made and nothing to seal was refused above. A
-    // seal or a key that could not be kept refuses the join; a reload that failed is
+    // join whose person held a key here and sealed nothing, and a node's, keep nothing, and
+    // a join with a key made and nothing to seal was refused above. A
+    // seal that could not be kept refuses the join; a reload that failed is
     // best-effort (the CEK applies on the next load).
     let mut key_kept = false;
-    let keep_unsealed = device_key.and_then(|under| match under {
-        kotton_identity::provisioning::JoinedUnder::Made(key) => Some(key),
-        kotton_identity::provisioning::JoinedUnder::Held(_) => None,
-    });
     let first: crate::users::residency::First<'_> = Box::new(|| {
-        match sealed {
-            Some((keys, under, passphrase, prepared)) => {
-                let sealed = kotton_identity::provisioning::seal_joined_from_hand(
-                    runtime,
-                    user_id,
-                    passphrase.expose(),
-                    keys,
-                    under,
-                )
-                .map_err(|not| {
-                    if not.held {
-                        let_go_of_the_join(runtime, user_id);
-                    }
-                    not_kept(not.put_back, format!("seal your keys under the passphrase: {:#}", not.error))
-                })?;
-                // The passphrase is recorded once the copy sealed under it is written, the
-                // order every door that sets one keeps; where it cannot be, the copy is undone.
-                if let Err(e) = prepared.record(runtime.base_dir(), user_id) {
-                    let undone = sealed.undo(runtime);
+        if let Some((keys, under, passphrase, prepared)) = sealed {
+            let sealed = kotton_identity::provisioning::seal_joined_from_hand(
+                runtime,
+                user_id,
+                passphrase.expose(),
+                keys,
+                under,
+            )
+            .map_err(|not| {
+                if not.held {
                     let_go_of_the_join(runtime, user_id);
-                    let detail = format!("record the passphrase: {e}");
-                    return Err(match undone {
-                        Ok(()) => not_kept(true, detail),
-                        Err(undo) => not_kept(false, format!("{detail}; {undo:#}")),
-                    });
                 }
-                sealed.settle(runtime);
+                not_kept(not.put_back, format!("seal your keys under the passphrase: {:#}", not.error))
+            })?;
+            // The passphrase is recorded once the copy sealed under it is written, the
+            // order every door that sets one keeps; where it cannot be, the copy is undone.
+            if let Err(e) = prepared.record(runtime.base_dir(), user_id) {
+                let undone = sealed.undo(runtime);
+                let_go_of_the_join(runtime, user_id);
+                let detail = format!("record the passphrase: {e}");
+                return Err(match undone {
+                    Ok(()) => not_kept(true, detail),
+                    Err(undo) => not_kept(false, format!("{detail}; {undo:#}")),
+                });
             }
-            None => {
-                if let Some(key) = keep_unsealed {
-                    kotton_identity::provisioning::store_device_key(runtime, user_id, key)
-                        .map_err(|e| io::Error::other(format!("keep the device key: {e}")))?;
-                }
-            }
+            sealed.settle(runtime);
         }
         key_kept = true;
         Ok(())
@@ -3028,7 +3012,7 @@ mod handed_drive_tests {
 
     // ── What a join that was handed keys keeps ────────────────────────────────
 
-    /// The platform's store, recording every label written to it.
+    /// The store beneath custody, recording every label written to it.
     #[derive(Default)]
     struct Recording {
         inner: kotton_secret::MemorySecrets,
@@ -3057,12 +3041,10 @@ mod handed_drive_tests {
         .unwrap()
     }
 
-    /// Every label a join of alice's may keep an entry under, the device key's among them,
-    /// and every name an earlier build wrote under for her.
+    /// Every label a join of alice's may keep an entry under, the device key's among them.
     fn every_label_of_alices() -> Vec<String> {
         let mut labels = delivered_secrets().to_vec();
         labels.push("kotton:device_key:alice".to_string());
-        labels.extend(kotton_common::crypto::kdf_labels::written_by_an_earlier_build("alice"));
         labels
     }
 
@@ -3071,8 +3053,7 @@ mod handed_drive_tests {
     }
 
     /// **A join handed keys seals them under the passphrase and writes none of them to any
-    /// store**: the platform's store is never written under any of alice's labels, nor under
-    /// any name an earlier build wrote; the copy lists what was handed; each reads from
+    /// store**: the store beneath custody is never written under any of alice's labels; the copy lists what was handed; each reads from
     /// memory; the passphrase is the lock on record. Locked, none reads; unlocked under the
     /// passphrase, all do again.
     #[tokio::test]
@@ -3100,7 +3081,7 @@ mod handed_drive_tests {
         );
         let written = store.written.lock().unwrap().clone();
         for label in every_label_of_alices() {
-            assert!(!written.contains(&label), "the platform's store was written {label}");
+            assert!(!written.contains(&label), "the store beneath custody was written {label}");
         }
         let copy = live_copy(temp.path());
         assert_eq!(copy.version, 7);
@@ -3123,7 +3104,7 @@ mod handed_drive_tests {
         kotton_identity::provisioning::unlock_with_pin(&runtime, "alice", super::JOIN_PASSPHRASE).await.unwrap();
         assert_eq!(reads(&runtime), kept, "unlocked");
         for label in every_label_of_alices() {
-            assert_eq!(store.inner.get_secret(&label).unwrap(), None, "{label} in the platform's store");
+            assert_eq!(store.inner.get_secret(&label).unwrap(), None, "{label} beneath custody");
         }
     }
 
@@ -3191,47 +3172,6 @@ mod handed_drive_tests {
         assert!(kotton_session::lock_policy::load(temp.path(), "alice").unwrap().pin_hash.is_none(), "a passphrase recorded");
     }
 
-    /// **A second join on a device that joined under an earlier build seals**: what the
-    /// earlier join kept in the platform's store (the data keys, the device key, and what
-    /// an earlier build wrote under names no device holds anything under now) is gone from
-    /// it once the second join's copy is written, and the data keys read from memory.
-    #[tokio::test]
-    async fn a_second_join_on_an_earlier_joined_device_seals_and_clears_the_platform() {
-        let temp = tempfile::tempdir().unwrap();
-        let (_db_dir, db) = machine_db().await;
-        let store = Arc::new(Recording::default());
-        let runtime = over(temp.path(), &store).await;
-        let joined = a_join_carrying_keys(&a_node("issuer", 1));
-        let aid = joined.kel[0].aid.to_string();
-        runtime.provision_joined_user("alice", &aid).unwrap();
-        for label in delivered_secrets().into_iter().chain(kotton_common::crypto::kdf_labels::written_by_an_earlier_build("alice")) {
-            store.inner.set_secret(&label, &hex::encode([4u8; 32])).unwrap();
-        }
-        store.inner.set_secret(&kotton_common::crypto::kdf_labels::operational_cek_epoch("alice"), "1").unwrap();
-        let held = kotton_identity::provisioning::make_device_key();
-        kotton_identity::provisioning::store_device_key(&runtime, "alice", &held).unwrap();
-
-        let answer = super::finalize_joined_node(
-            &runtime,
-            &NobodyResident,
-            &db,
-            &Default::default(),
-            "alice",
-            Some(kotton_identity::provisioning::JoinedUnder::Held(&held)),
-            Some(&a_passphrase()),
-            joined,
-        )
-        .await
-        .unwrap();
-        assert!(matches!(answer, UserResponse::PairingComplete { .. }), "the second join: {answer:?}");
-        assert_eq!(live_copy(temp.path()).version, 7);
-        for label in every_label_of_alices() {
-            assert_eq!(store.inner.get_secret(&label).unwrap(), None, "{label} left in the platform's store");
-        }
-        let read = kotton_identity::provisioning::read_device_key(&runtime, "alice").unwrap().expect("the key reads");
-        assert_eq!(read.key.signing_key().to_bytes(), held.signing_key().to_bytes(), "the key held is the one sealed");
-    }
-
     /// Join alice on `runtime` under `under` and `passphrase`, with what `joined` hands.
     async fn join_alice(
         runtime: &crate::runtime::DeviceRuntime,
@@ -3253,8 +3193,8 @@ mod handed_drive_tests {
 
     /// **A join refused once its copy is written leaves the device as it was**: where the
     /// passphrase cannot be recorded, the copy just written is removed, so is the copy
-    /// secret it named, memory custody holds none of what was handed, and the platform's
-    /// store was written none of it.
+    /// secret it named, memory custody holds none of what was handed, and the store
+    /// beneath it was written none of it.
     #[tokio::test]
     async fn a_join_refused_after_its_copy_is_written_keeps_nothing() {
         let temp = tempfile::tempdir().unwrap();
@@ -3294,13 +3234,11 @@ mod handed_drive_tests {
         assert!(reason.contains("vault.json"), "the person here was not told which file: {reason}");
     }
 
-    /// **A blind second join on a device that joined under an earlier build seals what it
-    /// keeps**: with no copy standing and the person's key held here, the join seals the
-    /// device key and what the platform's store held of theirs in the listed form, records
-    /// the passphrase, and clears the platform's entries, what an earlier build wrote under
-    /// names no device holds anything under now among them, none of which is read.
+    /// **A blind join of a person whose keys are held seals what is held**: with no copy
+    /// standing and the person's keys in memory here, the join seals the device key and the
+    /// data keys in the listed form and records the passphrase, and an unlock opens them.
     #[tokio::test]
-    async fn a_blind_second_join_on_an_earlier_joined_device_seals_and_clears_the_platform() {
+    async fn a_blind_join_of_a_person_whose_keys_are_held_seals_what_is_held() {
         let temp = tempfile::tempdir().unwrap();
         let (_db_dir, db) = machine_db().await;
         let store = Arc::new(Recording::default());
@@ -3308,12 +3246,12 @@ mod handed_drive_tests {
         let mut joined = a_join_carrying_keys(&a_node("issuer", 1));
         let aid = joined.kel[0].aid.to_string();
         runtime.provision_joined_user("alice", &aid).unwrap();
-        for label in delivered_secrets().into_iter().chain(kotton_common::crypto::kdf_labels::written_by_an_earlier_build("alice")) {
-            store.inner.set_secret(&label, &hex::encode([4u8; 32])).unwrap();
+        let [cek, epoch, master_secret] = delivered_secrets();
+        for (label, value) in [(cek, "04".repeat(32)), (epoch, "1".to_string()), (master_secret, "05".repeat(32))] {
+            runtime.custody().take_from_copy(&label, &value).unwrap();
         }
-        store.inner.set_secret(&kotton_common::crypto::kdf_labels::operational_cek_epoch("alice"), "1").unwrap();
         let held = kotton_identity::provisioning::make_device_key();
-        kotton_identity::provisioning::store_device_key(&runtime, "alice", &held).unwrap();
+        kotton_identity::provisioning::hold_device_key_for_cases(&runtime, "alice", &held).unwrap();
         joined.data_keys = None;
 
         let under = kotton_identity::provisioning::JoinedUnder::Held(&held);
@@ -3330,15 +3268,12 @@ mod handed_drive_tests {
         );
         assert!(kotton_session::lock_policy::load(temp.path(), "alice").unwrap().pin_hash.is_some(), "no passphrase on record");
         for label in every_label_of_alices() {
-            assert_eq!(store.inner.get_secret(&label).unwrap(), None, "{label} left in the platform's store");
+            assert_eq!(store.inner.get_secret(&label).unwrap(), None, "{label} beneath custody");
         }
         assert!(runtime.custody().lock_identity("alice"));
         kotton_identity::provisioning::unlock_with_pin(&runtime, "alice", super::JOIN_PASSPHRASE).await.unwrap();
         let read = kotton_identity::provisioning::read_device_key(&runtime, "alice").unwrap().expect("the key reads");
         assert_eq!(read.key.signing_key().to_bytes(), held.signing_key().to_bytes());
-        for label in kotton_common::crypto::kdf_labels::written_by_an_earlier_build("alice") {
-            assert_eq!(runtime.secrets().get_secret(&label).unwrap(), None, "{label} is read");
-        }
     }
 
     /// **A second join keeps the standing lock policy's auto-lock**, and records its passphrase.
@@ -3432,7 +3367,7 @@ mod handed_drive_tests {
         assert!(kotton_session::lock_policy::load(temp.path(), "alice").unwrap().pin_hash.is_some(), "no passphrase on record");
         let written = store.written.lock().unwrap().clone();
         for label in every_label_of_alices() {
-            assert!(!written.contains(&label), "the platform's store was written {label}");
+            assert!(!written.contains(&label), "the store beneath custody was written {label}");
         }
         let held = kotton_identity::provisioning::read_device_key(&runtime, "alice").unwrap().expect("the key reads");
         assert_eq!(held.key.signing_key().to_bytes(), made.signing_key().to_bytes());
@@ -4456,7 +4391,6 @@ mod ends_with_its_stream_tests {
     use super::{handle_device_admit, PendingConfirms};
     use kotton_common::crypto::kdf_labels;
     use kotton_schemas::membership::Posture;
-    use kotton_sys::secret::SecretsStore as _;
     use kotton_wire::ipc::UserResponse;
     use std::collections::HashSet;
     use std::sync::{Arc, RwLock};
@@ -4488,10 +4422,7 @@ mod ends_with_its_stream_tests {
         let temp = tempfile::tempdir().unwrap();
         let secrets = Arc::new(kotton_secret::MemorySecrets::new());
         let seed = [4u8; 32];
-        secrets
-            .set_secret(&kdf_labels::identity_signing_key("alice"), &hex::encode(kotton_crypto::derive_identity_key(&seed)))
-            .unwrap();
-        secrets.set_secret(&kdf_labels::device_operational_key(), &hex::encode([5u8; 32])).unwrap();
+        crate::runtime::plant_the_machines_key(temp.path(), &[5; 32]);
         let runtime = Arc::new(
             crate::runtime::DeviceRuntime::new_with_secrets(
                 temp.path().to_path_buf(),
@@ -4501,8 +4432,10 @@ mod ends_with_its_stream_tests {
             .await
             .unwrap(),
         );
+        let identity_key = hex::encode(kotton_crypto::derive_identity_key(&seed));
+        runtime.custody().take_from_copy(&kdf_labels::identity_signing_key("alice"), &identity_key).unwrap();
         // Alice's device key here, which the admit proves.
-        kotton_identity::provisioning::store_device_key(runtime.as_ref(), "alice", &kotton_device_key::DeviceKey::from_bytes(&[5u8; 32]))
+        kotton_identity::provisioning::hold_device_key_for_cases(runtime.as_ref(), "alice", &kotton_device_key::DeviceKey::from_bytes(&[5u8; 32]))
             .unwrap();
         // Every identity has an inception, and a blind device is handed it.
         let identity = ed25519_dalek::SigningKey::from_bytes(&kotton_crypto::derive_identity_key(&seed));
@@ -4555,7 +4488,6 @@ mod refused_before_handing_tests {
     use kotton_common::crypto::kdf_labels;
     use kotton_peer::daemon::db as network_db;
     use kotton_schemas::membership::Posture;
-    use kotton_sys::secret::SecretsStore as _;
     use kotton_wire::ipc::UserResponse;
     use sqlx::SqlitePool;
     use std::sync::Arc;
@@ -4566,7 +4498,6 @@ mod refused_before_handing_tests {
     /// One side of a ceremony: its state under a directory of its own.
     struct Side {
         base: tempfile::TempDir,
-        secrets: Arc<kotton_secret::MemorySecrets>,
         runtime: Arc<crate::runtime::DeviceRuntime>,
         db: Arc<SqlitePool>,
         pending: PendingConfirms,
@@ -4576,26 +4507,26 @@ mod refused_before_handing_tests {
     /// keys where `identity` is `Some`.
     async fn a_side(op: u8, identity: Option<u8>) -> Side {
         let base = tempfile::tempdir().unwrap();
-        let secrets = Arc::new(kotton_secret::MemorySecrets::new());
-        secrets.set_secret(&kdf_labels::device_operational_key(), &hex::encode([op; 32])).unwrap();
-        if let Some(seed) = identity {
-            let identity = kotton_crypto::derive_identity_key(&[seed; 32]);
-            secrets.set_secret(&kdf_labels::identity_signing_key("alice"), &hex::encode(identity)).unwrap();
-            secrets.set_secret(&kdf_labels::operational_cek("alice"), &hex::encode([seed ^ 1; 32])).unwrap();
-            secrets.set_secret(&kdf_labels::master_secret_keychain_key("alice"), &hex::encode([seed ^ 2; 32])).unwrap();
-        }
+        crate::runtime::plant_the_machines_key(base.path(), &[op; 32]);
         let runtime = Arc::new(
             crate::runtime::DeviceRuntime::new_with_secrets(
                 base.path().to_path_buf(),
                 crate::config::RuntimeConfig::default(),
-                Arc::clone(&secrets) as Arc<dyn kotton_sys::secret::SecretsStore>,
+                Arc::new(kotton_secret::MemorySecrets::new()),
             )
             .await
             .unwrap(),
         );
+        if let Some(seed) = identity {
+            let identity = kotton_crypto::derive_identity_key(&[seed; 32]);
+            let hold = |label: String, value: [u8; 32]| runtime.custody().take_from_copy(&label, &hex::encode(value)).unwrap();
+            hold(kdf_labels::identity_signing_key("alice"), identity);
+            hold(kdf_labels::operational_cek("alice"), [seed ^ 1; 32]);
+            hold(kdf_labels::master_secret_keychain_key("alice"), [seed ^ 2; 32]);
+        }
         // Alice's device key here, made from `op` so the key a ceremony proves is [`op_key`]'s:
         // the key the issuer proves, and the key a join by alice announces.
-        kotton_identity::provisioning::store_device_key(runtime.as_ref(), "alice", &kotton_device_key::DeviceKey::from_bytes(&[op; 32]))
+        kotton_identity::provisioning::hold_device_key_for_cases(runtime.as_ref(), "alice", &kotton_device_key::DeviceKey::from_bytes(&[op; 32]))
             .unwrap();
         // Every identity has an inception, and a device a join admits, full
         // or blind, is handed it.
@@ -4605,7 +4536,7 @@ mod refused_before_handing_tests {
             kotton_identity::kel_store::write_whole(base.path(), "alice", &[inception]).unwrap();
         }
         let db = Arc::new(crate::db::open_machine_db(base.path().join("agent.db")).await.unwrap());
-        Side { base, secrets, runtime, db, pending: Default::default() }
+        Side { base, runtime, db, pending: Default::default() }
     }
 
     /// **A person's join judges its passphrase before it dials.** None is refused; one under
@@ -4798,11 +4729,8 @@ mod refused_before_handing_tests {
         assert_eq!(rows(&issuer).await, issuer_rows, "the issuer changed a row");
         assert!(issuer.runtime.node_set().read().unwrap().is_empty(), "the issuer allowed the joiner");
 
-        for label in [kdf_labels::operational_cek("alice"), kdf_labels::master_secret_keychain_key("alice")]
-            .into_iter()
-            .chain(kdf_labels::written_by_an_earlier_build("alice"))
-        {
-            assert_eq!(joiner.secrets.get_secret(&label).unwrap(), None, "the joiner kept {label}");
+        for label in [kdf_labels::operational_cek("alice"), kdf_labels::master_secret_keychain_key("alice")] {
+            assert_eq!(joiner.runtime.secrets().get_secret(&label).unwrap(), None, "the joiner kept {label}");
         }
         assert_eq!(files_under(joiner.base.path()), joiner_files, "the joiner wrote a file");
         assert_eq!(rows(&joiner).await, "[]", "the joiner wrote a row");
@@ -5052,7 +4980,7 @@ mod refused_before_handing_tests {
         assert_eq!(rows(&issuer_again).await, issuer_rows, "the issuer changed a row");
         for side in [&joiner, &joiner_again] {
             for label in [kdf_labels::operational_cek("alice"), kdf_labels::master_secret_keychain_key("alice")] {
-                assert_eq!(side.secrets.get_secret(&label).unwrap(), None, "a joiner kept {label}");
+                assert_eq!(side.runtime.secrets().get_secret(&label).unwrap(), None, "a joiner kept {label}");
             }
             assert_eq!(rows(side).await, "[]", "a joiner wrote a row");
             assert!(side.runtime.node_set().read().unwrap().is_empty(), "a joiner allowed the issuer");
@@ -5139,11 +5067,8 @@ mod refused_before_handing_tests {
         assert_eq!(rows(&issuer).await, issuer_rows, "the issuer changed a row");
         assert!(issuer.runtime.node_set().read().unwrap().is_empty(), "the issuer allowed the joiner");
 
-        for label in [kdf_labels::operational_cek("alice"), kdf_labels::master_secret_keychain_key("alice")]
-            .into_iter()
-            .chain(kdf_labels::written_by_an_earlier_build("alice"))
-        {
-            assert_eq!(joiner.secrets.get_secret(&label).unwrap(), None, "the joiner kept {label}");
+        for label in [kdf_labels::operational_cek("alice"), kdf_labels::master_secret_keychain_key("alice")] {
+            assert_eq!(joiner.runtime.secrets().get_secret(&label).unwrap(), None, "the joiner kept {label}");
         }
         assert_eq!(files_under(joiner.base.path()), joiner_files, "the joiner wrote a file");
         assert_eq!(rows(&joiner).await, "[]", "the joiner wrote a row");

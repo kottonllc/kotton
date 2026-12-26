@@ -2,7 +2,7 @@
 //! The device's store: one file of Kotton's that keeps what is the device's and
 //! no person's, in format 1.
 //!
-//! Two decisions shape it. *Kotton keeps no secret in a platform's store*: the
+//! Two decisions shape it. *Kotton keeps no secret in an operating system's store*: the
 //! device's own keys are kept in a file of Kotton's under the base directory,
 //! on every install and every platform, and nothing of the device's waits in a
 //! store a platform's account opens. *A device's store can be released by its
@@ -83,14 +83,14 @@
 //! answered by making a key: [`DeviceStore::make`] is a call of its own, and it
 //! refuses where any file is at the path.
 //!
-//! [`how_it_is_kept`] reads, with no key, how a store is kept: the kinds of its
+//! [`super::how_it_is_kept`] reads, with no key, how a store is kept: the kinds of its
 //! parts, whether something reads before it opens, and on Unix whether anyone
 //! but its owner may read it. It derives nothing and opens nothing.
 //!
 //! A process of the device reaches the store by one call, [`the_devices_store`],
 //! which opens it, or makes it where the install holds nothing a store was
 //! made for, and refuses otherwise; custody is built over it
-//! ([`super::SealedCustody::with_the_devices_store`]). The file is made
+//! (`doors.rs`). The file is made
 //! owner-only at creation, each write's file new: `0600` on Unix; on Windows
 //! an access list of one entry, for the account the process runs as, and that
 //! account as owner. The lock is made so too.
@@ -262,7 +262,7 @@ impl From<DeviceStoreError> for SecretsError {
     }
 }
 
-/// How a device's store is kept, read with no key ([`how_it_is_kept`]).
+/// How a device's store is kept, read with no key ([`DeviceStore::how_it_is_kept`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HowKept {
     /// No file is at the path.
@@ -537,9 +537,9 @@ impl DeviceStore {
         self.entries().map(drop)
     }
 
-    /// How this store is kept, with no key: [`how_it_is_kept`].
+    /// How this store is kept, with no key: [`how_a_store_is_kept`].
     pub fn how_it_is_kept(&self) -> HowKept {
-        how_it_is_kept(&self.path)
+        how_a_store_is_kept(&self.path)
     }
 
     fn read(&self) -> Result<Read, DeviceStoreError> {
@@ -784,7 +784,7 @@ pub const UNREAD_WAYS_ON: &str = "The way on: make that file readable by the acc
 ///   is made.
 /// - A store that is closed, newer or unreadable is that error. None of the
 ///   four is ever answered by making a store or a key.
-pub fn the_devices_store(base_dir: &Path) -> Result<DeviceStore, DeviceStoreError> {
+pub(crate) fn the_devices_store(base_dir: &Path) -> Result<DeviceStore, DeviceStoreError> {
     let store = DeviceStore::for_base_dir(base_dir);
     match store.open() {
         Ok(()) => return Ok(store),
@@ -883,7 +883,7 @@ pub fn is_a_persons_directory(path: &Path) -> std::io::Result<bool> {
 /// unreadable, newer, or the kinds of its parts in order, whether something
 /// reads before it opens, and on Unix whether anyone but its owner may read
 /// the file. It derives nothing and opens nothing.
-pub fn how_it_is_kept(path: &Path) -> HowKept {
+fn how_a_store_is_kept(path: &Path) -> HowKept {
     let bytes = match std::fs::read(path) {
         Ok(bytes) => Zeroizing::new(bytes),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return HowKept::Absent,
@@ -1936,7 +1936,7 @@ mod tests {
     fn how_the_store_is_kept_is_read_with_no_key() {
         let dir = tempfile::tempdir().unwrap();
         let store = store_in(dir.path());
-        assert_eq!(how_it_is_kept(store.path()), HowKept::Absent);
+        assert_eq!(how_a_store_is_kept(store.path()), HowKept::Absent);
         assert!(!dir.path().join("system").exists());
 
         store.make().unwrap();
@@ -1952,7 +1952,7 @@ mod tests {
         assert!(store.open().is_err(), "precondition: the body does not open");
         let owner_only = if cfg!(unix) { Some(false) } else { None };
         assert_eq!(
-            how_it_is_kept(store.path()),
+            how_a_store_is_kept(store.path()),
             HowKept::Kept { kinds: vec!["file".into()], reads_before_it_opens: false, others_may_read: owner_only }
         );
 
@@ -1966,7 +1966,7 @@ mod tests {
             std::fs::set_permissions(store.path(), std::fs::Permissions::from_mode(0o644)).unwrap();
         }
         assert_eq!(
-            how_it_is_kept(store.path()),
+            how_a_store_is_kept(store.path()),
             HowKept::Kept {
                 kinds: vec!["file".into(), "tpm".into()],
                 reads_before_it_opens: true,
@@ -1980,19 +1980,19 @@ mod tests {
         short.extend([0u8; 40]);
         write(store.path(), &short);
         assert!(
-            matches!(how_it_is_kept(store.path()), HowKept::Unreadable { at: At::Header, .. }),
+            matches!(how_a_store_is_kept(store.path()), HowKept::Unreadable { at: At::Header, .. }),
             "a file part of 31 bytes answered {:?}",
-            how_it_is_kept(store.path())
+            how_a_store_is_kept(store.path())
         );
         assert_eq!(unreadable_at(&not_open(&store, "a file part of 31 bytes")), Some(At::Header));
 
         write(store.path(), br#"{"kotton:device_operational_key":"hex"}"#);
-        assert!(matches!(how_it_is_kept(store.path()), HowKept::Unreadable { at: At::TextLine, .. }));
+        assert!(matches!(how_a_store_is_kept(store.path()), HowKept::Unreadable { at: At::TextLine, .. }));
         let p = file_part_json(&file_part(1, 2));
         let mut newer = front(format!(r#"{{"format":2,"parts":[{p}],"ask":""}}"#).as_bytes());
         newer.extend([0u8; 40]);
         write(store.path(), &newer);
-        assert_eq!(how_it_is_kept(store.path()), HowKept::Newer { found: 2 });
+        assert_eq!(how_a_store_is_kept(store.path()), HowKept::Newer { found: 2 });
     }
 
     /// No refusal carries a byte of a part's `data`, an entry or `ask`: each
@@ -2055,7 +2055,7 @@ mod tests {
                 said.push(e.expect_err(case));
             }
             said.push(format!("{:?}", store.open()));
-            said.push(format!("{:?}", how_it_is_kept(store.path())));
+            said.push(format!("{:?}", how_a_store_is_kept(store.path())));
             for text in &said {
                 for value in &held {
                     assert!(!text.contains(value.as_str()), "{case}: a refusal quotes what the file holds: {text}");

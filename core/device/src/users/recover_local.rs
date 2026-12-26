@@ -259,7 +259,6 @@ async fn section(
     let retiring = retiring.as_deref().map(|text| key_being_retired(text)).transpose()?;
     let Rotation { event: rotation, words_retired } = rotate_identity_to_key(
         base,
-        runtime.secrets(),
         user_id,
         &fetched.recovery_key,
         device_key.signing_key(),
@@ -299,8 +298,7 @@ async fn section(
         cek: data.cek,
     };
     // The roots and the device key, held now the rotation onto it is written, in memory
-    // custody alone: nothing of them is written to the platform's store, whether or not
-    // memory held the person before, and the seal below reads them from memory.
+    // custody alone, whether or not memory held the person before, and the seal below reads them from memory.
     kotton_identity::provisioning::hold_until_sealed(runtime, user_id, &roots, &device_key)
         .map_err(|e| rotated("its keys could not be held", e, false))?;
     // The copies this device keeps from here: the same two data roots, sealed under the words

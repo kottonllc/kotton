@@ -18,18 +18,13 @@
 //!
 //! - [`ProvisioningHost::principal`] replaces `config()`. Every call site read
 //!   exactly one field off that config, so the trait names the field.
-//! - [`ProvisioningHost::take_from_copy`] and
-//!   [`ProvisioningHost::clear_on_platform`] replace `custody()`: the two
-//!   operations a seal, an unlock and a repair make, and no other. Handing over
-//!   the custody handle would have offered every credential-gated operation to
-//!   code that wanted two of them.
+//! - [`ProvisioningHost::take_from_copy`] replaces `custody()`: the one operation
+//!   a seal, an unlock and a repair make. Handing over the custody handle would
+//!   have offered every credential-gated operation to code that wanted one of them.
 //!
-//! A person's device key is reached the same way: custody's six calls for its
+//! A person's device key is reached the same way: custody's three calls for its
 //! entry ([`ProvisioningHost::read_device_key_root`],
-//! [`ProvisioningHost::keep_device_key_root`],
-//! [`ProvisioningHost::adopt_device_key_root`],
 //! [`ProvisioningHost::take_device_key_from_copy`],
-//! [`ProvisioningHost::clear_device_key_on_platform`],
 //! [`ProvisioningHost::remove_device_key_root`]), each taking that one label, and
 //! no general read of a root from memory, which provisioning has no use for.
 //! So is the copy secret a sealed copy's fourth entry is sealed under: custody's
@@ -42,18 +37,16 @@
 //! replaces: custody's read of it from memory
 //! ([`ProvisioningHost::held_identity_key`]) and its replacement of it in memory
 //! ([`ProvisioningHost::replace_held_identity_key`]), each for that person's
-//! identity key alone, and neither reaching the platform's store. There is
-//! still no general read of a root from memory.
+//! identity key alone. There is still no general read of a root from memory.
 //!
-//! **The keep, the adoption, the take, the clear and the removal are called
-//! from provisioning alone.** Each takes a token ([`FromProvisioning`]) that only
+//! **The take and the removal are called from provisioning alone.** Each takes a token ([`FromProvisioning`]) that only
 //! `core/identity`'s provisioning can make: it has no public constructor and is
 //! not `Clone`, `Copy` or `Default`, a host is handed it by reference and does
-//! nothing with it, and provisioning hands it to those five calls and to the
+//! nothing with it, and provisioning hands it to those two calls and to the
 //! keep and removal of a copy secret, and to nothing else. No other module of
 //! this crate and no other crate can make one, so none can call them through a
 //! host. The read takes a token of its own ([`ReadFromProvisioning`]), made the
-//! same way, which none of them accepts.
+//! same way, which neither of them accepts.
 //! Provisioning also hands it to the read a caller gives
 //! [`crate::provisioning::read_device_key_under`]
 //! ([`crate::provisioning::RootRead`]), so that read can read a person's entry
@@ -65,7 +58,7 @@
 //! not worth having; one that shrinks it is.**
 
 use anyhow::Result;
-use kotton_secret::{CopySecret, DeviceKeyRoot, ReadsFrom};
+use kotton_secret::{CopySecret, DeviceKeyRoot};
 use crate::provisioning::{FromProvisioning, ReadFromProvisioning};
 use kotton_sys::secret::{DeviceBinding, SecretsStore};
 use std::path::Path;
@@ -75,8 +68,8 @@ pub trait ProvisioningHost: Send + Sync {
     /// Where this device keeps its users — `users/<id>/` hangs off here.
     fn base_dir(&self) -> &Path;
 
-    /// The platform keychain. Provisioning writes a user's roots into it and
-    /// reads them back to re-derive keys.
+    /// This device's custody, by its general calls. Provisioning reads a user's
+    /// roots from it, held there under their unlock.
     fn secrets(&self) -> &(dyn SecretsStore + Send + Sync);
 
     /// The stable per-machine fingerprint, recorded on the device entry a newly
@@ -112,88 +105,48 @@ pub trait ProvisioningHost: Send + Sync {
 
     /// Hold `value` as the root `label` names in memory custody, as a sealed copy
     /// just written or just opened seals it (`SealedCustody::take_from_copy`):
-    /// under the owner's window, or the default where none is open, with
-    /// nothing read and nothing written to the platform's store. Called with the
+    /// under the owner's window, or the default where none is open. Called with the
     /// roots a sealed copy seals and no others. Refuses a label that is not a
     /// root and one that reads as a person's device key's.
     fn take_from_copy(&self, label: &str, value: &str) -> Result<()>;
 
     /// `user_id`'s identity key as memory custody holds it, and when custody
     /// stops holding them (`SealedCustody::held`), the two read together; `None`
-    /// where memory holds none, whatever the platform's store holds under the
-    /// label, and where their deadline has passed, which is then met where every
-    /// end is. Read from memory alone: the read a rotation of a person with a
-    /// sealed copy takes of the key it retires, which proves the person held.
+    /// where memory holds none, and where their deadline has passed, which is then
+    /// met where every end is. The read a rotation takes of the key it retires,
+    /// which proves the person held.
     fn held_identity_key(&self, user_id: &str) -> Option<(zeroize::Zeroizing<String>, i64)>;
 
     /// Replace `user_id`'s identity key in their entry in memory custody with
     /// `value` (`SealedCustody::replace_held`): `true` where custody holds them
-    /// and the key, and it is replaced; `false` otherwise, with memory and the
-    /// platform's store as they were. Never reaches the platform's store. Where a
-    /// rotation of a person with a sealed copy places the new key once its key
+    /// and the key, and it is replaced; `false` otherwise, with memory as it was.
+    /// Where a rotation of a person with a sealed copy places the new key once its key
     /// log names it: their staged copy seals it, and an unlock restores it where
     /// this answers `false`.
     fn replace_held_identity_key(&self, user_id: &str, value: &str) -> Result<bool>;
 
-    /// Delete the platform's entry under the root `label` names, asking the
-    /// platform for nothing and leaving memory as it was
-    /// (`SealedCustody::clear_on_platform`); the store's error where it refuses
-    /// the delete. Refuses a label that is not a root and one that reads as a
-    /// person's device key's.
-    fn clear_on_platform(&self, label: &str) -> Result<()>;
-
     /// A person's device key, as custody's own read of it answers
     /// (`DeviceKeyCalls::read_device_key_root`): a [`DeviceKeyRoot`] of the text
-    /// kept under `label`, with the time custody stops holding it where memory
-    /// holds it; where memory holds none, nothing for [`ReadsFrom::Memory`]
-    /// whatever the platform's store holds, and the platform's store's text with
-    /// no time for [`ReadsFrom::MemoryThenPlatform`]. `label` is that key's label
-    /// exactly, or the call is an error, and so is a store that cannot answer.
+    /// memory holds under `label`, with the time custody stops holding it, or
+    /// `None` where memory holds none. `label` is that key's label exactly, or the
+    /// call is an error.
     ///
     /// The host offers no general read of a root from memory: this is the entry's
     /// one read, and the key's type is made from what it answers by provisioning
     /// alone. Called with the read's token, which only provisioning makes and the
-    /// host does nothing with; the keep, the adoption and the removal do not
-    /// accept it.
-    fn read_device_key_root(
-        &self,
-        label: &str,
-        from: ReadsFrom,
-        token: &ReadFromProvisioning,
-    ) -> Result<Option<DeviceKeyRoot>>;
-
-    /// Keep `value` as a person's device key under `label`, through custody's own
-    /// write of it (`DeviceKeyCalls::keep_device_key_root`): replaced in memory
-    /// where custody holds it, written to the platform's store otherwise.
-    fn keep_device_key_root(&self, label: &str, value: &str, token: &FromProvisioning) -> Result<()>;
-
-    /// Take a person's device key into memory custody and remove the platform's
-    /// copy, through custody's own adoption of it
-    /// (`DeviceKeyCalls::adopt_device_key_root`), returning whether a copy was
-    /// removed. [`Self::take_from_copy`] and [`Self::clear_on_platform`] refuse
-    /// that label. It reads the platform's store, and provisioning does not call it
-    /// for a key a sealed copy seals: that key comes in by
-    /// [`Self::take_device_key_from_copy`].
-    fn adopt_device_key_root(&self, label: &str, token: &FromProvisioning) -> Result<bool>;
+    /// host does nothing with; the take and the removal do not accept it.
+    fn read_device_key_root(&self, label: &str, token: &ReadFromProvisioning) -> Result<Option<DeviceKeyRoot>>;
 
     /// Hold `value` as a person's device key under `label` in their entry in
     /// memory custody, as a sealed copy just written or just opened seals it,
     /// through custody's own take of it (`DeviceKeyCalls::take_device_key_from_copy`):
-    /// under the owner's window, or the default where none is open, with no store
-    /// asked, the platform's or the device's. `label` is that key's label exactly,
+    /// under the owner's window, or the default where none is open. `label` is that key's label exactly,
     /// or the call is an error.
     fn take_device_key_from_copy(&self, label: &str, value: &str, token: &FromProvisioning) -> Result<()>;
 
-    /// Delete the platform's entry under a person's device key's `label`, asking
-    /// the platform for nothing and leaving memory as it was, through custody's
-    /// own clear of it (`DeviceKeyCalls::clear_device_key_on_platform`); the
-    /// store's error where it refuses the delete.
-    fn clear_device_key_on_platform(&self, label: &str, token: &FromProvisioning) -> Result<()>;
-
-    /// Remove a person's device key from memory custody and from the platform's
-    /// store, through custody's own removal of it
-    /// (`DeviceKeyCalls::remove_device_key_root`): the entry's one removal, which
-    /// the general delete refuses. The store's error where it refuses the delete.
+    /// Remove a person's device key from memory custody, through custody's own
+    /// removal of it (`DeviceKeyCalls::remove_device_key_root`): the entry's one
+    /// removal, which the general delete refuses.
     fn remove_device_key_root(&self, label: &str, token: &FromProvisioning) -> Result<()>;
 
     /// A sealed copy's copy secret, as custody's own read of it answers
@@ -220,10 +173,10 @@ pub trait ProvisioningHost: Send + Sync {
     /// error.
     fn copy_secret_labels(&self, token: &ReadFromProvisioning) -> Result<Vec<String>>;
 
-    /// What custody holds of `user_id`'s device key may have changed: an adoption of the key a
+    /// What custody holds of `user_id`'s device key may have changed: a take of the key a
     /// sealed copy seals is done, whichever way it ended, held or not. Called once for the
-    /// person at the end of every adoption, so a host that stands people reads their key again
-    /// where the adoption is, with no other site to remember.
+    /// person at the end of every take, so a host that stands people reads their key again
+    /// where the take is, with no other site to remember.
     fn device_key_moved(&self, user_id: &str);
 
     /// Note what `user_id`'s unlock here found of their device key: the words of

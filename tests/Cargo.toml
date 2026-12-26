@@ -15,7 +15,7 @@ kotton-pty-drive = { path = "../tools/pty-drive" }
 # `test-support`: `UserRegistry::install_for_a_case`, a registry `kuid_surface` builds by hand, and
 # `DeviceDaemon::with_runner`, the runner each daemon here is handed.
 kuserd         = { path = "../core/kuserd", features = ["test-support"] }
-kvaultd        = { path = "../core/kvaultd" }
+kvaultd        = { path = "../core/kvaultd", features = ["test-support"] }
 kdeviced       = { path = "../core/kdeviced" }
 kotton     = { path = "../client/kotton-client" }
 # The REPL's registry, as the REPL builds it, and the shapes it answers in
@@ -36,7 +36,7 @@ kotton-wire = { path = "../core/wire" }
 kotton-handshake = { path = "../core/handshake" }
 tokio-tungstenite = "0.21"
 kotton-pair = { path = "../core/pair" }
-kotton-secret = { path = "../core/secret", features = ["test-utils"] }
+kotton-secret = { path = "../core/secret", features = ["test-support"] }
 kotton-record = { path = "../core/record" }
 # A drive record that does not read, written into a device's own database by
 # `drive_sync`'s case, as no verb of the daemon's writes one.

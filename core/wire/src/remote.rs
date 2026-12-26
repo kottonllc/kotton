@@ -57,8 +57,8 @@ pub enum RemoteBackend {
 
 /// Remote storage configuration persisted to `config.toml`.
 ///
-/// Contains no secrets — credentials are stored in the OS keychain,
-/// keyed by `remote.<user_id>.<remote_name>`.
+/// Contains no secrets, and none is kept for one: a drive is reached under this
+/// device's own key.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RemoteConfig {
     pub backend: RemoteBackend,

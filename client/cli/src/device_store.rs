@@ -15,7 +15,7 @@
 
 use std::path::Path;
 
-use kotton_secret::{how_it_is_kept, what_this_install_holds, DeviceStore, Held, HowKept};
+use kotton_secret::{how_it_is_kept, what_this_install_holds, Held, HowKept};
 
 /// Where the store is, as the person is told it.
 pub const WHERE: &str = "system/device-store in the Kotton directory";
@@ -40,8 +40,7 @@ impl Told {
 
 /// What the person is told of how the device under `base` keeps its own keys.
 pub fn how_this_device_keeps_its_keys(base: &Path) -> Told {
-    let store = DeviceStore::for_base_dir(base);
-    told(&how_it_is_kept(store.path()), || what_this_install_holds(base))
+    told(&how_it_is_kept(base), || what_this_install_holds(base))
 }
 
 /// [`how_this_device_keeps_its_keys`] over a keyless read, with what the
@@ -226,7 +225,7 @@ mod tests {
     fn a_device_is_told_how_it_keeps_its_keys_with_no_key() {
         let dir = tempfile::tempdir().unwrap();
         assert!(says(&how_this_device_keeps_its_keys(dir.path()), "makes their file"));
-        DeviceStore::for_base_dir(dir.path()).make().unwrap();
+        kotton_secret::DeviceStore::for_base_dir(dir.path()).make().unwrap();
         let told = how_this_device_keeps_its_keys(dir.path());
         assert!(says(&told, "by the file alone"), "{told:?}");
         if cfg!(unix) {

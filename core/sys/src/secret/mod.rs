@@ -1,19 +1,14 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! Platform secrets storage abstraction
+//! Secrets storage abstraction
 //!
-//! Defines the SecretsStore trait for secure credential storage.
+//! Defines the SecretsStore trait: what keeps a secret under a label.
 //! Implementations are provided in the `kotton_secret` crate.
-//!
-//! # Architecture
-//!
-//! - `SecretsStore` trait: Platform-agnostic secret storage interface
-//! - `prefix_key`: Adds "Kotton:" namespace prefix to keys
 //!
 //! # Implementations
 //!
-//! See `kotton_secret` for concrete providers:
-//! - `OsSecrets`: OS keychain (Windows Credential Manager, macOS Keychain, Linux Secret Service)
-//! - `MemorySecrets`: In-memory storage for testing
+//! See `kotton_secret` for the concrete providers:
+//! custody, over the device's store and in memory, and a vault's file. None is a
+//! store of the platform's.
 
 use thiserror::Error;
 
@@ -24,42 +19,18 @@ pub enum SecretsError {
 
     #[error("Secret not found: {0}")]
     NotFound(String),
-
-    /// On Linux, the kernel keyring refused this process — `add_key` or
-    /// `keyctl` returned `EPERM`, which in practice means a seccomp profile
-    /// (Docker's default among them) denies those syscalls to this process.
-    ///
-    /// Its own variant, rather than folding into [`Self::Storage`]'s opaque
-    /// string, exists so a caller that wants to tell a person something they
-    /// can act on does not have to parse one back out
-    /// (`TASK-the-daemon-dies-opaquely-where-the-kernel-keyring-is-refused`).
-    /// Carries no key material and no path — naming the keyring and the
-    /// remedy is the whole content.
-    #[error(
-        "the kernel keyring refused this process (add_key/keyctl denied) — \
-         run without seccomp confinement, or allow add_key and keyctl in the \
-         sandbox's seccomp profile, then start again"
-    )]
-    KeyringRefused,
 }
 
 pub type SecretsResult<T> = Result<T, SecretsError>;
 
 /// Trait for storing and retrieving secrets
 ///
-/// Abstracts OS-specific secure storage mechanisms. See `kotton_secret`
+/// Abstracts what keeps them. See `kotton_secret`
 /// for concrete implementations.
 pub trait SecretsStore: Send + Sync {
     fn get_secret(&self, key: &str) -> SecretsResult<Option<String>>;
     fn set_secret(&self, key: &str, value: &str) -> SecretsResult<()>;
     fn delete_secret(&self, key: &str) -> SecretsResult<()>;
-}
-
-/// Add the "Kotton:" namespace prefix to a key
-///
-/// Services build their own key structure, this just ensures the Kotton namespace.
-pub fn prefix_key(key: &str) -> String {
-    format!("Kotton:{}", key)
 }
 
 // ── Attempt limiting (RFC-0053) ───────────────────────────────────────────────

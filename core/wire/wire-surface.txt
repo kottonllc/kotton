@@ -2,7 +2,7 @@
 # Regenerate with `cargo xtask wire-surface`; `cargo xtask wire-check` gates it.
 # Variants sorted by name; fields in declaration order, which is the order
 # serde writes them. See xtask/src/wire_check.rs for why this file exists.
-# variants: 184
+# variants: 183
 AddRecoveryPhrase
     user_id: String
 AppGetBundlePath
@@ -448,14 +448,9 @@ RemoteAdd
     user_id: String
     name: String
     backend: RemoteBackend
-    credentials: Option<crate::ipc::SecretValue>
 RemoteCacheClear
     user_id: String
     name: String
-RemoteCredentialsSet
-    user_id: String
-    name: String
-    credentials: crate::ipc::SecretValue
 RemoteList
     user_id: String
 RemoteRemove

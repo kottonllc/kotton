@@ -5,10 +5,8 @@
 //! ChaCha20-Poly1305 to encrypt / decrypt the 32-byte `seed32`.
 //!
 //! The result is a [`WrappedSeed`] — a small JSON-serialisable blob stored at
-//! `users/{user_id}/wrapped_seed.json`.  This complements the OS keychain:
-//! when the keychain entry is absent (cold boot on a new device, keychain
-//! reset, etc.) the user can re-enter their PIN to recover `seed32` without
-//! presenting their BIP-39 recovery mnemonic.
+//! `users/{user_id}/wrapped_seed.json`.  With it the user can re-enter their
+//! PIN to recover `seed32` without presenting their BIP-39 recovery mnemonic.
 //!
 //! ## Security
 //!

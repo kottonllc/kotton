@@ -135,14 +135,14 @@ pub const ROWS: &[Row] = &[
     },
     // A person's device key: made, stored and read in `core/identity`, stood and dialed under
     // in `core/peer`, handed from one to the other in `core/device`, and kept by custody in
-    // `core/secret`, which reads, keeps, adopts, takes from a sealed copy, clears on the
-    // platform and removes it through a handle's six calls, answers it in a type it opens once,
-    // and names nothing else of the row. Its label is made
+    // `core/secret`, which reads it, takes it from a sealed copy and removes it through a
+    // handle's three calls, answers it in a type it opens once, and names nothing else of the
+    // row. Its label is made
     // in `core/identity` alone, and spelled nowhere else. A dialer that holds a person's key in
     // hand is built in the three alone, and so is the read that hands the key's label to a
-    // read its caller supplies (`read_device_key_under`, its `RootRead`), the key's two
-    // removals (`remove_device_key`, and `remove_device_key_at_rest` for a device with no
-    // runtime) and the cases' own deletion of the key (`forget_device_key`). A public function
+    // read its caller supplies (`read_device_key_under`, its `RootRead`), the key's
+    // removal (`remove_device_key`) and the cases' own hold and deletion of the key
+    // (`hold_device_key_for_cases`, `forget_device_key`). A public function
     // of the three that answers the key, as the key's type, a read of it, the fourth entry a
     // sealed copy answers still sealed or custody's root, has a guarded name.
     //
@@ -175,7 +175,7 @@ pub const ROWS: &[Row] = &[
         guarded: &[
             "make_device_key",
             "read_device_key",
-            "store_device_key",
+            "hold_device_key_for_cases",
             // A create's and a recovery's hold of the roots and the device key, in memory
             // custody alone, until the seal in the same act; and the create's seal.
             "hold_until_sealed",
@@ -184,10 +184,7 @@ pub const ROWS: &[Row] = &[
             "device_key_of",
             "device_key_label",
             "read_device_key_root",
-            "keep_device_key_root",
-            "adopt_device_key_root",
             "take_device_key_from_copy",
-            "clear_device_key_on_platform",
             "for_person_with_key_in_hand",
             "read_device_key_under",
             "RootRead",
@@ -195,7 +192,6 @@ pub const ROWS: &[Row] = &[
             "open_device_key_root",
             "remove_device_key_root",
             "remove_device_key",
-            "remove_device_key_at_rest",
             "open_sealed_device_key",
             "seal_device_key_entry",
             "read_copy_secret",
@@ -210,10 +206,7 @@ pub const ROWS: &[Row] = &[
             "core/secret",
             &[
                 "read_device_key_root",
-                "keep_device_key_root",
-                "adopt_device_key_root",
                 "take_device_key_from_copy",
-                "clear_device_key_on_platform",
                 "open_device_key_root",
                 "remove_device_key_root",
                 "read_copy_secret",
@@ -239,7 +232,7 @@ pub const ROWS: &[Row] = &[
             ),
         ],
         hint: "A person's device key is made, stored, read and removed through `core/identity` \
-               alone, kept by custody in `core/secret` through a handle's own calls, and reaches \
+               alone, held by custody in `core/secret` through a handle's own calls, and reaches \
                `core/peer` through `core/device`; a daemon names the person \
                (`DeviceRuntime::person_stands`, `remove_person_secrets`), never the key, its \
                label or its source. A public function of the three that answers the key joins \
@@ -1250,18 +1243,15 @@ mod tests {
             "device_key_of",
             "device_key_label",
             "read_device_key_root",
-            "keep_device_key_root",
-            "adopt_device_key_root",
             "take_device_key_from_copy",
-            "clear_device_key_on_platform",
             "for_person_with_key_in_hand",
             "read_device_key_under",
             "RootRead",
+            "hold_device_key_for_cases",
             "forget_device_key",
             "open_device_key_root",
             "remove_device_key_root",
             "remove_device_key",
-            "remove_device_key_at_rest",
             "open_sealed_device_key",
             "seal_device_key_entry",
             "read_copy_secret",

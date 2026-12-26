@@ -327,11 +327,9 @@ mod held_relay_key_tests {
 mod a_meeting_presents_tests {
     use crate::runtime::DeviceRuntime;
     use crate::users::DeviceUsers as _;
-    use kotton_common::crypto::kdf_labels;
     use kotton_net::rendezvous::AdmissionKey;
     use kotton_peer::relay_keys::StandsAs;
     use kotton_store::runtime::user::UserStore;
-    use kotton_sys::secret::SecretsStore as _;
     use kotton_wire::ipc::UserResponse;
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
@@ -449,7 +447,7 @@ mod a_meeting_presents_tests {
     async fn a_meeting_presents_its_persons_relay_key() {
         let temp = tempfile::tempdir().unwrap();
         let secrets = Arc::new(kotton_secret::MemorySecrets::new());
-        secrets.set_secret(&kdf_labels::device_operational_key(), &hex::encode([5u8; 32])).unwrap();
+        crate::runtime::plant_the_machines_key(temp.path(), &[5; 32]);
         let runtime = Arc::new(
             DeviceRuntime::new_with_secrets(temp.path().to_path_buf(), crate::config::RuntimeConfig::default(), secrets).await.unwrap(),
         );
@@ -514,8 +512,6 @@ mod refused_without_a_log_tests {
     use super::a_meeting_presents_tests::{Lent, PASSPHRASE};
     use crate::runtime::DeviceRuntime;
     use crate::users::DeviceUsers as _;
-    use kotton_common::crypto::kdf_labels;
-    use kotton_sys::secret::SecretsStore as _;
     use std::sync::Arc;
 
     /// Alice on a device that stands at a relay, lent as a daemon lends her, and where her
@@ -523,7 +519,7 @@ mod refused_without_a_log_tests {
     async fn alice() -> (tempfile::TempDir, Arc<DeviceRuntime>, Arc<Lent>, std::path::PathBuf) {
         let temp = tempfile::tempdir().unwrap();
         let secrets = Arc::new(kotton_secret::MemorySecrets::new());
-        secrets.set_secret(&kdf_labels::device_operational_key(), &hex::encode([5u8; 32])).unwrap();
+        crate::runtime::plant_the_machines_key(temp.path(), &[5; 32]);
         let runtime = Arc::new(
             DeviceRuntime::new_with_secrets(temp.path().to_path_buf(), crate::config::RuntimeConfig::default(), secrets).await.unwrap(),
         );
@@ -609,10 +605,8 @@ mod admit_tests {
     use super::a_meeting_presents_tests::{Lent, PASSPHRASE};
     use crate::runtime::DeviceRuntime;
     use crate::users::DeviceUsers as _;
-    use kotton_common::crypto::kdf_labels;
     use kotton_peer::contact_pairing::PairedContact;
     use kotton_peer::membership::Membership as _;
-    use kotton_sys::secret::SecretsStore as _;
     use std::sync::Arc;
 
     /// Bob, as a ceremony authenticates him: his key, the log its inception begins, and a
@@ -637,7 +631,7 @@ mod admit_tests {
     async fn a_contact_whose_log_cannot_be_kept_gets_no_card() {
         let temp = tempfile::tempdir().unwrap();
         let secrets = Arc::new(kotton_secret::MemorySecrets::new());
-        secrets.set_secret(&kdf_labels::device_operational_key(), &hex::encode([5u8; 32])).unwrap();
+        crate::runtime::plant_the_machines_key(temp.path(), &[5; 32]);
         let runtime = Arc::new(
             DeviceRuntime::new_with_secrets(temp.path().to_path_buf(), crate::config::RuntimeConfig::default(), secrets).await.unwrap(),
         );

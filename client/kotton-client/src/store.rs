@@ -51,10 +51,9 @@ impl Store<'_> {
         &mut self,
         name: &str,
         backend: RemoteBackend,
-        credentials: Option<serde_json::Value>,
     ) -> io::Result<String> {
         let u = self.user_id.clone();
-        self.client.remote_add(&u, name, backend, credentials).await
+        self.client.remote_add(&u, name, backend).await
     }
 
     /// Remove a remote. See [`KottonClient::remote_remove`].
@@ -73,16 +72,6 @@ impl Store<'_> {
     pub async fn clear_cache(&mut self, name: &str) -> io::Result<()> {
         let u = self.user_id.clone();
         self.client.remote_cache_clear(&u, name).await
-    }
-
-    /// Set a remote's credentials. See [`KottonClient::remote_credentials_set`].
-    pub async fn set_credentials(
-        &mut self,
-        name: &str,
-        credentials: serde_json::Value,
-    ) -> io::Result<()> {
-        let u = self.user_id.clone();
-        self.client.remote_credentials_set(&u, name, credentials).await
     }
 
     /// Make another node's path reachable here. See [`KottonClient::mount`].
@@ -121,21 +110,16 @@ impl Store<'_> {
 
 impl KottonClient {
     /// Add a remote storage backend for a user.
-    ///
-    /// `credentials` is backend-specific JSON. The daemon keeps none for a remote, and refuses
-    /// an add that gives any.
     pub async fn remote_add(
         &mut self,
         user_id: &str,
         name: &str,
         backend: RemoteBackend,
-        credentials: Option<serde_json::Value>,
     ) -> io::Result<String> {
         let request = UserRequest::RemoteAdd {
             user_id: user_id.to_string(),
             name: name.to_string(),
             backend,
-            credentials: credentials.map(kotton_wire::ipc::SecretValue::new),
         };
         match self.client.send(&request).await? {
             UserResponse::RemoteAdded { name } => Ok(name),
@@ -174,25 +158,6 @@ impl KottonClient {
         let request = UserRequest::RemoteCacheClear {
             user_id: user_id.to_string(),
             name: name.to_string(),
-        };
-        match self.client.send(&request).await? {
-            UserResponse::Ok => Ok(()),
-            UserResponse::Error { message } => Err(io::Error::other(message)),
-            got => Err(crate::protocol::unexpected(got)),
-        }
-    }
-
-    /// Update the stored credentials for an existing remote.
-    pub async fn remote_credentials_set(
-        &mut self,
-        user_id: &str,
-        name: &str,
-        credentials: serde_json::Value,
-    ) -> io::Result<()> {
-        let request = UserRequest::RemoteCredentialsSet {
-            user_id: user_id.to_string(),
-            name: name.to_string(),
-            credentials: kotton_wire::ipc::SecretValue::new(credentials),
         };
         match self.client.send(&request).await? {
             UserResponse::Ok => Ok(()),

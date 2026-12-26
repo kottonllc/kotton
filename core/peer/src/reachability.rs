@@ -79,7 +79,7 @@ use kotton_net::transport::{
 };
 use kotton_sys::net::TransportError;
 use kotton_net::rendezvous::AdmissionKey;
-use kotton_device_key::{DeviceKey, Ends, Held};
+use kotton_device_key::{DeviceKey, Held};
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -186,7 +186,7 @@ enum Holds {
     /// A person's device key and the time the read gave with it. The key is the standing's
     /// one copy: what is made from the standing shares it, and it is let go of when the
     /// standing and all that was made from it end.
-    Person { person: String, key: Arc<DeviceKey>, ends: Ends },
+    Person { person: String, key: Arc<DeviceKey>, until: i64 },
 }
 
 impl Holds {
@@ -216,17 +216,17 @@ impl Holds {
     /// The time a person's standing ends, where it has one.
     fn until(&self) -> Option<i64> {
         match self {
-            Holds::Person { ends: Ends::Until(until), .. } => Some(*until),
-            _ => None,
+            Holds::Person { until, .. } => Some(*until),
+            Holds::Node(_) => None,
         }
     }
 
-    /// Whether the standing serves at `now`: a node's and a person's with no sealed copy always,
-    /// a person's with a time only before it.
+    /// Whether the standing serves at `now`: a node's always, a person's
+    /// only before its time.
     fn live_at(&self, now: i64) -> bool {
         match self {
             Holds::Node(_) => true,
-            Holds::Person { ends, .. } => ends.live_at(now),
+            Holds::Person { until, .. } => *until > now,
         }
     }
 }
@@ -278,23 +278,12 @@ impl Whom {
 }
 
 /// What a person's standing is now ([`Reachability::person_standing`]): the identity the table
-/// gave it, the Ed25519 public key its doors answer under, and its time.
+/// gave it, the Ed25519 public key its doors answer under, and the time it leaves at.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PersonStanding {
     pub id: u64,
     pub public: [u8; 32],
-    pub ends: Ends,
-}
-
-impl PersonStanding {
-    /// The time the standing leaves at, where it has one: `None` for a person with no sealed
-    /// copy, whose standing has no time.
-    pub fn until(&self) -> Option<i64> {
-        match self.ends {
-            Ends::Until(until) => Some(until),
-            Ends::NoSealedCopy => None,
-        }
-    }
+    pub until: i64,
 }
 
 /// The standings of a node's doors and the door built from them, under one lock, shared with
@@ -720,30 +709,29 @@ impl Reachability {
     ///
     /// `Ok(false)`, registering nothing, where the time `held` carries is at or before now.
     /// Refused, changing nothing, where another standing's key has the Montgomery form of this
-    /// one, and where `held` carries a time ([`Ends::Until`]) and the listener's timer is not
-    /// running and cannot be started (no tokio runtime is current): a standing with a time is
-    /// registered only where the timer that lets it go at that time runs. A key with no sealed
-    /// copy has no time and needs no timer. The first call starts the timer, which lets a
+    /// one, and where the listener's timer is not running and cannot be started (no tokio
+    /// runtime is current): a person's standing is registered only where the timer that lets it
+    /// go at its time runs. The first call starts the timer, which lets a
     /// standing go at its time with nothing else to notice it ([`drop_ended`](Self::drop_ended)).
     pub fn stand_person(&self, person: &str, held: Held) -> Result<bool, TransportError> {
-        let Held { key, ends } = held;
-        self.timer_for(ends)?;
-        if !ends.live_at(self.now()) {
+        let Held { key, until } = held;
+        self.the_timer_runs()?;
+        if until <= self.now() {
             return Ok(false);
         }
         let id = self.fresh_id();
         let mut table = self.standings.table.write().unwrap();
         let at = table.standings.iter().position(|s| s.holds.person() == Some(person));
         if let Some(at) = at.filter(|&at| table.standings[at].public() == key.public_bytes()) {
-            if let Holds::Person { ends: kept, .. } = &mut table.standings[at].holds {
-                *kept = ends;
+            if let Holds::Person { until: kept, .. } = &mut table.standings[at].holds {
+                *kept = until;
             }
             table.reckon();
             drop(table);
             self.standings.moved_only();
             return Ok(true);
         }
-        put_person(&mut table, at, id, person, key, ends)?;
+        put_person(&mut table, at, id, person, key, until)?;
         table.rebuild();
         drop(table);
         self.standings.changed();
@@ -760,12 +748,8 @@ impl Reachability {
     /// **One step.** The comparison of the key read with the standing's key and the change it
     /// decides are made in one hold of the table's write lock, so no other change of the table
     /// falls between them. Refused, changing nothing, where another standing's key has the
-    /// Montgomery form of the key read, or where what was read carries a time and the
-    /// listener's timer cannot run ([`stand_person`](Self::stand_person)).
+    /// Montgomery form of the key read.
     pub fn person_read_again(&self, person: &str, read: Option<Held>) -> Result<(), TransportError> {
-        if let Some(held) = &read {
-            self.timer_for(held.ends)?;
-        }
         let now = self.now();
         let id = self.fresh_id();
         let door_changed = {
@@ -774,15 +758,15 @@ impl Reachability {
                 return Ok(());
             };
             match read {
-                Some(Held { key, ends }) if ends.live_at(now) => {
+                Some(Held { key, until }) if until > now => {
                     if key.public_bytes() == table.standings[at].public() {
-                        if let Holds::Person { ends: kept, .. } = &mut table.standings[at].holds {
-                            *kept = ends;
+                        if let Holds::Person { until: kept, .. } = &mut table.standings[at].holds {
+                            *kept = until;
                         }
                         table.reckon();
                         false
                     } else {
-                        put_person(&mut table, Some(at), id, person, key, ends)?;
+                        put_person(&mut table, Some(at), id, person, key, until)?;
                         table.rebuild();
                         true
                     }
@@ -805,25 +789,24 @@ impl Reachability {
     /// Let go of every person's standing whose time is at or before `now`, under the table's
     /// lock: the kept door is built again without them, the reservation loop is woken to end
     /// their reservations, and the listener's timer is set again. Answers who left. A node's
-    /// standing and a person's with no sealed copy have no time and never leave here; a
+    /// standing has no time and never leaves here; a
     /// standing that does not leave keeps its identity and its reservations, and where none
     /// leaves the kept door is the one it was.
     pub fn drop_ended(&self, now: i64) -> Vec<String> {
         drop_ended_in(&self.standings, now)
     }
 
-    /// Start the listener's timer where a standing with `ends` needs it: refused where `ends` is
-    /// a time and the timer is not running and cannot be started. A key with no sealed copy has
-    /// no time; the timer is still started where it can be.
-    fn timer_for(&self, ends: Ends) -> Result<(), TransportError> {
+    /// Start the listener's timer, which a person's standing needs: refused where it is not
+    /// running and cannot be started.
+    fn the_timer_runs(&self) -> Result<(), TransportError> {
         self.start_timer();
-        match ends {
-            Ends::Until(_) if !self.timer_started.load(Ordering::Acquire) => Err(TransportError::ConfigError(
-                "a standing with a time is registered only where the listener's timer runs, and no runtime is here to run it"
-                    .into(),
-            )),
-            _ => Ok(()),
+        if self.timer_started.load(Ordering::Acquire) {
+            return Ok(());
         }
+        Err(TransportError::ConfigError(
+            "a person's standing is registered only where the listener's timer runs, and no runtime is here to run it"
+                .into(),
+        ))
     }
 
     /// Start the listener's timer, once, where a runtime is running to hold it.
@@ -965,8 +948,8 @@ impl Reachability {
     /// its time. The key itself is not answered.
     pub fn person_standing(&self, person: &str) -> Option<PersonStanding> {
         self.standings.read().standings.iter().find_map(|s| match &s.holds {
-            Holds::Person { person: p, ends, .. } if p == person => {
-                Some(PersonStanding { id: s.id, public: s.public(), ends: *ends })
+            Holds::Person { person: p, until, .. } if p == person => {
+                Some(PersonStanding { id: s.id, public: s.public(), until: *until })
             }
             _ => None,
         })
@@ -1689,7 +1672,7 @@ fn drop_ended_in(shared: &Shared, now: i64) -> Vec<String> {
     {
         let mut table = shared.table.write().unwrap();
         table.standings.retain(|s| match &s.holds {
-            Holds::Person { person, ends, .. } if !ends.live_at(now) => {
+            Holds::Person { person, until, .. } if *until <= now => {
                 left.push(person.clone());
                 false
             }
@@ -1768,7 +1751,7 @@ fn fresh_standing(id: u64, holds: Holds) -> Standing {
     Standing { id, holds, set, admission, admits, handler: None }
 }
 
-/// Put `person`'s standing under `key` until `ends` into `table`, in place of the one at `at`
+/// Put `person`'s standing under `key` until `until` into `table`, in place of the one at `at`
 /// (which takes its set, its admission and its handler) or as a new one, under identity `id`.
 /// Refused, changing nothing, where another standing's key has the same Montgomery form. The
 /// caller rebuilds the door.
@@ -1778,7 +1761,7 @@ fn put_person(
     id: u64,
     person: &str,
     key: DeviceKey,
-    ends: Ends,
+    until: i64,
 ) -> Result<(), TransportError> {
     if table
         .standings
@@ -1788,7 +1771,7 @@ fn put_person(
     {
         return Err(one_form());
     }
-    let holds = Holds::Person { person: person.to_string(), key: Arc::new(key), ends };
+    let holds = Holds::Person { person: person.to_string(), key: Arc::new(key), until };
     match at {
         Some(at) => {
             let later = succeeding(&table.standings[at], id, holds);
@@ -2130,6 +2113,10 @@ where
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    /// A time no case reaches.
+    pub(crate) const FAR: i64 = 1 << 40;
+
     use crate::relay_keys::Tier;
 
     pub(crate) fn reachability(nat: NatNetworkConfig) -> Reachability {
@@ -2286,7 +2273,7 @@ pub(crate) mod tests {
     async fn a_persons_reservation_presents_that_persons_relay_key() {
         let device = Reachability::new(NatNetworkConfig::default());
         for (person, n, peer) in [("alice", 221u8, 223u8), ("bob", 222, 224)] {
-            let held = Held { key: DeviceKey::from_bytes(&[n; 32]), ends: Ends::NoSealedCopy };
+            let held = Held { key: DeviceKey::from_bytes(&[n; 32]), until: FAR };
             assert!(device.stand_person(person, held).unwrap(), "{person} stands");
             assert!(device.serve_person(person, link_tests::echoing()));
             let peer = SigningKey::from_bytes(&[peer; 32]).verifying_key().to_bytes();
@@ -2684,7 +2671,7 @@ pub(crate) mod tests {
 
     /// Stand `person` under the device key `[n; 32]`, served, admitting [`a_peer`].
     fn person_stands(device: &Reachability, person: &str, n: u8) {
-        let held = Held { key: DeviceKey::from_bytes(&[n; 32]), ends: Ends::NoSealedCopy };
+        let held = Held { key: DeviceKey::from_bytes(&[n; 32]), until: FAR };
         assert!(device.stand_person(person, held).expect("a person's standing"));
         assert!(device.serve_person(person, super::link_tests::echoing()));
         device.set_of_person(person).unwrap().write().unwrap().insert(a_peer());
@@ -3322,6 +3309,7 @@ pub(crate) mod tests {
 
 #[cfg(test)]
 mod link_tests {
+    use super::tests::FAR;
     use super::*;
 
     /// A handler that answers each request with its own bytes, as JSON. The stand cases
@@ -3762,8 +3750,8 @@ mod link_tests {
         let (sams_peer, jos_peer) = (SigningKey::from_bytes(&[193; 32]), SigningKey::from_bytes(&[194; 32]));
         let device = at_a_silent_relay();
         device.holds_people();
-        person_served(&device, "sam", 195, Ends::NoSealedCopy, "sam's", &sams_peer);
-        person_served(&device, "jo", 196, Ends::NoSealedCopy, "jo's", &jos_peer);
+        person_served(&device, "sam", 195, FAR, "sam's", &sams_peer);
+        person_served(&device, "jo", 196, FAR, "jo's", &jos_peer);
         device.spawn_relay_listener();
         let id = |who: &str| device.person_standing(who).expect("stands").id;
         let (sam, jo) = (id("sam"), id("jo"));
@@ -3788,7 +3776,7 @@ mod link_tests {
         assert_eq!(id("jo"), jo, "jo's standing took another identity");
         assert_eq!(tasks_of(&device, jo), jos, "jo's reservation tasks were ended or made again");
 
-        person_served(&device, "sam", 195, Ends::NoSealedCopy, "sam's", &sams_peer);
+        person_served(&device, "sam", 195, FAR, "sam's", &sams_peer);
         let again = id("sam");
         until("sam's reservations made again", || (tasks_of(&device, again).len() == 2).then_some(())).await;
         assert_eq!(tasks_of(&device, jo), jos, "sam's coming to stand ended or made again jo's reservation tasks");
@@ -4122,9 +4110,9 @@ mod link_tests {
         NatNetworkConfig { relay_url: "ws://127.0.0.1:9".into(), ..NatNetworkConfig::default() }
     }
 
-    /// The device key `[n; 32]` as a read answers it, ending as `ends`.
-    fn held(n: u8, ends: Ends) -> Held {
-        Held { key: DeviceKey::from_bytes(&[n; 32]), ends }
+    /// The device key `[n; 32]` as a read answers it, held until `until`.
+    fn held(n: u8, until: i64) -> Held {
+        Held { key: DeviceKey::from_bytes(&[n; 32]), until }
     }
 
     /// The bare signing key of the device key `[n; 32]`, for the test's own dials and reads.
@@ -4132,10 +4120,10 @@ mod link_tests {
         SigningKey::from_bytes(&[n; 32])
     }
 
-    /// Stand `person` under the device key `[n; 32]` until `ends`, serve it with a handler
+    /// Stand `person` under the device key `[n; 32]` until `until`, serve it with a handler
     /// tagged `tag`, and admit `peer` under it.
-    fn person_served(device: &Reachability, person: &str, n: u8, ends: Ends, tag: &'static str, peer: &SigningKey) {
-        assert!(device.stand_person(person, held(n, ends)).expect("no other standing of its form"), "stood");
+    fn person_served(device: &Reachability, person: &str, n: u8, until: i64, tag: &'static str, peer: &SigningKey) {
+        assert!(device.stand_person(person, held(n, until)).expect("no other standing of its form"), "stood");
         assert!(device.serve_person(person, tagged(tag)));
         device.set_of_person(person).unwrap().write().unwrap().insert(the(peer));
     }
@@ -4159,7 +4147,7 @@ mod link_tests {
         let (device, now, at) = on_clock(NatNetworkConfig::default());
         let (node, peer) = (bare(1), bare(2));
         stand_served(&device, &node, "node", &peer);
-        person_served(&device, "avery", 3, Ends::Until(at + 30), "avery", &peer);
+        person_served(&device, "avery", 3, at + 30, "avery", &peer);
         let node_id = id_of(&device, &node);
         let before = door_held(&device);
         assert_eq!(before.keys().len(), 2);
@@ -4184,7 +4172,7 @@ mod link_tests {
         let clock: Clock = Arc::new(move || at + start.elapsed().as_secs() as i64);
         let device = Reachability::with_clock(NatNetworkConfig::default(), clock);
         let peer = bare(2);
-        person_served(&device, "avery", 3, Ends::Until(at + 90), "avery", &peer);
+        person_served(&device, "avery", 3, at + 90, "avery", &peer);
         let before = door_held(&device);
 
         tokio::time::sleep(Duration::from_secs(89)).await;
@@ -4205,7 +4193,7 @@ mod link_tests {
         let (device, now, at) = on_clock(silent_relay());
         let (node, peer) = (bare(1), bare(2));
         stand_served(&device, &node, "node", &peer);
-        person_served(&device, "avery", 3, Ends::Until(at + 30), "avery", &peer);
+        person_served(&device, "avery", 3, at + 30, "avery", &peer);
         let doors = device.doors();
         assert_eq!(doors().keys().len(), 2, "before its time, both");
 
@@ -4221,7 +4209,7 @@ mod link_tests {
         );
 
         let (device, now, at) = on_clock(silent_relay());
-        person_served(&device, "avery", 3, Ends::Until(at + 30), "avery", &peer);
+        person_served(&device, "avery", 3, at + 30, "avery", &peer);
         device.spawn_relay_listener();
         let id = id_of(&device, &bare(3));
         until("avery's reservations", || (tasks_of(&device, id).len() == 2).then_some(())).await;
@@ -4235,7 +4223,7 @@ mod link_tests {
     async fn a_circuit_at_a_standings_reservation_at_its_time_is_given_no_handler() {
         let (device, now, at) = on_clock(NatNetworkConfig::default());
         let peer = bare(2);
-        person_served(&device, "avery", 3, Ends::Until(at + 30), "avery", &peer);
+        person_served(&device, "avery", 3, at + 30, "avery", &peer);
         let (door, drain, draining) = a_reservation_of(&device, &bare(3));
         assert_eq!(a_circuit(&door, &drain, &peer, &bare(3), || ()).await.as_deref(), Some("avery"), "the control");
         let served = a_circuit(&door, &drain, &peer, &bare(3), || now.store(at + 30, Ordering::SeqCst)).await;
@@ -4244,17 +4232,17 @@ mod link_tests {
         draining.abort();
     }
 
-    /// **Only what has ended leaves.** Beside a person past their time stand the node, a person
-    /// with no sealed copy and a person with a later time: each keeps its identity and its
+    /// **Only what has ended leaves.** Beside a person past their time stand the node and two
+    /// people with later times: each keeps its identity and its
     /// reservation tasks.
     #[tokio::test]
     async fn only_a_standing_past_its_time_leaves() {
         let (device, now, at) = on_clock(silent_relay());
         let (node, peer) = (bare(1), bare(2));
         stand_served(&device, &node, "node", &peer);
-        person_served(&device, "ended", 3, Ends::Until(at + 30), "ended", &peer);
-        person_served(&device, "joined", 4, Ends::NoSealedCopy, "joined", &peer);
-        person_served(&device, "later", 5, Ends::Until(at + 300), "later", &peer);
+        person_served(&device, "ended", 3, at + 30, "ended", &peer);
+        person_served(&device, "joined", 4, FAR, "joined", &peer);
+        person_served(&device, "later", 5, at + 300, "later", &peer);
         device.spawn_relay_listener();
         let kept = [node.clone(), bare(4), bare(5)];
         let ended = id_of(&device, &bare(3));
@@ -4281,7 +4269,7 @@ mod link_tests {
         let (device, _now, at) = on_clock(NatNetworkConfig::default());
         let before = door_held(&device);
         for until in [at, at - 1] {
-            assert_eq!(device.stand_person("avery", held(3, Ends::Until(until))).ok(), Some(false), "at {until}");
+            assert_eq!(device.stand_person("avery", held(3, until)).ok(), Some(false), "at {until}");
             assert!(standing_people(&device).is_empty());
             assert!(Arc::ptr_eq(&before, &door_held(&device)), "the kept door was built again");
         }
@@ -4294,7 +4282,7 @@ mod link_tests {
     async fn a_read_again_moves_the_standings_time_replaces_its_key_or_drops_it() {
         let (device, _now, at) = on_clock(silent_relay());
         let peer = bare(2);
-        person_served(&device, "avery", 3, Ends::Until(at + 100), "avery", &peer);
+        person_served(&device, "avery", 3, at + 100, "avery", &peer);
         device.spawn_relay_listener();
         let id = id_of(&device, &bare(3));
         let reserving = until("avery's reservations", || {
@@ -4304,24 +4292,24 @@ mod link_tests {
         .await;
         let time = |device: &Reachability| device.standings.read().standings[0].holds.until();
 
-        device.person_read_again("avery", Some(held(3, Ends::Until(at + 200)))).unwrap();
+        device.person_read_again("avery", Some(held(3, at + 200))).unwrap();
         assert_eq!(time(&device), Some(at + 200), "a later time is the standing's");
         tokio::time::sleep(Duration::from_millis(1200)).await;
         assert_eq!(id_of(&device, &bare(3)), id, "a later time keeps the identity");
         assert_eq!(tasks_of(&device, id), reserving, "a later time keeps the reservation tasks");
 
-        device.person_read_again("avery", Some(held(3, Ends::Until(at + 50)))).unwrap();
+        device.person_read_again("avery", Some(held(3, at + 50))).unwrap();
         assert_eq!(time(&device), Some(at + 50), "an earlier time is the standing's");
         assert_eq!(id_of(&device, &bare(3)), id, "an earlier time keeps the identity");
 
-        device.person_read_again("avery", Some(held(4, Ends::Until(at + 50)))).unwrap();
+        device.person_read_again("avery", Some(held(4, at + 50))).unwrap();
         assert_eq!(device.standing_keys(), vec![bare(4).verifying_key().to_bytes()], "another key replaces the standing");
         assert_ne!(id_of(&device, &bare(4)), id);
         assert!(device.is_person_served("avery"), "the replacing standing keeps the handler");
 
         device.person_read_again("avery", None).unwrap();
         assert!(standing_people(&device).is_empty(), "a read that answers nothing drops the standing");
-        device.person_read_again("avery", Some(held(3, Ends::NoSealedCopy))).unwrap();
+        device.person_read_again("avery", Some(held(3, FAR))).unwrap();
         assert!(standing_people(&device).is_empty(), "a read again stands nobody who does not stand");
     }
 
@@ -4331,13 +4319,13 @@ mod link_tests {
     #[tokio::test]
     async fn two_reads_again_are_applied_in_the_order_they_were_made() {
         let (device, _now, at) = on_clock(NatNetworkConfig::default());
-        person_served(&device, "avery", 3, Ends::Until(at + 100), "avery", &bare(2));
+        person_served(&device, "avery", 3, at + 100, "avery", &bare(2));
         let id = id_of(&device, &bare(3));
         for (first, second) in [(at + 300, at + 40), (at + 40, at + 300)] {
-            device.person_read_again("avery", Some(held(3, Ends::Until(first)))).unwrap();
-            device.person_read_again("avery", Some(held(3, Ends::Until(second)))).unwrap();
+            device.person_read_again("avery", Some(held(3, first))).unwrap();
+            device.person_read_again("avery", Some(held(3, second))).unwrap();
             let standing = device.person_standing("avery").expect("avery stands");
-            assert_eq!(standing.ends, Ends::Until(second), "the later read's time, after {first}");
+            assert_eq!(standing.until, second, "the later read's time, after {first}");
             assert_eq!(standing.id, id, "the standing it was");
         }
     }
@@ -4351,7 +4339,7 @@ mod link_tests {
         let (device, _now, at) = on_clock(NatNetworkConfig::default());
         let (node, peer) = (bare(1), bare(2));
         stand_served(&device, &node, "node", &peer);
-        person_served(&device, "avery", 3, Ends::Until(at + 100), "avery", &peer);
+        person_served(&device, "avery", 3, at + 100, "avery", &peer);
         let before = device.person_standing("avery").expect("avery stands");
         let public = before.public;
         let door = door_held(&device);
@@ -4371,19 +4359,14 @@ mod link_tests {
         assert!(device.set_of(&node_public).is_some() && device.is_served(&node_public), "the node by its key");
     }
 
-    /// **A person does not come to stand with a time where no timer can run.** Outside a tokio
-    /// runtime, a key with a time is refused, registering nothing; a key with no sealed copy has
-    /// no time and stands.
+    /// **A person does not come to stand where no timer can run.** Outside a tokio runtime a
+    /// person's key is refused, registering nothing.
     #[test]
-    fn a_key_with_a_time_does_not_stand_where_no_timer_can_run() {
+    fn a_person_does_not_stand_where_no_timer_can_run() {
         let device = Reachability::new(NatNetworkConfig::default());
         let at = kotton_common::time::now_secs();
-        assert!(device.stand_person("avery", held(3, Ends::Until(at + 600))).is_err(), "a time and no timer");
+        assert!(device.stand_person("avery", held(3, at + 600)).is_err(), "a time and no timer");
         assert!(standing_people(&device).is_empty(), "nothing registered");
-        assert!(device.stand_person("sam", held(4, Ends::NoSealedCopy)).unwrap(), "no time, no timer needed");
-        assert_eq!(standing_people(&device), vec!["sam".to_string()]);
-        assert!(device.person_read_again("sam", Some(held(4, Ends::Until(at + 600)))).is_err(), "nor by a read again");
-        assert_eq!(device.person_standing("sam").map(|s| s.ends), Some(Ends::NoSealedCopy), "unchanged");
     }
 
     /// **One standing a person.** Standing a person who stands leaves one standing, the later
@@ -4392,12 +4375,12 @@ mod link_tests {
     async fn standing_a_person_who_stands_leaves_one_standing_the_later_keys() {
         let (device, _now, at) = on_clock(silent_relay());
         let peer = bare(2);
-        person_served(&device, "avery", 3, Ends::Until(at + 100), "avery", &peer);
+        person_served(&device, "avery", 3, at + 100, "avery", &peer);
         device.spawn_relay_listener();
         let earlier = id_of(&device, &bare(3));
         until("the earlier key's reservations", || (tasks_of(&device, earlier).len() == 2).then_some(())).await;
 
-        assert!(device.stand_person("avery", held(4, Ends::Until(at + 100))).unwrap());
+        assert!(device.stand_person("avery", held(4, at + 100)).unwrap());
         assert_eq!(standing_people(&device), vec!["avery".to_string()], "one standing for one person");
         assert_eq!(device.standing_keys(), vec![bare(4).verifying_key().to_bytes()], "the later key's");
         let later = id_of(&device, &bare(4));
@@ -4414,7 +4397,7 @@ mod link_tests {
     #[tokio::test]
     async fn a_persons_key_is_the_standings_one_copy_and_is_let_go_of_with_it() {
         let (device, _now, at) = on_clock(NatNetworkConfig::default());
-        person_served(&device, "avery", 3, Ends::Until(at + 100), "avery", &bare(2));
+        person_served(&device, "avery", 3, at + 100, "avery", &bare(2));
         let copy = match &device.standings.read().standings[0].holds {
             Holds::Person { key, .. } => Arc::clone(key),
             Holds::Node(_) => unreachable!("a person's standing"),
@@ -4442,7 +4425,7 @@ mod link_tests {
     async fn a_standings_reservation_is_served_by_the_table_alone() {
         let (device, _now, at) = on_clock(NatNetworkConfig::default());
         let peer = bare(2);
-        person_served(&device, "avery", 3, Ends::Until(at + 100), "avery", &peer);
+        person_served(&device, "avery", 3, at + 100, "avery", &peer);
         let (door, drain, draining) = a_reservation_of(&device, &bare(3));
         assert_eq!(a_circuit(&door, &drain, &peer, &bare(3), || ()).await.as_deref(), Some("avery"));
         let withdrawn = a_circuit(&door, &drain, &peer, &bare(3), || assert!(device.withdraw_person("avery"))).await;
@@ -4459,7 +4442,7 @@ mod link_tests {
         let (device, _now, at) = on_clock(NatNetworkConfig::default());
         let (node, dialer) = (bare(1), bare(2));
         stand_served(&device, &node, "node", &dialer);
-        person_served(&device, "avery", 3, Ends::Until(at + 100), "avery", &dialer);
+        person_served(&device, "avery", 3, at + 100, "avery", &dialer);
         assert!(
             device.listen_introduced_for(&Whom::Person("nobody".into()), [0; 32], "127.0.0.1:0".parse().unwrap(), IntroducedPeer {
                 addr: "127.0.0.1:9".parse().unwrap(),
@@ -4539,7 +4522,7 @@ mod link_tests {
             let device = Arc::new(Reachability::new(NatNetworkConfig::default()));
             stand_served(&device, &node, "node", &peer);
             let (entered, release) = (Arc::new(tokio::sync::Notify::new()), Arc::new(tokio::sync::Notify::new()));
-            assert!(device.stand_person("avery", held(3, Ends::NoSealedCopy)).unwrap());
+            assert!(device.stand_person("avery", held(3, FAR)).unwrap());
             assert!(device.serve_person("avery", holding("avery", Arc::clone(&entered), Arc::clone(&release))));
             device.set_of_person("avery").unwrap().write().unwrap().insert(the(&peer));
 
@@ -4630,8 +4613,8 @@ mod link_tests {
         use kotton_net::transport::DialEnded;
         let device = Arc::new(Reachability::new(NatNetworkConfig::default()));
         let (alices_device, bobs_device) = (bare(201), bare(202));
-        person_served(&device, "alice", 203, Ends::NoSealedCopy, "alice", &alices_device);
-        person_served(&device, "bob", 204, Ends::NoSealedCopy, "bob", &bobs_device);
+        person_served(&device, "alice", 203, FAR, "alice", &alices_device);
+        person_served(&device, "bob", 204, FAR, "bob", &bobs_device);
         let listener = Arc::new(device.bind_peer_listener(0).await.expect("the listener binds"));
         let addr = listener.local_addr();
         let _serving = serving(Arc::clone(&device), Arc::clone(&listener));

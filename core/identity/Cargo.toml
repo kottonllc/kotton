@@ -39,7 +39,7 @@ workspace-hack = { path = "../../tools/workspace-hack" }
 tempfile = "3.8"
 tokio = { workspace = true }
 # The counting double the credential-ladder test stands in the binding seam.
-kotton-secret = { path = "../secret", features = ["test-utils"] }
+kotton-secret = { path = "../secret", features = ["test-support"] }
 
 [lints]
 workspace = true

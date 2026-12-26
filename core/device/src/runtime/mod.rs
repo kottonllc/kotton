@@ -138,7 +138,7 @@ pub struct DeviceRuntime {
     // Lifecycle state
     pub(crate) started: Arc<RwLock<bool>>,
 
-    /// Secrets store — OS keychain in production, in-memory in tests.
+    /// This device's custody, by the general calls every store has.
     pub(crate) secrets: Arc<dyn SecretsStore + Send + Sync>,
 
     /// What each person's last unlock in this process found of their device key:
@@ -172,8 +172,7 @@ pub struct DeviceRuntime {
     pub recovery_dials: crate::users::recover::dial_holds::DialHolds,
 
     /// The same object as [`Self::secrets`], typed, so the credential-gated
-    /// operations can reach custody's own calls: `take_from_copy`,
-    /// `clear_on_platform` and `lock`. It has no call for a person's device key.
+    /// operations can reach custody's own calls: `take_from_copy` and `lock`. It has no call for a person's device key.
     ///
     /// Two handles to one store rather than two stores: every read still goes
     /// through `secrets`, and this only exposes the custody decisions that a
@@ -183,8 +182,8 @@ pub struct DeviceRuntime {
     /// Custody's calls for a person's device key, the only ones
     /// ([`kotton_secret::DeviceKeyCalls`]), answered beside `custody` when it was
     /// built. Not public: reached from this runtime's `ProvisioningHost` impl,
-    /// whose four calls for the key are each handed a token only `core/identity`'s
-    /// provisioning makes (the read's own, and the other three's), and from its source of people's keys
+    /// whose calls for the key are each handed a token only `core/identity`'s
+    /// provisioning makes (the read's own, and the others'), and from its source of people's keys
     /// ([`people::PeoplesKeys`]), and from nowhere else.
     device_keys: Arc<kotton_secret::DeviceKeyCalls>,
 }
@@ -232,14 +231,7 @@ pub fn make_machine_key(secrets: &(dyn SecretsStore + Send + Sync)) -> Result<ed
     let key = ed25519_dalek::SigningKey::generate(&mut rand::rngs::OsRng);
     secrets
         .set_secret(&kdf_labels::device_operational_key(), &hex::encode(key.to_bytes()))
-        .map_err(|e| match e {
-            // The keyring already names itself and the remedy (`SecretsError`'s
-            // own message) — wrapping it in "persist device operational key: …"
-            // buries the one line a person can act on inside jargon about a
-            // function they never called, where the kernel keyring is refused.
-            kotton_sys::secret::SecretsError::KeyringRefused => anyhow::anyhow!("{e}"),
-            e => anyhow::anyhow!("persist device operational key: {e}"),
-        })?;
+        .map_err(|e| anyhow::anyhow!("persist device operational key: {e}"))?;
     tracing::info!("generated and persisted a new device operational signing key");
     Ok(key)
 }
@@ -265,67 +257,45 @@ fn load_or_create_machine_key(
     }
 }
 
-/// Whose device a runtime is, which decides what its custody does with an entry of
-/// a person's that no unlock holds ([`DeviceRuntime::build`]).
-#[derive(Clone, Copy)]
-enum Whose {
-    /// A person's: it is written to no store and read from none
-    /// ([`SealedCustody::on_a_persons_device`]).
-    APersons,
-    /// A vault's, and a runtime a case builds by hand: it goes through to the store
-    /// beneath ([`SealedCustody::told_who_is_sealed`]).
-    AVaults,
-}
-
-/// What a runtime keeps in the device's store.
-enum DevicesStore {
-    /// Every entry of the device's: the machine's key, the operator key and the copy
-    /// secrets.
-    EveryEntry(kotton_secret::DeviceStore),
-    /// The copy secrets alone; the machine's key is in the store the runtime is handed.
-    CopySecretsAlone(kotton_secret::DeviceStore),
-}
+/// Custody and the handle that alone reaches a person's device key and their copy
+/// secret in it, as one of `kotton_secret`'s doors answers them.
+pub type Custody = (SealedCustody, kotton_secret::DeviceKeyCalls);
 
 impl DeviceRuntime {
-    /// Create a new DeviceRuntime with the given configuration
+    /// A person's device's runtime, for a case that asks no dialler what a key is to
+    /// a person: [`Self::new_asking`] is `kuserd`'s.
     ///
     /// Does not start services - call `start()` to begin operation.
+    #[cfg(test)]
     pub async fn new(base_dir: PathBuf, config: RuntimeConfig) -> Result<Self> {
-        // Keychain entries scope to this install's base dir (legacy unscoped
-        // names for the default install) — a dev daemon must not read or write
-        // production secrets, least of all the device operational key.
-        // Not `OsSecrets` directly: a runtime rooted under the system temp dir
-        // gets an in-process store, so a throwaway root leaves nothing permanent
-        // in the machine's keychain. See `secrets_for_base_dir`.
-        //
-        // The device's own entries are the device's store's, opened first, so a
-        // store that is not open stops the start before anything is made.
-        let devices = Self::devices_store(&base_dir)?;
-        let secrets = kotton_secret::secrets_for_base_dir(&base_dir)?;
-        Self::build(base_dir, config, secrets, Self::local_shelves(), None, DevicesStore::EveryEntry(devices), Whose::APersons).await
+        let custody = Self::a_persons_custody(&base_dir)?;
+        Self::build(base_dir, config, custody, Self::local_shelves(), None).await
     }
 
-    /// The device's store under `base_dir`, open, or made where the install
-    /// holds nothing a store was made for ([`kotton_secret::the_devices_store`]).
-    /// Absent where it holds something, closed, newer and unreadable each stop
-    /// the start, with nothing made and the way on said; none is answered by
-    /// making a key.
-    fn devices_store(base_dir: &std::path::Path) -> Result<kotton_secret::DeviceStore> {
-        kotton_secret::the_devices_store(base_dir).map_err(|e| anyhow::anyhow!("{e}"))
+    /// Custody on a person's device, over the device's store under `base_dir`, open, or made
+    /// where the install holds nothing a store was made for
+    /// ([`kotton_secret::custody_on_a_persons_device`]). Absent where it holds something,
+    /// closed, newer and unreadable each stop the start, before anything is made and with the
+    /// way on said; none is answered by making a key.
+    fn a_persons_custody(base_dir: &std::path::Path) -> Result<Custody> {
+        kotton_secret::custody_on_a_persons_device(base_dir).map_err(|e| anyhow::anyhow!("{e}"))
     }
 
-    /// [`Self::new`], handed what a key is to a person (`what_key_is`), which
+    /// A person's device's runtime, handed what a key is to a person (`what_key_is`), which
     /// every dialler this runtime hands out asks ([`Self::dialer`]). The daemon
     /// that holds the person's rows makes it; the runtime holds the question
     /// and nothing it is read from.
+    ///
+    /// What the device keeps is in the device's store under `base_dir`, and what is a
+    /// person's is in custody's memory under their unlock; nothing is kept outside the base
+    /// directory, whichever directory it is. Does not start services.
     pub async fn new_asking(
         base_dir: PathBuf,
         config: RuntimeConfig,
         what_key_is: Arc<dyn kotton_peer::dialer::WhatKeyIs>,
     ) -> Result<Self> {
-        let devices = Self::devices_store(&base_dir)?;
-        let secrets = kotton_secret::secrets_for_base_dir(&base_dir)?;
-        Self::build(base_dir, config, secrets, Self::local_shelves(), Some(what_key_is), DevicesStore::EveryEntry(devices), Whose::APersons).await
+        let custody = Self::a_persons_custody(&base_dir)?;
+        Self::build(base_dir, config, custody, Self::local_shelves(), Some(what_key_is)).await
     }
 
     /// The shelves a device has unless told otherwise: directories, through
@@ -337,42 +307,14 @@ impl DeviceRuntime {
     async fn build(
         base_dir: PathBuf,
         config: RuntimeConfig,
-        secrets: Arc<dyn SecretsStore + Send + Sync>,
+        (custody, device_keys): Custody,
         shelves: Arc<dyn kotton_sys::store::Shelves>,
         what_key_is: Option<Arc<dyn kotton_peer::dialer::WhatKeyIs>>,
-        devices: DevicesStore,
-        whose: Whose,
     ) -> Result<Self> {
-        // Every secrets read in this process goes through custody: operational
-        // roots the user has a sealed vault for are held in memory here and
-        // nowhere else. On a person's device nothing of a person's passes
-        // through to the store beneath: what no unlock holds is refused at a
-        // write and reads as none. Custody built the other way passes everything
-        // else through, and is told who has a sealed copy on this device, by the
-        // one place that decides (`pin_is_set`), so it reads such a person's
-        // roots from memory alone, whatever the store beneath holds. Wrapping at
-        // construction rather than at call sites is what makes it impossible to
-        // bypass — there is one store, and it is this one.
-        let (custody, device_keys) = match whose {
-            Whose::APersons => SealedCustody::on_a_persons_device(secrets),
-            Whose::AVaults => {
-                let users_dir = base_dir.join("users");
-                SealedCustody::told_who_is_sealed(secrets, move |owner| {
-                    kotton_identity::provisioning::pin_is_set(&users_dir.join(owner))
-                })
-            }
-        };
-        // Built over the device's store where every entry of the device's is
-        // there: the machine's key and the operator key are then read and written
-        // there alone, and never in the store beside it. The copy secrets of
-        // people's sealed copies are read, kept and removed there by the handle,
-        // and nowhere else, whichever it is.
-        let (custody, device_keys) = match devices {
-            DevicesStore::EveryEntry(store) => {
-                (custody.with_the_devices_store(store.clone()), device_keys.with_the_devices_store(store))
-            }
-            DevicesStore::CopySecretsAlone(store) => (custody, device_keys.with_the_devices_store(store)),
-        };
+        // Every secrets read in this process goes through custody: a person's roots
+        // are held in memory there and nowhere else, and the device's entries are in
+        // the device's store beneath it. The runtime is handed custody and never a
+        // store, so there is no other way to one from here.
         let device_keys = Arc::new(device_keys);
         let custody = Arc::new(custody);
         let secrets: Arc<dyn SecretsStore + Send + Sync> = custody.clone();
@@ -625,12 +567,12 @@ impl DeviceRuntime {
         &self.config
     }
 
-    /// Get the secrets store (OS keychain in production, in-memory in tests).
+    /// This device's custody, by the general calls every store has.
     pub fn secrets(&self) -> &(dyn SecretsStore + Send + Sync) {
         self.secrets.as_ref()
     }
 
-    /// Get an owned, cloneable handle to the secrets store.
+    /// An owned, cloneable handle to [`Self::secrets`].
     ///
     /// Use when a `'static` background task must outlive the borrow from
     /// [`secrets`](Self::secrets) — e.g. a background task that reads the
@@ -639,56 +581,50 @@ impl DeviceRuntime {
         self.secrets.clone()
     }
 
-    /// Create a runtime with a custom secrets store: a seam for tests and
-    /// in-process callers, which no binary takes.
-    ///
-    /// Built without the device's store: the machine's key is read from and
-    /// made in `secrets`. `kuserd`'s runtime ([`Self::new`], [`Self::new_asking`])
-    /// and a vault's ([`Self::new_for_a_vault`]) read the device's entries from
-    /// the device's store alone. The copy secrets of people's sealed copies are
-    /// still kept in the device's store, and in no other: the one under
-    /// `base_dir`, reached by the one call every process of the device reaches it
-    /// by ([`Self::devices_store`]).
-    ///
-    /// Its custody is not a person's device's: what of a person's no unlock holds
-    /// is read from and written to `secrets`, so a case can place it there.
-    /// [`Self::new_with_secrets_asking`] is built as `kuserd`'s is.
+    /// A runtime over a store handed in, for a case: custody over the device's store under
+    /// `base_dir`, made as `kuserd` makes it, with `secrets` where a vault's file is. The
+    /// device's entries are in the device's store and a person's roots in memory, as on every
+    /// device, so `secrets` is asked for neither.
+    #[cfg(any(test, feature = "test-support"))]
     pub async fn new_with_secrets(
         base_dir: PathBuf,
         config: RuntimeConfig,
         secrets: Arc<dyn SecretsStore + Send + Sync>,
     ) -> Result<Self> {
-        let copy_secrets = Self::devices_store(&base_dir)?;
-        Self::build(base_dir, config, secrets, Self::local_shelves(), None, DevicesStore::CopySecretsAlone(copy_secrets), Whose::AVaults).await
+        let custody = Self::custody_for_a_case(&base_dir, secrets)?;
+        Self::build(base_dir, config, custody, Self::local_shelves(), None).await
     }
 
-    /// [`Self::new_asking`] over a store handed in, with custody as a person's
-    /// device has it: `secrets` is written nothing of a person's and read for none
-    /// of it.
+    /// [`Self::new_asking`] over a store handed in ([`Self::new_with_secrets`]).
+    #[cfg(any(test, feature = "test-support"))]
     pub async fn new_with_secrets_asking(
         base_dir: PathBuf,
         config: RuntimeConfig,
         secrets: Arc<dyn SecretsStore + Send + Sync>,
         what_key_is: Arc<dyn kotton_peer::dialer::WhatKeyIs>,
     ) -> Result<Self> {
-        let copy_secrets = Self::devices_store(&base_dir)?;
-        Self::build(base_dir, config, secrets, Self::local_shelves(), Some(what_key_is), DevicesStore::CopySecretsAlone(copy_secrets), Whose::APersons).await
+        let custody = Self::custody_for_a_case(&base_dir, secrets)?;
+        Self::build(base_dir, config, custody, Self::local_shelves(), Some(what_key_is)).await
     }
 
-    /// A vault's runtime: custody built over the device's store of
-    /// `base_dir`, the vault's state directory, which the vault has opened and
-    /// found its key in, so the machine's key is read there alone; `secrets`
-    /// holds every other entry; and the mounts rest on `shelves`, the host
+    #[cfg(any(test, feature = "test-support"))]
+    fn custody_for_a_case(base_dir: &std::path::Path, secrets: Arc<dyn SecretsStore + Send + Sync>) -> Result<Custody> {
+        drop(Self::a_persons_custody(base_dir)?);
+        Ok(kotton_secret::custody_for_a_case(kotton_secret::DeviceStore::for_base_dir(base_dir), Some(secrets)))
+    }
+
+    /// A vault's runtime, over the custody of its state directory
+    /// ([`kotton_secret::custody_at_a_vault`]), which `kvaultd` opens once it has found its
+    /// key in the device's store there; the mounts rest on `shelves`, the host
     /// filesystem or the landlord's bucket. It makes no store: a vault's is
     /// made by `kvaultd create`.
     pub async fn new_for_a_vault(
         base_dir: PathBuf,
         config: RuntimeConfig,
-        secrets: Arc<dyn SecretsStore + Send + Sync>,
+        custody: Custody,
         shelves: Arc<dyn kotton_sys::store::Shelves>,
     ) -> Result<Self> {
-        let devices = kotton_secret::DeviceStore::for_base_dir(&base_dir);
-        Self::build(base_dir, config, secrets, shelves, None, DevicesStore::EveryEntry(devices), Whose::AVaults).await
+        Self::build(base_dir, config, custody, shelves, None).await
     }
 
     /// Where this node's mounts rest.
@@ -735,6 +671,15 @@ impl DeviceRuntime {
     pub fn is_started(&self) -> bool {
         *self.started.read().unwrap()
     }
+}
+
+/// Make the device's store under `base` with `seed` as the machine's own key, for a case that
+/// starts a runtime under a key it names.
+#[cfg(test)]
+pub(crate) fn plant_the_machines_key(base: &std::path::Path, seed: &[u8; 32]) {
+    let store = kotton_secret::DeviceStore::for_base_dir(base);
+    store.make().unwrap();
+    store.set_secret(&kotton_common::crypto::kdf_labels::device_operational_key(), &hex::encode(seed)).unwrap();
 }
 
 #[cfg(test)]
@@ -872,202 +817,36 @@ mod tests {
         assert!(runtime.is_ok());
     }
 
+    /// **The device's key is its store's**: a restart over one base directory reads the key
+    /// the first start made, and another base directory has another.
     #[tokio::test]
     async fn device_operational_key_is_stable_across_restarts() {
-        use kotton_secret::MemorySecrets;
-        // A persistent secrets store stands in for the OS keychain surviving a
-        // process restart; the base dir is fresh each "restart" to prove the
-        // key comes from the keychain, not disk.
-        let secrets = Arc::new(MemorySecrets::new());
-
-        let temp1 = tempfile::tempdir().unwrap();
-        let rt1 = DeviceRuntime::new_with_secrets(
-            temp1.path().to_path_buf(),
-            RuntimeConfig::default(),
-            secrets.clone(),
-        )
-        .await
-        .unwrap();
-        let key1 = rt1.machine_key_bytes();
-
-        let temp2 = tempfile::tempdir().unwrap();
-        let rt2 = DeviceRuntime::new_with_secrets(
-            temp2.path().to_path_buf(),
-            RuntimeConfig::default(),
-            secrets.clone(),
-        )
-        .await
-        .unwrap();
-        assert_eq!(
-            key1,
-            rt2.machine_key_bytes(),
-            "operational key persists across restarts (loaded from the keychain)"
-        );
-
-        // A node with its own (empty) keychain generates a different key.
-        let temp3 = tempfile::tempdir().unwrap();
-        let rt3 = DeviceRuntime::new_with_secrets(
-            temp3.path().to_path_buf(),
-            RuntimeConfig::default(),
-            Arc::new(MemorySecrets::new()),
-        )
-        .await
-        .unwrap();
-        assert_ne!(
-            key1,
-            rt3.machine_key_bytes(),
-            "a distinct device (separate keychain) has a distinct operational key"
-        );
-    }
-
-    /// Stands in for the Linux kernel keyring refusing `add_key` — the shape
-    /// a container's default seccomp profile produces.
-    /// `set_secret` is the only call `load_or_create_machine_key`
-    /// reaches on a fresh install, so it is the only one that needs to refuse.
-    struct RefusingKeyring;
-
-    impl SecretsStore for RefusingKeyring {
-        fn get_secret(&self, _key: &str) -> kotton_sys::secret::SecretsResult<Option<String>> {
-            Ok(None)
-        }
-        fn set_secret(&self, _key: &str, _value: &str) -> kotton_sys::secret::SecretsResult<()> {
-            Err(kotton_sys::secret::SecretsError::KeyringRefused)
-        }
-        fn delete_secret(&self, _key: &str) -> kotton_sys::secret::SecretsResult<()> {
-            Ok(())
-        }
-    }
-
-    /// The line a friend actually sees when the kernel keyring refuses
-    /// `add_key`, replacing `persist device operational key: Storage error:
-    /// Platform secure storage failure: PermissionDenied`, which is what a
-    /// container's default seccomp profile produces: one line, naming the keyring as
-    /// what failed and what would let it run, nothing sealed.
-    #[tokio::test]
-    async fn a_refused_kernel_keyring_names_itself_and_the_remedy() {
         let temp = tempfile::tempdir().unwrap();
-        // `DeviceRuntime` derives no `Debug`, so `expect_err`/`unwrap_err`
-        // (both bounded on `T: Debug`) are not available here.
-        let err = match DeviceRuntime::new_with_secrets(
-            temp.path().to_path_buf(),
-            RuntimeConfig::default(),
-            Arc::new(RefusingKeyring),
-        )
-        .await
-        {
-            Ok(_) => panic!("a refused keyring must fail startup rather than continue silently"),
-            Err(e) => e,
-        };
-
-        let line = err.to_string();
-        assert!(
-            !line.contains('\n'),
-            "the exit message must be one line: {line}"
-        );
-        assert!(
-            line.contains("keyring"),
-            "must name the keyring as what failed: {line}"
-        );
-        assert!(
-            line.contains("seccomp") || line.contains("without"),
-            "must say what would let it run: {line}"
-        );
-        assert!(
-            !line.contains("Storage error")
-                && !line.contains("PermissionDenied")
-                && !line.contains("persist device operational key"),
-            "must not be the old opaque nested error: {line}"
-        );
-
-        // This is `DeviceRuntime::new`'s error, not yet what a friend sees:
-        // `kuserd`'s startup (`core/kuserd/src/agent/mod.rs`) wraps it with
-        // `io::Error::other(e.to_string())` and the process exits printing
-        // that `io::Error`'s `Debug` form. Reproduce the same wrap here so
-        // the assertions above are checked against the actual printed line,
-        // not an intermediate one.
-        let printed = format!("{:?}", std::io::Error::other(line.clone()));
-        // `{:?}` on an `io::Error` always escapes a literal newline, so a
-        // `!printed.contains('\n')` assertion here would hold for any input
-        // and prove nothing; the meaningful property is that the wrap
-        // carries the payload through unmangled — checked directly, rather
-        // than re-deriving "one line" from a guarantee `Debug` already gives.
-        assert!(
-            printed.contains(&line),
-            "wrapping must not lose or mangle the payload: {printed}"
-        );
-    }
-
-    /// A store whose every read fails — a locked or unreachable keychain — and
-    /// which counts the writes it is asked for, refusing none of them, so a
-    /// caller that went on to mint would be seen doing it.
-    #[derive(Default)]
-    struct UnreadableStore {
-        writes: std::sync::atomic::AtomicUsize,
-    }
-
-    impl SecretsStore for UnreadableStore {
-        fn get_secret(&self, _key: &str) -> kotton_sys::secret::SecretsResult<Option<String>> {
-            Err(kotton_sys::secret::SecretsError::Storage("the keychain did not answer".into()))
-        }
-        fn set_secret(&self, _key: &str, _value: &str) -> kotton_sys::secret::SecretsResult<()> {
-            self.writes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            Ok(())
-        }
-        fn delete_secret(&self, _key: &str) -> kotton_sys::secret::SecretsResult<()> {
-            Ok(())
-        }
-    }
-
-    /// **A runtime over a store it cannot read does not start, and writes no
-    /// key.** An unreadable store is not one that holds nothing: minting here
-    /// would put a new operational key over the one the node's chain admits.
-    #[tokio::test]
-    async fn a_store_that_cannot_be_read_does_not_start_and_no_key_is_minted() {
-        let temp = tempfile::tempdir().unwrap();
-        let store = Arc::new(UnreadableStore::default());
-        let started = DeviceRuntime::new_with_secrets(
-            temp.path().to_path_buf(),
-            RuntimeConfig::default(),
-            store.clone(),
-        )
-        .await;
-        let err = match started {
-            Ok(_) => panic!("a runtime over an unreadable store must not start"),
-            Err(e) => e.to_string(),
-        };
-        assert!(err.contains("the keychain did not answer"), "the read's own error is named: {err}");
-        assert_eq!(
-            store.writes.load(std::sync::atomic::Ordering::SeqCst),
-            0,
-            "set_secret was called: a key was minted over one the store could not read"
-        );
+        let first = DeviceRuntime::new(temp.path().join("one"), RuntimeConfig::default()).await.unwrap().machine_key_bytes();
+        let again = DeviceRuntime::new(temp.path().join("one"), RuntimeConfig::default()).await.unwrap().machine_key_bytes();
+        assert_eq!(first, again, "the key persists across restarts");
+        let other = DeviceRuntime::new(temp.path().join("two"), RuntimeConfig::default()).await.unwrap().machine_key_bytes();
+        assert_ne!(first, other, "a distinct device has a distinct operational key");
     }
 
     /// **A stored key that does not read as a key is refused, naming the label,
     /// and never replaced** — the open half of the record, answered with its
-    /// default, as the file store's open answers a file it cannot read.
+    /// default, as the device's store answers a file it cannot read.
     #[tokio::test]
     async fn a_stored_key_that_does_not_read_as_a_key_is_refused_not_replaced() {
-        use kotton_common::crypto::kdf_labels;
+        let label = kotton_common::crypto::kdf_labels::device_operational_key();
         let temp = tempfile::tempdir().unwrap();
-        let secrets = Arc::new(kotton_secret::MemorySecrets::new());
-        secrets.set_secret(&kdf_labels::device_operational_key(), "not a key").unwrap();
-        let started = DeviceRuntime::new_with_secrets(
-            temp.path().to_path_buf(),
-            RuntimeConfig::default(),
-            secrets.clone(),
-        )
-        .await;
-        let err = match started {
+        let base = temp.path().join("base");
+        std::fs::create_dir_all(&base).unwrap();
+        let store = kotton_secret::DeviceStore::for_base_dir(&base);
+        store.make().unwrap();
+        store.set_secret(&label, "not a key").unwrap();
+        let err = match DeviceRuntime::new(base, RuntimeConfig::default()).await {
             Ok(_) => panic!("a runtime whose stored key does not decode must not start"),
             Err(e) => e.to_string(),
         };
-        assert!(err.contains(&kdf_labels::device_operational_key()), "the label is named: {err}");
-        assert_eq!(
-            secrets.get_secret(&kdf_labels::device_operational_key()).unwrap().as_deref(),
-            Some("not a key"),
-            "the stored value is as it was"
-        );
+        assert!(err.contains(&label), "the label is named: {err}");
+        assert_eq!(store.get_secret(&label).unwrap().as_deref(), Some("not a key"), "the stored value is as it was");
     }
 
     #[tokio::test]
@@ -1095,30 +874,5 @@ mod tests {
             .unwrap();
 
         assert_eq!(runtime.config().peer_listen_port, Some(7734));
-    }
-
-    /// A `file` node (`KOTTON_SECRETS=file`) whose `secrets.json` does not parse
-    /// does not start, and the file that holds its key is left as it was.
-    ///
-    /// The provider is named rather than chosen by `new`: a root under the system
-    /// temp directory is given an in-process store whatever `KOTTON_SECRETS` says.
-    /// What follows the choice is `new`'s own line, `open` then the runtime.
-    #[tokio::test]
-    async fn a_node_whose_secrets_file_does_not_parse_does_not_start_with_a_new_key() {
-        let temp = tempfile::tempdir().unwrap();
-        let path = temp.path().join("system").join("secrets.json");
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        // A store cut short mid-write by something other than `persist`: the key is there, half of it.
-        let original = br#"{"kotton:device_operational_key": "9f86d081884c7d659a2feaa0c55ad0"#.to_vec();
-        std::fs::write(&path, &original).unwrap();
-
-        let started = async {
-            let secrets = kotton_secret::SecretsProvider::File.open(temp.path())?;
-            DeviceRuntime::new_with_secrets(temp.path().to_path_buf(), RuntimeConfig::default(), secrets).await
-        }
-        .await;
-
-        assert!(started.is_err(), "a node whose secrets file does not parse started with a new key");
-        assert_eq!(std::fs::read(&path).unwrap(), original, "the file that held the node's key was written over");
     }
 }

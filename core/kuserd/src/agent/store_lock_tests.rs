@@ -192,7 +192,7 @@ async fn a_create_and_a_removal_of_one_name_run_one_at_a_time() {
 /// **A login by recovery key waits on the person's lock.** Alice is open and has a
 /// recovery phrase. With a close of hers held inside its reload, a login by her phrase,
 /// named and in its own run unnamed, waits on her lock and does not return, and while it
-/// waits custody and the platform's store hold what the close left; released, both return,
+/// waits custody holds what the close left; released, both return,
 /// and custody and the resident store agree. The login finds her closed, so it keeps no
 /// key and installs nothing.
 #[tokio::test]
@@ -212,7 +212,7 @@ async fn a_login_by_recovery_key_waits_on_the_persons_lock() {
         let reload = ctx.gates.holds.hold(holds::CLOSE_RELOAD, "alice");
         let mut closing = spawn_lock(&ctx, "alice");
         reached(&reload, &mut closing).await;
-        let platform_before = ctx.runtime.secrets().get_secret(&master).unwrap();
+        let held_before = ctx.runtime.secrets().get_secret(&master).unwrap();
         let login = UserRequest::LoginWithRecoveryKey {
             recovery_key: SecretText::new(&phrase),
             device_name: None,
@@ -223,7 +223,7 @@ async fn a_login_by_recovery_key_waits_on_the_persons_lock() {
         assert!(!ctx.runtime.custody().is_unlocked_for("alice"), "{run}: a root was taken into custody while the close held her lock");
         assert_eq!(
             ctx.runtime.secrets().get_secret(&master).unwrap(),
-            platform_before,
+            held_before,
             "{run}: a root was written while the close held her lock"
         );
         reload.release();

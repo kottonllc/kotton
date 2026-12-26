@@ -3,7 +3,7 @@
 //!
 //! Tests two of the three key-distribution cases:
 //!
-//! 1. **Blind relay**: a daemon whose user has no `seed32` in the OS keychain
+//! 1. **Blind relay**: a daemon whose user holds no root in custody
 //!    (equivalent to being paired as `PairingPayload::BlindRelay`) must reject
 //!    all CEK-requiring requests (`ReadFile`, `RecordQuery`, `RecordSearch`,
 //!    `RecordDelete`, `RecordOpen`) with a `"NoCek:"` error and still serve
@@ -36,14 +36,14 @@ fn unix_now() -> i64 {
         .as_secs() as i64
 }
 
-/// Returns a unique user ID to avoid OS keychain collisions between parallel tests.
+/// Returns a unique user ID.
 fn unique_user_id(prefix: &str) -> String {
     format!("{}-{}", prefix, Uuid::new_v4().simple())
 }
 
 // ── blind relay ───────────────────────────────────────────────────────────────
 
-/// A blind-relay node (seed32 absent from the OS keychain) must reject
+/// A blind-relay node (no root held in custody) must reject
 /// `ReadFile` with a `"NoCek:"` error.
 #[tokio::test]
 async fn blind_relay_rejects_read_file() {
@@ -56,12 +56,10 @@ async fn blind_relay_rejects_read_file() {
     // Simulate a blind-relay node: no operational key material anywhere
     // (RFC-0039 — the CEK is the stored operational_cek, not seed32).
     //
-    // Deleted through the daemon's own secrets handle rather than the platform
-    // store beneath it. Since `DEC-0049` an account is locked at creation, so its
-    // roots are held in the daemon's in-memory custody and the platform copies
-    // are already gone — reaching past the custody layer would remove nothing and
-    // leave the node still holding the CEK, which is the opposite of what this
-    // test is trying to build. `SealedCustody::delete_secret` clears both.
+    // Deleted through the daemon's own secrets handle: an account's roots are in
+    // its in-memory custody and nowhere else outside its sealed copy, so reaching
+    // past custody would remove nothing and leave the node holding the CEK, which
+    // is the opposite of what this test is trying to build.
     for label in [
         kdf_labels::operational_cek(&user_id),
         kdf_labels::master_secret_keychain_key(&user_id),
@@ -112,7 +110,7 @@ async fn blind_relay_rejects_record_ops() {
     let token = env.client.session_token.clone().expect("session token");
 
     // Simulate a blind-relay node: no operational key material anywhere. Deleted
-    // through the daemon's secrets handle, not the platform store beneath it —
+    // through the daemon's secrets handle, not the store beneath custody —
     // see `blind_relay_rejects_read_file` for why that distinction now decides
     // whether this test tests anything.
     for label in [
@@ -324,9 +322,9 @@ async fn wrapped_deks_end_to_end() {
 
     // ── Read the random operational CEK the create stored (RFC-0039) ─────────
     //
-    // Through the daemon's secrets handle, not the platform store beneath it.
+    // Through the daemon's secrets handle, not the store beneath custody.
     // Since `DEC-0049` an account is locked at creation and its roots live in
-    // in-memory custody, so the platform store legitimately holds nothing — that
+    // in-memory custody, so the store beneath custody legitimately holds nothing — that
     // is the property, not a fault to route around. `SealedCustody::get_secret`
     // reads what the node actually holds, which is also what the code under test
     // reads.
@@ -406,7 +404,7 @@ async fn wrapped_deks_end_to_end() {
     // ── Derive session key on the guest side ─────────────────────────────────
     // The issuer's X25519 pubkey is derived from their Ed25519 identity key, read
     // through the daemon's secrets handle — the account is locked at creation
-    // (`DEC-0049`), so the root is in custody rather than the platform store.
+    // (`DEC-0049`), so the root is in custody.
     let identity_hex = env
         .runtime
         .secrets()

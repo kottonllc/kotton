@@ -15,10 +15,8 @@
 //!
 //! **What stands in, and says so in the output**: `systemd` is not asked, so the two installed
 //! binaries are started from their settings files; the system's user database is
-//! [`StandInSystem`]; the download is not walked. A home under the system's temporary directory
-//! gives its daemon a key store in memory (`kotton_secret::secrets_for_base_dir`): the platform's
-//! store is one for the whole login, and every home here, and the developer's own, would write
-//! the same names in it. So no daemon of a device is restarted in the story.
+//! [`StandInSystem`]; the download is not walked. No daemon of a device is restarted in
+//! the story.
 //!
 //! **Each set of words is tried alone**, against the host as it stood at a loss: a recovery
 //! retires the other sets, so the host's state is put back between them. The first two sets are
@@ -632,7 +630,6 @@ fn walk(workspace_root: &Path, programs: &Programs, step: &mut String) -> Result
         println!("story: {what}");
     };
     println!("story: one machine, a home for each of the story's under {}", scratch.display());
-    println!("story: each home is under the temporary directory, so its daemon keeps its keys in memory and not in the platform's store");
 
     begins("step 1: an identity is made, and its recovery words, twice");
     let first = Machine::new(guard, programs, &scratch, "first")?;

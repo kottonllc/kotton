@@ -168,37 +168,24 @@ kill:
 # the README therefore deletes a directory you never wrote to and exits 0, which is
 # how it read as a clean install while cleaning nothing.
 #
-# For a real device, use the verb that owns both halves and cannot name the wrong
-# directory:
+# For a real device, use the verb that cannot name the wrong directory:
 #
 #     kotton device reset          # lists what it will delete, refuses
 #     kotton device reset --yes
 #
-# **The keychain half below does not match the directory half, and never did.** It
-# clears the unscoped "Kotton" service — the DEFAULT install's — while removing
-# whatever directory it was given. A non-default base dir gets its own service,
-# "Kotton@<absolute path>" (`OsSecrets::for_base_dir`), which this does not touch.
-# So bare `just nuke` deletes a dev directory and the production install's secrets.
-# That is left as it is rather than half-fixed here: matching them means resolving
-# the scoped name before the directory goes and sweeping a service per platform,
-# which is `kotton device reset`'s job and is tested there.
+# Everything Kotton keeps on a device is in that directory.
 [unix]
 nuke base_dir=".kotton.dev":
     -pkill -f "kuserd|kuid|kdeviced|kotton"
     -rm -rf "{{base_dir}}"
-    # macOS Keychain: delete every "Kotton" generic-password entry (loop until none).
-    -while security delete-generic-password -s Kotton >/dev/null 2>&1; do :; done
-    @echo "Nuked {{base_dir}} + the unscoped Kotton keychain entries (macOS). Linux uses the kernel keyring (keyutils) — entries clear on logout, or run 'keyctl clear @s'."
-    @echo "NOTE: dev wipe. A real device is 'kotton device reset', which owns both halves."
+    @echo "Nuked {{base_dir}}."
+    @echo "NOTE: dev wipe. A real device is 'kotton device reset'."
 
 [windows]
 nuke base_dir=".kotton.dev":
     -Stop-Process -Name kotton,kuid,kuserd,kdeviced,kquicd,ksyncd,khttpd,kinferd -ErrorAction SilentlyContinue
     -Remove-Item -Recurse -Force "{{base_dir}}" -ErrorAction SilentlyContinue
-    # Windows Credential Manager: delete every stored credential naming Kotton. The
-    # match is on the name, so it covers both "Kotton" and "Kotton@<path>".
-    -cmdkey /list | Select-String 'Kotton' | ForEach-Object { ($_ -replace '.*Target:\s*','').Trim() } | Where-Object { $_ } | ForEach-Object { cmdkey /delete:$_ | Out-Null }
-    Write-Host "Nuked {{base_dir}} + Kotton keychain entries"
+    Write-Host "Nuked {{base_dir}}"
     Write-Host "NOTE: this was a dev wipe. A real device is 'kotton device reset'."
 
 # Start this device fresh: `kotton device reset`, through cargo, for when the
@@ -212,8 +199,7 @@ nuke base_dir=".kotton.dev":
 reset *args: kill
     cargo run --bin kotton -- device reset {{args}}
 
-# Wipe an isolated data directory for CI (defaults to /tmp/kotton-ci on Unix). Only
-# the data dir — CI runs isolated, so it does not touch the shared OS keychain.
+# Wipe an isolated data directory for CI (defaults to /tmp/kotton-ci on Unix).
 [unix]
 ci-nuke base_dir="/tmp/kotton-ci":
     -pkill -f kuserd
@@ -263,6 +249,9 @@ lint:
     cargo xtask debug-check
     cargo xtask blindness-check
     cargo xtask vault-check
+    # No crate depends on, or calls, an operating system's secret store, on any target: a
+    # person's keys and a device's own are kept through core/secret alone.
+    cargo xtask platform-store-check
     cargo xtask key-reach-check
     # The inference runtime's crate, core/infer, opens nothing. An allow-list rather than a
     # deny-list of networking crates, plus a source grep, because `std::net` needs no

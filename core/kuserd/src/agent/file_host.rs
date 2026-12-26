@@ -20,7 +20,7 @@ use kotton_device::users::DeviceUsers as _;
 use kotton_device::DeviceRuntime;
 use kotton_diag::service::EventBus;
 use kotton_store::runtime::user::UserStore;
-use kotton_sys::secret::{prefix_key, SecretsStore};
+use kotton_sys::secret::SecretsStore;
 use kotton_sys::store::SyncableStore;
 use std::io;
 use std::sync::Arc;
@@ -40,12 +40,6 @@ pub struct DaemonFileHost<'a> {
     /// reason the sync engine stopped naming them: this file is the daemon's side
     /// of the boundary, and `sync_mount_with_records` is on the domain's.
     pub resources: &'a dyn kotton_sync::SyncHost,
-}
-
-/// The name an earlier build kept a remote's credentials under. Nothing is written or read
-/// under it; removing the remote deletes what is there.
-fn credentials_key(user_id: &str, name: &str) -> String {
-    prefix_key(&format!("remote.{user_id}.{name}"))
 }
 
 impl StoreHost for DaemonFileHost<'_> {
@@ -72,15 +66,6 @@ impl StoreHost for DaemonFileHost<'_> {
 
 #[async_trait::async_trait]
 impl FileHost for DaemonFileHost<'_> {
-    /// Absence is not an error: removing what does not exist is the same outcome
-    /// either way.
-    fn forget_remote_credentials(&self, user_id: &str, name: &str) {
-        let _ = self
-            .runtime
-            .secrets()
-            .delete_secret(&credentials_key(user_id, name));
-    }
-
     async fn sync_mount(
         &self,
         user_id: &str,

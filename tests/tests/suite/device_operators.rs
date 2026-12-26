@@ -19,7 +19,7 @@ use kuserd::DeviceDaemon;
 use crate::common::{TestEnv, TEST_PASSPHRASE};
 
 /// A daemon for one person on `env`'s machine, as `kdeviced` would spawn it:
-/// the same base and keychain, its own socket, its principal named, and
+/// the same base, its own socket, its principal named, and
 /// `kdeviced` where the test put it.
 async fn daemon_for(env: &TestEnv, principal: &str, kdeviced: &IpcEndpoint) -> DeviceDaemon {
     DeviceDaemon::new_supervised(
@@ -52,8 +52,8 @@ fn own_operator_key(daemon: &DeviceDaemon, user: &str) -> String {
 /// Two people on one machine, a real `kdeviced` over its base, and a daemon for
 /// each. Austin unlocks first: the machine has no operator, so his key becomes its
 /// first and answers for him. Ana unlocks after: her key is kept as hers and is no
-/// operator's. Each is the key sealed in that person's own store, and the machine
-/// keychain's shared operator key is never minted.
+/// operator's. Each is the key sealed in that person's own store, and the
+/// machine's shared operator key is never minted.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_unlock_proves_the_persons_own_key_to_kdeviced() {
     let mut env = TestEnv::spawn_without_relay().await;

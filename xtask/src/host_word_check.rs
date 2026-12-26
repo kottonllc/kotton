@@ -93,6 +93,7 @@ pub const RUST_TREES: &[&str] = &[
     "core/schemas/src",
     "core/sealed/src",
     "core/secret/src",
+    "core/secret/tests",
     "core/session/src",
     "core/store/src",
     "core/store/tests",

@@ -28,8 +28,8 @@ kotton-sys = { path = "../../core/sys" }
 kotton-common = { path = "../../core/common" }
 kotton-version = { path = "../../core/version" }
 kotton-secret = { path = "../../core/secret" }
-# `device reset` reads the recovery-bundle count and purges the keychain labels;
-# both rules live here and must not be copied. No sqlx: this crate is the thin
+# `device reset` reads the recovery-bundle count; the rule lives here and must not be
+# copied. No sqlx: this crate is the thin
 # client and does not take the daemon's storage reach for a listing.
 kotton-identity = { path = "../../core/identity" }
 kotton-wire = { path = "../../core/wire" }
@@ -55,3 +55,5 @@ winresource = { workspace = true }
 workspace-hack = { path = "../../tools/workspace-hack" }
 # The operator key's door is held over a device's store in a directory of its own.
 tempfile = "3"
+# The device's store named bare, and the in-memory one, for the cases that read what a door kept.
+kotton-secret = { path = "../../core/secret", features = ["test-support"] }

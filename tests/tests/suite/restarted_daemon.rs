@@ -574,12 +574,11 @@ async fn a_rotated_key_is_still_the_key_after_a_restart_and_an_unlock() {
 }
 
 /// **An install started with nobody unlocked holds the machine's key in the
-/// device's store, and no entry of the device's in any other store**, and a
-/// restart reads the same key from there.
+/// device's store, and makes no other store**, and a restart reads the same key
+/// from there.
 ///
-/// A real `kuserd`, over a base directory outside its temporary directory and
-/// with `KOTTON_SECRETS=file`, so the store beside the device's is a file this
-/// test reads too (`system/secrets.json`) rather than the daemon's memory.
+/// A real `kuserd`, over a base directory of its own, with `KOTTON_SECRETS=file`:
+/// the one value it starts under, which chooses nothing.
 #[cfg(unix)]
 #[tokio::test]
 async fn an_install_started_with_nobody_unlocked_keeps_the_machines_key_in_the_devices_store_alone() {
@@ -588,9 +587,7 @@ async fn an_install_started_with_nobody_unlocked_keeps_the_machines_key_in_the_d
 
     let root = tempfile::tempdir().expect("a root of this test's own");
     let base = root.path().join("base");
-    // The daemon's temporary directory and its door's directory, beside the
-    // base: a base under the temporary directory is a throwaway root, whose
-    // other store is in-process.
+    // The daemon's temporary directory and its door's directory, beside the base.
     let tmp = root.path().join("tmp");
     let run = root.path().join("run");
     for dir in [&tmp, &run] {
@@ -630,7 +627,6 @@ async fn an_install_started_with_nobody_unlocked_keeps_the_machines_key_in_the_d
     };
 
     let machine = kdf_labels::device_operational_key();
-    let operator = kdf_labels::device_operator_key();
     let devices = kotton_secret::DeviceStore::for_base_dir(&base);
     let other = base.join("system").join("secrets.json");
     let mut kept = None;
@@ -638,20 +634,14 @@ async fn an_install_started_with_nobody_unlocked_keeps_the_machines_key_in_the_d
         let mut child = start();
         crate::common::wait_for_daemon(&endpoint, "kuserd over the device's store").await;
         let in_store = devices.get_secret(&machine).map_err(|e| e.to_string());
-        let in_other = match std::fs::read(&other) {
-            Ok(_) => {
-                let file = kotton_secret::FileSecrets::at(other.clone()).expect("the other store reads");
-                [&machine, &operator].map(|label| file.get_secret(label).map_err(|e| e.to_string()))
-            }
-            Err(_) => [Ok(None), Ok(None)],
-        };
+        let other_made = other.exists();
         let _ = child.kill();
         let _ = child.wait();
         assert!(
             matches!(&in_store, Ok(Some(_))),
             "start {start_number}: the device's store holds no machine's key: {in_store:?}"
         );
-        assert_eq!(in_other, [Ok(None), Ok(None)], "start {start_number}: the other store holds an entry of the device's");
+        assert!(!other_made, "start {start_number}: a store beside the device's was made at {}", other.display());
         match &kept {
             None => kept = Some(in_store),
             Some(first) => assert_eq!(&in_store, first, "the restart holds another machine's key"),
@@ -662,7 +652,7 @@ async fn an_install_started_with_nobody_unlocked_keeps_the_machines_key_in_the_d
 /// **A joined device that restarts holds nothing of what the join handed until its
 /// passphrase opens it.** A device joins `USER` under the passphrase chosen for it; once it
 /// restarts, its vault reads locked and its person is not answered for their other
-/// devices, and its platform's store holds none of what it was handed.
+/// devices, and the store beneath its custody holds none of what it was handed.
 /// Unlocked under that passphrase, the vault opens, the person is answered again and the
 /// content key reads, from memory.
 #[tokio::test]
@@ -689,11 +679,8 @@ async fn a_joined_device_restarted_is_locked_and_unanswered_until_its_passphrase
         kdf_labels::operational_cek(USER),
         kdf_labels::operational_cek_epoch(USER),
         kdf_labels::master_secret_keychain_key(USER),
-    ]
-    .into_iter()
-    .chain(kdf_labels::written_by_an_earlier_build(USER))
-    {
-        assert_eq!(joiner.secrets.get_secret(&label).unwrap(), None, "the platform's store holds {label}");
+    ] {
+        assert_eq!(joiner.secrets.get_secret(&label).unwrap(), None, "the store beneath custody holds {label}");
         assert_eq!(joiner.runtime.secrets().get_secret(&label).unwrap(), None, "{label} reads while locked");
     }
 

@@ -346,7 +346,7 @@ async fn custody_closes_when_its_window_elapses_and_the_credential_reopens_it() 
     let now = now_secs();
     match open.custody {
         CustodyState::Open { until } => assert!(
-            until > now && until <= now + kotton_secret::sealed_custody::DEFAULT_WINDOW_SECS,
+            until > now && until <= now + kotton_secret::DEFAULT_WINDOW_SECS,
             "custody opened by a credential closes within the default window, got until={until} now={now}"
         ),
         other => panic!("the vault is open and must say so, got {other:?}"),
@@ -543,32 +543,24 @@ async fn the_passphrase_given_at_the_join_opens_the_joined_device() {
     assert!(fresh.list_users().await.expect("list_users").contains(&USER.to_string()), "the session acts");
 }
 
-/// **`id set-passphrase` on a device joined the earlier way seals what it holds and gives
-/// it a locked state and an end.** The joined device's copy is removed and what the join
-/// handed it is put in its platform's store, as an earlier join left it, with a value under
-/// each name this build deletes and never writes. The passphrase set seals a copy that lists
-/// what it holds, the platform's store keeps none of it, the person stands until a time, and once the device
-/// restarts its vault reads locked until that passphrase opens it.
+/// **`id set-passphrase` on a joined device with no sealed copy seals what it holds and gives
+/// it a locked state and an end.** The joined device's copy is removed while what the join
+/// handed it is held in memory. The passphrase set seals a copy that lists what it holds, the
+/// store beneath custody is given none of it, the person stands until a time, and once the
+/// device restarts its vault reads locked until that passphrase opens it.
 #[tokio::test]
-async fn set_passphrase_on_a_device_joined_the_earlier_way_seals_it_and_gives_it_an_end() {
+async fn set_passphrase_on_a_joined_device_with_no_copy_seals_it_and_gives_it_an_end() {
     use kotton_wire::ipc::StandingState;
-    use kotton_common::crypto::kdf_labels;
     let (_issuer, joiner, mut joined) = a_joined_device().await;
     let copy = joiner.base_dir.join("users").join(USER).join("vault.json");
-    let mut earlier = handed_labels();
-    earlier.extend(kdf_labels::written_by_an_earlier_build(USER));
-    for label in &earlier {
-        let value = joiner.runtime.secrets().get_secret(label).unwrap().unwrap_or_else(|| "00".repeat(32));
-        joiner.secrets.set_secret(label, &value).unwrap();
-    }
     std::fs::remove_file(&copy).expect("the joined device's copy is removed");
 
     joined
         .set_lock_policy(USER, LockMode::Passphrase, 0, Some(PASSPHRASE))
         .await
-        .expect("set-passphrase on the earlier-joined device");
-    for label in &earlier {
-        assert_eq!(joiner.secrets.get_secret(label).unwrap(), None, "the platform's store keeps {label}");
+        .expect("set-passphrase on the joined device");
+    for label in &handed_labels() {
+        assert_eq!(joiner.secrets.get_secret(label).unwrap(), None, "the store beneath custody keeps {label}");
     }
     let sealed: kotton_crypto::AtRestVault =
         serde_json::from_str(&std::fs::read_to_string(&copy).expect("a copy is sealed")).unwrap();
@@ -589,7 +581,7 @@ async fn set_passphrase_on_a_device_joined_the_earlier_way_seals_it_and_gives_it
 /// **A name claimed by a login by recovery key says nothing is kept.** On a device that holds
 /// nothing under the name, a phrase claims it, and the session the claim opens is told, in the
 /// words `status` shows, that this device keeps nothing of the identity and is not answered for
-/// it; the platform's store holds none of its three roots.
+/// it; the store beneath custody holds none of its three roots.
 #[tokio::test]
 async fn a_name_claimed_by_a_login_by_recovery_key_says_nothing_is_kept() {
     use kotton_common::crypto::kdf_labels;
@@ -621,11 +613,11 @@ async fn a_name_claimed_by_a_login_by_recovery_key_says_nothing_is_kept() {
         kdf_labels::identity_signing_key(USER),
         kdf_labels::operational_cek(USER),
     ] {
-        assert_eq!(env.secrets.get_secret(&label).unwrap(), None, "the platform's store holds {label}");
+        assert_eq!(env.secrets.get_secret(&label).unwrap(), None, "the store beneath custody holds {label}");
     }
 }
 
-/// A platform's store that records each operational root's label written to it, so a case
+/// A store beneath custody that records each operational root's label written to it, so a case
 /// holds that a root was never written there, not only that none is there at its end.
 #[derive(Default)]
 struct RecordsRoots {
@@ -652,13 +644,13 @@ impl kotton_sys::secret::SecretsStore for RecordsRoots {
 /// recording store, then locked as a restart would, with nothing yet recorded: the
 /// environment, the store and the phrase.
 async fn locked_on_a_recording_store() -> (TestEnv, std::sync::Arc<RecordsRoots>, String) {
-    let platform = std::sync::Arc::new(RecordsRoots::default());
-    let mut env = TestEnv::spawn_over(platform.clone()).await;
+    let beneath = std::sync::Arc::new(RecordsRoots::default());
+    let mut env = TestEnv::spawn_over(beneath.clone()).await;
     env.client.create_user(USER, crate::common::TEST_PASSPHRASE).await.expect("create_user");
     let phrase = env.client.add_recovery_phrase(USER).await.expect("add_recovery_phrase");
     env.lock_as_a_restart_would(USER).await;
-    platform.written.lock().unwrap().clear();
-    (env, platform, phrase)
+    beneath.written.lock().unwrap().clear();
+    (env, beneath, phrase)
 }
 
 /// The login by recovery key, at the daemon's door on a connection holding nothing: it is
@@ -685,8 +677,8 @@ async fn a_login_by_recovery_key_is_refused(env: &TestEnv, phrase: &str, names: 
 
 /// The command the refusal named has left `USER` sealed under `passphrase` and open, the
 /// sealed copy opens again after a restart under it, and no root was ever written to the
-/// platform's store.
-async fn sealed_under(env: &TestEnv, platform: &RecordsRoots, passphrase: &str) {
+/// store beneath custody.
+async fn sealed_under(env: &TestEnv, beneath: &RecordsRoots, passphrase: &str) {
     let copy = env.base_dir.join("users").join(USER).join("vault.json");
     assert!(copy.exists(), "no sealed copy stands");
     let mut fresh = KottonClient::connect_to(env.endpoint.clone()).await.expect("connect_to");
@@ -698,9 +690,9 @@ async fn sealed_under(env: &TestEnv, platform: &RecordsRoots, passphrase: &str) 
     env.lock_as_a_restart_would(USER).await;
     assert_eq!(fresh.unlock_with_pin(USER, passphrase).await.expect("unlock again"), PinUnlock::Unlocked);
     assert_eq!(
-        *platform.written.lock().unwrap(),
+        *beneath.written.lock().unwrap(),
         Vec::<String>::new(),
-        "a root label was written to the platform's store"
+        "a root label was written to the store beneath custody"
     );
 }
 
@@ -716,10 +708,10 @@ fn a_line_nobody_answers() -> String {
 /// **Where a sealed copy stands, the refusal's `id unlock` opens it.** A login by recovery
 /// key for a locked person is refused at the daemon's door, naming `id unlock` and
 /// `id recover`; the unlock it names opens the copy under the passphrase it is sealed under,
-/// and no root is ever written to the platform's store.
+/// and no root is ever written to the store beneath custody.
 #[tokio::test]
 async fn where_a_copy_stands_the_refusals_unlock_opens_it_and_writes_no_root() {
-    let (env, platform, phrase) = locked_on_a_recording_store().await;
+    let (env, beneath, phrase) = locked_on_a_recording_store().await;
     a_login_by_recovery_key_is_refused(
         &env,
         &phrase,
@@ -727,16 +719,16 @@ async fn where_a_copy_stands_the_refusals_unlock_opens_it_and_writes_no_root() {
         &["set-passphrase"],
     )
     .await;
-    sealed_under(&env, &platform, crate::common::TEST_PASSPHRASE).await;
+    sealed_under(&env, &beneath, crate::common::TEST_PASSPHRASE).await;
 }
 
 /// **Where a sealed copy stands, the refusal's `id recover` restores the keys under a new
 /// passphrase.** Refused as above, the recovery runs on a connection holding no session,
-/// seals under the passphrase chosen there, and no root is ever written to the platform's
-/// store.
+/// seals under the passphrase chosen there, and no root is ever written beneath
+/// custody.
 #[tokio::test]
 async fn where_a_copy_stands_the_refusals_recover_seals_under_a_new_passphrase_and_writes_no_root() {
-    let (env, platform, phrase) = locked_on_a_recording_store().await;
+    let (env, beneath, phrase) = locked_on_a_recording_store().await;
     a_login_by_recovery_key_is_refused(
         &env,
         &phrase,
@@ -749,16 +741,16 @@ async fn where_a_copy_stands_the_refusals_recover_seals_under_a_new_passphrase_a
         .recover(USER, &phrase, PASSPHRASE, &a_line_nobody_answers())
         .await
         .expect("a recovery on a connection holding no session");
-    sealed_under(&env, &platform, PASSPHRASE).await;
+    sealed_under(&env, &beneath, PASSPHRASE).await;
 }
 
 /// **Where no sealed copy stands, the refusal names `id recover` alone, and it restores the
 /// keys under a passphrase.** The copy is removed once the person is locked; the login is
 /// refused naming the recovery and not the unlock, the recovery runs on a connection
-/// holding no session, and no root is ever written to the platform's store.
+/// holding no session, and no root is ever written to the store beneath custody.
 #[tokio::test]
 async fn where_no_copy_stands_the_refusals_recover_seals_under_a_passphrase_and_writes_no_root() {
-    let (env, platform, phrase) = locked_on_a_recording_store().await;
+    let (env, beneath, phrase) = locked_on_a_recording_store().await;
     assert!(
         kotton_identity::provisioning::remove_sealed_copy(env.runtime.as_ref(), USER).expect("remove the copy"),
         "the premise: a sealed copy stood"
@@ -775,5 +767,5 @@ async fn where_no_copy_stands_the_refusals_recover_seals_under_a_passphrase_and_
         .recover(USER, &phrase, PASSPHRASE, &a_line_nobody_answers())
         .await
         .expect("a recovery on a connection holding no session");
-    sealed_under(&env, &platform, PASSPHRASE).await;
+    sealed_under(&env, &beneath, PASSPHRASE).await;
 }

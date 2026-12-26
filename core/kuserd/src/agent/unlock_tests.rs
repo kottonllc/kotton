@@ -1,32 +1,27 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! A keychain that cannot be read, met at boot and at the two unlock doors: an
-//! unreadable key is never taken for no key, and no new one is minted over it.
-//!
-//! A locked keychain is transient: the person unlocks it and their passphrase
-//! is right. So an unreadable read at boot loads the person keyless — loaded is
-//! not unlocked — and the next unlock makes them whole. For a person with a
-//! sealed copy on the device the keychain is not read for a root at all: an
-//! unlock opens them from the copy whatever the keychain answers, and writes no
-//! root to it.
+//! A person after a restart, at the two unlock doors: their roots are in their
+//! sealed copy on this device and nowhere else, so the boot loads them keyless —
+//! loaded is not unlocked — and their unlock opens them from the copy into
+//! memory. The store a case hands in for what is neither a root nor the
+//! device's own is asked for none of them and written none.
 
 use super::*;
 use kotton_common::crypto::kdf_labels;
 use kotton_sys::secret::{SecretsError, SecretsResult};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex as StdMutex;
 
 const PASSPHRASE: &str = "canyon-orbit-velvet-fish-hospital";
 
-/// A platform keychain that can be locked: while `locked`, every read of one
-/// of alice's roots fails, and every write is recorded.
+/// The store a case hands in for a label that is neither a root nor the
+/// device's own: a read of one of alice's roots from it fails, so a case that
+/// asks it for one is red, and every write is recorded.
 #[derive(Default)]
-struct Keychain {
+struct Beneath {
     inner: kotton_secret::MemorySecrets,
-    locked: AtomicBool,
-    written_while_locked: StdMutex<Vec<String>>,
+    written: StdMutex<Vec<String>>,
 }
 
-impl Keychain {
+impl Beneath {
     fn is_alices_root(key: &str) -> bool {
         [
             kdf_labels::master_secret_keychain_key("alice"),
@@ -38,21 +33,19 @@ impl Keychain {
         .any(|l| l == key)
     }
     fn written(&self) -> Vec<String> {
-        self.written_while_locked.lock().unwrap().clone()
+        self.written.lock().unwrap().clone()
     }
 }
 
-impl SecretsStore for Keychain {
+impl SecretsStore for Beneath {
     fn get_secret(&self, key: &str) -> SecretsResult<Option<String>> {
-        if self.locked.load(Ordering::SeqCst) && Self::is_alices_root(key) {
-            return Err(SecretsError::Storage("the keychain did not answer".into()));
+        if Self::is_alices_root(key) {
+            return Err(SecretsError::Storage("asked for a root".into()));
         }
         self.inner.get_secret(key)
     }
     fn set_secret(&self, key: &str, value: &str) -> SecretsResult<()> {
-        if self.locked.load(Ordering::SeqCst) {
-            self.written_while_locked.lock().unwrap().push(key.to_string());
-        }
+        self.written.lock().unwrap().push(key.to_string());
         self.inner.set_secret(key, value)
     }
     fn delete_secret(&self, key: &str) -> SecretsResult<()> {
@@ -60,22 +53,22 @@ impl SecretsStore for Keychain {
     }
 }
 
-/// Alice created at `base` over `keychain` with a passphrase vault, then the
-/// process gone — her roots are in the vault, out of the platform store, as an
-/// unlocked person's are after a restart.
-async fn alice_created(base: &Path, keychain: &Arc<Keychain>) {
+/// Alice created at `base` over `beneath` with a sealed copy, then the process
+/// gone — her roots are in the copy and nowhere else, as a person's are after a
+/// restart.
+async fn alice_created(base: &Path, beneath: &Arc<Beneath>) {
     let runtime = DeviceRuntime::new_with_secrets(
         base.to_path_buf(),
         kotton_device::config::RuntimeConfig::default(),
-        keychain.clone(),
+        beneath.clone(),
     )
     .await
     .unwrap();
     runtime.create_user("alice", PASSPHRASE).await.unwrap();
 }
 
-/// A daemon booting at `base` over `keychain`, the way a restart builds one.
-async fn booted(base: &Path, keychain: &Arc<Keychain>) -> DeviceDaemon {
+/// A daemon booting at `base` over `beneath`, the way a restart builds one.
+async fn booted(base: &Path, beneath: &Arc<Beneath>) -> DeviceDaemon {
     #[cfg(unix)]
     let endpoint = IpcEndpoint::UnixSocket(base.join("kuserd.sock"));
     #[cfg(windows)]
@@ -83,7 +76,7 @@ async fn booted(base: &Path, keychain: &Arc<Keychain>) -> DeviceDaemon {
     DeviceDaemon::new_with_base_secrets_and_relay(
         base.to_path_buf(),
         endpoint,
-        keychain.clone(),
+        beneath.clone(),
         RelayChoice::None,
     )
     .await
@@ -94,26 +87,23 @@ fn sessions_for(ctx: &AgentContext, user: &str) -> usize {
     ctx.sessions.read().unwrap().values().filter(|s| s.user_id == user).count()
 }
 
-/// **A person whose keychain is locked at boot is whole after they unlock.**
-/// Boot loads them keyless — the state a locked account boots into — and the
-/// unlock, once the keychain answers, restores the roots and rekeys the
-/// resident store, and starts the event log a locked boot could not. Skipping
+/// **A person is whole after they unlock.** Boot loads them keyless — the state
+/// a closed account boots into — and the unlock restores the roots, rekeys the
+/// resident store, and starts the event log a boot without keys could not. Skipping
 /// them at boot left no resident store for any unlock to rekey, so the right
 /// passphrase opened a session over nothing until the daemon restarted.
 #[tokio::test]
-async fn a_user_whose_keychain_is_locked_at_boot_is_whole_after_unlock() {
+async fn a_user_loaded_keyless_at_boot_is_whole_after_unlock() {
     let temp = tempfile::tempdir().unwrap();
-    let keychain = Arc::new(Keychain::default());
-    alice_created(temp.path(), &keychain).await;
+    let beneath = Arc::new(Beneath::default());
+    alice_created(temp.path(), &beneath).await;
 
-    keychain.locked.store(true, Ordering::SeqCst);
-    let daemon = booted(temp.path(), &keychain).await;
+    let daemon = booted(temp.path(), &beneath).await;
     let ctx = daemon.agent_context();
-    let resident = ctx.users.get("alice").expect("alice is resident after a locked boot");
-    assert!(resident.sealing_keys().is_none(), "keyless: the keychain could not be read");
-    assert_eq!(keychain.written(), Vec::<String>::new(), "nothing was written while locked");
+    let resident = ctx.users.get("alice").expect("alice is resident after the boot");
+    assert!(resident.sealing_keys().is_none(), "keyless: her roots are in her sealed copy");
+    assert_eq!(beneath.written(), Vec::<String>::new(), "a start or an unlock wrote beneath custody");
 
-    keychain.locked.store(false, Ordering::SeqCst);
     let resp = dispatch::handle_request(
         &ctx,
         UserRequest::UnlockWithPin { user_id: "alice".into(), pin: kotton_wire::ipc::SecretText::new(PASSPHRASE), repair: false },
@@ -127,7 +117,7 @@ async fn a_user_whose_keychain_is_locked_at_boot_is_whole_after_unlock() {
         ctx.users.get("alice").unwrap().sealing_keys().is_some(),
         "the resident store is rebuilt with her keys"
     );
-    // The account's event log, which a locked boot could not start (its
+    // The account's event log, which a boot without her keys could not start (its
     // `agent.db` would not open), is started by the same rekey.
     assert!(
         ctx.event_log_tasks.lock().unwrap().contains_key("alice"),
@@ -135,19 +125,18 @@ async fn a_user_whose_keychain_is_locked_at_boot_is_whole_after_unlock() {
     );
 }
 
-/// **The `UnlockWithPin` arm opens a person with a sealed copy from that copy
-/// while the keychain cannot be read, and writes no root to it.** The keychain
-/// is not asked for her roots: the copy is opened under the credential and its
-/// roots are held in memory.
+/// **The `UnlockWithPin` arm opens a person from their sealed copy alone, and
+/// writes no root anywhere.** The store beneath custody is not asked for her
+/// roots: the copy is opened under the credential and its roots are held in
+/// memory.
 #[tokio::test]
-async fn the_unlock_arm_over_a_keychain_that_cannot_be_read_opens_from_the_copy_and_writes_no_root() {
+async fn the_unlock_arm_opens_from_the_copy_alone_and_writes_no_root() {
     let temp = tempfile::tempdir().unwrap();
-    let keychain = Arc::new(Keychain::default());
-    alice_created(temp.path(), &keychain).await;
-    let daemon = booted(temp.path(), &keychain).await;
+    let beneath = Arc::new(Beneath::default());
+    alice_created(temp.path(), &beneath).await;
+    let daemon = booted(temp.path(), &beneath).await;
     let ctx = daemon.agent_context();
 
-    keychain.locked.store(true, Ordering::SeqCst);
     let resp = dispatch::handle_request(
         &ctx,
         UserRequest::UnlockWithPin { user_id: "alice".into(), pin: kotton_wire::ipc::SecretText::new(PASSPHRASE), repair: false },
@@ -159,28 +148,27 @@ async fn the_unlock_arm_over_a_keychain_that_cannot_be_read_opens_from_the_copy_
     assert!(matches!(resp, UserResponse::UnlockOk { .. }), "the unlock opens from the copy: {resp:?}");
     assert!(ctx.runtime.custody().open_until("alice").is_some(), "her roots are held");
     assert_eq!(sessions_for(&ctx, "alice"), 1, "the session the credential opened is kept");
-    assert_eq!(alices_roots(keychain.written()), Vec::<String>::new(), "a root was written to the keychain");
+    assert_eq!(alices_roots(beneath.written()), Vec::<String>::new(), "a root was written beneath custody");
 }
 
 /// The labels among `written` that are alice's roots.
 fn alices_roots(written: Vec<String>) -> Vec<String> {
-    written.into_iter().filter(|label| Keychain::is_alices_root(label)).collect()
+    written.into_iter().filter(|label| Beneath::is_alices_root(label)).collect()
 }
 
 /// **The window's door opens the same way**: `front_door::unlock`.
 #[tokio::test]
-async fn the_windows_door_over_a_keychain_that_cannot_be_read_opens_from_the_copy_and_writes_no_root() {
+async fn the_windows_door_opens_from_the_copy_alone_and_writes_no_root() {
     let temp = tempfile::tempdir().unwrap();
-    let keychain = Arc::new(Keychain::default());
-    alice_created(temp.path(), &keychain).await;
-    let daemon = booted(temp.path(), &keychain).await;
+    let beneath = Arc::new(Beneath::default());
+    alice_created(temp.path(), &beneath).await;
+    let daemon = booted(temp.path(), &beneath).await;
     let ctx = daemon.agent_context();
 
-    keychain.locked.store(true, Ordering::SeqCst);
     front_door::unlock(&ctx, "alice", PASSPHRASE).await.expect("the unlock opens from the copy");
     assert!(ctx.runtime.custody().open_until("alice").is_some(), "her roots are held");
     assert_eq!(sessions_for(&ctx, "alice"), 1, "the session the credential opened is kept");
-    assert_eq!(alices_roots(keychain.written()), Vec::<String>::new(), "a root was written to the keychain");
+    assert_eq!(alices_roots(beneath.written()), Vec::<String>::new(), "a root was written beneath custody");
 }
 
 /// **Both unlock doors say the way back to a person with no sealed copy here, and nothing
@@ -197,10 +185,10 @@ async fn a_person_with_no_sealed_copy_is_told_the_way_back_at_both_doors() {
         )
     };
     let temp = tempfile::tempdir().unwrap();
-    let keychain = Arc::new(Keychain::default());
-    alice_created(temp.path(), &keychain).await;
+    let beneath = Arc::new(Beneath::default());
+    alice_created(temp.path(), &beneath).await;
     std::fs::remove_file(temp.path().join("users").join("alice").join("vault.json")).unwrap();
-    let daemon = booted(temp.path(), &keychain).await;
+    let daemon = booted(temp.path(), &beneath).await;
     let ctx = daemon.agent_context();
     let at_the_verb = |name: &'static str, typed: &'static str, repair: bool| {
         let pin = kotton_wire::ipc::SecretText::new(typed);
@@ -239,16 +227,14 @@ async fn why_the_database_is_shut(ctx: &AgentContext) -> io::Error {
     }
 }
 
-/// **After a boot over a keychain that cannot be read, the window asks for the person's
-/// passphrase**, and their database is said to be locked and not to be unreadable. For a
-/// person with a sealed copy the keychain is not asked, so the reason is that no key is held.
+/// **After a boot the window asks for the person's passphrase**, and their database is said
+/// to be locked and not to be unreadable: the reason is that no key of theirs is held.
 #[tokio::test]
-async fn after_a_locked_keychain_boot_the_window_asks_for_the_passphrase() {
+async fn after_a_boot_the_window_asks_for_the_passphrase() {
     let temp = tempfile::tempdir().unwrap();
-    let keychain = Arc::new(Keychain::default());
-    alice_created(temp.path(), &keychain).await;
-    keychain.locked.store(true, Ordering::SeqCst);
-    let daemon = booted(temp.path(), &keychain).await;
+    let beneath = Arc::new(Beneath::default());
+    alice_created(temp.path(), &beneath).await;
+    let daemon = booted(temp.path(), &beneath).await;
     let ctx = daemon.agent_context();
 
     let asked_for = front_door::who_is_here(&ctx).expect("the device's list reads");
@@ -263,10 +249,10 @@ async fn after_a_locked_keychain_boot_the_window_asks_for_the_passphrase() {
 #[tokio::test]
 async fn a_corrupt_user_database_is_not_said_to_be_locked() {
     let temp = tempfile::tempdir().unwrap();
-    let keychain = Arc::new(Keychain::default());
-    alice_created(temp.path(), &keychain).await;
+    let beneath = Arc::new(Beneath::default());
+    alice_created(temp.path(), &beneath).await;
     std::fs::write(temp.path().join("users").join("alice").join("agent.db"), b"not a database at all, ever").unwrap();
-    let daemon = booted(temp.path(), &keychain).await;
+    let daemon = booted(temp.path(), &beneath).await;
     let ctx = daemon.agent_context();
     kotton_identity::provisioning::unlock_with_pin(&*ctx.runtime, "alice", PASSPHRASE).await.expect("her keys are held");
 
@@ -286,12 +272,11 @@ async fn a_corrupt_user_database_is_not_said_to_be_locked() {
 #[tokio::test]
 async fn a_repair_without_the_owners_credential_is_refused_counted_and_writes_nothing() {
     let temp = tempfile::tempdir().unwrap();
-    let keychain = Arc::new(Keychain::default());
-    alice_created(temp.path(), &keychain).await;
-    let daemon = booted(temp.path(), &keychain).await;
+    let beneath = Arc::new(Beneath::default());
+    alice_created(temp.path(), &beneath).await;
+    let daemon = booted(temp.path(), &beneath).await;
     let ctx = daemon.agent_context();
 
-    keychain.locked.store(true, Ordering::SeqCst);
     let resp = dispatch::handle_request(
         &ctx,
         UserRequest::UnlockWithPin {
@@ -309,21 +294,21 @@ async fn a_repair_without_the_owners_credential_is_refused_counted_and_writes_no
         "a wrong credential is answered as one, and counted: {resp:?}"
     );
     assert_eq!(sessions_for(&ctx, "alice"), 0, "no session was opened");
-    assert_eq!(keychain.written(), Vec::<String>::new(), "nothing was written without the credential");
+    assert_eq!(beneath.written(), Vec::<String>::new(), "nothing was written without the credential");
 }
 
 /// **The repair reaches the account through the unlock arm, and opens it.**
 /// After a restart the roots are in the vault and out of memory. `UnlockWithPin`
 /// with `repair` and the right passphrase answers `UnlockOk` naming the labels it
-/// restored from the copy and cleared on the platform, the platform's store
-/// holds none of them, and the resident store is rebuilt with the restored key,
-/// exactly as a plain unlock leaves it.
+/// restored from the copy, the store beneath custody holds none of them, and the
+/// resident store is rebuilt with the restored key, exactly as a plain unlock
+/// leaves it.
 #[tokio::test]
-async fn the_unlock_arm_repairs_from_the_copy_and_reports_what_it_restored_and_cleared() {
+async fn the_unlock_arm_repairs_from_the_copy_and_reports_what_it_restored() {
     let temp = tempfile::tempdir().unwrap();
-    let keychain = Arc::new(Keychain::default());
-    alice_created(temp.path(), &keychain).await;
-    let daemon = booted(temp.path(), &keychain).await;
+    let beneath = Arc::new(Beneath::default());
+    alice_created(temp.path(), &beneath).await;
+    let daemon = booted(temp.path(), &beneath).await;
     let ctx = daemon.agent_context();
 
     let resp = dispatch::handle_request(
@@ -336,7 +321,7 @@ async fn the_unlock_arm_repairs_from_the_copy_and_reports_what_it_restored_and_c
     .unwrap();
     match &resp {
         UserResponse::UnlockOk { repaired, .. } => {
-            let repaired = repaired.as_deref().expect("a repair names what it wrote");
+            let repaired = repaired.as_deref().expect("a repair names what it restored");
             assert_eq!(
                 repaired.get(..3),
                 Some(&[
@@ -344,13 +329,13 @@ async fn the_unlock_arm_repairs_from_the_copy_and_reports_what_it_restored_and_c
                     kdf_labels::identity_signing_key("alice"),
                     kdf_labels::operational_cek("alice"),
                 ][..]),
-                "the roots are restored from the copy and cleared, and named"
+                "the roots are restored from the copy, and named"
             );
             // And her device key, sealed beside them and held in memory alone, which the
             // restart lost with them.
             assert_eq!(repaired.len(), 4, "the device key is restored, and nothing else: {repaired:?}");
             for label in &repaired[..3] {
-                assert_eq!(keychain.inner.get_secret(label).unwrap(), None, "the platform holds {label}");
+                assert_eq!(beneath.inner.get_secret(label).unwrap(), None, "{label} was written beneath custody");
             }
         }
         other => panic!("a repair with the owner's credential opens the account: {other:?}"),
@@ -368,9 +353,9 @@ async fn the_unlock_arm_repairs_from_the_copy_and_reports_what_it_restored_and_c
 #[tokio::test]
 async fn an_unlock_that_opens_no_device_key_answers_so() {
     let temp = tempfile::tempdir().unwrap();
-    let keychain = Arc::new(Keychain::default());
-    alice_created(temp.path(), &keychain).await;
-    let daemon = booted(temp.path(), &keychain).await;
+    let beneath = Arc::new(Beneath::default());
+    alice_created(temp.path(), &beneath).await;
+    let daemon = booted(temp.path(), &beneath).await;
     let ctx = daemon.agent_context();
     let unlock = || {
         dispatch::handle_request(

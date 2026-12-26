@@ -9,17 +9,16 @@
 //!
 //! | Test                                    | Path                                   |
 //! | --------------------------------------- | -------------------------------------- |
-//! | `encrypted_db_survives_restart`         | keychain entry present after restart   |
+//! | `encrypted_db_survives_restart`         | sealed copy opened after a restart      |
 //! | `recover_from_mnemonic_cold_device`     | BIP-39 mnemonic re-login               |
 //! | `recover_with_pin_when_keychain_lost`   | PIN unlock from `wrapped_seed.json`    |
 //! | `wrong_pin_leaves_db_inaccessible`      | wrong PIN must not unlock              |
 //!
-//! ## Keychain isolation
+//! ## Isolation
 //!
-//! These tests never touch the real OS keychain. Each test owns a private
-//! in-memory [`MemorySecrets`] store that is shared across runtime instances
-//! within the test (standing in for the keychain's cross-restart persistence)
-//! and discarded when the test ends. This keeps tests hermetic and free of
+//! Each test owns a private in-memory [`MemorySecrets`] store, the one beneath
+//! custody, that is shared across runtime instances within the test, as a store
+//! that outlives a restart is, and discarded when the test ends. This keeps tests hermetic and free of
 //! cross-test pollution or parallel flakiness.
 
 use kotton_device::users::DeviceUsers as _;
@@ -50,8 +49,8 @@ fn uid(tag: &str) -> String {
     format!("crypto-test-{tag}")
 }
 
-/// A fresh in-memory secrets store standing in for the OS keychain.
-fn mock_keychain() -> Arc<dyn SecretsStore + Send + Sync> {
+/// A fresh in-memory secrets store, for beneath custody.
+fn beneath_custody() -> Arc<dyn SecretsStore + Send + Sync> {
     Arc::new(MemorySecrets::new())
 }
 
@@ -63,8 +62,8 @@ fn wipe_operational_roots(secrets: &Arc<dyn SecretsStore + Send + Sync>, user: &
     let _ = secrets.delete_secret(&kdf_labels::operational_cek(user));
 }
 
-/// Spin up an isolated `DeviceRuntime` backed by `dir`, using a mocked
-/// (in-memory) keychain so no test ever touches the real OS keychain.
+/// Spin up an isolated `DeviceRuntime` backed by `dir`, over `secrets`
+/// beneath custody.
 async fn make_runtime(
     dir: &TempDir,
     secrets: Arc<dyn SecretsStore + Send + Sync>,
@@ -131,7 +130,7 @@ async fn assert_note_readable(store: &SqliteRecordStore, content: &str) {
 async fn encrypted_db_survives_restart() {
     let user = uid("restart");
     let dir = tempfile::tempdir().expect("tempdir");
-    let secrets = mock_keychain();
+    let secrets = beneath_custody();
 
     // ── Pass 1: create user and write a record ────────────────────────────
     {
@@ -150,7 +149,7 @@ async fn encrypted_db_survives_restart() {
             .err()
             .expect(
                 "a restarted account opened without its credential — either the \
-                 roots were left in platform storage, or the unencrypted fallback \
+                 roots were left beneath custody, or the unencrypted fallback \
                  is back",
             );
         assert!(
@@ -187,7 +186,7 @@ async fn encrypted_db_survives_restart() {
 async fn mnemonic_recovers_db_key_via_recovery_bundle() {
     let user = uid("mnemonic");
     let dir = tempfile::tempdir().expect("tempdir");
-    let secrets = mock_keychain();
+    let secrets = beneath_custody();
 
     let recovery_key: String;
     {
@@ -253,7 +252,7 @@ async fn mnemonic_recovers_db_key_via_recovery_bundle() {
 async fn recover_with_pin_when_keychain_lost() {
     let user = uid("pin-ok");
     let dir = tempfile::tempdir().expect("tempdir");
-    let secrets = mock_keychain();
+    let secrets = beneath_custody();
 
     // ── Pass 1: create user, set PIN, write record ────────────────────────
     {
@@ -289,7 +288,7 @@ async fn recover_with_pin_when_keychain_lost() {
 async fn wrong_pin_leaves_db_inaccessible() {
     let user = uid("pin-bad");
     let dir = tempfile::tempdir().expect("tempdir");
-    let secrets = mock_keychain();
+    let secrets = beneath_custody();
 
     // ── Pass 1: create user, set PIN, write record ────────────────────────
     {
@@ -328,32 +327,23 @@ async fn wrong_pin_leaves_db_inaccessible() {
     }
 }
 
-// ─── RFC-0053 step 4: what the platform is left holding ──────────────────────
+// ─── RFC-0053 step 4: what is held outside custody ──────────────────────────
 
-/// The security property of RFC-0053 step 4, asserted against the platform
-/// store directly: once a daily credential exists, **the keychain holds no
-/// material that opens the user's data.**
-///
-/// Before this, `create_user` wrote `master_secret`, the identity key and the
-/// CEK to the OS keychain as lowercase hex and left them there. A keychain is
-/// keyed by the OS account, so on a shared login that handed every Kotton
-/// identity's data to whoever was sitting at the machine — the case RFC-0053's
-/// governing constraint exists to close, and one no Kotton-side check can fix,
-/// because the material is simply present.
+/// The security property of RFC-0053 step 4, asserted against the store beneath
+/// custody directly: **it holds no material that opens the user's data.** An
+/// account's roots are in its sealed copy and in memory.
 #[tokio::test]
-async fn setting_a_credential_takes_the_roots_out_of_platform_storage() {
+async fn no_root_is_written_beneath_custody() {
     let user = uid("custody");
     let dir = tempfile::tempdir().expect("tempdir");
-    let platform = mock_keychain();
+    let beneath = beneath_custody();
 
-    let rt = make_runtime(&dir, Arc::clone(&platform)).await;
+    let rt = make_runtime(&dir, Arc::clone(&beneath)).await;
     rt.create_user(&user, crate::common::TEST_PASSPHRASE).await.expect("create_user");
 
     // The property holds from the instant the account exists, not from the first
-    // `set_user_pin`: creation takes a credential and purges in the same act
-    // (`DEC-0049`). The precondition this replaced — "before a credential exists
-    // the keychain is the only durable copy" — described a window that no longer
-    // opens, and keeping it would have been asserting the gap.
+    // `set_user_pin`: creation takes a credential and seals in the same act
+    // (`DEC-0049`).
     for label in [
         kdf_labels::master_secret_keychain_key(&user),
         kdf_labels::identity_signing_key(&user),
@@ -361,9 +351,9 @@ async fn setting_a_credential_takes_the_roots_out_of_platform_storage() {
         kdf_labels::seed32_keychain_key(&user),
     ] {
         assert_eq!(
-            platform.get_secret(&label).unwrap(),
+            beneath.get_secret(&label).unwrap(),
             None,
-            "{label} was left in platform storage by create_user itself"
+            "{label} was written beneath custody by create_user"
         );
     }
 
@@ -377,35 +367,28 @@ async fn setting_a_credential_takes_the_roots_out_of_platform_storage() {
         kdf_labels::seed32_keychain_key(&user),
     ] {
         assert_eq!(
-            platform.get_secret(&label).unwrap(),
+            beneath.get_secret(&label).unwrap(),
             None,
-            "{label} is still readable from platform storage in the clear"
+            "{label} was written beneath custody by set_user_pin"
         );
     }
 
-    // And the daemon is still fully working — the roots moved, they did not go
-    // away. A purge that broke the running session would be a regression, not a
-    // hardening.
+    // And the daemon is fully working: the roots are in custody.
     let store = kotton_record::open::user_record_store(rt.base_dir(), &user, rt.secrets()).expect("get store");
     insert_note(&store, "custody note").await;
     assert_note_readable(&store, "custody note").await;
 }
 
-/// The other half, and the one that would silently undo the first: unlocking
-/// must not re-deposit the plaintext.
-///
-/// `unlock_with_pin` restores the roots from the vault, and it used to restore
-/// them *to the keychain*. Left alone, every unlock would put back exactly what
-/// the purge removed, and the property above would hold only until the user next
-/// logged in.
+/// The other half: an unlock restores the roots from the sealed copy to memory
+/// and writes none beneath custody.
 #[tokio::test]
-async fn unlocking_does_not_put_the_roots_back_in_platform_storage() {
+async fn unlocking_writes_no_root_beneath_custody() {
     let user = uid("custody-unlock");
     let dir = tempfile::tempdir().expect("tempdir");
-    let platform = mock_keychain();
+    let beneath = beneath_custody();
 
     {
-        let rt = make_runtime(&dir, Arc::clone(&platform)).await;
+        let rt = make_runtime(&dir, Arc::clone(&beneath)).await;
         rt.create_user(&user, crate::common::TEST_PASSPHRASE).await.expect("create_user");
         rt.set_user_pin(&user, PIN).await.expect("set_user_pin");
         let store = kotton_record::open::user_record_store(rt.base_dir(), &user, rt.secrets()).expect("get store");
@@ -413,9 +396,9 @@ async fn unlocking_does_not_put_the_roots_back_in_platform_storage() {
     }
 
     // A fresh runtime is a restarted daemon: in-memory custody is empty, and the
-    // platform holds nothing, so this device genuinely cannot read its own data
+    // store beneath it holds nothing, so this device genuinely cannot read its own data
     // until someone supplies the credential. That re-lock is the point.
-    let rt = make_runtime(&dir, Arc::clone(&platform)).await;
+    let rt = make_runtime(&dir, Arc::clone(&beneath)).await;
     rt.unlock_with_pin(&user, PIN)
         .await
         .expect("unlock_with_pin");
@@ -426,9 +409,9 @@ async fn unlocking_does_not_put_the_roots_back_in_platform_storage() {
         kdf_labels::operational_cek(&user),
     ] {
         assert_eq!(
-            platform.get_secret(&label).unwrap(),
+            beneath.get_secret(&label).unwrap(),
             None,
-            "unlock re-deposited {label} into platform storage"
+            "the unlock wrote {label} beneath custody"
         );
     }
 
@@ -448,7 +431,7 @@ async fn unlocking_does_not_put_the_roots_back_in_platform_storage() {
 async fn hardware_is_not_used_until_the_user_opts_in() {
     let user = uid("bind-optin");
     let dir = tempfile::tempdir().expect("tempdir");
-    let secrets = mock_keychain();
+    let secrets = beneath_custody();
 
     let rt = make_runtime(&dir, Arc::clone(&secrets)).await;
     rt.create_user(&user, crate::common::TEST_PASSPHRASE).await.expect("create_user");
@@ -475,7 +458,7 @@ async fn hardware_is_not_used_until_the_user_opts_in() {
 async fn a_bound_identity_still_unlocks_on_this_device() {
     let user = uid("bind-roundtrip");
     let dir = tempfile::tempdir().expect("tempdir");
-    let secrets = mock_keychain();
+    let secrets = beneath_custody();
 
     {
         let rt = make_runtime(&dir, Arc::clone(&secrets)).await;
@@ -516,7 +499,7 @@ async fn a_bound_identity_still_unlocks_on_this_device() {
 async fn a_bound_vault_does_not_open_without_its_binding() {
     let user = uid("bind-nodevice");
     let dir = tempfile::tempdir().expect("tempdir");
-    let secrets = mock_keychain();
+    let secrets = beneath_custody();
 
     {
         let rt = make_runtime(&dir, Arc::clone(&secrets)).await;

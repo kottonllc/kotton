@@ -19,7 +19,7 @@ mocked in tests without touching any higher-layer code.
 | `network`        | `Discovery`, `NetworkMonitor`, `Peer`                                                  |
 | `object_storage` | `ObjectStorage`, `ObjectMetadata` — blob key/value store                               |
 | `process`        | `Process`, `ProcessConfig`, `ExitStatus`                                               |
-| `secrets`        | `SecretsStore` — OS keychain integration                                               |
+| `secrets`        | `SecretsStore` — get, set and delete a named secret                                    |
 | `service`        | `Service`, `ServiceStatus` — daemon lifecycle                                          |
 | `time`           | `Clock`, `Instant` — testable time source                                              |
 

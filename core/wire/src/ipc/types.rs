@@ -99,12 +99,6 @@ pub enum CustodyState {
     /// The roots are held in memory, and drop at `until` (unix seconds) unless
     /// a credential re-arms the window before then.
     Open { until: i64 },
-    /// The roots sit in the platform keychain because no daily credential has
-    /// ever sealed them (an install that predates RFC-0053 step 4, or an
-    /// identity whose passphrase was never set). Readable, and with no end:
-    /// the weakest of the three states, reported rather than passed off as
-    /// `Open`.
-    InPlatformStore,
     /// Nothing of this identity is kept on this device: no sealed copy, no
     /// root, no device key. Said only to a connection whose live session is
     /// this person's (a name claimed by a recovery-key login); to any other it
@@ -116,15 +110,11 @@ pub enum CustodyState {
 /// Whether the sealed copy of a person's keys this device holds is the one their
 /// key log installs, as `GetUnlockState` reports it while those keys are held,
 /// to a connection whose live session is that person's: read from the identity
-/// key held in memory against the key log, and nothing from the platform's store.
-/// Where it is not shown current, an unlock deletes none of their roots' entries
-/// from the platform's store, and a recovery brings the copy up to date.
+/// key held in memory against the key log. Where it is not shown current, a recovery brings the
+/// copy up to date.
 ///
-/// It is read when `GetUnlockState` is asked, not when the unlock ran. An unlock
-/// of a person already open restores nothing and so deletes nothing; where the
-/// key log could not be read at the unlock that opened them and can be read now,
-/// this answers `Current` though that unlock deleted nothing. The next unlock
-/// after a close asks the key log again, and deletes where it installs the key.
+/// It is read when `GetUnlockState` is asked, not when the unlock ran: where the key log could
+/// not be read at the unlock that opened them and can be read now, this answers `Current`.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum CopyState {
@@ -146,8 +136,6 @@ pub enum StandingState {
     /// Answered until `until` (unix seconds), when their unlock ends unless a credential moves
     /// it.
     Until { until: i64 },
-    /// Answered with no end: no unlock bounds it.
-    NoEnd,
 }
 
 /// Direction for a sync operation.

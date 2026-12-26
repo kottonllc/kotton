@@ -4,8 +4,7 @@
 //! What is real: `kotton keep`, a process of its own; the person's store, sealed on disk; the
 //! `kotton-runner` the daemon starts, a process of its own; and the component it runs, built
 //! from Rust (`tests/fixtures/files-probe`). What is not: the daemon is the real code run
-//! inside this process and not as `kuserd`, it keeps its secrets in memory and not in the
-//! platform's store, and the person is made, and the app installed and launched, through the
+//! inside this process and not as `kuserd`, and the person is made, and the app installed and launched, through the
 //! client library.
 //!
 //! No `kuid` is beside this daemon, so it starts no window and the app has none: what the app

@@ -4,7 +4,7 @@
 use kotton_wire::ipc::SyncDirection;
 use kotton_wire::remote::{RemoteBackend, RemoteConfig};
 use kotton_diag::service::{Event, EventCategory, EventLevel, EventScope};
-use serde_json::{json, Value as JsonValue};
+use serde_json::json;
 use sqlx::SqlitePool;
 use std::collections::HashMap;
 use std::io;
@@ -89,10 +89,6 @@ pub trait StoreHost: Send + Sync {
 /// Never handed to the peer path.
 #[async_trait::async_trait]
 pub trait FileHost: StoreHost {
-    /// Delete the credentials an earlier build kept for a remote. Absence is not an
-    /// error: this build keeps none.
-    fn forget_remote_credentials(&self, user_id: &str, name: &str);
-
     /// Replicate a mount, records included.
     ///
     /// Listed because these handlers serve the `SyncMount` verb, not because
@@ -930,7 +926,6 @@ pub async fn remote_add(
     user_id: String,
     name: String,
     backend: RemoteBackend,
-    credentials: Option<JsonValue>,
 ) -> io::Result<UserResponse> {
     // Handle Kotton peer remotes separately — they require DB access for node
     // lookup and a dial to the node, bypassing the standard add_user_remote path.
@@ -948,9 +943,6 @@ pub async fn remote_add(
     // well-formed is the daemon's job, and this is the only caller.
     let local_path = match &backend {
         RemoteBackend::Local { path } => {
-            if credentials.is_some() {
-                return Ok(UserResponse::Error { message: no_credentials_kept(&name) });
-            }
             if let Err(e) = std::fs::create_dir_all(path) {
                 return Ok(UserResponse::Error {
                     message: format!("failed to create local remote dir {path:?}: {e}"),
@@ -1115,7 +1107,6 @@ pub async fn remote_remove(
     user_id: String,
     name: String,
 ) -> io::Result<UserResponse> {
-    host.forget_remote_credentials(&user_id, &name);
     match host
         .user_store(&user_id)
         .ok_or_else(|| anyhow::anyhow!("user '{user_id}' is not active"))
@@ -1161,15 +1152,6 @@ pub async fn remote_cache_clear(
     // Not wired to `CachedObjectStorage`: this only acknowledges.
     eprintln!("RemoteCacheClear: {user_id}/{name} (no-op until Phase 5)");
     Ok(UserResponse::Ok)
-}
-
-/// The refusal of credentials given for the remote `name`: no backend this build has reads
-/// any, so none is kept, and none is taken as if it were.
-pub fn no_credentials_kept(name: &str) -> String {
-    format!(
-        "this device keeps no credentials for a remote: nothing here uses any, so those given for '{name}' \
-         were not kept"
-    )
 }
 
 // ---------------------------------------------------------------------------
@@ -1300,9 +1282,6 @@ mod tests {
 
     #[async_trait::async_trait]
     impl FileHost for Dials {
-        fn forget_remote_credentials(&self, _: &str, _: &str) {
-            unreachable!("the host was asked to forget credentials")
-        }
         async fn sync_mount(
             &self,
             _: &str,
@@ -1381,7 +1360,7 @@ mod tests {
             async move {
                 let host = Dials(Default::default(), Some(Arc::clone(&store)));
                 let backend = RemoteBackend::Kotton { peer_did: name.clone(), label: "vault".into() };
-                let added = error(remote_add(&db, &host, "alice".into(), "vault".into(), backend, None).await.unwrap());
+                let added = error(remote_add(&db, &host, "alice".into(), "vault".into(), backend).await.unwrap());
                 let added = (added, dialled(&host));
                 let host = Dials(Default::default(), Some(store));
                 let synced = error(sync_mount(&db, &host, "alice".into(), "local".into(), name.clone(), None).await.unwrap());
