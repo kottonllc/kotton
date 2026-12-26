@@ -29,8 +29,6 @@ use tokio::task::JoinHandle;
 mod app_host;
 mod browser_channel;
 mod carrier_link;
-mod ceremony;
-mod joining;
 mod compositor;
 mod device_operator;
 pub mod custody_window;
@@ -248,10 +246,6 @@ pub(super) struct AgentContext {
     pub(super) browser_channels: browser_channel::BrowserChannels,
     /// A carrier's links to the peer listener's door, by name (`carrier_link`).
     pub(super) carrier_links: carrier_link::CarrierLinks,
-    /// Contact ceremonies in flight, and what a running one needs to reach the
-    /// shell. Held here because a ceremony outlives the
-    /// host call that starts it — see `agent::ceremony`.
-    pub(super) ceremonies: ceremony::Ceremonies,
     /// The one lock every change to the web-shell gateway is made under:
     /// `WebShellSet`'s holder check and its write of the device-wide
     /// `web-shell.*` settings, and the claim [`ensure_khttpd`] takes. See
@@ -377,9 +371,6 @@ pub struct DeviceDaemon {
     /// Open `WebShellPair` desks, by user: a browser with an unknown key is
     /// admitted only if a human has one open on a trusted screen.
     browser_desks: browser_channel::BrowserDesks,
-    /// Contact ceremonies in flight. One per daemon,
-    /// because a ceremony outlives the host call that starts it.
-    ceremonies: ceremony::Ceremonies,
     /// See [`AgentContext::web_shell_setting`].
     web_shell_setting: WebShellSetting,
     /// Browser channels reached through a gateway device over the relay,
@@ -702,48 +693,20 @@ impl DeviceDaemon {
         // A pack a device does not keep is fetched from the person's drives
         // when something reads it (kotton #55).
         users.lend_packs(sync_engine.pack_source());
-        // Hoisted out of the literal below because the ceremony registry needs
-        // them: it is built here rather than lazily so there is one, made once,
-        // for the life of the daemon.
         let sessions: sessions::SessionMap = Arc::new(RwLock::new(HashMap::new()));
         let live_instances = Arc::new(tokio::sync::Mutex::new(HashMap::new()));
         let pending_confirms: kotton_peer::daemon::nodes::PendingConfirms =
             Arc::new(tokio::sync::Mutex::new(HashMap::new()));
-        let surface_proxy = Arc::new(SurfaceProxy::new());
         let runner = beside_the_daemon("kotton-runner")?;
         let desk_body = dir_of(std::env::current_exe(), "the desk")?.join("desk");
-        // Made here rather than in the struct literal below because
-        // `Ceremonies` carries both too, and two
-        // connected-peer sets would mean a readout's answer depending on which
-        // frame asked.
         let device_db = Arc::new(device_db);
         let connected_peers: Arc<RwLock<HashSet<String>>> = Arc::new(RwLock::new(HashSet::new()));
-        // Each person's lock, one set for this daemon: the ceremony registry's
-        // occupant hosts take the same locks every other door does.
+        // Each person's lock, one set for this daemon.
         let gates = custody_window::PersonGates::default();
         // How a person comes to stand: one handle for this daemon, bound to its
         // context once the daemon is built (`Self::bind_stands`).
         let stands = standing::Stands::default();
-        let ceremonies = ceremony::Ceremonies::new(
-            Arc::clone(&runtime),
-            users.clone(),
-            Arc::clone(&sessions),
-            base.clone(),
-            Arc::clone(&db),
-            Arc::clone(&pending_confirms),
-            Arc::clone(&live_instances),
-            Arc::clone(runtime.event_bus()),
-            Arc::clone(&surface_proxy),
-            runner.clone(),
-            runtime.secrets_arc(),
-            Arc::clone(&user_dbs),
-            gates.clone(),
-            Arc::clone(&device_db),
-            Arc::clone(&connected_peers),
-            sync_engine.hand_over_signal(),
-        );
         let daemon = Self {
-            ceremonies,
             web_shell_setting: WebShellSetting::default(),
             users: users.clone(),
             record_stores: record_stores.clone(),
@@ -997,47 +960,20 @@ impl DeviceDaemon {
         // A pack a device does not keep is fetched from the person's drives
         // when something reads it (kotton #55).
         users.lend_packs(sync_engine.pack_source());
-        // As in the constructor above: hoisted so the one ceremony registry can
-        // be built from them before the literal.
         let sessions: sessions::SessionMap = Arc::new(RwLock::new(HashMap::new()));
         let live_instances = Arc::new(tokio::sync::Mutex::new(HashMap::new()));
         let pending_confirms: kotton_peer::daemon::nodes::PendingConfirms =
             Arc::new(tokio::sync::Mutex::new(HashMap::new()));
-        let surface_proxy = Arc::new(SurfaceProxy::new());
         let runner = beside_the_daemon("kotton-runner")?;
         let desk_body = dir_of(std::env::current_exe(), "the desk")?.join("desk");
-        // Made here rather than in the struct literal below because
-        // `Ceremonies` carries both too, and two
-        // connected-peer sets would mean a readout's answer depending on which
-        // frame asked.
         let device_db = Arc::new(device_db);
         let connected_peers: Arc<RwLock<HashSet<String>>> = Arc::new(RwLock::new(HashSet::new()));
-        // Each person's lock, one set for this daemon: the ceremony registry's
-        // occupant hosts take the same locks every other door does.
+        // Each person's lock, one set for this daemon.
         let gates = custody_window::PersonGates::default();
         // How a person comes to stand: one handle for this daemon, bound to its
         // context once the daemon is built (`Self::bind_stands`).
         let stands = standing::Stands::default();
-        let ceremonies = ceremony::Ceremonies::new(
-            Arc::clone(&runtime),
-            users.clone(),
-            Arc::clone(&sessions),
-            base.clone(),
-            Arc::clone(&db),
-            Arc::clone(&pending_confirms),
-            Arc::clone(&live_instances),
-            Arc::clone(runtime.event_bus()),
-            Arc::clone(&surface_proxy),
-            runner.clone(),
-            runtime.secrets_arc(),
-            Arc::clone(&user_dbs),
-            gates.clone(),
-            Arc::clone(&device_db),
-            Arc::clone(&connected_peers),
-            sync_engine.hand_over_signal(),
-        );
         let daemon = Self {
-            ceremonies,
             web_shell_setting: WebShellSetting::default(),
             users: users.clone(),
             record_stores: record_stores.clone(),
@@ -1050,9 +986,6 @@ impl DeviceDaemon {
             gates,
             base,
             started_at: Instant::now(),
-            // The hoisted maps, not fresh ones: the ceremony registry above was
-            // built from these, and a ceremony's host that held a different
-            // session map from the daemon's would open sessions nobody resolves.
             sessions,
             gateway_tokens: Arc::new(RwLock::new(HashSet::new())),
             principal_sessions: Arc::new(RwLock::new(HashMap::new())),
@@ -1743,7 +1676,6 @@ impl DeviceDaemon {
             browser_desks: Arc::clone(&this.browser_desks),
             browser_channels: Arc::clone(&this.browser_channels),
             carrier_links: Arc::clone(&this.carrier_links),
-            ceremonies: this.ceremonies.clone(),
             web_shell_setting: this.web_shell_setting.clone(),
         }
     }

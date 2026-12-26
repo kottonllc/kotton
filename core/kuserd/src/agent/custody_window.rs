@@ -956,8 +956,7 @@ pub async fn open_person(
 /// it. Without this the unlock answers *ok* while every read against that
 /// person keeps being refused, and quietly: `list_members` turns its error into
 /// an empty list. Both doors reach it through [`open_person`] — the IPC
-/// `UnlockWithPin` arm and the occupant host's `open_session`, the door the lock
-/// screen uses — or the relaunch that follows a correct passphrase lands on a
+/// `UnlockWithPin` arm and the window's `front_door::unlock` — or the relaunch that follows a correct passphrase lands on a
 /// desk over a store with no key: an account row with a fingerprint, no roots,
 /// and a Networking notice saying the node holds none. One function, two doors,
 /// so the two cannot disagree. It runs under the person's lock, which it is
@@ -1215,12 +1214,6 @@ pub(crate) mod holds {
     pub const CLOSE_TAKING: &str = "close-taking";
     /// A request on a session, once the gate has passed it, before its verb.
     pub const ANSWERING: &str = "answering";
-    /// A ceremony's or a join's read, at its tick, of whether its person holds a session.
-    pub const PERSON_TICK: &str = "person-tick";
-    /// A ceremony's or a join's read, before it pushes a frame, of whether its person holds a
-    /// session.
-    pub const PERSON_FRAME: &str = "person-frame";
-
     /// One hold: reached once, then waits for its release.
     pub struct Hold {
         reached: watch::Sender<bool>,
@@ -2642,27 +2635,6 @@ mod tests {
             unlocked_ok(&send(&ctx, &later, unlock_under_the_new_passphrase()).await);
             let left = send(&ctx, &later, UserRequest::GetHandlerFor { nsid: nsid.into() }).await;
             assert!(matches!(left, UserResponse::HandlerNotFound { .. }), "the handler stands: {left:?}");
-        }
-
-        /// **A recovery ends the desk's join at once, not at the next read.** Alice is open,
-        /// and the desk admits for her a code whose far side answers nothing. The join's
-        /// reads of whether she holds a session, at its tick and at its first frame, are each
-        /// held before they read, so no read can end it. Her recovery ends every session of
-        /// hers: when it has answered `Recovered`, the join is entered no more.
-        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-        async fn a_recovery_ends_the_desks_join_at_once() {
-            let temp = tempfile::tempdir().unwrap();
-            let (daemon, phrase) = alice_with_a_phrase_open(temp.path(), Arc::new(kotton_secret::MemorySecrets::new())).await;
-            let ctx = daemon.agent_context();
-            let (code, _udp) = crate::agent::ceremony_ends_tests::a_code_nobody_answers().await;
-            let tick = ctx.gates.holds.hold(holds::PERSON_TICK, "alice");
-            let frame = ctx.gates.holds.hold(holds::PERSON_FRAME, "alice");
-            crate::agent::ceremony_ends_tests::the_desk_admits(&ctx, &code, &frame).await;
-            tokio::time::timeout(ENDS_WITHIN, tick.reached()).await.expect("the join's tick never read whether alice holds a session");
-
-            let recovered = send(&ctx, &conn(), recover_request(&phrase)).await;
-            assert!(matches!(recovered, UserResponse::Recovered { .. }), "she is recovered: {recovered:?}");
-            assert_eq!(ctx.ceremonies.runs_for("alice").await, (false, false), "the join is entered after her recovery");
         }
 
         /// Where a case's store fetches a pack it does not keep: the packs it was handed,

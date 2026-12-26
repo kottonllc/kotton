@@ -2883,7 +2883,7 @@ async fn process_pending_launches(
 /// Deliver one string to an app's `on-message` export, unchanged.
 ///
 /// For a client's `AppMessage`. What the daemon itself has to say to the desk goes through
-/// [`tell_the_desk`].
+/// [`app_windows_changed`].
 ///
 /// If the app manifest declares `kind = "long-lived"`, the runner subprocess
 /// is kept alive between calls via `live_instances`, and spawned by the first
@@ -3278,21 +3278,8 @@ pub async fn app_input_event(
 ///
 /// *Now* is the one thing the frame carries, and delivered to anybody but the desk it would
 /// be the one thing a guest should not have — when some other app's window opened or closed,
-/// as a clock it could read. That is why the recipient is chosen and not merely allowed.
-pub async fn app_windows_changed(
-    host: &dyn AppHost,
-    live_instances: Arc<tokio::sync::Mutex<HashMap<String, LongLivedInstance>>>,
-    occupant: Option<&dyn OccupantHost>,
-) -> io::Result<()> {
-    tell_the_desk(host, live_instances, None, kotton_wire::runner::WINDOWS_CHANGED_FRAME.to_string(), occupant).await
-}
-
-/// Deliver one string of the daemon's own to the desk's `on-message` export.
-///
-/// **Who it goes to is [`nudged`]'s answer**, and it is addressing rather than a guard: the
-/// instance the daemon started as the desk, and no app, whatever its id.
-///
-/// `whose` is the person a word is about. A desk that is up for somebody else is not told it.
+/// as a clock it could read. That is why the recipient is chosen and not merely allowed, by
+/// [`nudged`]: the instance the daemon started as the desk, and no app, whatever its id.
 ///
 /// **Only a live instance is told.** Nothing is started for it: a desk that is not running
 /// has nothing on screen for a word from the daemon to change.
@@ -3301,11 +3288,9 @@ pub async fn app_windows_changed(
 /// served. The person did nothing; the host did, and a program that answers the host by
 /// opening a window, or by bringing one to the front, is acting on a gesture nobody made.
 /// Its patches are served — repainting is what it is told for.
-pub async fn tell_the_desk(
+pub async fn app_windows_changed(
     host: &dyn AppHost,
     live_instances: Arc<tokio::sync::Mutex<HashMap<String, LongLivedInstance>>>,
-    whose: Option<&str>,
-    msg: String,
     occupant: Option<&dyn OccupantHost>,
 ) -> io::Result<()> {
     let mut instances = live_instances.lock().await;
@@ -3320,10 +3305,7 @@ pub async fn tell_the_desk(
             return Ok(());
         }
     };
-    if whose.is_some_and(|whose| instances[&app_id].launched_for() != Some(whose)) {
-        return Ok(());
-    }
-    let op = op_frame(RunnerOp::Message { msg })?;
+    let op = op_frame(RunnerOp::Message { msg: kotton_wire::runner::WINDOWS_CHANGED_FRAME.to_string() })?;
     // Take ownership, as every exchange does: on an I/O error the instance is not
     // put back, so the next launch respawns it.
     let mut instance = instances.remove(&app_id).unwrap();

@@ -1207,7 +1207,6 @@ async fn answer_request(
         browser_desks: _,
         browser_channels: _,
         carrier_links: _,
-        ceremonies,
         web_shell_setting,
     } = ctx;
     let started_at = *started_at;
@@ -1224,7 +1223,7 @@ async fn answer_request(
     // once the lock is given (`custody_window::Asking`), or none.
     let asking = custody_window::Asking::of(session_user.as_ref(), sessions);
     // What a removal of a person lets go of (`handlers::user::remove_person`).
-    let holders = handlers::user::Holders { runtime, users, record_stores, user_dbs, event_log_tasks, sessions, db, gates, ceremonies };
+    let holders = handlers::user::Holders { runtime, users, record_stores, user_dbs, event_log_tasks, sessions, db, gates };
     // Where a case holds a request on a session once the gate has passed it, before its verb.
     #[cfg(test)]
     if let Some(user) = session_user.as_ref() {

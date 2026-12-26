@@ -214,22 +214,6 @@ pub(crate) struct Holders<'a> {
     pub(crate) db: &'a std::sync::Arc<sqlx::SqlitePool>,
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) gates: &'a crate::agent::custody_window::PersonGates,
-    /// The ceremonies and joins the desk runs, which end with the person's sessions.
-    pub(crate) ceremonies: &'a crate::agent::ceremony::Ceremonies,
-}
-
-/// **Every session of `user_id` ends here, and what the desk was running for them with
-/// it**: every token of theirs is removed, so a connection that held one is answered as
-/// one that holds no session, and their ceremonies and joins are ended by the abort their
-/// cancel makes (`Ceremonies::end_for`), at once and not at the next read of their
-/// sessions. The one way a removal of a person and a recovery end a person's sessions.
-pub(crate) async fn end_every_session_of(
-    sessions: &sessions::SessionMap,
-    ceremonies: &crate::agent::ceremony::Ceremonies,
-    user_id: &str,
-) {
-    sessions::remove_user(sessions, user_id);
-    ceremonies.end_for(user_id).await;
 }
 
 /// **The removal of a person from this device**, under their lock (`held`), which the caller
@@ -258,7 +242,7 @@ pub(crate) async fn remove_person(
     held: &crate::agent::custody_window::PersonHeld,
     keep: Option<&[u8; 32]>,
 ) -> io::Result<UserResponse> {
-    let Holders { runtime, users, record_stores, user_dbs, event_log_tasks, sessions, db, ceremonies, .. } = holders;
+    let Holders { runtime, users, record_stores, user_dbs, event_log_tasks, sessions, db, .. } = holders;
     let user_id = held.user_id().to_owned();
     runtime.custody().lock_identity(&user_id);
     runtime.person_leaves(&user_id);
@@ -268,7 +252,7 @@ pub(crate) async fn remove_person(
     record_stores.remove(&user_id);
     users.remove(held);
     crate::db::user_db::evict(user_dbs, &user_id).await;
-    let mut result = logout_user(runtime, user_id.clone(), sessions, ceremonies).await;
+    let mut result = logout_user(runtime, user_id.clone(), sessions).await;
     if matches!(result, Ok(UserResponse::UserLoggedOut)) {
         if let Err(e) = kotton_peer::daemon::db::remove_every_row_of(db, &user_id, keep).await {
             result = Ok(UserResponse::Error {
@@ -287,15 +271,13 @@ pub(crate) async fn logout_user(
     runtime: &DeviceRuntime,
     user_id: String,
     sessions: &sessions::SessionMap,
-    ceremonies: &crate::agent::ceremony::Ceremonies,
 ) -> io::Result<UserResponse> {
     match runtime.logout_user(&user_id).await {
         Ok(_) => {
             let _ = device_users::unregister(runtime.base_dir(), &user_id);
             // Revoke all session tokens belonging to this user so that
-            // a stale token cannot be replayed after logout, and end what
-            // the desk was running for them.
-            end_every_session_of(sessions, ceremonies, &user_id).await;
+            // a stale token cannot be replayed after logout.
+            sessions::remove_user(sessions, &user_id);
             Ok(UserResponse::UserLoggedOut)
         }
         Err(e) => Ok(UserResponse::Error {
@@ -651,7 +633,7 @@ pub(crate) async fn recover(
     let installed = recover::install(
         runtime,
         &crate::residency::LentLock::new(users, &held),
-        &SessionsHere(sessions, holders.ceremonies),
+        &SessionsHere(sessions),
         &ClaimsHere { holders, held: &held },
         db,
         fetched,
@@ -795,10 +777,8 @@ pub(crate) async fn list_users(users: &crate::residency::UserRegistry) -> io::Re
     Ok(UserResponse::UserList { users: users.ids() })
 }
 
-/// The daemon's sessions, as a recovery asks them ([`kotton_device::users::residency::Sessions`]):
-/// ending a person's sessions is [`end_every_session_of`], which ends what the desk was
-/// running for them with their sessions.
-struct SessionsHere<'a>(&'a sessions::SessionMap, &'a crate::agent::ceremony::Ceremonies);
+/// The daemon's sessions, as a recovery asks them ([`kotton_device::users::residency::Sessions`]).
+struct SessionsHere<'a>(&'a sessions::SessionMap);
 
 /// The daemon's removal of a claim, as a recovery asks it
 /// ([`kotton_device::users::residency::Claims`]): [`remove_person`], under the lock the
@@ -828,7 +808,7 @@ impl kotton_device::users::residency::Claims for ClaimsHere<'_> {
 #[async_trait::async_trait]
 impl kotton_device::users::residency::Sessions for SessionsHere<'_> {
     async fn end_every_session_of(&self, user_id: &str) {
-        end_every_session_of(self.0, self.1, user_id).await;
+        sessions::remove_user(self.0, user_id);
     }
 }
 

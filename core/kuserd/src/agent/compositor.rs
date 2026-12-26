@@ -283,7 +283,6 @@ impl DeviceDaemon {
             &self.sessions,
             &self.base,
             &self.db,
-            &self.ceremonies,
             &self.user_dbs,
             &self.device_db,
             &self.connected_peers,

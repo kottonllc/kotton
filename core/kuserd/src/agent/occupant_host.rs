@@ -36,11 +36,6 @@ pub struct DaemonOccupantHost<'a> {
     /// The per-user database handles, so a created identity can be handed its apps.
     /// Carried rather than reopened, for the same reason `db` is.
     pub user_dbs: &'a crate::db::user_db::UserDbMap,
-    /// The long-lived ceremony registry, which outlives the call this host is built for.
-    ///
-    /// No call a desk has starts a ceremony: admitting a device is to be asked on the
-    /// compositor's prompt layer, and nothing asks it there yet.
-    pub ceremonies: &'a super::ceremony::Ceremonies,
     /// The machine database, where the paired-node roster lives.
     ///
     /// Carried rather than reopened: a second pool over the same file is a
@@ -448,7 +443,6 @@ pub fn occupant_host<'a>(
     sessions: &'a SessionMap,
     base: &'a Path,
     db: &'a Arc<SqlitePool>,
-    ceremonies: &'a super::ceremony::Ceremonies,
     user_dbs: &'a crate::db::user_db::UserDbMap,
     // kdeviced's configuration pool and the live connected-peer set — **taken
     // here and never stored**, because what the host holds is the projection
@@ -463,7 +457,6 @@ pub fn occupant_host<'a>(
         base,
         user_dbs,
         db,
-        ceremonies,
         machine: super::network_readout::MachineReadout::new(
             Arc::clone(device_db),
             Arc::clone(connected_peers),
