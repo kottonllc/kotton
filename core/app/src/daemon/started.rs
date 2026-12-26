@@ -13,7 +13,7 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::io;
 use std::sync::{Arc, OnceLock};
-use tokio::sync::{watch, MappedMutexGuard, Mutex, MutexGuard};
+use tokio::sync::{watch, MappedMutexGuard, Mutex, MutexGuard, OwnedMutexGuard};
 
 /// Why nothing more is done for a start that is over.
 const OVER: &str = "it has ended: its window was closed, or the person it was started for is not in";
@@ -122,14 +122,17 @@ impl Started {
     }
 }
 
+/// An app id, and whom it is asked for: `None` for nobody.
+type AppAndPerson = (String, Option<String>);
+
 /// Everything the daemon has started: each running instance under its app id, and the
 /// [`Started`] of each, which is there before the instance is.
 #[derive(Default)]
 pub struct LiveInstances {
     instances: Mutex<HashMap<String, LongLivedInstance>>,
     started: std::sync::Mutex<Vec<Arc<Started>>>,
-    /// Held by a launch from its asking whether its app is open until its own window is.
-    pub(crate) opening: Arc<Mutex<()>>,
+    /// A lock for each app and person a launch is opening now ([`Self::opening`]).
+    opening: std::sync::Mutex<HashMap<AppAndPerson, Arc<Mutex<()>>>>,
 }
 
 impl LiveInstances {
@@ -141,6 +144,18 @@ impl LiveInstances {
             tokio::spawn(async move { terminate_long_lived_instance(&mut instance).await });
         }
         live
+    }
+
+    /// Held by a launch of `app_id` for `person` from its asking whether the app is open until its
+    /// own window is. A launch of another app, or for somebody else, does not wait for it.
+    pub(crate) async fn opening(&self, app_id: &str, person: Option<&str>) -> OwnedMutexGuard<()> {
+        let theirs = {
+            let mut opening = self.opening.lock().unwrap();
+            // One that only this map knows of is held by no launch and waited for by none.
+            opening.retain(|_, lock| Arc::strong_count(lock) > 1);
+            Arc::clone(opening.entry((app_id.to_owned(), person.map(str::to_owned))).or_default())
+        };
+        theirs.lock_owned().await
     }
 
     /// Record a start of `app_id` for `person`, before anything of it runs or is shown.

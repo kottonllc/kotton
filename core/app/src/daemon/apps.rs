@@ -673,12 +673,29 @@ struct AppBody {
 }
 
 impl AppBody {
-    /// What opens as `app_id` for the person `user_db` is of.
+    /// What opens as `app_id` for the person `user_db` is of. **Every start of an app takes its
+    /// body from here**: a launch, whatever asked for it, and a message.
     ///
-    /// **An installed app is the one that opens**, where the same id ships with Kotton too. The
-    /// grants recorded under the id were given to the installed one, so they are not carried to
-    /// other code; the log says at each launch which was opened, and uninstalling it, which
-    /// takes its grants, leaves the one that ships.
+    /// The desk opens what ships with Kotton, and nothing else (`for_the_desk`). An id that is
+    /// installed and ships too opens neither, whoever asks: the person chooses, by uninstalling
+    /// the installed one, which takes the grants that were given to it.
+    async fn to_open(user_db: &Arc<SqlitePool>, apps: &Path, app_id: &str, for_the_desk: bool) -> io::Result<Self> {
+        let body = Self::of(user_db, apps, app_id).await?;
+        if body.over_a_shipped_one {
+            let refused = installed_and_ships(app_id);
+            tracing::warn!(%app_id, "{refused}");
+            return Err(refused);
+        }
+        if for_the_desk && body.ships_in.is_none() {
+            return Err(io::Error::other(format!(
+                "{app_id} does not ship with Kotton, and the desk opens only an app that does"
+            )));
+        }
+        Ok(body)
+    }
+
+    /// Whose the grants recorded under `app_id` are: the installed app's where one is, and
+    /// otherwise the one's that ships. To run it, [`Self::to_open`].
     async fn of(user_db: &Arc<SqlitePool>, apps: &Path, app_id: &str) -> io::Result<Self> {
         let ships_in = shipped(apps, app_id).await;
         match (ardb::get_wasm_path(user_db, app_id).await?, ships_in) {
@@ -716,6 +733,14 @@ impl AppBody {
             None => approved_for(user_db, app_id).await,
         }
     }
+}
+
+/// Why an id that is installed and ships with Kotton too opens nothing, and what to do.
+fn installed_and_ships(app_id: &str) -> io::Error {
+    io::Error::other(format!(
+        "{app_id} is installed and also ships with Kotton, so neither opens: uninstall the \
+         installed one with `kotton app rm {app_id}` to use the one that ships"
+    ))
 }
 
 /// What the envelopes issued to `app_id` grant: each that names it and is not revoked. The
@@ -1497,17 +1522,13 @@ fn refuse_a_wider_approval(manifest: &AppManifest, approved: &ApprovedCapabiliti
 }
 
 /// The folder of the app that ships as `app_id`, to say what it asks and to give it that.
-/// Refused where the id is installed, since the installed app is the one that opens
-/// ([`AppBody::of`]).
+/// Refused where the id is installed too, since neither opens then ([`AppBody::to_open`]).
 async fn shipped_to_give(user_db: &Arc<SqlitePool>, apps: &Path, app_id: &str) -> io::Result<PathBuf> {
     let dir = shipped(apps, app_id)
         .await
         .ok_or_else(|| io::Error::other(format!("no app ships with Kotton as {app_id}")))?;
     if ardb::get_wasm_hash(user_db, app_id).await?.is_some() {
-        return Err(io::Error::other(format!(
-            "{app_id} is installed, and the installed one is the one that opens — uninstall it \
-             with `app rm {app_id}` to use the one that ships with Kotton"
-        )));
+        return Err(installed_and_ships(app_id));
     }
     Ok(dir)
 }
@@ -2255,8 +2276,9 @@ async fn rebind_legacy_envelopes(
 /// Uninstall a WASM app.
 ///
 /// Removes the app's data, the WASM file, the manifest, the `app_registry` row, and all
-/// handler entries and grants for this app. The data goes first: if it cannot be removed the
-/// app is still installed, and the uninstall can be asked for again.
+/// handler entries and grants for this app. The data and the grants go first: if either cannot be
+/// removed the app is still installed, and the uninstall can be asked for again. So once an id is
+/// not installed, no grant given to what was is left under it.
 pub async fn app_uninstall(
     user_db: &Arc<SqlitePool>,
     base: &Path,
@@ -2270,6 +2292,7 @@ pub async fn app_uninstall(
     if kotton_schemas::AppId::new(app_id.as_str()).is_ok() {
         remove_app_data(base, &app_id).await?;
     }
+    grant_db::delete_envelopes_for_app(user_db.as_ref(), &app_id).await?;
     ardb::delete_app(user_db, &app_id).await?;
 
     // Remove files (best-effort — don't fail if already gone)
@@ -2279,9 +2302,6 @@ pub async fn app_uninstall(
 
     // Remove all handler entries for this app
     hrdb::delete_all_for_app(user_db, &app_id).await?;
-
-    // Remove all grant envelopes for this app (best-effort).
-    let _ = grant_db::delete_envelopes_for_app(user_db.as_ref(), &app_id).await;
 
     tracing::info!(%app_id, "app uninstalled");
     Ok(UserResponse::AppUninstalled)
@@ -2313,10 +2333,30 @@ pub async fn app_launch(
     launch_args: Vec<(String, String)>,
     user_id: Option<String>,
 ) -> io::Result<UserResponse> {
-    launch_app(host, user_db, base, live_instances, app_id, launch_args, user_id, None).await
+    launch_app(host, user_db, base, live_instances, app_id, launch_args, user_id, AskedBy::Terminal).await
 }
 
-/// [`app_launch`], for the app or the desk that asked for it where one did.
+/// What asked for an app to be opened.
+#[derive(Clone, Copy)]
+enum AskedBy<'a> {
+    /// The person, at their terminal.
+    Terminal,
+    /// An app that is running, by the start it was running in.
+    App(&'a Started),
+    /// The instance the daemon started as the desk, by its start.
+    Desk(&'a Started),
+}
+
+impl<'a> AskedBy<'a> {
+    fn started(self) -> Option<&'a Started> {
+        match self {
+            Self::Terminal => None,
+            Self::App(started) | Self::Desk(started) => Some(started),
+        }
+    }
+}
+
+/// [`app_launch`], for whatever asked for it.
 #[allow(clippy::too_many_arguments)]
 async fn launch_app(
     host: &dyn AppHost,
@@ -2326,20 +2366,18 @@ async fn launch_app(
     app_id: String,
     launch_args: Vec<(String, String)>,
     user_id: Option<String>,
-    asked_by: Option<&Started>,
+    asked_by: AskedBy<'_>,
 ) -> io::Result<UserResponse> {
-    // Before anything is ended for it: an id nothing opens as ends nothing.
-    let body = AppBody::of(user_db, host.shipped_apps(), &app_id).await?;
-    if body.over_a_shipped_one {
-        tracing::warn!(%app_id, "this app is installed and ships with Kotton too; the installed one is the one that opens");
-    }
     // Two asks at once are one window: the second finds the first's, which is open by then.
-    let opening = Arc::clone(&live_instances.opening).lock_owned().await;
+    let opening = live_instances.opening(&app_id, user_id.as_deref()).await;
     let person = user_id.as_deref().filter(|person| host.keys_loaded(person));
-    refuse_for_an_asker_whose_person_is_out(asked_by, person)?;
+    refuse_for_an_asker_whose_person_is_out(asked_by.started(), person)?;
+    // Before anything is raised or ended for it: an id nothing opens as ends nothing.
+    let for_the_desk = matches!(asked_by, AskedBy::Desk(_));
+    let body = AppBody::to_open(user_db, host.shipped_apps(), &app_id, for_the_desk).await?;
     if let Some(window) = live_instances.window_of(&app_id, person).await {
         // An app that asks for itself cannot bring back the window its person put away.
-        if asked_by.is_some_and(|by| by.app_id() == app_id) {
+        if asked_by.started().is_some_and(|by| by.app_id() == app_id) {
             host.surface_raise(window).await;
         } else {
             host.surface_restore(window).await;
@@ -2356,8 +2394,8 @@ async fn launch_app(
     }
     // Not awaited here: `launch_instance` awaits it after the prior instance is
     // gone, and nothing in it runs before then.
-    let prepared = prepare_launch(host, user_db, base, app_id.clone(), launch_args, user_id);
-    launch_instance(host, live_instances, app_id, prepared, None, asked_by, Some(opening))
+    let prepared = prepare_launch(host, user_db, base, app_id.clone(), body, launch_args, user_id);
+    launch_instance(host, live_instances, app_id, prepared, None, asked_by.started(), Some(opening))
         .await
         .map(|(response, _)| response)
 }
@@ -2484,22 +2522,20 @@ enum PreparedLaunch {
     },
 }
 
-/// Everything [`app_launch`] does before the spawn: resolve the body, mint the
-/// picked file's grant, consume `Uses` grants, and build the [`RunnerInput`].
+/// Everything [`app_launch`] does before the spawn of `body`: mint the picked
+/// file's grant, consume `Uses` grants, and build the [`RunnerInput`].
 async fn prepare_launch(
     host: &dyn AppHost,
     user_db: &Arc<SqlitePool>,
     base: &Path,
     app_id: String,
+    body: AppBody,
     launch_args: Vec<(String, String)>,
     user_id: Option<String>,
 ) -> io::Result<PreparedLaunch> {
     // Nothing of this app is running ([`launch_instance`]), so a `while_open` grant still
     // here is of an instance that has ended, however it ended.
     app_closed(user_db, &app_id).await;
-
-    // From the person's registry, or from beside the daemon.
-    let body = AppBody::of(user_db, host.shipped_apps(), &app_id).await?;
 
     // Who this launch is for, as the host can vouch for it — before anything is
     // computed from the answer.
@@ -3050,13 +3086,11 @@ fn guest_launch_args(
 /// A target that is open for the person is raised and not started again ([`launch_app`]), the
 /// caller itself among them.
 ///
-/// `from_the_desk` is whether the caller is the desk, read off its own instance. Only the
-/// desk's launch may carry the file the person picked ([`guest_launch_args`]), because only
+/// `asked_by` is the caller, by the start it was running in; whether it is the desk is read off
+/// its own instance. Once that start is over nothing it asked for is launched. The desk's ask
+/// opens only an app that ships ([`AppBody::to_open`]), and only the desk's launch may carry the file the person picked ([`guest_launch_args`]), because only
 /// its surface is the one the person picked it in. What it launches is an app like any
 /// other, and never a desk.
-///
-/// `asked_by` is the start the caller was running in. Once it is over nothing it asked for is
-/// launched.
 #[allow(clippy::too_many_arguments)]
 async fn process_pending_launches(
     host: &dyn AppHost,
@@ -3064,10 +3098,10 @@ async fn process_pending_launches(
     base: &Path,
     live_instances: &Arc<LiveInstances>,
     launches: Vec<kotton_wire::runner::LaunchRequest>,
-    from_the_desk: bool,
     user_id: Option<String>,
-    asked_by: &Started,
+    asked_by: AskedBy<'_>,
 ) {
+    let from_the_desk = matches!(asked_by, AskedBy::Desk(_));
     for launch in launches {
         let app_nsid = launch.app_nsid;
         let launch_args = guest_launch_args(launch.name, launch.args, from_the_desk);
@@ -3080,7 +3114,7 @@ async fn process_pending_launches(
             app_nsid.clone(),
             launch_args,
             user_id.clone(),
-            Some(asked_by),
+            asked_by,
         )
         .await
         {
@@ -3108,7 +3142,7 @@ pub async fn app_message(
     msg: String,
     user_id: Option<String>,
 ) -> io::Result<UserResponse> {
-    let body = AppBody::of(user_db, host.shipped_apps(), &app_id).await?;
+    let body = AppBody::to_open(user_db, host.shipped_apps(), &app_id, false).await?;
     let (manifest_toml, manifest) = body.manifest(base, &app_id).await?;
     // As a launch does: a message that starts the app starts it with no `while_open` grant.
     if !live_instances.lock().await.contains_key(&app_id) {
@@ -3202,9 +3236,8 @@ pub async fn app_message(
                         base,
                         &live_instances,
                         launches,
-                        false,
                         user_id,
-                        &started,
+                        AskedBy::App(&started),
                     )
                     .await;
                 }
@@ -3251,9 +3284,8 @@ pub async fn app_message(
                         base,
                         &live_instances,
                         launches,
-                        false,
                         user_id,
-                        &started,
+                        AskedBy::App(&started),
                     )
                     .await;
                 }
@@ -3345,9 +3377,8 @@ pub async fn app_message(
                     base,
                     &live_instances,
                     launches,
-                    false,
                     user_id,
-                    &started,
+                    AskedBy::App(&started),
                 )
                 .await;
             }
@@ -3450,9 +3481,8 @@ pub async fn app_input_event(
                             base,
                             &live_instances,
                             launches,
-                            from_the_desk,
                             user_id,
-                            &started,
+                            if from_the_desk { AskedBy::Desk(&started) } else { AskedBy::App(&started) },
                         )
                         .await;
                     }
@@ -5485,11 +5515,13 @@ mod desk_tests {
         keys_loaded: bool,
     ) -> (RunnerInput, Vec<(String, String)>) {
         let host = a_host(base, keys_loaded);
+        let body = AppBody::to_open(db, host.shipped_apps(), app_id, false).await.expect("it opens");
         let prepared = prepare_launch(
             &host,
             db,
             base,
             app_id.to_owned(),
+            body,
             vec![],
             user_id.map(str::to_owned),
         )
@@ -5546,7 +5578,7 @@ mod desk_tests {
         assert!(!input.occupant, "an installed app was launched into the desk's world");
         assert!(input.roots.is_none(), "an installed app was handed the person's roots");
 
-        let refused = prepare_launch(&a_host(base, true), &db, base, DESK.to_owned(), vec![], Some(OWNER.to_owned()))
+        let refused = AppBody::to_open(&db, &base.join("beside/apps"), DESK, false)
             .await
             .err()
             .expect("no app is called what the desk's instance is");
@@ -6004,7 +6036,8 @@ desc    = "The folder this editor reads and saves files in."
             keys_loaded: true,
             surfaces: Default::default(),
         };
-        prepare_launch(&host, db, tmp, app_id.to_owned(), args, Some(OWNER.to_owned()))
+        let body = AppBody::to_open(db, host.shipped_apps(), app_id, false).await.expect("it opens");
+        prepare_launch(&host, db, tmp, app_id.to_owned(), body, args, Some(OWNER.to_owned()))
             .await
             .expect("the launch is prepared")
     }
@@ -7102,21 +7135,52 @@ desc    = "The folder this editor reads and saves files in."
         }
     }
 
+    /// Ask for `app_id` for `person`, as the desk, an app or a terminal does.
+    async fn ask_for(
+        app_id: &str,
+        host: &LaunchHost,
+        (tmp, db): (&Path, &Arc<SqlitePool>),
+        live: &Arc<LiveInstances>,
+        args: Vec<(String, String)>,
+        person: &str,
+        asked_by: AskedBy<'_>,
+    ) -> io::Result<UserResponse> {
+        launch_app(host, db, tmp, Arc::clone(live), app_id.into(), args, Some(person.into()), asked_by).await
+    }
+
+    /// Whether anything was opened, for a host no runner is on: an ask that gets as far as a
+    /// window opens it and closes it again.
+    fn opened(host: &LaunchHost) -> bool {
+        host.surfaces.lock().unwrap().iter().any(|call| matches!(call, SurfaceCall::Opened(_)))
+    }
+
     /// **Nothing is installed under an id that ships**, an app or a bundle, and the refusal says
-    /// why. An app installed before one shipped under its id **is the one that opens**, with its
-    /// own grants, and the one that ships is given nothing until it is uninstalled.
+    /// why. An id that was installed before one shipped under it **opens neither, whoever asks**,
+    /// and is given nothing; what is said names the way out. With the installed one uninstalled
+    /// the one that ships opens, and holds none of the grants the other was given.
     #[tokio::test]
-    async fn an_id_that_ships_is_not_installed_over_and_one_installed_before_it_opens() {
+    async fn an_id_that_is_installed_and_ships_opens_neither_until_the_installed_one_goes() {
         let (tmp, db) = a_person_and_their_database().await;
         a_chain_for_the_person(tmp.path());
         let manifest = ledger("1.0.0", b"installed", Some(1));
         install_at(tmp.path(), &db, manifest.clone(), b"installed", "/notes").await.expect("nothing ships yet");
         let dir = the_ledger_ships(tmp.path());
+        let before = recorded(&db).await;
 
-        let (sent, _) = sent_on_launch(tmp.path(), &db, LEDGER, Some(OWNER), true).await;
-        assert_eq!(PathBuf::from(&sent.wasm_path), wasm_path_for(tmp.path(), LEDGER), "the installed one was shadowed");
-        let why = give_at(tmp.path(), &db, "/journal", &OneKey).await.unwrap_err();
-        assert!(why.to_string().contains(&format!("`app rm {LEDGER}`")), "{why}");
+        let (host, live) = (a_host(tmp.path(), true), Arc::new(LiveInstances::default()));
+        let (desk, app) = (Started::new(DESK, Some(OWNER)), Started::new(EDITOR, Some(OWNER)));
+        let mut refusals = vec![give_at(tmp.path(), &db, "/journal", &OneKey).await.unwrap_err()];
+        for asked_by in [AskedBy::Terminal, AskedBy::App(&app), AskedBy::Desk(&desk)] {
+            refusals.push(ask_for(LEDGER, &host, (tmp.path(), &db), &live, vec![], OWNER, asked_by).await.unwrap_err());
+        }
+        let message = app_message(&host, &db, tmp.path(), Arc::clone(&live), LEDGER.into(), "hi".into(), Some(OWNER.into()));
+        refusals.push(message.await.unwrap_err());
+        for why in refusals {
+            let why = why.to_string();
+            assert!(why.contains("neither opens") && why.contains(&format!("`kotton app rm {LEDGER}`")), "{why}");
+        }
+        assert!(host.surfaces.lock().unwrap().is_empty(), "something was opened or raised");
+        assert_eq!(recorded(&db).await, before);
 
         app_uninstall(&db, tmp.path(), LEDGER.into()).await.expect("uninstalled");
         let (sent, _) = sent_on_launch(tmp.path(), &db, LEDGER, Some(OWNER), true).await;
@@ -7132,17 +7196,55 @@ desc    = "The folder this editor reads and saves files in."
         assert_eq!(recorded(&db).await, (vec![], vec![]));
     }
 
-    /// Ask for the editor for `person`, as the desk of Ana does or as a terminal does.
-    #[cfg(unix)]
-    async fn ask_for_the_editor(
-        host: &LaunchHost,
-        (tmp, db): (&Path, &Arc<SqlitePool>),
-        live: &Arc<LiveInstances>,
-        args: Vec<(String, String)>,
-        person: &str,
-        asked_by: Option<&Started>,
-    ) -> io::Result<UserResponse> {
-        launch_app(host, db, tmp, Arc::clone(live), EDITOR.into(), args, Some(person.into()), asked_by).await
+    /// **The desk opens an app that ships, and no other.** An app that is installed and does not
+    /// ship is refused to the desk before a window is opened, and opens for a terminal and for
+    /// another app.
+    #[tokio::test]
+    async fn the_desk_opens_what_ships_and_an_installed_app_is_the_terminals_and_an_apps_to_open() {
+        let (tmp, db) = a_person_and_their_database().await;
+        a_chain_for_the_person(tmp.path());
+        let installed = ledger("1.0.0", b"installed", Some(1));
+        install_at(tmp.path(), &db, installed, b"installed", "/notes").await.expect("installed");
+        let live = Arc::new(LiveInstances::default());
+        let (desk, app) = (Started::new(DESK, Some(OWNER)), Started::new(EDITOR, Some(OWNER)));
+
+        let host = a_host(tmp.path(), true);
+        let ask = ask_for(LEDGER, &host, (tmp.path(), &db), &live, vec![], OWNER, AskedBy::Desk(&desk));
+        let refused = ask.await.unwrap_err();
+        assert!(refused.to_string().contains("does not ship with Kotton") && !opened(&host), "{refused}");
+        for asked_by in [AskedBy::Terminal, AskedBy::App(&app)] {
+            let host = a_host(tmp.path(), true);
+            let _no_runner = ask_for(LEDGER, &host, (tmp.path(), &db), &live, vec![], OWNER, asked_by).await;
+            assert!(opened(&host), "an installed app was refused");
+        }
+
+        app_uninstall(&db, tmp.path(), LEDGER.into()).await.expect("uninstalled");
+        the_ledger_ships(tmp.path());
+        let _no_runner = ask_for(LEDGER, &host, (tmp.path(), &db), &live, vec![], OWNER, AskedBy::Desk(&desk)).await;
+        assert!(opened(&host), "an app that ships was refused to the desk");
+    }
+
+    /// **A launch takes an app's id, and not a path.** One with a separator or `..` in it is
+    /// refused to the desk and to a terminal, where the folder it would name holds a body too.
+    #[tokio::test]
+    async fn a_launch_of_an_id_with_a_separator_or_dots_is_refused() {
+        let (tmp, db) = a_person_and_their_database().await;
+        let ships = the_ledger_ships(tmp.path());
+        for placed in [tmp.path().join("beside/desk"), ships.join("inner")] {
+            a_body_in(&placed, "long-lived");
+        }
+        let (host, live) = (a_host(tmp.path(), true), Arc::new(LiveInstances::default()));
+        let desk = Started::new(DESK, Some(OWNER));
+        let back = format!("../apps/{LEDGER}");
+        let inner = format!("{LEDGER}/inner");
+        let whole = ships.to_string_lossy().into_owned();
+        for id in ["..", "../desk", "..\\desk", &back, &inner, &whole] {
+            for asked_by in [AskedBy::Terminal, AskedBy::Desk(&desk)] {
+                let refused = ask_for(id, &host, (tmp.path(), &db), &live, vec![], OWNER, asked_by).await.unwrap_err();
+                assert!(refused.to_string().contains("app not found"), "{id}: {refused}");
+            }
+        }
+        assert!(host.surfaces.lock().unwrap().is_empty());
     }
 
     /// **An app that is open for the person is raised, and nothing is started or ended.** So it is
@@ -7153,28 +7255,65 @@ desc    = "The folder this editor reads and saves files in."
     #[cfg(unix)]
     #[tokio::test]
     async fn an_app_that_is_open_for_the_person_is_raised_and_not_started_again() {
-        let (tmp, db) = the_editor_installed().await;
+        let (tmp, db) = a_person_and_their_database().await;
+        the_ledger_ships(tmp.path());
         let at = (tmp.path(), &db);
         let host = a_host(tmp.path(), true);
         let live = Arc::new(LiveInstances::default());
-        let (started, window) = kept(&live, EDITOR, Some("ana"), "cat > /dev/null").await;
+        let (started, window) = kept(&live, LEDGER, Some("ana"), "cat > /dev/null").await;
         let desk = Started::new(DESK, Some("ana"));
+        let desk = AskedBy::Desk(&desk);
 
-        ask_for_the_editor(&host, at, &live, vec![], "ana", Some(&desk)).await.expect("the desk's ask is met");
-        ask_for_the_editor(&host, at, &live, vec![], "ana", None).await.expect("the terminal's is");
-        ask_for_the_editor(&host, at, &live, vec![], "ana", Some(&started)).await.expect("its own is");
+        ask_for(LEDGER, &host, at, &live, vec![], "ana", desk).await.expect("the desk's ask is met");
+        ask_for(LEDGER, &host, at, &live, vec![], "ana", AskedBy::Terminal).await.expect("the terminal's is");
+        ask_for(LEDGER, &host, at, &live, vec![], "ana", AskedBy::App(&started)).await.expect("its own is");
         let picked = vec![pair("path", "/photos/trip-notes.md")];
-        let unread = ask_for_the_editor(&host, at, &live, picked, "ana", Some(&desk)).await.unwrap_err();
+        let unread = ask_for(LEDGER, &host, at, &live, picked, "ana", desk).await.unwrap_err();
         assert!(unread.to_string().contains("not given the file"), "{unread}");
         let (raised, restored) = (SurfaceCall::Raised(window), SurfaceCall::Restored(window));
         assert_eq!(host.surface_calls(), [restored, restored, raised, restored]);
-        assert!(!started.is_over() && live.lock().await.contains_key(EDITOR), "the running instance was replaced");
+        assert!(!started.is_over() && live.lock().await.contains_key(LEDGER), "the running instance was replaced");
 
-        let unseen = live.start(&host, LEDGER, Some("ana")).unwrap();
+        let unseen = live.start(&host, EDITOR, Some("ana")).unwrap();
         unseen.hold_unshown().await.unwrap();
-        assert_eq!(live.window_of(LEDGER, Some("ana")).await, None);
+        assert_eq!(live.window_of(EDITOR, Some("ana")).await, None);
         started.note_gone();
-        assert_eq!(live.window_of(EDITOR, Some("ana")).await, None, "its runner has ended");
+        assert_eq!(live.window_of(LEDGER, Some("ana")).await, None, "its runner has ended");
+    }
+
+    /// **A window that is open for somebody else is not raised**: Ana's ask, at her desk or at
+    /// her terminal, opens a window of her own.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_app_that_is_open_for_somebody_else_is_not_raised() {
+        let (tmp, db) = a_person_and_their_database().await;
+        the_ledger_ships(tmp.path());
+        let desk = Started::new(DESK, Some("ana"));
+        for asked_by in [AskedBy::Desk(&desk), AskedBy::Terminal] {
+            let host = a_host(tmp.path(), true);
+            let live = Arc::new(LiveInstances::default());
+            let (_, bos) = kept(&live, LEDGER, Some("bo"), "cat > /dev/null").await;
+            let _no_runner = ask_for(LEDGER, &host, (tmp.path(), &db), &live, vec![], "ana", asked_by).await;
+            let calls = host.surface_calls();
+            assert!(!calls.contains(&SurfaceCall::Raised(bos)) && !calls.contains(&SurfaceCall::Restored(bos)), "{calls:?}");
+            assert!(opened(&host), "she was opened none of her own: {calls:?}");
+        }
+    }
+
+    /// **A launch waits for one of the same app for the same person, and for no other.**
+    #[tokio::test]
+    async fn a_launch_waits_only_for_the_same_app_for_the_same_person() {
+        let live = LiveInstances::default();
+        let held = live.opening(LEDGER, Some("ana")).await;
+        let soon = Duration::from_millis(50);
+        for (app_id, person) in [(LEDGER, Some("bo")), (LEDGER, None), (EDITOR, Some("ana"))] {
+            tokio::time::timeout(Duration::from_secs(20), live.opening(app_id, person)).await.expect("it waited");
+        }
+        let same = live.opening(LEDGER, Some("ana"));
+        tokio::pin!(same);
+        assert!(tokio::time::timeout(soon, &mut same).await.is_err(), "it did not wait");
+        drop(held);
+        same.await;
     }
 
     /// **What the desk asks for once its person is out is not started**, for them or for nobody:
@@ -7188,7 +7327,7 @@ desc    = "The folder this editor reads and saves files in."
         ended.end(&a_host(tmp.path(), true)).await;
         for (keys_loaded, desk) in [(true, ended), (false, Started::new(DESK, Some("ana")))] {
             let host = a_host(tmp.path(), keys_loaded);
-            let refused = ask_for_the_editor(&host, (tmp.path(), &db), &live, vec![], "ana", Some(&desk)).await.unwrap_err();
+            let refused = ask_for(EDITOR, &host, (tmp.path(), &db), &live, vec![], "ana", AskedBy::Desk(&desk)).await.unwrap_err();
             assert!(refused.to_string().contains("ended with the person"), "{refused}");
             assert_eq!(host.surface_calls(), []);
         }

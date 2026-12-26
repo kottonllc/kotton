@@ -170,8 +170,9 @@ USAGE:
   app new <name>                scaffold an app: a manifest and one wasm32-wasip2 crate
   app sideload <path>           show what a WASM app asks for, then --approve it
   app sideload <id>             the same for an app that ships with Kotton, by its id
-  app grants <id>               what an installed app asked for, and what it holds
-  app launch <id> [key=value …] launch an installed app with optional args
+  app grants <id>               what an app, installed or shipped, asks for, and what it holds
+  app launch <id> [key=value …] launch an app, installed or shipped, with optional args;
+                                an id that is both opens neither until `app rm <id>`
   app install <path>            install a web bundle (production)
   app dev <path>                register a live dev bundle (shows '(dev)' in list)
   app rm <id>                   remove an installed app and its data

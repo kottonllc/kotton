@@ -10,6 +10,14 @@ use kotton_wire::{RunnerInput, RunnerMessage, RunnerOp, RunnerOutput};
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Command, Stdio};
 
+/// The mock runner, in its default mode: a test beside this one may have set another for the
+/// daemon it runs in this process, and a child is given this process's environment.
+fn mock_runner() -> Command {
+    let mut runner = Command::new(crate::common::mock_runner_bin());
+    runner.env_remove("MOCK_RUNNER_MODE");
+    runner
+}
+
 /// Build a minimal [`RunnerInput`] with a Launch op.
 fn launch_input() -> RunnerInput {
     RunnerInput {
@@ -60,7 +68,7 @@ fn message_input(msg: impl Into<String>) -> RunnerInput {
 /// Send a Launch frame, expect a `Launched` response.
 #[test]
 fn oneshot_launch_roundtrip() {
-    let mut child = Command::new(crate::common::mock_runner_bin())
+    let mut child = mock_runner()
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
@@ -95,7 +103,7 @@ fn oneshot_launch_roundtrip() {
 /// Send a Message frame, expect a `MessageHandled` response.
 #[test]
 fn oneshot_message_roundtrip() {
-    let mut child = Command::new(crate::common::mock_runner_bin())
+    let mut child = mock_runner()
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
@@ -137,7 +145,7 @@ fn oneshot_message_roundtrip() {
 /// verify the counter increments across messages.
 #[test]
 fn long_lived_multi_message_roundtrip() {
-    let mut child = Command::new(crate::common::mock_runner_bin())
+    let mut child = mock_runner()
         .arg("--long-lived")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -208,7 +216,7 @@ fn long_lived_multi_message_roundtrip() {
 /// Close stdin; the long-lived runner should exit with code 0.
 #[test]
 fn long_lived_eof_exits_cleanly() {
-    let mut child = Command::new(crate::common::mock_runner_bin())
+    let mut child = mock_runner()
         .arg("--long-lived")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

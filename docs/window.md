@@ -189,9 +189,15 @@ It opens for a person with no install step, and it holds what that person's gran
 give, which until they give any is nothing. They give what its manifest asks at the terminal:
 `kotton app sideload <id>` shows it and `--approve` signs it, as for an app from a folder, and
 `kotton app grants <id>` and `kotton grant revoke` list it and take it back like any other.
-Nothing is installed over an id that ships. An app installed under an id before one shipped
-stays the one that opens, because its grants were given to that code; the daemon's log says so
-at each launch, and `kotton app rm <id>` leaves the one that ships.
+Nothing is installed over an id that ships.
+
+**The desk opens an app that ships, and no other.** What it asks for is the body beside the
+daemon, and an id that is not there is refused, installed or not; the daemon's log says why. An
+app a person installed is opened from their terminal, or by another app whose grant lets it ask.
+
+**An id that is both installed and shipped opens neither,** whoever asks. Nothing is chosen for
+the person: the terminal and the daemon's log say that `kotton app rm <id>` uninstalls the
+installed one. That takes the grants it was given, and the one that ships opens with none.
 
 ## Built today
 
@@ -248,13 +254,15 @@ at each launch, and `kotton app rm <id>` leaves the one that ships.
   desk's manifest asks decides nothing. The crate's tests hold that with small components written
   for them.
 - An app that ships opens for the desk's person. The integration suite puts a desk and an app
-  beside a daemon, and holds that a click on that desk opens the app, and that the app lists and
+  beside a daemon, and holds that a key pressed at that desk opens the app, and that the app lists and
   reads a file of that person's through the real runner; and that with the person locked no such
-  app is started. No app ships from this tree.
+  app is started. The daemon's own tests hold that the desk is refused an installed app that does
+  not ship, that an id both installed and shipped opens neither, and that a launch of an id with
+  a separator or `..` is refused. No app ships from this tree.
 - An app that is open for a person is raised when it is asked for again, and restored if it was
   minimised; the one that runs goes on, and nothing is started. A file named for an app that is
   already open is not handed to it: its window is raised and the call says that the file was not
-  opened. A test holds each.
+  opened. A window open for somebody else is not raised. A test holds each.
 - A component built from Rust runs through a real daemon and the real runner, with no window,
   and reads what a person keeps. The integration suite keeps two folders with `kotton keep` and
   installs an app granted one of them. It holds that the bytes the app reads are the bytes
