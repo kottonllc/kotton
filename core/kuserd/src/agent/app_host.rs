@@ -1292,4 +1292,43 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
     }
+
+    /// **A file deleted for good is off this device's shelf within seconds**,
+    /// told by the store and not by the door that deletes, on an engine whose
+    /// loop is parked until its tick.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_file_deleted_for_good_is_off_the_shelf_within_seconds() {
+        use std::time::{Duration, Instant};
+        let temp = tempfile::tempdir().unwrap();
+        let store = UserStore::create(
+            "alice",
+            "did:key:z6MkAliceDevice",
+            temp.path().join("users").join("alice"),
+            UserKeys::new(Some([7u8; 32])).with_log("did:key:z6MkAliceDevice", &[3u8; 32]),
+            &kotton_store::LocalShelves(kotton_fs::OsFilesystem),
+        )
+        .unwrap();
+        let (_engine_dir, engine, tree) = a_tree_with_its_engine(store).await;
+        let users = crate::residency::UserRegistry::new();
+        users.install_for_a_case("alice".to_string(), std::sync::Arc::clone(&tree.store));
+        users.on_removal_owed(engine.removal_signal());
+        std::sync::Arc::clone(&engine).spawn_background();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+
+        let packs = || async {
+            let shelf = tree.store.get_remote("local").unwrap();
+            let listed = shelf.list_sealed(std::path::Path::new(kotton_store::packed::PACK_PREFIX)).await.unwrap();
+            listed.iter().filter(|m| kotton_store::packed::is_content_pack(&m.key)).count()
+        };
+        tree.store.write_file("/notes/a.md", b"a note").await.unwrap();
+        tree.store.delete_file("/notes/a.md").await.unwrap();
+        assert!(packs().await > 0, "a deleted file was not kept");
+        let ids: Vec<String> = tree.store.deleted_files().await.unwrap().into_iter().map(|f| f.id).collect();
+        tree.store.delete_now(&ids).await.unwrap();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while packs().await > 0 {
+            assert!(Instant::now() < deadline, "a file deleted for good was on the shelf thirty seconds later");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
 }

@@ -310,10 +310,9 @@ impl UserStore {
             return door.fs().delete(path).await;
         };
         let key = person_key(path);
-        local
-            .delete_kept(&[std::path::Path::new(&key)])
-            .await
-            .with_context(|| format!("Failed to delete file '{path}'"))
+        let deleted = local.delete_kept(&[std::path::Path::new(&key)]).await;
+        self.removal_owed();
+        deleted.with_context(|| format!("Failed to delete file '{path}'"))
     }
 
     /// Delete the folder at `path` and everything in it, in one step, each
@@ -351,7 +350,11 @@ impl UserStore {
         }
         let keys: Vec<&std::path::Path> = keys.iter().map(std::path::Path::new).collect();
         let deleted = match self.keeping(&door) {
-            Some(local) => local.delete_kept(&keys).await,
+            Some(local) => {
+                let deleted = local.delete_kept(&keys).await;
+                self.removal_owed();
+                deleted
+            }
             None => {
                 for key in keys {
                     door.storage().delete(key).await.with_context(|| format!("Failed to delete folder '{path}'"))?;
@@ -369,10 +372,9 @@ impl UserStore {
         let Some(local) = self.keeping(&door) else {
             return door.fs().write(path, data).await;
         };
-        local
-            .replace_kept(std::path::Path::new(&person_key(path)), data)
-            .await
-            .with_context(|| format!("Failed to replace file '{path}'"))
+        let replaced = local.replace_kept(std::path::Path::new(&person_key(path)), data).await;
+        self.removal_owed();
+        replaced.with_context(|| format!("Failed to replace file '{path}'"))
     }
 
     /// The files deleted from the person's tree and still kept, newest first,
@@ -394,13 +396,24 @@ impl UserStore {
 
     /// Put deleted files back, each by its id and at its place, or, where a
     /// path is given with it, at that path in the same folder. Returns the ids
-    /// not put back: one whose place holds a file, and one no longer kept.
+    /// not put back: one whose place holds a file or a folder, and one no
+    /// longer kept.
     pub async fn put_back(&self, back: &[(String, Option<String>)]) -> Result<Vec<String>> {
         let back: Vec<PutBack> = back
             .iter()
             .map(|(id, to)| PutBack { id: id.clone(), to: to.as_deref().map(|to| person_key(to).into()) })
             .collect();
         self.local_mount()?.put_back(&back).await.map_err(|e| anyhow!("{e}"))
+    }
+
+    /// Delete deleted files for good, now, each by its id. None can be put
+    /// back, on any device of the person's once it syncs, and their bytes are
+    /// owed removal from this one, which whoever runs its passes is told
+    /// ([`Self::on_removal_owed`]). An id no longer kept is passed over.
+    pub async fn delete_now(&self, ids: &[String]) -> Result<()> {
+        let deleted = self.local_mount()?.delete_for_good(ids).await;
+        self.removal_owed();
+        deleted.map_err(|e| anyhow!("{e}"))
     }
 
     /// The store that keeps what is deleted through `door`: this device's own,

@@ -720,6 +720,8 @@ impl DeviceDaemon {
         // A pack a device does not keep is fetched from the person's drives
         // when something reads it (kotton #55).
         users.lend_packs(sync_engine.pack_source());
+        // A file deleted for good is off this device's shelf within seconds.
+        users.on_removal_owed(sync_engine.removal_signal());
         let sessions: sessions::SessionMap = Arc::new(RwLock::new(HashMap::new()));
         let live_instances = Arc::new(kotton_app::daemon::started::LiveInstances::default());
         let pending_confirms: kotton_peer::daemon::nodes::PendingConfirms =
@@ -993,6 +995,8 @@ impl DeviceDaemon {
         // A pack a device does not keep is fetched from the person's drives
         // when something reads it (kotton #55).
         users.lend_packs(sync_engine.pack_source());
+        // A file deleted for good is off this device's shelf within seconds.
+        users.on_removal_owed(sync_engine.removal_signal());
         let sessions: sessions::SessionMap = Arc::new(RwLock::new(HashMap::new()));
         let live_instances = Arc::new(kotton_app::daemon::started::LiveInstances::default());
         let pending_confirms: kotton_peer::daemon::nodes::PendingConfirms =

@@ -1036,8 +1036,7 @@ mod tests {
         let mut entries = of(&["A", "B", "A", "B"]);
         entries.push(write("f", "B", None, 10));
         let s = replayed(&one_each(entries));
-        let mut held = s.current.values().chain(s.conflicts.values().flatten());
-        assert!(held.any(|v| v.digest.as_deref() == Some("B")), "the last write is nowhere: {:?}", s.current["f"]);
+        assert_eq!(s.current["f"].digest.as_deref(), Some("B"), "the last write does not show");
     }
 
     /// Over histories of one path by two devices, each act made after seeing

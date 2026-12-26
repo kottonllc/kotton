@@ -51,6 +51,8 @@ pub struct UserRegistry {
     /// after its sync engine is made, and to each store as it becomes
     /// resident — here, the one door every store comes in by.
     packs: Arc<std::sync::OnceLock<Arc<dyn kotton_store::fetch::PackSource>>>,
+    /// Who every resident store tells of a removal owed: lent as `packs` is.
+    removals: Arc<OnceLock<kotton_store::runtime::user::RemovalOwed>>,
 }
 
 impl UserRegistry {
@@ -96,6 +98,9 @@ impl UserRegistry {
         if let Some(source) = self.packs.get() {
             runtime.lend_pack_source(Arc::clone(source));
         }
+        if let Some(tell) = self.removals.get() {
+            runtime.on_removal_owed(Arc::clone(tell));
+        }
         self.runtimes.write().unwrap().insert(user_id, runtime);
     }
 
@@ -107,6 +112,18 @@ impl UserRegistry {
         }
         for store in self.runtimes.read().unwrap().values() {
             store.lend_pack_source(Arc::clone(&source));
+        }
+    }
+
+    /// Have `tell` told of a removal owed in any store resident now or made
+    /// resident after (`UserStore::on_removal_owed`). Once, as
+    /// [`Self::lend_packs`] is.
+    pub fn on_removal_owed(&self, tell: kotton_store::runtime::user::RemovalOwed) {
+        if self.removals.set(Arc::clone(&tell)).is_err() {
+            return;
+        }
+        for store in self.runtimes.read().unwrap().values() {
+            store.on_removal_owed(Arc::clone(&tell));
         }
     }
 
