@@ -1433,7 +1433,8 @@ async fn handle_grants(args: &[String], state: &ShellState) -> anyhow::Result<Co
         None => {
             lines.push("Holds: nothing — never approved.".to_string());
             lines.push(
-                "    To decide: reinstall an app you installed, or `app sideload <id>` for one that ships."
+                "    To decide: reinstall an app you installed. One that ships is given what it asks \
+                 when you first open it, or what you approve before with `app sideload <id>`."
                     .to_string(),
             );
         }

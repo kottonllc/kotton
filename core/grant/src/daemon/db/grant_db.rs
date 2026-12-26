@@ -14,9 +14,9 @@ use std::io;
 
 // ── app_grant_envelopes ───────────────────────────────────────────────────────
 
-/// Persist a signed `GrantEnvelope` for `app_id`.
+/// Persist a signed `GrantEnvelope` for `app_id`, on a pool or within a transaction.
 pub async fn store_envelope(
-    pool: &SqlitePool,
+    db: impl sqlx::SqliteExecutor<'_>,
     app_id: &str,
     envelope: &GrantEnvelope,
 ) -> io::Result<()> {
@@ -32,7 +32,7 @@ pub async fn store_envelope(
     .bind(app_id)
     .bind(&json)
     .bind(now)
-    .execute(pool)
+    .execute(db)
     .await
     .map_err(|e| io::Error::other(format!("store_envelope: {e}")))?;
 

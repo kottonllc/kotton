@@ -186,10 +186,21 @@ under the desk's id is an app like any other. Where there is no desk there, the 
 **An app can ship the same way.** `apps/<id>/app.wasm` and `apps/<id>/manifest.toml` beside that
 executable are an app of the system's, trusted as far as the executable is and signed by nobody.
 It opens for a person with no install step, and it holds what that person's grants for its id
-give, which until they give any is nothing. They give what its manifest asks at the terminal:
-`kotton app sideload <id>` shows it and `--approve` signs it, as for an app from a folder, and
-`kotton app grants <id>` and `kotton grant revoke` list it and take it back like any other.
-Nothing is installed over an id that ships.
+give. Nothing is installed over an id that ships.
+
+**Its first opening for a person gives it what its manifest asks, and asks them nothing.** An
+opening is the person's when they ask for it at the desk or at the terminal. One that another app
+asks for is not the first: it gives nothing, and the app opens with what it already holds. What
+is recorded is an ordinary grant of theirs, signed with their key, that lasts until they take it
+back: `kotton app grants <id>` lists it and `kotton grant revoke` takes it back like any other.
+That happens once for each person and id. A grant taken back is not given again by a later
+opening, and what a later manifest asks beyond the first is not given by opening it either: the
+person gives it at the terminal, where `kotton app sideload <id>` shows what the app asks and
+`--approve` signs it, as for an app from a folder. An approval made there before the first
+opening stands in its place. Where the person's keys are not loaded nothing is given, and where
+the grant cannot be signed or the manifest asks what no app is given, the app does not open and
+the answer or the daemon's log says why. An app a person installed is given nothing by opening
+it.
 
 **The desk opens an app that ships, and no other.** What it asks for is the body beside the
 daemon, and an id that is not there is refused, installed or not; the daemon's log says why. An
@@ -199,7 +210,8 @@ app a person installed is opened from their terminal, or by another app whose gr
 the person: the terminal and the daemon's log say that `kotton app rm <id>` uninstalls the
 installed one. That takes its data and everything it was given under the id (its grants, those
 over schemas among them, the schemas it handles and its roles), and the one that ships opens with
-none of it.
+none of it. One record stays under the id through an uninstall: that the app that ships was given
+grants, where it was. Its first opening is then behind it, whatever was installed there since.
 
 ## Built today
 
@@ -257,8 +269,10 @@ none of it.
   for them.
 - An app that ships opens for the desk's person. The integration suite puts a desk and an app
   beside a daemon, and holds that a key pressed at that desk opens the app, and that the app lists and
-  reads a file of that person's through the real runner; and that with the person locked no such
-  app is started. The daemon's own tests hold that the desk is refused an installed app that does
+  reads a file of that person's through the real runner, given what its manifest asks by that
+  opening and nothing by an opening after the grant is revoked; and that with the person locked no
+  such app is started. The daemon's own tests hold that a second opening records nothing more, that
+  an installed app is given nothing by opening it, that the desk is refused an installed app that does
   not ship, that an id both installed and shipped opens neither, and that a launch of an id with
   a separator or `..` is refused. No app ships from this tree.
 - An app that is open for a person is raised when it is asked for again, and restored if it was

@@ -303,19 +303,15 @@ async fn reported(window: &mut Window, surface: &Value) -> Value {
 }
 
 /// **The desk opens an app that ships beside the daemon, and the app lists and reads what its
-/// person keeps**, in the real runner, with no install. Before the person gives it what its
-/// manifest asks, by its id at their terminal, it is given no files and does not start. Asked for
-/// again while it is open, its window is brought forward and nothing is started. The grant is
-/// theirs to list and to revoke as any other is, and with it revoked the app does not start.
+/// person keeps**, in the real runner, with no install and no approval: its first opening gives
+/// it what its manifest asks. Asked for again while it is open, its window is brought forward and
+/// nothing is started. The grant is theirs to list and to revoke as any other is, and with it
+/// revoked the app has no files and does not start, however often it is asked for. Given again by
+/// its id at their terminal, it reads them again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_desk_opens_an_app_that_ships_and_it_reads_what_its_person_keeps() {
     let (mut env, cli, mut window, desk) = a_person_at_their_desk().await;
 
-    press(&window, desk).await;
-    let ungiven = window.next("SurfaceOpen").await["handle"].clone();
-    assert_eq!(window.next("SurfaceClose").await["handle"], ungiven, "it started with no grant");
-
-    give_the_probe_what_it_asks(&cli);
     press(&window, desk).await;
     let opened = window.next("SurfaceOpen").await;
     assert_eq!(opened["role"], serde_json::json!("Window"), "{opened}");
@@ -331,16 +327,25 @@ async fn the_desk_opens_an_app_that_ships_and_it_reads_what_its_person_keeps() {
     assert!(window.next_within("SurfaceOpen", A_WHILE).await.is_none(), "a second one was started");
 
     let held = env.client.app_grants(PROBE).await.expect("what it holds");
-    let [envelope] = held.envelopes.as_slice() else { panic!("one approval is one grant: {:?}", held.envelopes) };
+    let [envelope] = held.envelopes.as_slice() else { panic!("one giving is one grant: {:?}", held.envelopes) };
     let revoked = cli.run(&["grant", "revoke", &envelope.id, "--user", USER]);
     assert!(revoked.status.success(), "{}", said(&revoked));
     let handle = serde_json::from_value(opened["handle"].clone()).expect("a handle");
     window.say(CompositorEvent::SurfaceClosed { handle }).await;
     // Its window is closed on another task of the daemon's than the one a key is read on.
     tokio::time::sleep(A_WHILE).await;
+    for _ in 0..2 {
+        press(&window, desk).await;
+        let refused = window.next("SurfaceOpen").await["handle"].clone();
+        assert_eq!(window.next("SurfaceClose").await["handle"], refused, "it started with its grant revoked");
+    }
+    let held = env.client.app_grants(PROBE).await.expect("what it holds");
+    assert!(held.envelopes.iter().all(|e| e.revoked), "a later opening gave it a grant: {:?}", held.envelopes);
+
+    give_the_probe_what_it_asks(&cli);
     press(&window, desk).await;
-    let refused = window.next("SurfaceOpen").await["handle"].clone();
-    assert_eq!(window.next("SurfaceClose").await["handle"], refused, "it started with its grant revoked");
+    let again = window.next("SurfaceOpen").await["handle"].clone();
+    assert_eq!(reported(&mut window, &again).await["reads"][0]["bytes"], serde_json::json!(note_bytes()));
 }
 
 /// **With the person locked, the app is not started**: not for the desk they had, which has
