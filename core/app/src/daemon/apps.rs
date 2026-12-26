@@ -2365,10 +2365,8 @@ async fn launch_app(
     asked_by: AskedBy<'_>,
 ) -> io::Result<UserResponse> {
     // Two asks at once are one window: the second finds the first's, which is open by then.
-    let in_now = || user_id.as_deref().filter(|person| host.keys_loaded(person));
-    let opening = live_instances.opening(&app_id, in_now()).await;
-    // Asked again: their keys may have gone in the wait.
-    let person = in_now();
+    let opening = Arc::clone(&live_instances.opening).lock_owned().await;
+    let person = user_id.as_deref().filter(|person| host.keys_loaded(person));
     refuse_for_an_asker_whose_person_is_out(asked_by.started(), person)?;
     // Before anything is raised or ended for it: an id nothing opens as ends nothing.
     let for_the_desk = matches!(asked_by, AskedBy::Desk(_));
@@ -7348,37 +7346,6 @@ desc    = "The folder this editor reads and saves files in."
             assert!(!calls.contains(&SurfaceCall::Raised(bos)) && !calls.contains(&SurfaceCall::Restored(bos)), "{calls:?}");
             assert!(opened(&host), "she was opened none of her own: {calls:?}");
         }
-    }
-
-    /// **A launch waits for one of the same app for the same person, and for no other.**
-    #[tokio::test]
-    async fn a_launch_waits_only_for_the_same_app_for_the_same_person() {
-        let live = Arc::new(LiveInstances::default());
-        let held = live.opening(LEDGER, Some("ana")).await;
-        let soon = Duration::from_millis(50);
-        for (app_id, person) in [(LEDGER, Some("bo")), (LEDGER, None), (EDITOR, Some("ana"))] {
-            tokio::time::timeout(Duration::from_secs(20), live.opening(app_id, person)).await.expect("it waited");
-        }
-        let same = live.opening(LEDGER, Some("ana"));
-        tokio::pin!(same);
-        assert!(tokio::time::timeout(soon, &mut same).await.is_err(), "it did not wait");
-        drop(held);
-        same.await;
-
-        // An ask for somebody whose keys are not loaded is for nobody, whoever they are.
-        let (tmp, db) = a_person_and_their_database().await;
-        the_ledger_ships(tmp.path());
-        let held = live.opening(LEDGER, None).await;
-        for person in ["ana", "bo"] {
-            let host = a_host(tmp.path(), false);
-            let ask = ask_for(LEDGER, &host, (tmp.path(), &db), &live, vec![], person, AskedBy::Terminal);
-            assert!(tokio::time::timeout(soon, ask).await.is_err() && !opened(&host), "{person}'s did not wait");
-        }
-        let host = a_host(tmp.path(), true);
-        let ask = ask_for(LEDGER, &host, (tmp.path(), &db), &live, vec![], "ana", AskedBy::Terminal);
-        let _no_runner = tokio::time::timeout(Duration::from_secs(20), ask).await.expect("it waited for nobody's");
-        assert!(opened(&host));
-        drop(held);
     }
 
     /// **What the desk asks for once its person is out is not started**, for them or for nobody:
