@@ -620,6 +620,9 @@ async fn an_install_started_with_nobody_unlocked_keeps_the_machines_key_in_the_d
             cmd.env(k, v);
         }
         cmd.env("KOTTON_PEER_LISTEN_PORT", port.to_string())
+            // No display, so it opens no window whatever is beside it.
+            .env_remove("DISPLAY")
+            .env_remove("WAYLAND_DISPLAY")
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .spawn()

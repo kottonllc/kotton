@@ -465,7 +465,7 @@ impl TestEnv {
     }
 
     /// [`Self::spawn_cli_reachable`], with apps run in the real `kotton-runner`, for a test
-    /// that installs a real component. `display-server.enabled` is as the daemon has it, off.
+    /// that installs a real component. No window is beside the daemon, so it starts none.
     pub async fn spawn_with_real_runner() -> Self {
         Self::spawn_placed(
             bins::require(bins::Bin::Runner).to_path_buf(),

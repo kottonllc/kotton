@@ -358,6 +358,8 @@ pub struct SurfaceProxy {
     /// The last prompt id handed out. Ids are this daemon's, per process, and
     /// mean nothing but *which question*.
     next_prompt: std::sync::atomic::AtomicU64,
+    /// Held by the one supervisor of a compositor: see [`SurfaceProxy::supervise`].
+    supervised: Arc<Mutex<()>>,
     /// How many times a compositor has attached: see [`SurfaceProxy::attachments`].
     attached: watch::Sender<u64>,
 }
@@ -400,6 +402,7 @@ impl SurfaceProxy {
             owners: std::sync::Mutex::new(HashMap::new()),
             windows: std::sync::Mutex::new(Vec::new()),
             next_prompt: std::sync::atomic::AtomicU64::new(0),
+            supervised: Arc::default(),
             attached: watch::Sender::new(0),
         }
     }
@@ -477,6 +480,12 @@ impl SurfaceProxy {
         }
         drop(guard);
         self.attached.send_modify(|n| *n += 1);
+    }
+
+    /// The place of the one supervisor of a compositor, held for as long as it supervises.
+    /// `None` while another holds it.
+    pub fn supervise(&self) -> Option<tokio::sync::OwnedMutexGuard<()>> {
+        Arc::clone(&self.supervised).try_lock_owned().ok()
     }
 
     /// How many times a compositor has attached, and word of the next time.

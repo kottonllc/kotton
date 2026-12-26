@@ -374,6 +374,9 @@ fn run_headless(workspace_root: &Path) {
     let mut kuserd = Command::new(bin_path("kuserd"))
         .current_dir(workspace_root)
         .env("RUST_LOG", &rust_log)
+        // Headless: no display, so no window is opened whatever is beside the daemon.
+        .env_remove("DISPLAY")
+        .env_remove("WAYLAND_DISPLAY")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()

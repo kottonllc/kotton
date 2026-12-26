@@ -171,8 +171,7 @@ fn kuid_has_no_socket_name_to_configure() {
 
 /// After the daemon spawns it must be able to serve `DaemonSidecars` without
 /// error.  kuid is a dynamic sidecar (not hard-coded in the static ORDER list),
-/// so it only appears once it has been started, which takes the display server
-/// switched on; this test verifies the response is well-formed and that the
+/// so it only appears once it has been started or was asked for and is missing; this test verifies the response is well-formed and that the
 /// fixed sidecar entries are present.
 #[tokio::test]
 async fn kuid_sidecar_state_seeded_on_spawn() {
@@ -195,30 +194,31 @@ async fn kuid_sidecar_state_seeded_on_spawn() {
                 "DaemonSidecarsResult must include kuserd self-entry; got: {:?}",
                 sidecars.iter().map(|s| &s.name).collect::<Vec<_>>(),
             );
-            // kuid is not hard-coded in ORDER so it only appears once started; on a
-            // fresh daemon the display server is off and it is absent.
+            // kuid is not hard-coded in ORDER so it only appears once started or asked for; this
+            // daemon has none beside it and was asked for none, so it is absent.
             // Just assert the response deserialised successfully (no panic above).
         }
         other => panic!("expected DaemonSidecarsResult, got: {other:?}"),
     }
 }
 
-/// Whether the daemon has started `kuid`, by its own readout.
-async fn kuid_was_started(client: &mut IpcClient<UserRequest, UserResponse>) -> bool {
+/// What the daemon's own readout says of `kuid`: nothing where it was neither started nor asked for.
+async fn said_of_kuid(client: &mut IpcClient<UserRequest, UserResponse>) -> Option<kotton_wire::ipc::types::SidecarInfo> {
     match client.send(&UserRequest::DaemonSidecars).await.expect("DaemonSidecars send") {
-        UserResponse::DaemonSidecarsResult { sidecars } => sidecars.iter().any(|s| s.name == "kuid"),
+        UserResponse::DaemonSidecarsResult { sidecars } => sidecars.into_iter().find(|s| s.name == "kuid"),
         other => panic!("expected DaemonSidecarsResult, got: {other:?}"),
     }
 }
 
-/// **An install and a launch start a display server only where it is switched on.**
+/// **A daemon with no window beside it starts none at an install or a launch, whatever display
+/// this machine has**, and says what is missing to somebody who asked for one.
 ///
-/// Both requests name nothing that installs or runs: the display server is seen to before
-/// either is answered, so what they answer is not the subject. The last launch is the same
-/// request with the switch recorded on, so the first half cannot pass by looking somewhere
-/// `kuid` would never show.
+/// Both requests name nothing that installs or runs: the window is seen to before either is
+/// answered, so what they answer is not the subject. The last launch is the same request with
+/// the switch recorded on, so the first half cannot pass by looking somewhere `kuid` would never
+/// show. That a window that is there is started is held in `core/kuserd`, over a `kuid` of its own.
 #[tokio::test]
-async fn an_install_or_a_launch_starts_no_display_server_until_it_is_switched_on() {
+async fn an_install_or_a_launch_starts_no_window_where_none_is_beside_the_daemon() {
     let mut env = TestEnv::spawn().await;
     env.client.create_user(USER, crate::common::TEST_PASSPHRASE).await.expect("create_user");
     let token = env.client.session_token.clone().expect("session token");
@@ -237,7 +237,7 @@ async fn an_install_or_a_launch_starts_no_display_server_until_it_is_switched_on
         client.send(request).await.expect("the daemon answers");
         // The supervisor names `kuid` from a task of its own, so it is given time to.
         tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-        assert!(!kuid_was_started(&mut client).await, "nothing recorded, and {request:?} started kuid");
+        assert!(said_of_kuid(&mut client).await.is_none(), "nothing recorded, and {request:?} started kuid");
     }
 
     let device_db = env.base_dir.join("system").join("device.db");
@@ -251,11 +251,9 @@ async fn an_install_or_a_launch_starts_no_display_server_until_it_is_switched_on
     db.close().await;
 
     client.send(&launch).await.expect("the daemon answers");
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    while !kuid_was_started(&mut client).await {
-        assert!(std::time::Instant::now() < deadline, "switched on, and a launch started no kuid");
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-    }
+    let kuid = said_of_kuid(&mut client).await.expect("it was asked for");
+    assert!(!kuid.running, "a kuid that is not there is said to run");
+    assert!(kuid.failed.as_deref().is_some_and(|why| why.contains("no ") && why.contains("kuid")), "{:?}", kuid.failed);
 }
 
 // ── An app may hold many surfaces (RFC-0087 stage 2) ─────────────────────────

@@ -216,10 +216,17 @@ under the desk's id is an app like any other. Where there is no desk there, the 
   otherwise the first that was made. The device keeps no time a person was last here, and
   choosing between them is not built.
 - The compositor leaving with status 0, or saying that the window was closed, stops the daemon.
-  Any other exit is a failure: the compositor is started again and the front door raised on it.
-  The rule is written in `core/wire/src/kuid_ipc.rs`, and the compositor is held to it there.
-- `display-server.enabled` is off unless set, and nothing here sets it. It is turned on once
-  `kotton-compositor` draws the screens above, and not before.
+  Leaving with status 4, it says that this machine cannot show a window: it is not started again,
+  one line of the daemon's log says so, and Kotton runs on without the window. Any other exit is a
+  failure: the compositor is started again and the front door raised on it. The rule is written in
+  `core/wire/src/kuid_ipc.rs`, and the compositor is held to it there.
+- The daemon starts the window as it starts, where `kuid` and the desk (`desk/app.wasm` and
+  `desk/manifest.toml`) are beside its own executable and there is a display: on Linux `DISPLAY` or
+  `WAYLAND_DISPLAY`, and on Windows and macOS always. Where something is missing it runs without the
+  window, and one line of its log names what. The terminal works beside the window as without it.
+  `display-server.enabled` recorded `false` starts none; recorded `true` it says what is missing as
+  an error, in `kotton sidecars` too. No command records it yet. Tests hold each. Nothing here
+  builds the window or the desk, so a daemon built here runs without one.
 - The sandbox host, its runner `kotton-runner` and the app contract are in this tree, in
   `core/wasm`; the contract is `core/wasm/wit/kotton-app.wit`. Besides `surface`, which every
   app has, the host links an interface into an app only when a grant or the daemon's word that

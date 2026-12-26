@@ -1450,49 +1450,18 @@ impl DeviceDaemon {
         }
 
         // ── Spawn kuid compositor sidecar ───────────────────────────────────────────
-        // Spawn kuid when `display-server.enabled` is recorded on and the platform
-        // can show a window. With nothing recorded it is off, here and at an app
-        // install or launch (`ensure_kuid_running`), both by the one reading in
-        // `display_server_enabled`: no build here carries `kuid`, so a daemon that
-        // looked for one unasked would find nothing to start.
-        //
-        // Two conditions, and there used to be three. The third was *at least
-        // one app is registered*, read from the resident user's app registry —
-        // which meant a display server required a user, because the registry is
-        // per-user. On a machine nobody has logged into
-        // there is no registry to count, so the count was zero, so no compositor
-        // started, so first run had nothing to draw on.
-        //
-        // The count was standing in for "is there anything worth showing?" It
-        // was answering that from the wrong side. What is worth showing on a
-        // fresh machine is the welcome, and requiring an app registry to
-        // decide that guarantees the one case it most needs to allow is the one
-        // it refuses.
-        //
-        // What made it removable is that kuid no longer needs a session: it is
-        // authorised by the descriptor it is handed, so there is no user to
-        // resolve before spawning it and nothing to look a registry up for.
-        {
-            let display_enabled = display_server_enabled(this.device_db.as_ref()).await;
-
-            #[cfg(target_os = "linux")]
-            let display_available = std::env::var_os("DISPLAY").is_some()
-                || std::env::var_os("WAYLAND_DISPLAY").is_some();
-            #[cfg(not(target_os = "linux"))]
-            let display_available = true;
-
-            if display_enabled && display_available {
-                if let Some(kuid_bin) = sidecar_bin("kuid", &this.sidecar_states) {
-                    tokio::spawn(supervise_kuid(
-                        kuid_bin,
-                        Arc::clone(&this.sidecar_states),
-                        Arc::clone(&this.surface_proxy),
-                        Arc::clone(&this.quit),
-                    ));
-                }
-
-            }
-        }
+        // Nothing about a person is read to decide it: a machine nobody has used yet is
+        // welcomed on its window, and kuid needs no session, since it is authorised by the
+        // descriptor it is handed.
+        ensure_kuid_running(
+            this.device_db.as_ref(),
+            WindowParts::here(&this.desk_body),
+            &this.sidecar_states,
+            &this.surface_proxy,
+            &this.quit,
+            true,
+        )
+        .await;
         println!("System daemon listening on {:?}", this.endpoint);
 
         // The socket's context answers a carrier's links, at the peer listener's
@@ -1510,6 +1479,7 @@ impl DeviceDaemon {
         // closure hands it to `ensure_kuid_running`, which needs somewhere to
         // attach the surface channel when it starts kuid.
         let surface_proxy_for_kuid = Arc::clone(&this.surface_proxy);
+        let desk_for_kuid = this.desk_body.clone();
         // **The one way out of serving that is not a failure.**
         //
         // Closing Kotton's window stops the daemon.
@@ -1535,6 +1505,7 @@ impl DeviceDaemon {
                 let ctx = ctx.clone();
                 let surface_proxy_for_kuid = Arc::clone(&surface_proxy_for_kuid);
                 let quit_for_kuid = Arc::clone(&quit_for_kuid);
+                let desk_for_kuid = desk_for_kuid.clone();
                 let sessions = Arc::clone(&sessions);
                 let sidecar_states = Arc::clone(&sidecar_states);
                 let pending_confirms = Arc::clone(&pending_confirms);
@@ -1589,18 +1560,20 @@ impl DeviceDaemon {
                         .await;
                         return Ok(HandlerOutput::Single(resp));
                     }
-                    // With the display server switched on, kuid is running before any
-                    // app install or launch, also when the switch was recorded after
-                    // the daemon booted. Switched off, this starts nothing.
+                    // Where there is a window to start, kuid is running before any app install
+                    // or launch, also when it was put there, or switched on, after the daemon
+                    // booted.
                     if matches!(
                         request,
                         UserRequest::AppInstall { .. } | UserRequest::AppLaunch { .. }
                     ) {
                         ensure_kuid_running(
                             ctx.device_db.as_ref(),
+                            WindowParts::here(&desk_for_kuid),
                             &sidecar_states,
                             &surface_proxy_for_kuid,
                             &quit_for_kuid,
+                            false,
                         )
                         .await;
                     }
@@ -2837,35 +2810,6 @@ async fn handle_peer_request(
     })
 }
 
-/// Whether the display server is switched on: `display-server.enabled`, off when nothing is
-/// recorded, and on for any recorded value but `false`.
-async fn display_server_enabled(device_db: &SqlitePool) -> bool {
-    kotton_device::config::db::get_key(device_db, "display-server.enabled")
-        .await
-        .ok()
-        .flatten()
-        .is_some_and(|v| v != "false")
-}
-
-#[cfg(test)]
-#[tokio::test]
-async fn the_display_server_is_off_until_it_is_switched_on() {
-    let db = SqlitePool::connect("sqlite::memory:").await.unwrap();
-    sqlx::query("CREATE TABLE device_config (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
-        .execute(&db)
-        .await
-        .unwrap();
-    assert!(!display_server_enabled(&db).await, "nothing recorded is off");
-    for (value, on) in [("true", true), ("false", false)] {
-        sqlx::query("INSERT OR REPLACE INTO device_config VALUES ('display-server.enabled', ?)")
-            .bind(value)
-            .execute(&db)
-            .await
-            .unwrap();
-        assert_eq!(display_server_enabled(&db).await, on, "`{value}`");
-    }
-}
-
 /// Where a binary the daemon starts is: beside the daemon's own executable, and
 /// nowhere else. An installed Kotton is one directory, and the binaries in it are
 /// the ones built against each other.
@@ -3624,41 +3568,110 @@ async fn supervise_khttpd(
 
 // -- kuid supervision ---------------------------------------------------------
 
-/// Start kuid supervision if the display server is switched on and it is not
-/// already running.
+/// What Kotton's window is started from. Read where the daemon runs, and handed in by a test.
+struct WindowParts {
+    /// Where `kuid` is looked for: beside the daemon's own executable.
+    kuid: io::Result<PathBuf>,
+    /// The directory that holds the desk, beside the daemon too.
+    desk: PathBuf,
+    /// Whether this machine has a display.
+    display: bool,
+}
+
+impl WindowParts {
+    fn here(desk: &Path) -> Self {
+        let set = |name: &str| std::env::var_os(name).is_some_and(|value| !value.is_empty());
+        Self {
+            kuid: beside_the_daemon("kuid"),
+            desk: desk.to_owned(),
+            display: a_display_is_there(cfg!(target_os = "linux"), set),
+        }
+    }
+
+    /// The compositor to start, or what is missing for a window.
+    fn whole(self) -> Result<PathBuf, String> {
+        let kuid = self.kuid.map_err(|e| e.to_string())?;
+        let files = [kuid.clone(), self.desk.join("app.wasm"), self.desk.join("manifest.toml")];
+        let mut missing: Vec<_> =
+            files.iter().filter(|file| !file.is_file()).map(|file| format!("no {}", file.display())).collect();
+        if !self.display {
+            missing.push("no display: neither DISPLAY nor WAYLAND_DISPLAY is set".to_string());
+        }
+        if missing.is_empty() {
+            Ok(kuid)
+        } else {
+            Err(missing.join("; "))
+        }
+    }
+}
+
+/// Whether there is a display to show a window on: on Linux where `set` says that one of the two
+/// variables that name one is, and everywhere else always.
+fn a_display_is_there(linux: bool, set: impl Fn(&str) -> bool) -> bool {
+    !linux || set("DISPLAY") || set("WAYLAND_DISPLAY")
+}
+
+/// A state for `kuid`, which has not been started.
+fn kuid_not_started() -> SidecarState {
+    SidecarState {
+        enabled: true,
+        running: false,
+        pid: None,
+        port: None,
+        restart_count: 0,
+        started_at: None,
+        failed: None,
+        acts_for: None,
+    }
+}
+
+/// Start Kotton's window, unless it is switched off, cannot be shown or is running already.
 ///
-/// Called on `AppInstall` and `AppLaunch`, so a display server switched on after
-/// the daemon booted is there for the next app. The switch is
-/// [`display_server_enabled`], the reading the boot path takes: with nothing
-/// recorded, an install or a launch starts none. Safe to call repeatedly — the guard on
-/// `sidecar_states` prevents duplicate supervisor tasks.
+/// `display-server.enabled` is the switch. With nothing recorded the window is started where
+/// everything it needs is there ([`WindowParts`]), and where something is not the daemon runs
+/// without one and says so in one line of its log as it starts. Recorded `false`, none is
+/// started. Any other value asks for one, so what is missing is an error, on the sidecars'
+/// readout too, and the daemon runs on without it.
 ///
-/// This used to mint a bootstrap token against `users.any()` and return early
-/// when there was no user, which made "can the machine show a window?" depend on
-/// "has anybody logged in?". kuid is authorised by the descriptor it is handed
-/// now, so there is nothing to mint and nobody to mint it for.
+/// Called `at_boot`, and at an app's install and launch, so a window whose parts were put there
+/// since is there for the next app. Safe to call repeatedly: a `kuid` that is supervised already,
+/// or that said this machine cannot show a window, is not started again.
 async fn ensure_kuid_running(
     device_db: &SqlitePool,
+    parts: WindowParts,
     sidecar_states: &Arc<RwLock<HashMap<String, SidecarState>>>,
     surface_proxy: &Arc<SurfaceProxy>,
     quit: &Arc<tokio::sync::watch::Sender<bool>>,
+    at_boot: bool,
 ) {
-    if !display_server_enabled(device_db).await {
-        return;
-    }
-    if sidecar_states
-        .read()
-        .unwrap()
-        .get("kuid")
-        .map(|s| s.running)
-        .unwrap_or(false)
-    {
-        return;
-    }
-    let Some(kuid_bin) = sidecar_bin("kuid", sidecar_states) else {
-        return;
+    let recorded = match kotton_device::config::db::get_key(device_db, "display-server.enabled").await {
+        Ok(recorded) => recorded,
+        // It may say `false`, so no window is started over it.
+        Err(e) => {
+            tracing::error!(error = %e, "whether to start the window cannot be read, so it is not started");
+            return;
+        }
     };
-    tracing::info!("kuid was not running — starting supervision");
+    if recorded.as_deref() == Some("false") {
+        return;
+    }
+    let kuid_bin = match parts.whole() {
+        Ok(kuid_bin) => kuid_bin,
+        Err(missing) if recorded.is_some() => {
+            sidecar_states.write().unwrap().entry("kuid".to_string()).or_insert_with(kuid_not_started);
+            give_up("kuid", sidecar_states, format!("was not started, and Kotton runs without its window: {missing}"));
+            return;
+        }
+        Err(missing) => {
+            if at_boot {
+                tracing::info!("Kotton runs without its window: {missing}");
+            }
+            return;
+        }
+    };
+    if sidecar_states.read().unwrap().get("kuid").is_some_and(|kuid| kuid.running || !kuid.enabled) {
+        return;
+    }
     tokio::spawn(supervise_kuid(
         kuid_bin,
         Arc::clone(sidecar_states),
@@ -3667,12 +3680,13 @@ async fn ensure_kuid_running(
     ));
 }
 
-/// `kuid` is spawned when `display-server.enabled` is on, at boot or at the next
-/// app install or launch, and never because an app is registered. Exponential backoff
-/// (1 s → 2 s → … → 60 s) on crash.
+/// Run `kuid` ([`ensure_kuid_running`]) and see to its end, as `kotton_wire::kuid_ipc` states it
+/// under *How the compositor ends*. Exponential backoff (1 s → 2 s → … → 60 s) on crash.
 ///
 /// A clean exit (status 0) is the person closing Kotton's window, so it stops the daemon,
 /// whether or not kuid said so first ([`CompositorEvent::QuitRequested`](kotton_wire::CompositorEvent)).
+/// Status 4 ([`KUID_NO_WINDOW`](kotton_wire::kuid_ipc::KUID_NO_WINDOW)) is a machine that cannot
+/// show a window: it is not started again, and the daemon runs on without it.
 /// Any other exit is a failure of the compositor, which is started again; the front door then
 /// asks again, or starts the desk again, of the one that attaches.
 ///
@@ -3699,6 +3713,10 @@ async fn supervise_kuid(
     // state is no path at all. This is that state; the note is kept in the git
     // history rather than describing a variable that no longer exists.
 
+    // One compositor at a time, also while a failed one waits to be started again.
+    let Some(_only) = surface_proxy.supervise() else { return };
+    tracing::info!("starting Kotton's window");
+
     let mut backoff = std::time::Duration::from_secs(1);
     let mut restart_count: u32 = 0;
     loop {
@@ -3709,16 +3727,7 @@ async fn supervise_kuid(
                 .unwrap_or_default()
                 .as_secs() as i64;
             let mut guard = sidecar_states.write().unwrap();
-            let entry = guard.entry("kuid".to_string()).or_insert(SidecarState {
-                enabled: true,
-                running: false,
-                pid: None,
-                port: None,
-                restart_count: 0,
-                started_at: None,
-                failed: None,
-                acts_for: None,
-            });
+            let entry = guard.entry("kuid".to_string()).or_insert_with(kuid_not_started);
             entry.running = true;
             entry.pid = None;
             entry.restart_count = restart_count;
@@ -3801,6 +3810,14 @@ async fn supervise_kuid(
             Ok(status) if status.success() => {
                 tracing::info!("kuid exited cleanly: the window was closed, so the daemon stops");
                 quit.send_replace(true);
+                return;
+            }
+            Ok(status) if status.code() == Some(kotton_wire::kuid_ipc::KUID_NO_WINDOW) => {
+                tracing::warn!("this machine cannot show a window, so Kotton runs without one; the terminal works as before");
+                if let Some(state) = sidecar_states.write().unwrap().get_mut("kuid") {
+                    state.enabled = false;
+                    state.failed = Some("said that this machine cannot show a window".to_string());
+                }
                 return;
             }
             Ok(status) => {
@@ -4222,6 +4239,141 @@ mod what_the_daemon_starts {
         assert!(*quit.borrow(), "the window was closed and the daemon was not stopped");
         assert_eq!(*attachments.borrow(), 2, "the kuid that failed was not started again");
         assert_eq!(states.read().unwrap()["kuid"].restart_count, 1);
+    }
+
+    /// A `kuid` at `dir` that says it ran and exits with `status`, and a desk beside it.
+    #[cfg(unix)]
+    fn a_window_in(dir: &Path, status: i32) -> WindowParts {
+        use std::os::unix::fs::PermissionsExt as _;
+        let kuid = dir.join("kuid");
+        std::fs::write(&kuid, format!("#!/bin/sh\necho >> '{}'\nexit {status}\n", dir.join("ran").display())).unwrap();
+        std::fs::set_permissions(&kuid, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let desk = dir.join("desk");
+        std::fs::create_dir_all(&desk).unwrap();
+        for part in ["app.wasm", "manifest.toml"] {
+            std::fs::write(desk.join(part), b"").unwrap();
+        }
+        WindowParts { kuid: Ok(kuid), desk, display: true }
+    }
+
+    /// How many times the `kuid` of [`a_window_in`] ran.
+    #[cfg(unix)]
+    fn runs(dir: &Path) -> usize {
+        std::fs::read(dir.join("ran")).map_or(0, |ran| ran.len())
+    }
+
+    /// The device's settings, with the switch recorded as `switch`.
+    #[cfg(unix)]
+    async fn settings(switch: Option<&str>) -> SqlitePool {
+        let db = SqlitePool::connect("sqlite::memory:").await.unwrap();
+        sqlx::query("CREATE TABLE device_config (key TEXT PRIMARY KEY, value TEXT NOT NULL)").execute(&db).await.unwrap();
+        if let Some(value) = switch {
+            sqlx::query("INSERT INTO device_config VALUES ('display-server.enabled', ?)").bind(value).execute(&db).await.unwrap();
+        }
+        db
+    }
+
+    /// **A kuid that exits with status 4 says that this machine shows no window.** It is not
+    /// started again, by its supervisor or by a later launch, and the daemon runs on.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_kuid_that_can_show_no_window_is_not_started_again_and_the_daemon_runs_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let states: Arc<RwLock<HashMap<String, SidecarState>>> = Default::default();
+        let surface = Arc::new(SurfaceProxy::new());
+        let quit = Arc::new(tokio::sync::watch::Sender::new(false));
+        let WindowParts { kuid, .. } = a_window_in(dir.path(), kotton_wire::kuid_ipc::KUID_NO_WINDOW);
+        let supervised = supervise_kuid(kuid.unwrap(), Arc::clone(&states), Arc::clone(&surface), Arc::clone(&quit));
+        tokio::time::timeout(std::time::Duration::from_secs(30), supervised).await.expect("it was started again");
+        assert!(!*quit.borrow(), "the daemon was stopped, and nobody closed a window");
+        {
+            let states = states.read().unwrap();
+            let kuid = &states["kuid"];
+            assert!(!kuid.running && !kuid.enabled && kuid.restart_count == 0);
+            assert!(kuid.failed.as_deref().is_some_and(|why| why.contains("cannot show a window")), "{:?}", kuid.failed);
+        }
+
+        let parts = a_window_in(dir.path(), 0);
+        ensure_kuid_running(&settings(None).await, parts, &states, &surface, &quit, false).await;
+        assert!(!states.read().unwrap()["kuid"].running, "a launch started it again");
+        assert_eq!(runs(dir.path()), 1);
+    }
+
+    /// One compositor is supervised at a time, though the one that is has failed and waits to be
+    /// started again, and so does not run.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn one_kuid_is_supervised_at_a_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let states: Arc<RwLock<HashMap<String, SidecarState>>> = Default::default();
+        let surface = Arc::new(SurfaceProxy::new());
+        let quit = Arc::new(tokio::sync::watch::Sender::new(false));
+        let waits = surface.supervise().expect("none is supervised yet");
+        let again = || {
+            let kuid = a_window_in(dir.path(), 0).kuid.unwrap();
+            supervise_kuid(kuid, Arc::clone(&states), Arc::clone(&surface), Arc::clone(&quit))
+        };
+        again().await;
+        assert_eq!(runs(dir.path()), 0, "a second was started beside it");
+        drop(waits);
+        again().await;
+        assert_eq!(runs(dir.path()), 1);
+    }
+
+    /// **The window is started where it can be, unless it is switched off.** With nothing
+    /// recorded, and with `true`, a whole set of parts starts it; `false` starts none. With
+    /// one part missing none is started: nothing recorded says no more of it on the readout, and
+    /// `true` is answered there with what is missing.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_window_is_started_where_it_can_be_unless_it_is_switched_off() {
+        let states = || -> Arc<RwLock<HashMap<String, SidecarState>>> { Default::default() };
+        let quit = Arc::new(tokio::sync::watch::Sender::new(false));
+        for (switch, starts) in [(None, true), (Some("true"), true), (Some("false"), false)] {
+            let dir = tempfile::tempdir().unwrap();
+            let (states, surface) = (states(), Arc::new(SurfaceProxy::new()));
+            let db = settings(switch).await;
+            let quit = Arc::new(tokio::sync::watch::Sender::new(false));
+            let mut closed = quit.subscribe();
+            ensure_kuid_running(&db, a_window_in(dir.path(), 0), &states, &surface, &quit, true).await;
+            if starts {
+                let ran = closed.wait_for(|closed| *closed);
+                tokio::time::timeout(std::time::Duration::from_secs(30), ran).await.expect("it was started").unwrap();
+            }
+            assert_eq!(runs(dir.path()), usize::from(starts), "{switch:?}");
+            assert_eq!(states.read().unwrap().contains_key("kuid"), starts, "{switch:?}");
+        }
+
+        for missing in ["kuid", "app.wasm", "manifest.toml", "DISPLAY"] {
+            for switch in [None, Some("true"), Some("false")] {
+                let dir = tempfile::tempdir().unwrap();
+                let (states, surface) = (states(), Arc::new(SurfaceProxy::new()));
+                let mut parts = a_window_in(dir.path(), 0);
+                match missing {
+                    "kuid" => std::fs::remove_file(dir.path().join("kuid")).unwrap(),
+                    "DISPLAY" => parts.display = false,
+                    part => std::fs::remove_file(parts.desk.join(part)).unwrap(),
+                }
+                ensure_kuid_running(&settings(switch).await, parts, &states, &surface, &quit, true).await;
+                assert_eq!(runs(dir.path()), 0, "{switch:?} without {missing}");
+                let states = states.read().unwrap();
+                let said = states.get("kuid").and_then(|kuid| kuid.failed.as_deref());
+                assert_eq!(said.is_some(), switch == Some("true"), "{switch:?} without {missing}: {said:?}");
+                assert!(said.is_none_or(|why| why.contains(missing)), "without {missing}: {said:?}");
+                assert!(states.get("kuid").is_none_or(|kuid| !kuid.running));
+            }
+        }
+        assert!(!*quit.borrow());
+    }
+
+    /// A display is one of two variables set to something on Linux, and is taken to be there on
+    /// Windows and macOS.
+    #[test]
+    fn a_display_is_there_where_either_variable_names_one() {
+        for (set, there) in [(&[][..], false), (&["DISPLAY"], true), (&["WAYLAND_DISPLAY"], true)] {
+            assert_eq!(a_display_is_there(true, |name| set.contains(&name)), there, "{set:?}");
+            assert!(a_display_is_there(false, |name| set.contains(&name)));
+        }
     }
 }
 

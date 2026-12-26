@@ -87,6 +87,9 @@
 //!
 //! - **Status 0 is the person closing Kotton's window**, and it stops the daemon, whether or
 //!   not [`CompositorEvent::QuitRequested`] came first. That event stops it by itself.
+//! - **Status 4 is a machine that cannot show a window**: no graphics it can use, or a `kuid`
+//!   built with no window ([`KUID_NO_WINDOW`]). The daemon does not start it again, says so in
+//!   one line of its log, and runs on without a window.
 //! - **Any other exit is the compositor failing.** The daemon starts it again after a wait,
 //!   and raises the front door again on the one that attaches.
 //!
@@ -98,6 +101,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::ipc::SecretText;
 use crate::surface::{SurfaceHandle, SurfaceRole};
+
+/// The status `kuid` exits with where the machine cannot show a window: see *How the compositor
+/// ends*, above.
+pub const KUID_NO_WINDOW: i32 = 4;
 
 /// The most bytes one frame on this channel may be, in either direction.
 ///
