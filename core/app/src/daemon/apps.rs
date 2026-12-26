@@ -22,7 +22,7 @@ use kotton_wire::did::Did;
 use kotton_wire::ipc::{unasked, UserResponse};
 use kotton_wire::note::quoted_cut;
 use kotton_wire::runner::{
-    RootsUnread, RunnerAdmittedBrowser, RunnerAuthError, RunnerAuthVerb, RunnerDeviceVerb, RunnerDirEntry,
+    FRAME_HEAD, RootsUnread, RunnerAdmittedBrowser, RunnerAuthError, RunnerAuthVerb, RunnerDeviceVerb, RunnerDirEntry,
     RunnerFileVerb, RunnerHostCall, RunnerHostReply, RunnerIdentity, RunnerNetworkVerb, RunnerPairedDevice,
     RunnerPathKind, RunnerRelay, RunnerRoot, RunnerRoots, RunnerSurfaceVerb, RunnerThisDevice, RunnerVault,
 };
@@ -808,14 +808,6 @@ fn runner_deadline() -> Duration {
         .map(Duration::from_millis)
         .unwrap_or(Duration::from_secs(30))
 }
-/// Cap on the bytes buffered from a runner's stdout for one answer: all a one-op
-/// runner writes, and one frame, its newline included, of a long-lived one. So
-/// what an app costs this process is bounded by what it was given.
-///
-/// It is no smaller than `FRAME_MAX` in `core/wasm/src/limits.rs`, the most a
-/// runner writes as one frame, so no frame a runner may write is refused here.
-/// Only a process that is not keeping to that writes a longer one.
-const MAX_RUNNER_STDOUT: u64 = 64 * 1024 * 1024;
 /// Cap on one frame this process writes to a runner's stdin, its newline included: the
 /// input it starts with, an op, or the answer to a call.
 ///
@@ -836,13 +828,26 @@ const MAX_RUNNER_STDERR: u64 = 1024 * 1024;
 /// in pieces of this size. A backtrace's lines are well under it.
 const MAX_RUNNER_STDERR_LINE: u64 = 8 * 1024;
 
-/// Read one frame, a line of at most `most` bytes with its newline, from a runner's
-/// stdout. `Ok(None)` is a frame longer than that, of which one byte past `most` was
-/// read. The end of the stream is an empty frame.
-async fn read_frame(stdout: &mut (impl AsyncBufRead + Unpin), most: u64) -> io::Result<Option<Vec<u8>>> {
+/// Read one frame, a line with its newline, from a runner's stdout: `Err` with the cap where it
+/// is longer than a frame of its kind may be. The end of the stream is an empty frame.
+///
+/// Its kind is read from its first bytes ([`RunnerOutput::frame_max_of`]), and no more is read
+/// than one byte past the cap of that kind. So what an app costs this process is bounded by
+/// what it was given. The runner writes each frame within the same caps, so only a process
+/// that is not keeping to them is refused here.
+async fn read_frame(stdout: &mut (impl AsyncBufRead + Unpin)) -> io::Result<Result<Vec<u8>, usize>> {
     let mut line = Vec::new();
-    let read = stdout.take(most + 1).read_until(b'\n', &mut line).await?;
-    Ok((read as u64 <= most).then_some(line))
+    stdout.take(FRAME_HEAD as u64).read_until(b'\n', &mut line).await?;
+    let most = RunnerOutput::frame_max_of(&line);
+    if line.len() == FRAME_HEAD && line.last() != Some(&b'\n') {
+        stdout.take((most + 1 - FRAME_HEAD) as u64).read_until(b'\n', &mut line).await?;
+    }
+    Ok(if line.len() <= most { Ok(line) } else { Err(most) })
+}
+
+/// What is said of a runner that wrote a frame over the `most` bytes one of its kind may be.
+fn over_stdout(most: usize) -> io::Error {
+    io::Error::other(format!("over the limit: kotton-runner wrote a frame of more than {most} bytes and was ended"))
 }
 
 /// One frame for a runner's stdin, its newline included, or `None` where it would be over
@@ -1083,7 +1088,8 @@ fn on_unsupported(os: &str, refusal: &kotton_proc::SandboxError) -> io::Result<(
 /// the environment.
 ///
 /// The invocation is bounded by [`RUNNER_DEADLINE`] and the child is killed on
-/// timeout; stdout/stderr are capped ([`MAX_RUNNER_STDOUT`]/[`MAX_RUNNER_STDERR`]).
+/// timeout; stdout is read as the one frame it is ([`read_frame`]) and stderr is
+/// capped ([`MAX_RUNNER_STDERR`]).
 /// Together these stop a malicious or buggy guest from DoS-ing the daemon by
 /// spinning, hanging, or emitting an unbounded response (audit H7).
 async fn spawn_runner(runner: &Path, input: RunnerInput) -> io::Result<RunnerOutput> {
@@ -1091,7 +1097,7 @@ async fn spawn_runner(runner: &Path, input: RunnerInput) -> io::Result<RunnerOut
 
     // If the daemon task is dropped (e.g. connection closed), the child is killed and reaped.
     let mut child = RunnerChild::start(runner, &input, Lifetime::OneOp).await?;
-    let (stdin, mut stdout, mut stderr) = child.take_pipes().expect("its pipes are taken once");
+    let (stdin, stdout, mut stderr) = child.take_pipes().expect("its pipes are taken once");
 
     // Write input JSON to stdin, then close to signal EOF.
     {
@@ -1102,30 +1108,34 @@ async fn spawn_runner(runner: &Path, input: RunnerInput) -> io::Result<RunnerOut
 
     // Read stdout/stderr concurrently (avoids a pipe-buffer deadlock), each
     // capped, then reap the child — all under a single wall-clock deadline.
-    let mut stdout_bytes = Vec::new();
+    // What follows the one frame on stdout is read and dropped.
+    let mut stdout = BufReader::new(stdout);
     let mut stderr_bytes = Vec::new();
     let run = async {
-        let mut out_reader = (&mut stdout).take(MAX_RUNNER_STDOUT);
         let mut err_reader = (&mut stderr).take(MAX_RUNNER_STDERR);
-        let (ro, re) = tokio::join!(
-            out_reader.read_to_end(&mut stdout_bytes),
-            err_reader.read_to_end(&mut stderr_bytes),
-        );
-        ro?;
-        re?;
-        child.wait().await
+        let answer = async {
+            let frame = read_frame(&mut stdout).await?.map_err(over_stdout)?;
+            tokio::io::copy(&mut stdout, &mut tokio::io::sink()).await?;
+            Ok::<_, io::Error>(frame)
+        };
+        let (answer, _) = tokio::try_join!(answer, err_reader.read_to_end(&mut stderr_bytes))?;
+        Ok((answer, child.wait().await?))
     };
 
     let deadline = runner_deadline();
-    let status = match tokio::time::timeout(deadline, run).await {
-        Ok(res) => res?,
-        Err(_) => {
-            // Deadline exceeded — kill and reap so no runaway process lingers.
+    let ran: io::Result<_> = match tokio::time::timeout(deadline, run).await {
+        Ok(ran) => ran,
+        Err(_) => Err(io::Error::other(format!(
+            "kotton-runner exceeded its {}ms time budget and was killed",
+            deadline.as_millis()
+        ))),
+    };
+    let (stdout_bytes, status) = match ran {
+        Ok(ran) => ran,
+        Err(e) => {
+            // Over its time or its frame — kill and reap so no runaway process lingers.
             let _ = child.kill().await;
-            return Err(io::Error::other(format!(
-                "kotton-runner exceeded its {}ms time budget and was killed",
-                deadline.as_millis()
-            )));
+            return Err(e);
         }
     };
 
@@ -3573,17 +3583,18 @@ impl LongLivedInstance {
 
     /// The next frame the runner writes.
     ///
-    /// A frame over [`MAX_RUNNER_STDOUT`] ends the instance: the rest of it is still
+    /// A frame over the cap of its kind ([`read_frame`]) ends the instance: the rest of it is still
     /// in the pipe and nothing after it can be told apart, so the runner is killed
     /// here and every caller drops the instance on `Err`.
     async fn next_frame(&mut self) -> io::Result<RunnerOutput> {
-        let Some(line) = read_frame(&mut self.stdout, MAX_RUNNER_STDOUT).await? else {
-            if let Err(e) = self.child.kill().await {
-                tracing::warn!(app_id = %self.app_id, "a runner over its frame limit was not killed: {e}");
+        let line = match read_frame(&mut self.stdout).await? {
+            Ok(line) => line,
+            Err(most) => {
+                if let Err(e) = self.child.kill().await {
+                    tracing::warn!(app_id = %self.app_id, "a runner over its frame limit was not killed: {e}");
+                }
+                return Err(over_stdout(most));
             }
-            return Err(io::Error::other(format!(
-                "over the limit: kotton-runner wrote a frame of more than {MAX_RUNNER_STDOUT} bytes and was ended"
-            )));
         };
         if line.is_empty() {
             return Err(io::Error::other("runner exited (EOF)"));
@@ -6096,19 +6107,46 @@ desc    = "The folder this editor reads and saves files in."
 
     // ── What a runner may write ───────────────────────────────────────────────
 
-    /// A frame of exactly the cap is read whole and the next one after it; one byte
-    /// more is not a frame.
-    #[tokio::test]
-    async fn a_frame_is_read_up_to_its_cap_and_no_further() {
-        let mut frames: &[u8] = b"1234567\nnext\n12345678\n";
-        assert_eq!(read_frame(&mut frames, 8).await.unwrap().unwrap(), b"1234567\n");
-        assert_eq!(read_frame(&mut frames, 8).await.unwrap().unwrap(), b"next\n");
-        assert_eq!(read_frame(&mut frames, 8).await.unwrap(), None);
-        assert_eq!(read_frame(&mut &b""[..], 8).await.unwrap().unwrap(), b"", "the end of the stream");
+    /// `frame` with spaces before its newline, `len` bytes in all.
+    fn padded(frame: &str, len: usize) -> Vec<u8> {
+        let mut line = frame.as_bytes().to_vec();
+        line.resize(len - 1, b' ');
+        line.push(b'\n');
+        line
     }
 
-    /// **The daemon reads every frame the runner may write, and writes none it may not read.**
-    /// The runner's caps are in a crate this one does not build with, so they are read from
+    /// **A frame is read up to the cap of its kind, which its first bytes name.** One of exactly
+    /// the cap is read whole and the next one after it; one byte more is not a frame, and it is
+    /// read no further.
+    #[tokio::test]
+    async fn a_frame_is_read_up_to_the_cap_of_its_kind_and_no_further() {
+        use kotton_wire::runner::{ANSWER_FRAME_MAX, CALL_FRAME_MAX, WRITE_FRAME_MAX};
+        for (head, cap) in [
+            (r#"{"result":"host_call","call":{"call":"files","verb":{"verb":"write","path":"/a","data":""}}}"#, WRITE_FRAME_MAX),
+            (r#"{"result":"input_handled","patches":[]}"#, ANSWER_FRAME_MAX),
+            (r#"{"result":"surface_error_handled"}"#, CALL_FRAME_MAX),
+            ("not a frame of any kind", CALL_FRAME_MAX),
+        ] {
+            let mut whole = padded(head, cap);
+            whole.extend_from_slice(b"next\n");
+            let mut frames = &whole[..];
+            assert_eq!(read_frame(&mut frames).await.unwrap().map(|frame| frame.len()), Ok(cap), "{head}");
+            assert_eq!(read_frame(&mut frames).await.unwrap().unwrap(), b"next\n", "{head}");
+
+            let over = padded(head, cap + 100);
+            let mut frames = &over[..];
+            assert_eq!(read_frame(&mut frames).await.unwrap(), Err(cap), "{head}");
+            assert_eq!(frames.len(), 99, "{head}: it was read past its cap");
+        }
+        for len in [FRAME_HEAD - 1, FRAME_HEAD, FRAME_HEAD + 1] {
+            let line = padded("x", len);
+            assert_eq!(read_frame(&mut &line[..]).await.unwrap().unwrap(), line);
+        }
+        assert_eq!(read_frame(&mut &b""[..]).await.unwrap().unwrap(), b"", "the end of the stream");
+    }
+
+    /// **The daemon writes no frame the runner may not read, and keeps all its app may say.**
+    /// What the runner writes both measure by [`RunnerOutput::frame_max`]. The runner's other caps are in a crate this one does not build with, so they are read from
     /// its source.
     #[test]
     fn the_daemon_and_the_runner_hold_the_same_caps() {
@@ -6119,7 +6157,6 @@ desc    = "The folder this editor reads and saves files in."
             let (product, _) = rest.split_once(';').expect(name);
             product.split('*').map(|n| n.trim().parse::<u64>().expect(name)).product()
         };
-        assert!(MAX_RUNNER_STDOUT >= of("FRAME_MAX"));
         assert!(MAX_RUNNER_STDERR > of("APP_STDERR_MAX"));
         assert!(MAX_RUNNER_STDIN as u64 <= of("DAEMON_FRAME_MAX"), "a frame written is a frame read");
         // What the sandbox host lets through the daemon answers, and it asks for no more.
@@ -6159,19 +6196,20 @@ desc    = "The folder this editor reads and saves files in."
     async fn a_frame_over_the_cap_ends_the_instance_and_its_runner() {
         use std::os::unix::process::ExitStatusExt as _;
         // A frame of `len` bytes: a whole one, and spaces before its newline.
-        let writes = |len: u64| {
+        let cap = kotton_wire::runner::CALL_FRAME_MAX;
+        let writes = |len: usize| {
             let frame = r#"{"result":"surface_error_handled"}"#;
-            let spaces = len - frame.len() as u64 - 1;
+            let spaces = len - frame.len() - 1;
             format!("printf '%s' '{frame}'; head -c {spaces} /dev/zero | tr '\\0' ' '; echo; exec sleep 600")
         };
-        let mut kept = an_instance_running(&writes(MAX_RUNNER_STDOUT));
+        let mut kept = an_instance_running(&writes(cap));
         let frame = kept.next_frame().await.expect("a frame of exactly the cap");
         assert!(matches!(frame, RunnerOutput::SurfaceErrorHandled));
 
-        let mut ended = an_instance_running(&writes(MAX_RUNNER_STDOUT + 1));
+        let mut ended = an_instance_running(&writes(cap + 1));
         let why = ended.next_frame().await.expect_err("a frame over the cap").to_string();
         assert!(
-            why.starts_with("over the limit: ") && why.contains(&MAX_RUNNER_STDOUT.to_string()),
+            why.starts_with("over the limit: ") && why.contains(&cap.to_string()),
             "{why}"
         );
         let status = ended.child.wait().await.expect("it has ended");

@@ -65,8 +65,9 @@ inside the engine. Beside the engine's limits on its memory, tables and time, th
 what the host keeps and what the runner writes for an app within one call, on what one files
 call asks for, on what the daemon writes to a runner, and on what the daemon reads of a
 long-lived runner's frames and standard error. The numbers and the reason for each are
-constants in `core/wasm/src/limits.rs`; the daemon's are beside `MAX_RUNNER_STDOUT` in
-`core/app/src/daemon/apps.rs`.
+constants in `core/wasm/src/limits.rs`; the daemon's are beside `MAX_RUNNER_STDIN` in
+`core/app/src/daemon/apps.rs`, and what one frame of the runner's may be, which both hold, is in
+`core/wire/src/runner.rs`.
 
 | What is bounded | Cap | Past it |
 |---|---|---|
@@ -79,11 +80,11 @@ constants in `core/wasm/src/limits.rs`; the daemon's are beside `MAX_RUNNER_STDO
 | A file not yet packed that a read opens | 64 MiB | `read` answers an error until the file is packed |
 | Files not yet packed beneath a folder that a listing opens | 4096, and 512 MiB in all | `list-entries` answers an error until they are packed |
 | A path an app passes | 4096 bytes, beneath the folder it was granted | the call answers an error |
-| One frame the runner writes to the daemon | 64 MiB | a host call is refused to the app and not sent; an answer is sent as an error |
+| One frame the runner writes to the daemon | 64 MiB for a file write, 24 MiB for the answer to a launch, a message or an input, 1 MiB for any other | a host call is refused to the app and not sent; an answer is sent as an error |
 | An app's standard error, over its instance's life | 256 KiB | one line says so, and the rest is dropped |
 | One frame the daemon writes to a runner | 16 MiB | an answer to a call is sent as a failure; an op is not sent, its call fails, and the instance goes on; an app whose first frame is over does not start |
 | One frame a long-lived runner reads from the daemon | 16 MiB | the runner says so on its standard error and ends |
-| One frame the daemon reads from a runner | 64 MiB | the runner is killed and its instance ends |
+| One frame the daemon reads from a runner | the same, by its kind | the runner is killed and its instance ends |
 | A long-lived runner's standard error, as the daemon logs it | 8 KiB a line, 1 MiB in all | a longer line is logged in pieces; past the total one line says so, and the rest is dropped |
 
 Each error names the cap it met. The daemon holds the caps on a files call itself, whatever the
@@ -117,11 +118,13 @@ With every cap at its most, for one app and beside its own memory in the engine:
 | The runner | the app calls the host | 205 MiB: 13 of queues, 128 of the call's arguments (the engine's own limit on one call), 64 of the frame |
 | The runner | a file write is sent | 189 MiB: 13 of queues, 48 of the file, 64 of its base64, 64 of the frame |
 | The runner | it takes a file read | 29 MiB: 13 of queues, 6 of the frame, 6 of the base64, 4 of the file |
-| The runner | it answers | 77 MiB: 13 of queues, 64 of the frame |
+| The runner | it answers | 37 MiB: 13 of queues, 24 of the frame |
 | The daemon | it reads a file write | 176 MiB: 64 of the frame, 64 of the base64, 48 of the file |
 | The daemon | it answers a read of a file already packed | 16 MiB: 4 of the file, 6 of the base64, 6 of the frame |
 | The daemon | it reads an answer with every queue full | 52 MiB: 23 of the frame, 29 while it is decoded |
 
+A frame's first bytes name its kind, so the daemon reads those, takes the cap of that kind, and
+reads no more than one byte past it; a frame that names no kind first is held to the least cap.
 The daemon's caps are on a frame's bytes, and not on what they decode to. What the store opens
 to answer a call is not counted in these sums.
 
@@ -237,8 +240,6 @@ under the desk's id is an app like any other. Where there is no desk there, the 
   the ending of a runner over its frame cap, and what the daemon does in place of a frame over
   its own, have tests on Unix only. That an app whose first frame is over the cap does not start
   has no launch test.
-- Owed before the switch is turned on: the daemon reads a runner's frame whole before it decodes
-  it by kind.
 - Owed before the switch is turned on: a desk that ends while the session its window was let in on
   is open, by itself or because its surfaces were closed, leaves that window with no desk and no
   question until the next attach of a compositor or the next unlock at the window; and a window

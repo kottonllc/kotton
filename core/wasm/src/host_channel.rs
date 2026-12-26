@@ -22,7 +22,7 @@ use tokio::io::{
 };
 use tokio::sync::Mutex;
 
-use crate::limits::{DAEMON_FRAME_MAX, FRAME_MAX, OVER_DAEMON_FRAME, OVER_FRAME};
+use crate::limits::{over_frame, DAEMON_FRAME_MAX, OVER_DAEMON_FRAME};
 
 /// The runner's stdin and stdout, owned once. Generic, so a test drives it in memory.
 pub struct RunnerChannel<R, W> {
@@ -56,17 +56,17 @@ pub enum ChannelError {
     /// A line arrived that is not the frame it was read as. It says where in the line
     /// the decoder stopped, and not the decoder's words, which can quote the line.
     Undecodable { column: usize },
-    /// The frame would be longer than the 64 MiB a frame may be. None of it was written.
-    OverLimit,
+    /// The frame would be longer than the bytes a frame of its kind may be, which it holds.
+    /// None of it was written.
+    OverLimit(usize),
     /// The daemon's frame is longer than the 16 MiB one of its frames may be. It was read no
     /// further, and this channel answers nothing after it.
     Ended,
 }
 
-/// The frame that asks the daemon for `call`, of at most `most` bytes. One that is over is
-/// refused before a file's bytes are encoded for it.
-fn call_frame(call: RunnerHostCall, most: usize) -> Result<Vec<u8>, ChannelError> {
-    let mut output = RunnerOutput::HostCall { call };
+/// The frame of `output`, a call, of at most `most` bytes. One that is over is refused before
+/// a file's bytes are encoded for it.
+fn call_frame(mut output: RunnerOutput, most: usize) -> Result<Vec<u8>, ChannelError> {
     measure_write(&mut output, most)?;
     encode(&output, most)
 }
@@ -92,7 +92,10 @@ fn measure_write(output: &mut RunnerOutput, most: usize) -> Result<(), ChannelEr
         return Ok(());
     };
     let string = data.len().div_ceil(3).saturating_mul(4);
-    encode(output, most.saturating_sub(string))?;
+    encode(output, most.saturating_sub(string)).map_err(|e| match e {
+        ChannelError::OverLimit(_) => ChannelError::OverLimit(most),
+        other => other,
+    })?;
     if let Some(field) = file(output) {
         *field = data;
     }
@@ -113,7 +116,7 @@ fn encode(output: &RunnerOutput, most: usize) -> Result<Vec<u8>, ChannelError> {
         fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
             if bytes.len() > self.most - self.line.len() {
                 self.over = true;
-                return Err(std::io::Error::other(OVER_FRAME));
+                return Err(std::io::ErrorKind::FileTooLarge.into());
             }
             self.line.extend_from_slice(bytes);
             Ok(bytes.len())
@@ -132,21 +135,22 @@ fn encode(output: &RunnerOutput, most: usize) -> Result<Vec<u8>, ChannelError> {
             to.line.push(b'\n');
             Ok(to.line)
         }
-        Err(_) if to.over => Err(ChannelError::OverLimit),
+        Err(_) if to.over => Err(ChannelError::OverLimit(most)),
         Err(e) => Err(ChannelError::Fault(format!("encode: {e}"))),
     }
 }
 
-/// The frame that answers an op. An answer over the cap (`FRAME_MAX`) is not sent, and an
-/// error that names the cap is sent in its place, so an op always has its one answer.
+/// The frame that answers an op. An answer over the cap of its kind
+/// ([`RunnerOutput::frame_max`]) is not sent, and an error that names the cap is sent in its
+/// place, so an op always has its one answer.
 pub fn answer_frame(output: &RunnerOutput) -> Result<Vec<u8>, ChannelError> {
-    match encode(output, FRAME_MAX) {
-        Err(ChannelError::OverLimit) => encode(
-            &RunnerOutput::Error {
-                message: format!("over the limit: an answer may be {FRAME_MAX} bytes"),
-            },
-            FRAME_MAX,
-        ),
+    match encode(output, output.frame_max()) {
+        Err(ChannelError::OverLimit(most)) => {
+            let error = RunnerOutput::Error {
+                message: format!("over the limit: an answer may be {most} bytes"),
+            };
+            encode(&error, error.frame_max())
+        }
         encoded => encoded,
     }
 }
@@ -159,7 +163,7 @@ impl std::fmt::Display for ChannelError {
             Self::Undecodable { column } => {
                 write!(f, "a frame that could not be decoded, at column {column}")
             }
-            Self::OverLimit => write!(f, "{OVER_FRAME}"),
+            Self::OverLimit(most) => write!(f, "{}", over_frame(*most)),
             Self::Ended => write!(f, "{OVER_DAEMON_FRAME}"),
         }
     }
@@ -237,7 +241,9 @@ where
     /// frame held: an op out of turn is named, and a line that would not decode is said
     /// not to have. A call over the frame cap is refused with nothing written.
     pub async fn round_trip(&self, call: RunnerHostCall) -> Result<RunnerHostReply, String> {
-        let frame = call_frame(call, FRAME_MAX).map_err(|e| e.to_string())?;
+        let output = RunnerOutput::HostCall { call };
+        let most = output.frame_max();
+        let frame = call_frame(output, most).map_err(|e| e.to_string())?;
         let mut io = self.io.lock().await;
         Self::write(&mut io, &frame)
             .await
@@ -361,7 +367,10 @@ mod tests {
     use super::test_daemon::{line, person, writing, PERSON};
     use super::*;
     use crate::limits::{LAUNCHES, PATCHES, RAISES};
-    use kotton_wire::runner::{LaunchRequest, RunnerInput, RunnerNetworkVerb, SurfacePatch};
+    use kotton_wire::runner::{
+        LaunchRequest, RunnerInput, RunnerNetworkVerb, SurfacePatch, ANSWER_FRAME_MAX, CALL_FRAME_MAX,
+        WRITE_FRAME_MAX,
+    };
     use kotton_wire::SurfaceHandle;
     use tokio::io::duplex;
 
@@ -398,12 +407,12 @@ mod tests {
     #[test]
     fn a_frame_is_encoded_up_to_its_cap() {
         let output = RunnerOutput::HostCall { call: call() };
-        let whole = encode(&output, FRAME_MAX).unwrap();
+        let whole = encode(&output, WRITE_FRAME_MAX).unwrap();
         assert_eq!(whole.last(), Some(&b'\n'));
         assert_eq!(encode(&output, whole.len()).unwrap(), whole);
         assert!(matches!(
             encode(&output, whole.len() - 1),
-            Err(ChannelError::OverLimit)
+            Err(ChannelError::OverLimit(_))
         ));
     }
 
@@ -418,16 +427,17 @@ mod tests {
                     data: vec![0xff; len],
                 },
             };
-            let whole = encode(&RunnerOutput::HostCall { call: call.clone() }, FRAME_MAX).unwrap();
+            let whole = encode(&RunnerOutput::HostCall { call: call.clone() }, WRITE_FRAME_MAX).unwrap();
             let mut output = RunnerOutput::HostCall { call: call.clone() };
             measure_write(&mut output, whole.len()).unwrap();
-            assert_eq!(encode(&output, FRAME_MAX).unwrap(), whole);
+            assert_eq!(encode(&output, WRITE_FRAME_MAX).unwrap(), whole);
             let over = measure_write(&mut output, whole.len() - 1);
-            assert!(matches!(over, Err(ChannelError::OverLimit)));
+            assert!(matches!(over, Err(ChannelError::OverLimit(_))));
 
-            assert_eq!(call_frame(call.clone(), whole.len()).unwrap(), whole);
-            let over = call_frame(call, whole.len() - 1);
-            assert!(matches!(over, Err(ChannelError::OverLimit)));
+            let output = RunnerOutput::HostCall { call };
+            assert_eq!(call_frame(output.clone(), whole.len()).unwrap(), whole);
+            let over = call_frame(output, whole.len() - 1);
+            assert!(matches!(over, Err(ChannelError::OverLimit(_))));
         }
     }
 
@@ -454,17 +464,21 @@ mod tests {
         })
         .unwrap();
         assert!(full.starts_with(br#"{"result":"message_handled""#));
-        assert!(full.len() <= FRAME_MAX);
+        assert!(full.len() <= ANSWER_FRAME_MAX);
 
-        let message = "a".repeat(FRAME_MAX);
-        let frame = answer_frame(&RunnerOutput::Error { message }).unwrap();
-        let RunnerOutput::Error { message } = serde_json::from_slice(&frame).unwrap() else {
-            panic!("it is not an error")
-        };
-        assert!(
-            message.starts_with("over the limit: ") && message.contains(&FRAME_MAX.to_string()),
-            "{message}"
-        );
+        let patch = SurfacePatch { surface, patch: vec![0; ANSWER_FRAME_MAX / 4 * 3] };
+        let launched = RunnerOutput::Launched { patches: vec![patch], launches: vec![], raises: vec![] };
+        let error = RunnerOutput::Error { message: "a".repeat(CALL_FRAME_MAX) };
+        for (over, cap) in [(launched, ANSWER_FRAME_MAX), (error, CALL_FRAME_MAX)] {
+            let frame = answer_frame(&over).unwrap();
+            let RunnerOutput::Error { message } = serde_json::from_slice(&frame).unwrap() else {
+                panic!("it is not an error")
+            };
+            assert!(
+                message.starts_with("over the limit: ") && message.contains(&cap.to_string()),
+                "{message}"
+            );
+        }
     }
 
     /// A call over a frame is refused with nothing written, so the next call has its own
@@ -472,13 +486,15 @@ mod tests {
     #[tokio::test]
     async fn a_call_over_a_frame_is_not_sent() {
         let (channel, asked) = writing(line(RunnerOp::HostReply { reply: person() }));
-        let verb = RunnerFileVerb::Write {
+        let write = RunnerFileVerb::Write {
             path: "/notes/a".into(),
-            data: vec![0; FRAME_MAX / 4 * 3],
+            data: vec![0; WRITE_FRAME_MAX / 4 * 3],
         };
-        let err = channel.round_trip(RunnerHostCall::Files { verb }).await;
-        assert_eq!(err.unwrap_err(), OVER_FRAME);
-        assert!(OVER_FRAME.contains(&FRAME_MAX.to_string()));
+        let read = RunnerFileVerb::Read { path: "a".repeat(CALL_FRAME_MAX), offset: 0, length: 1 };
+        for (verb, cap) in [(write, WRITE_FRAME_MAX), (read, CALL_FRAME_MAX)] {
+            let err = channel.round_trip(RunnerHostCall::Files { verb }).await.unwrap_err();
+            assert!(err.starts_with("over the limit: ") && err.contains(&cap.to_string()), "{err}");
+        }
         channel.round_trip(call()).await.unwrap();
         assert_eq!(*asked.lock().unwrap(), vec![call()]);
     }

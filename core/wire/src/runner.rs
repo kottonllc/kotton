@@ -1341,6 +1341,82 @@ variant_names!(RunnerOutput {
     Launched, MessageHandled, InputHandled, SurfaceErrorHandled, HostCall, Error,
 });
 
+/// The bytes one frame from the runner may be, its newline included, where it carries a file an
+/// app writes. The file crosses in base64, so the largest is just under 48 MiB.
+pub const WRITE_FRAME_MAX: usize = 64 * 1024 * 1024;
+
+/// The bytes one frame from the runner may be where it answers a launch, a message or an input.
+/// It holds what a call may queue at its most, which is 23 MiB: the patches in base64, and the
+/// launches in the longest form JSON gives them.
+pub const ANSWER_FRAME_MAX: usize = 24 * 1024 * 1024;
+
+/// The bytes any other frame from the runner may be. The longest it has to hold are paths, a
+/// title and an error's words.
+pub const CALL_FRAME_MAX: usize = 1024 * 1024;
+
+/// How much of a frame [`RunnerOutput::frame_max_of`] reads: more than the longest beginning it
+/// knows.
+pub const FRAME_HEAD: usize = 128;
+
+impl RunnerOutput {
+    /// The most bytes this frame may be, its newline included.
+    pub fn frame_max(&self) -> usize {
+        match self {
+            Self::HostCall { call: RunnerHostCall::Files { verb: RunnerFileVerb::Write { .. } } } => WRITE_FRAME_MAX,
+            Self::Launched { .. } | Self::MessageHandled { .. } | Self::InputHandled { .. } => ANSWER_FRAME_MAX,
+            Self::SurfaceErrorHandled | Self::HostCall { .. } | Self::Error { .. } => CALL_FRAME_MAX,
+        }
+    }
+
+    /// [`Self::frame_max`] of the frame that begins with `head`, read before the rest of it is.
+    ///
+    /// The names of a frame's kind are the first thing in it, because a tagged enum is written
+    /// tag first. A frame that begins any other way is held to the least of the caps, so what a
+    /// runner says of a frame can only be what the frame is then decoded as.
+    pub fn frame_max_of(head: &[u8]) -> usize {
+        const WRITE: &[u8] = br#"{"result":"host_call","call":{"call":"files","verb":{"verb":"write","#;
+        const ANSWERS: [&[u8]; 3] =
+            [br#"{"result":"launched","#, br#"{"result":"message_handled","#, br#"{"result":"input_handled","#];
+        const { assert!(WRITE.len() <= FRAME_HEAD) };
+        if head.starts_with(WRITE) {
+            WRITE_FRAME_MAX
+        } else if ANSWERS.iter().any(|answer| head.starts_with(answer)) {
+            ANSWER_FRAME_MAX
+        } else {
+            CALL_FRAME_MAX
+        }
+    }
+}
+
+#[cfg(test)]
+mod frame_max_tests {
+    use super::*;
+
+    /// **A frame's cap is read from its first bytes as it is from the frame**, for each kind a
+    /// runner writes.
+    #[test]
+    fn the_cap_of_a_frame_is_in_its_first_bytes() {
+        let files = |verb| RunnerOutput::HostCall { call: RunnerHostCall::Files { verb } };
+        let path = || "write".to_owned();
+        for (output, max) in [
+            (files(RunnerFileVerb::Write { path: path(), data: vec![7; 500] }), WRITE_FRAME_MAX),
+            (files(RunnerFileVerb::Read { path: path(), offset: 0, length: 1 }), CALL_FRAME_MAX),
+            (files(RunnerFileVerb::Kind { path: path() }), CALL_FRAME_MAX),
+            (RunnerOutput::Launched { patches: vec![], launches: vec![], raises: vec![] }, ANSWER_FRAME_MAX),
+            (RunnerOutput::MessageHandled { patches: vec![], launches: vec![], raises: vec![] }, ANSWER_FRAME_MAX),
+            (RunnerOutput::InputHandled { patches: vec![], launches: vec![], raises: vec![] }, ANSWER_FRAME_MAX),
+            (RunnerOutput::SurfaceErrorHandled, CALL_FRAME_MAX),
+            (RunnerOutput::Error { message: "a".repeat(500) }, CALL_FRAME_MAX),
+        ] {
+            let frame = serde_json::to_vec(&output).unwrap();
+            assert_eq!(output.frame_max(), max, "{}", output.name());
+            assert_eq!(RunnerOutput::frame_max_of(&frame[..frame.len().min(FRAME_HEAD)]), max, "{}", output.name());
+        }
+        let reordered = br#"{"patches":[],"result":"launched"}"#;
+        assert_eq!(RunnerOutput::frame_max_of(reordered), CALL_FRAME_MAX);
+    }
+}
+
 #[cfg(test)]
 mod what_a_world_has_tests {
     use super::*;
