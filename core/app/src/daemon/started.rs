@@ -147,7 +147,8 @@ impl LiveInstances {
     }
 
     /// Held by a launch of `app_id` for `person` from its asking whether the app is open until its
-    /// own window is. A launch of another app, or for somebody else, does not wait for it.
+    /// own window is. A launch of another app, or for somebody else, does not wait for it. `person`
+    /// is as [`Self::window_of`] takes it: one whose keys are not loaded is `None`, as nobody is.
     pub(crate) async fn opening(&self, app_id: &str, person: Option<&str>) -> OwnedMutexGuard<()> {
         let theirs = {
             let mut opening = self.opening.lock().unwrap();

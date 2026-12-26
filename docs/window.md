@@ -197,7 +197,9 @@ app a person installed is opened from their terminal, or by another app whose gr
 
 **An id that is both installed and shipped opens neither,** whoever asks. Nothing is chosen for
 the person: the terminal and the daemon's log say that `kotton app rm <id>` uninstalls the
-installed one. That takes the grants it was given, and the one that ships opens with none.
+installed one. That takes its data and everything it was given under the id (its grants, those
+over schemas among them, the schemas it handles and its roles), and the one that ships opens with
+none of it.
 
 ## Built today
 

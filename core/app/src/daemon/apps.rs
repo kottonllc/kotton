@@ -2275,10 +2275,10 @@ async fn rebind_legacy_envelopes(
 
 /// Uninstall a WASM app.
 ///
-/// Removes the app's data, the WASM file, the manifest, the `app_registry` row, and all
-/// handler entries and grants for this app. The data and the grants go first: if either cannot be
-/// removed the app is still installed, and the uninstall can be asked for again. So once an id is
-/// not installed, no grant given to what was is left under it.
+/// Removes the app's data, then its `app_registry` row with everything else recorded under its id
+/// in one transaction ([`ardb::delete_app`]), then its WASM file and manifest. If the data or
+/// what is recorded cannot be removed the app is still installed, and the uninstall can be asked
+/// for again. So an uninstall that takes the row leaves nothing the app was given under the id.
 pub async fn app_uninstall(
     user_db: &Arc<SqlitePool>,
     base: &Path,
@@ -2292,16 +2292,12 @@ pub async fn app_uninstall(
     if kotton_schemas::AppId::new(app_id.as_str()).is_ok() {
         remove_app_data(base, &app_id).await?;
     }
-    grant_db::delete_envelopes_for_app(user_db.as_ref(), &app_id).await?;
     ardb::delete_app(user_db, &app_id).await?;
 
     // Remove files (best-effort — don't fail if already gone)
     let _ = fs::remove_file(wasm_path_for(base, &app_id)).await;
     let _ = fs::remove_file(manifest_path_for(base, &app_id)).await;
     let _ = fs::remove_dir(base.join("apps").join(&app_id)).await;
-
-    // Remove all handler entries for this app
-    hrdb::delete_all_for_app(user_db, &app_id).await?;
 
     tracing::info!(%app_id, "app uninstalled");
     Ok(UserResponse::AppUninstalled)
@@ -2369,8 +2365,10 @@ async fn launch_app(
     asked_by: AskedBy<'_>,
 ) -> io::Result<UserResponse> {
     // Two asks at once are one window: the second finds the first's, which is open by then.
-    let opening = live_instances.opening(&app_id, user_id.as_deref()).await;
-    let person = user_id.as_deref().filter(|person| host.keys_loaded(person));
+    let in_now = || user_id.as_deref().filter(|person| host.keys_loaded(person));
+    let opening = live_instances.opening(&app_id, in_now()).await;
+    // Asked again: their keys may have gone in the wait.
+    let person = in_now();
     refuse_for_an_asker_whose_person_is_out(asked_by.started(), person)?;
     // Before anything is raised or ended for it: an id nothing opens as ends nothing.
     let for_the_desk = matches!(asked_by, AskedBy::Desk(_));
@@ -7047,6 +7045,58 @@ desc    = "The folder this editor reads and saves files in."
         app_uninstall(&db, tmp.path(), LEDGER.into()).await.expect("no data file is no error");
     }
 
+    /// How many rows each table that has an `app_id` holds under `app_id`.
+    async fn rows_under(db: &Arc<SqlitePool>, app_id: &str) -> std::collections::BTreeMap<String, i64> {
+        let keyed: Vec<String> = sqlx::query_scalar(
+            "SELECT t.name FROM sqlite_master t, pragma_table_info(t.name) c WHERE t.type = 'table' AND c.name = 'app_id'",
+        )
+        .fetch_all(db.as_ref())
+        .await
+        .unwrap();
+        let mut rows = std::collections::BTreeMap::new();
+        for table in keyed {
+            let count = format!("SELECT COUNT(*) FROM {table} WHERE app_id = ?");
+            let count = sqlx::query_scalar(&count).bind(app_id).fetch_one(db.as_ref()).await.unwrap();
+            rows.insert(table, count);
+        }
+        rows
+    }
+
+    /// **An uninstall leaves nothing recorded under the id**, in any table that has one, and
+    /// another app's rows as they were. **One that fails at any table leaves every row**, the
+    /// app's own among them, and goes ahead when it is asked again.
+    #[tokio::test]
+    async fn an_uninstall_leaves_nothing_recorded_under_the_id_or_all_of_it() {
+        let (tmp, db) = a_person_and_their_database().await;
+        install_at(tmp.path(), &db, ledger("1.0.0", b"one", None), b"one", "/notes").await.expect("installed");
+        ardb::insert_app(&db, EDITOR, "Editor", "1", "[]", "/x", "t", "", "[]", None).await.unwrap();
+        for app_id in [LEDGER, EDITOR] {
+            let grants = vec![CapabilityGrant::vfs(CapabilityKind::Read, "/notes")];
+            let envelope = build_signed_envelope(tmp.path(), OWNER, app_id, grants, &OneKey, GrantLifetime::Uses(2)).unwrap();
+            grant_db::store_envelope(&db, app_id, &envelope).await.unwrap();
+            grant_db::set_lifetime(&db, app_id, &envelope.id, GrantLifetime::Uses(2)).await.unwrap();
+            kotton_grant::daemon::db::schema_grants_db::set_grant(&db, app_id, "com.example.entry", true, true, true).await.unwrap();
+            hrdb::upsert_handler(&db, app_id, "com.example.entry", 0).await.unwrap();
+            role_db::set_role(&db, &format!("role of {app_id}"), app_id).await.unwrap();
+        }
+        let (before, editors) = (rows_under(&db, LEDGER).await, rows_under(&db, EDITOR).await);
+        assert!(before.values().all(|rows| *rows > 0), "a table this test records nothing in: {before:?}");
+
+        for table in before.keys() {
+            let full = format!("CREATE TRIGGER stuck BEFORE DELETE ON {table} BEGIN SELECT RAISE(ABORT, 'stuck'); END");
+            sqlx::query(&full).execute(db.as_ref()).await.unwrap();
+            let failed = app_uninstall(&db, tmp.path(), LEDGER.into()).await.expect_err("a row was not removed");
+            assert!(failed.to_string().contains("stuck"), "{failed}");
+            assert_eq!(rows_under(&db, LEDGER).await, before, "a failure at {table} removed something");
+            sqlx::query("DROP TRIGGER stuck").execute(db.as_ref()).await.unwrap();
+        }
+
+        app_uninstall(&db, tmp.path(), LEDGER.into()).await.expect("uninstalled");
+        let left = rows_under(&db, LEDGER).await;
+        assert!(left.values().all(|rows| *rows == 0), "{left:?}");
+        assert_eq!(rows_under(&db, EDITOR).await, editors);
+    }
+
     // ── What ships beside the daemon ─────────────────────────────────────────
 
     /// The ledger, put where an app that ships with Kotton is.
@@ -7303,7 +7353,7 @@ desc    = "The folder this editor reads and saves files in."
     /// **A launch waits for one of the same app for the same person, and for no other.**
     #[tokio::test]
     async fn a_launch_waits_only_for_the_same_app_for_the_same_person() {
-        let live = LiveInstances::default();
+        let live = Arc::new(LiveInstances::default());
         let held = live.opening(LEDGER, Some("ana")).await;
         let soon = Duration::from_millis(50);
         for (app_id, person) in [(LEDGER, Some("bo")), (LEDGER, None), (EDITOR, Some("ana"))] {
@@ -7314,6 +7364,21 @@ desc    = "The folder this editor reads and saves files in."
         assert!(tokio::time::timeout(soon, &mut same).await.is_err(), "it did not wait");
         drop(held);
         same.await;
+
+        // An ask for somebody whose keys are not loaded is for nobody, whoever they are.
+        let (tmp, db) = a_person_and_their_database().await;
+        the_ledger_ships(tmp.path());
+        let held = live.opening(LEDGER, None).await;
+        for person in ["ana", "bo"] {
+            let host = a_host(tmp.path(), false);
+            let ask = ask_for(LEDGER, &host, (tmp.path(), &db), &live, vec![], person, AskedBy::Terminal);
+            assert!(tokio::time::timeout(soon, ask).await.is_err() && !opened(&host), "{person}'s did not wait");
+        }
+        let host = a_host(tmp.path(), true);
+        let ask = ask_for(LEDGER, &host, (tmp.path(), &db), &live, vec![], "ana", AskedBy::Terminal);
+        let _no_runner = tokio::time::timeout(Duration::from_secs(20), ask).await.expect("it waited for nobody's");
+        assert!(opened(&host));
+        drop(held);
     }
 
     /// **What the desk asks for once its person is out is not started**, for them or for nobody:
