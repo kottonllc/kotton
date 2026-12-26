@@ -997,10 +997,8 @@ struct PackState {
     pass_lock: tokio::sync::Mutex<()>,
     /// Held across each read and rewrite of the held deletes ([`HeldDeletes`]).
     held_lock: tokio::sync::Mutex<()>,
-    /// The ids of the deletes this device made, or saw in a base or a replay,
-    /// in a second not yet past
-    /// ([`PackState::is_a_second_delete`]).
-    delete_ids: Mutex<BTreeMap<String, u64>>,
+    /// The newest entry of each path this device has seen ([`stamp`]).
+    stamps: tokio::sync::Mutex<Stamps>,
     /// Held by a pack arriving through the sealed door while it lands
     /// ([`land_pack`]): the backing's one, whatever the pack key, which a
     /// fetch on open into the same shelf takes too (`crate::landing`).
@@ -1042,50 +1040,6 @@ impl PackState {
     /// only writer ([`PackedObjectStorage::new`]).
     fn own(k_pack: &[u8; 32]) -> Arc<Self> {
         Arc::new(PackState { key_digest: Self::key_digest(k_pack), ..PackState::default() })
-    }
-
-    /// Whether a delete of `content` from `path` at `at` would have the id of
-    /// one already made. An id is taken from the path, the content and the
-    /// second, so a file deleted, put back and deleted again inside one second
-    /// would be two deletes of one id, and the put back would undo both: the
-    /// later one waits for the next second.
-    fn is_a_second_delete(&self, base: &Manifest, path: &str, content: &str, at: u64) -> bool {
-        let mut committed = self.delete_ids.lock().unwrap();
-        committed.retain(|_, made| *made >= at);
-        let id = delete_id(path, Some(content), at);
-        committed.contains_key(&id) || base.deleted.get(path).into_iter().flatten().any(|d| d.id(path) == id)
-    }
-
-    /// Remember the deletes a commit made, and those its base kept, which it
-    /// may have put back or let go of, for
-    /// [`is_a_second_delete`](Self::is_a_second_delete).
-    fn deletes_committed(&self, base: &Manifest, deleted: &[Deletes]) {
-        let now = now_secs().unwrap_or(0);
-        let mut committed = self.delete_ids.lock().unwrap();
-        for (path, d) in base.deleted.iter().flat_map(|(path, kept)| kept.iter().map(move |d| (path, d))) {
-            if d.at >= now {
-                committed.insert(d.id(path), d.at);
-            }
-        }
-        for d in deleted.iter().filter(|d| d.for_good.is_none()) {
-            committed.insert(d.id(base), d.at);
-        }
-    }
-
-    /// Remember the deletes of a person's files a reconcile replayed, for
-    /// [`is_a_second_delete`](Self::is_a_second_delete): one let go of, or put
-    /// back, by the time it arrived is in no base.
-    fn deletes_replayed<'a>(&self, segments: impl Iterator<Item = &'a Segment>) {
-        let now = now_secs().unwrap_or(0);
-        let mut seen = self.delete_ids.lock().unwrap();
-        seen.retain(|_, made| *made >= now);
-        for entry in segments.flat_map(|segment| &segment.entries) {
-            if let HistoryEntry::ObjectDelete { path, parent, at } = entry {
-                if *at >= now && kept_when_deleted(path) {
-                    seen.insert(delete_id(path, parent.as_deref(), *at), *at);
-                }
-            }
-        }
     }
 
     /// What tells one pack key's state from another's: SHA-256 over a label
@@ -1620,13 +1574,14 @@ impl<S: LooseObjectSource + 'static> PackedObjectStorage<S> {
                 &self.k_pack,
                 &self.commit_lock,
                 self.log.as_deref(),
+                &self.state,
                 &mut writer,
                 &base_manifest,
                 &mut new_manifest,
                 base_gen,
                 &planned,
-                &deleted_paths,
-                &BTreeMap::new(),
+                &mut deleted_paths,
+                &mut BTreeMap::new(),
                 intact,
             )
             .await?
@@ -2507,8 +2462,6 @@ impl<S: LooseObjectSource + 'static> PackedObjectStorage<S> {
                 .collect::<Vec<_>>(),
         );
 
-        self.state.deletes_replayed(segments.iter().map(|(_, _, segment)| segment));
-
         let deletes = deletes_in(segments.iter().map(|(_, _, segment)| segment));
         let held = self.first_held(deletes.iter().map(|d| (d.id.clone(), now))).await?;
         let (here, _) = self.listed_packs("reconcile").await?;
@@ -3026,7 +2979,8 @@ async fn first_held<S: SealedObjectAccess + ?Sized>(
     Ok(held)
 }
 
-/// [`first_held`] of the deletes a commit made on `base`. The commit stands
+/// [`first_held`] of the deletes a commit made on `base`, since the clock's
+/// second where one is stamped after it ([`stamp`]). The commit stands
 /// whatever comes of this: a delete not recorded here is held from the next
 /// pass that records it.
 async fn hold_committed<S: SealedObjectAccess + ?Sized>(
@@ -3036,8 +2990,9 @@ async fn hold_committed<S: SealedObjectAccess + ?Sized>(
     base: &Manifest,
     deleted: &[Deletes],
 ) {
+    let now = now_secs().unwrap_or(0);
     let ids: Vec<(String, u64)> =
-        deleted.iter().filter(|d| kept_when_deleted(&d.path)).map(|d| (d.id(base), d.at)).collect();
+        deleted.iter().filter(|d| kept_when_deleted(&d.path)).map(|d| (d.id(base), d.at.min(now))).collect();
     if ids.is_empty() {
         return;
     }
@@ -3561,8 +3516,8 @@ async fn read_framed_chunk_from<S: SealedObjectAccess + ?Sized>(
 /// committed.
 ///
 /// `written` names the paths this change writes and `deleted` the deletes it
-/// makes — together they are the history segment's contents and the set
-/// verified before anything is deleted. `intact` says what a failure leaves untouched, because the caller
+/// makes, each stamped here ([`stamp`]) — together they are the history
+/// segment's contents and the set verified before anything is deleted. `intact` says what a failure leaves untouched, because the caller
 /// knows what it has not yet retired and this does not.
 ///
 /// Returns the committed generation, how many packs were written, and the
@@ -3575,13 +3530,14 @@ async fn commit_new_state<S: SealedObjectAccess + ?Sized>(
     k_pack: &[u8; 32],
     commit_lock: &tokio::sync::Mutex<()>,
     log: Option<&LogWriter>,
+    state: &PackState,
     writer: &mut PackWriter<S>,
     base_manifest: &Manifest,
     new_manifest: &mut Manifest,
     base_gen: u64,
     written: &[String],
-    deleted: &[Deletes],
-    made_from: &BTreeMap<String, MadeFrom>,
+    deleted: &mut [Deletes],
+    made_from: &mut BTreeMap<String, MadeFrom>,
     intact: &str,
 ) -> ObjectStorageResult<Result<(u64, usize, String), Superseded>> {
     // Stamped before serialization so the sealed manifest carries the
@@ -3589,6 +3545,7 @@ async fn commit_new_state<S: SealedObjectAccess + ?Sized>(
     // can order manifests by once the superblock is gone.
     let generation = base_gen + 1;
     new_manifest.generation = generation;
+    let stamps = stamp(store, k_pack, log, state, base_manifest, new_manifest, written, deleted, made_from).await;
 
     // The content this change wrote is sealed in its own packs, and the index
     // — the segment and the manifest — in packs of its own
@@ -3628,21 +3585,8 @@ async fn commit_new_state<S: SealedObjectAccess + ?Sized>(
             let mut segment = Segment::new(log.writer_did.clone(), generation);
             segment.parents = parents;
 
-            let held: HeldDeletes = match written {
-                [] => HeldDeletes::default(),
-                _ => load_local(store, k_pack, HELD_KEY).await?,
-            };
-            for path in written {
+            for (path, at) in written.iter().zip(stamps) {
                 let entry = &new_manifest.files[path];
-                let digest = entry.content_id();
-                // A write of contents this device has seen deleted from the
-                // path in the same second is stamped in the next: it came
-                // after, and one second does not say which did, once a
-                // snapshot has taken the order they were made in.
-                let mut at = entry.modified.or_else(now_secs).unwrap_or(0);
-                while held.since.contains_key(&delete_id(path, Some(&digest), at)) {
-                    at += 1;
-                }
                 // A write that says where it came from is recorded as saying
                 // so — a restore and a put back do. Any other write was made
                 // from the version this store held when it landed, which is
@@ -3653,7 +3597,7 @@ async fn commit_new_state<S: SealedObjectAccess + ?Sized>(
                 };
                 segment.entries.push(HistoryEntry::ObjectWrite {
                     path: path.clone(),
-                    digest,
+                    digest: entry.content_id(),
                     size: entry.size,
                     written_from,
                     parent,
@@ -3769,9 +3713,103 @@ impl MadeFrom {
     }
 }
 
-/// How long a delete that would share another's id waits before it asks the
-/// clock again.
-const SECOND_DELETE_WAIT: std::time::Duration = std::time::Duration::from_millis(50);
+/// The newest second any entry this device has seen is stamped with, by path,
+/// and the segments it was read out of, by digest.
+#[derive(Default)]
+struct Stamps {
+    newest: BTreeMap<String, u64>,
+    read: BTreeSet<String>,
+}
+
+impl Stamps {
+    /// Read the segments `log` names that were not read before. One that
+    /// cannot be read is passed over: it withholds no write.
+    async fn read<S: SealedObjectAccess + ?Sized>(
+        &mut self,
+        store: &S,
+        k_pack: &[u8; 32],
+        k_log: &[u8; 32],
+        log: &[PackChunkRef],
+    ) {
+        for r in log {
+            if self.read.contains(&r.digest) {
+                continue;
+            }
+            let segment = read_framed_chunk_from(store, k_pack, r).await.and_then(|framed| Segment::open_named(k_log, &framed));
+            let segment = match segment {
+                Ok((_, segment)) => segment,
+                Err(e) => {
+                    tracing::warn!(error = %e, "a history segment was not read; a write here may be stamped before one in it");
+                    continue;
+                }
+            };
+            for entry in &segment.entries {
+                if let Some(path) = entry.path() {
+                    let newest = self.newest.entry(path.to_owned()).or_default();
+                    *newest = entry.at().max(*newest);
+                }
+            }
+            self.read.insert(r.digest.clone());
+        }
+    }
+}
+
+/// Stamp every entry a commit on `base` makes: by the clock, and at least one
+/// second after the newest entry this device has seen at its path. A delete is
+/// stamped before a write of the same commit, which can be what replaced the
+/// file. Returns the second of each of `written`.
+///
+/// So an entry made with another in view is later than it, whatever the two
+/// clocks say, and no two share a delete's id. An entry names what it was made
+/// from by its contents, which can be written more than once, and it is the
+/// stamps that say which of those writes it saw. A path a clock far ahead has
+/// stamped carries that stamp forward: what is written there after counts on
+/// from it, until the clocks pass it. No other path does.
+#[allow(clippy::too_many_arguments)]
+async fn stamp<S: SealedObjectAccess + ?Sized>(
+    store: &S,
+    k_pack: &[u8; 32],
+    log: Option<&LogWriter>,
+    state: &PackState,
+    base: &Manifest,
+    next: &mut Manifest,
+    written: &[String],
+    deleted: &mut [Deletes],
+    made_from: &mut BTreeMap<String, MadeFrom>,
+) -> Vec<u64> {
+    if written.is_empty() && deleted.is_empty() {
+        return Vec::new();
+    }
+    let mut seen = state.stamps.lock().await;
+    if let Some(log) = log {
+        seen.read(store, k_pack, &log.k_log, &base.log).await;
+    }
+    let mut made: BTreeMap<String, u64> = BTreeMap::new();
+    let mut after = |path: &str, clock: u64| {
+        let kept = base.newest_deleted(path).map(|d| d.at);
+        let newest = made.get(path).copied().max(seen.newest.get(path).copied()).max(kept);
+        let at = newest.map_or(clock, |newest| clock.max(newest.saturating_add(1)));
+        made.insert(path.to_owned(), at);
+        at
+    };
+    for d in deleted {
+        let was = d.id(base);
+        let at = after(&d.path, d.at);
+        if at == d.at {
+            continue;
+        }
+        d.at = at;
+        if d.for_good.is_none() {
+            if let Some(kept) = next.take_deleted(&d.path, &was) {
+                next.keep_deleted(&d.path, kept.entry, at);
+            }
+        }
+        for from in made_from.values_mut().filter(|from| from.parent.as_ref() == Some(&was)) {
+            from.parent = Some(d.id(base));
+        }
+    }
+    written.iter().map(|path| after(path, next.files[path].modified.or_else(now_secs).unwrap_or(0))).collect()
+}
 
 /// A delete of a person's file, as the log has it.
 struct LoggedDelete<'a> {
@@ -4042,10 +4080,6 @@ impl<S: LooseObjectSource + 'static> PackStreamSink<S> {
             {
                 let content = replaced.content_id();
                 let at = now_secs().unwrap_or(0);
-                if self._state.is_a_second_delete(&base_manifest, &self.path, &content, at) {
-                    tokio::time::sleep(SECOND_DELETE_WAIT).await;
-                    continue;
-                }
                 new_manifest.keep_deleted(&self.path, replaced.clone(), at);
                 made_from.insert(
                     self.path.clone(),
@@ -4070,19 +4104,19 @@ impl<S: LooseObjectSource + 'static> PackStreamSink<S> {
                 &self.k_pack,
                 &self.commit_lock,
                 self.log.as_deref(),
+                &self._state,
                 &mut writer,
                 &base_manifest,
                 &mut new_manifest,
                 base_gen,
                 &written,
-                &deleted,
-                &made_from,
+                &mut deleted,
+                &mut made_from,
                 intact,
             )
             .await?
             {
                 Ok((generation, _, key)) => {
-                    self._state.deletes_committed(&base_manifest, &deleted);
                     hold_committed(&*self.store, &self.k_pack, &self._state, &base_manifest, &deleted).await;
                     break (generation, reading, new_manifest, key);
                 }
@@ -4842,13 +4876,14 @@ impl<S: LooseObjectSource + 'static> PackedObjectStorage<S> {
             &self.k_pack,
             &self.commit_lock,
             self.log.as_deref(),
+            &self.state,
             &mut writer,
             &base,
             &mut next,
             base_gen,
             std::slice::from_ref(&canon),
-            &[],
-            &BTreeMap::from([(
+            &mut [],
+            &mut BTreeMap::from([(
                 canon.clone(),
                 MadeFrom { parent: Some(current.content_id()), written_from: Some(content_id.to_owned()) },
             )]),
@@ -4976,20 +5011,21 @@ impl<S: LooseObjectSource + 'static> PackedObjectStorage<S> {
         change: Change,
         intact: &str,
     ) -> ObjectStorageResult<Result<(), Superseded>> {
-        let Change { mut next, written, deleted, made_from } = change;
+        let Change { mut next, written, mut deleted, mut made_from } = change;
         let logged = !written.is_empty() || !deleted.is_empty();
         let committed = commit_new_state(
             &*self.inner,
             &self.k_pack,
             &self.commit_lock,
             self.log.as_deref().filter(|_| logged),
+            &self.state,
             writer,
             base,
             &mut next,
             base_gen,
             &written,
-            &deleted,
-            &made_from,
+            &mut deleted,
+            &mut made_from,
             intact,
         )
         .await?;
@@ -4997,7 +5033,6 @@ impl<S: LooseObjectSource + 'static> PackedObjectStorage<S> {
             Ok(committed) => committed,
             Err(moved) => return Ok(Err(moved)),
         };
-        self.state.deletes_committed(base, &deleted);
         hold_committed(&*self.inner, &self.k_pack, &self.state, base, &deleted).await;
         cache_state(&self.manifest_cache, Some((generation, Arc::new(next))));
         if let Err(e) = retire_superseded(&*self.inner, &self.k_pack, &self.known, &key, reading).await {
@@ -5053,7 +5088,7 @@ impl<S: LooseObjectSource + 'static> PackedObjectStorage<S> {
         let mut writer = PackWriter::content(Arc::clone(&self.inner), self.k_pack);
         let intact = "nothing was deleted";
         let mut builds = 0;
-        'build: loop {
+        loop {
             let (base_gen, reading, base) = self.base().await?;
             let tombs = self.load_tombstones().await?;
             let mut next = base.clone();
@@ -5063,10 +5098,6 @@ impl<S: LooseObjectSource + 'static> PackedObjectStorage<S> {
                 let Some(entry) = next.files.remove(path) else {
                     continue;
                 };
-                if self.state.is_a_second_delete(&base, path, &entry.content_id(), now) {
-                    tokio::time::sleep(SECOND_DELETE_WAIT).await;
-                    continue 'build;
-                }
                 if kept_when_deleted(path) {
                     next.keep_deleted(path, entry, now);
                 }
@@ -9356,6 +9387,7 @@ mod tests {
         let s = logging_store();
         let content = noise(300_000, 7);
         s.put(Path::new(TRIP), &content).await.unwrap();
+        let before = now_secs().unwrap();
         s.delete_kept(&[Path::new(TRIP)]).await.unwrap();
 
         holds(&s, TRIP, None, "deleted").await;
@@ -9365,7 +9397,8 @@ mod tests {
         let kept = s.deleted().await.unwrap();
         assert_eq!(kept.len(), 1);
         assert_eq!((kept[0].path.as_str(), kept[0].size), (TRIP, 300_000));
-        assert_eq!(kept[0].expires, kept[0].at + DELETED_KEPT_SECS);
+        let held_since = kept[0].expires - DELETED_KEPT_SECS;
+        assert!((before..=now_secs().unwrap()).contains(&held_since), "the term runs from {held_since}, not the clock's second");
 
         let before = content_packs(&s).await;
         assert!(s.put_back(&[at_its_place(&kept[0].id)]).await.unwrap().is_empty());
@@ -9738,10 +9771,9 @@ mod tests {
         }
     }
 
-    /// Two devices whose clocks are apart stamp the same second. A delete made
-    /// on one and put back on the other is an id already used there, so a
-    /// delete of the file in that second waits, and the put back does not undo
-    /// it.
+    /// A delete stamped by a clock an hour ahead and put back on another device
+    /// is an id already used there: a delete of the file made there next is
+    /// stamped after it, and the put back does not undo it.
     #[tokio::test]
     async fn a_delete_does_not_take_the_id_of_one_put_back_from_another_device() {
         let (a, b) = (device("did:kel:zA"), device("did:kel:zB"));
@@ -9752,11 +9784,51 @@ mod tests {
         a.delete_kept_at(&[Path::new(TRIP)], Some(ahead)).await.unwrap();
         through(&drive, &a, &b).await;
         b.put_back(&[at_its_place(&deleted_ids(&b).await[0])]).await.unwrap();
-        let base = b.base().await.unwrap().2;
-        assert!(base.deleted.is_empty());
-        let content = base.files[TRIP].content_id();
-        assert!(b.state.is_a_second_delete(&base, TRIP, &content, ahead));
-        assert!(!b.state.is_a_second_delete(&base, TRIP, &content, ahead + 1));
+        assert!(b.deleted().await.unwrap().is_empty());
+        b.delete_kept_at(&[Path::new(TRIP)], Some(ahead)).await.unwrap();
+        assert_eq!(b.deleted().await.unwrap()[0].at, ahead + 2, "the put back is a second after the delete");
+        through(&drive, &b, &a).await;
+        through(&drive, &a, &b).await;
+        for s in [&a, &b] {
+            holds(s, TRIP, None, "deleted again").await;
+            assert_eq!(s.deleted().await.unwrap().len(), 1);
+        }
+    }
+
+    /// What this device logs at a path is stamped after all it has seen there,
+    /// whatever its clock says: a write, a delete and a delete for good after
+    /// another device's write from an hour ahead, and so again in a store
+    /// opened anew. Another path keeps the clock's own second.
+    #[tokio::test]
+    async fn an_entry_is_stamped_after_every_entry_seen_at_its_path() {
+        let (a, backing) = store_with_backing();
+        let a = a.with_log("did:kel:zA", K_LOG);
+        let b = device("did:kel:zB");
+        let now = now_secs().unwrap();
+        write_at(&b, TRIP, b"from ahead", now + 3600).await;
+        ship_packs(&b, &a).await;
+        a.reconcile().await.unwrap().unwrap();
+        write_at(&a, TRIP, b"edited", now).await;
+        write_at(&a, "files/other.md", b"other", now).await;
+        a.delete_kept_at(&[Path::new(TRIP)], Some(now)).await.unwrap();
+
+        let enc = EncryptedObjectStorage::new(backing, CEK);
+        let blinded = BlindedObjectStorage::new(enc, derive_path_blind_key(&CEK));
+        let again = PackedObjectStorage::new(blinded, derive_pack_key(&CEK)).with_log("did:kel:zA", K_LOG);
+        again.delete_for_good_at(&deleted_ids(&again).await, now).await.unwrap();
+        write_at(&again, TRIP, b"edited", now).await;
+
+        let mut stamps: BTreeMap<String, Vec<u64>> = BTreeMap::new();
+        for r in &again.manifest().await.unwrap().unwrap().1.log {
+            let framed = again.read_framed_chunk(r).await.unwrap();
+            for entry in Segment::from_chunk(&K_LOG, &framed).unwrap().entries {
+                stamps.entry(entry.path().unwrap().to_owned()).or_default().push(entry.at() - now);
+            }
+        }
+        stamps.values_mut().for_each(|at| at.sort());
+        assert_eq!(stamps[TRIP], [3600, 3601, 3602, 3603, 3604]);
+        assert_eq!(stamps["files/other.md"], [0]);
+        holds(&again, TRIP, Some(b"edited"), "the last write").await;
     }
 
     /// So is one whose delete and delete for good arrive together, so that it
@@ -9778,7 +9850,7 @@ mod tests {
         assert!(b.deleted().await.unwrap().is_empty());
 
         while now_secs().unwrap() < second {
-            tokio::time::sleep(SECOND_DELETE_WAIT).await;
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
         b.put(Path::new(TRIP), b"content").await.unwrap();
         b.delete_kept(&[Path::new(TRIP)]).await.unwrap();
@@ -13669,20 +13741,20 @@ mod tests {
     }
 
     /// **A deletion carried by the opening keeps its time.** The tree's set
-    /// holds a deletion made long before the order. After the opening and
-    /// the standing tree's next packing pass, the log records the delete at
-    /// that time, not at the opening's.
+    /// holds a deletion made at another time than the opening, and after the
+    /// file it deleted. After the opening and the standing tree's next packing
+    /// pass, the log records the delete at that time, not at the opening's.
     #[tokio::test]
     async fn a_deletion_carried_by_the_opening_keeps_its_time() {
-        const DELETED_AT: u64 = 1_000_000;
+        let deleted_at = now_secs().unwrap() + 1_000;
         let (old, new) = (MemoryObjectStorage::new(), MemoryObjectStorage::new());
         let (old_named, new_named) = (backing_named("a carried deletion: the retiring tree"), backing_named("a carried deletion: the standing tree"));
         let before = store_before_the_order(&old, &old_named);
-        before.put(Path::new("notes/gone.md"), b"deleted long before the order").await.unwrap();
+        before.put(Path::new("notes/gone.md"), b"deleted before the order").await.unwrap();
         before.put(Path::new("notes/a.md"), b"kept").await.unwrap();
         before.pack_loose().await.unwrap();
         let mut set = Tombstones::default();
-        set.deleted.insert("notes/gone.md".into(), DELETED_AT);
+        set.deleted.insert("notes/gone.md".into(), deleted_at);
         before.save_tombstones(&set).await.unwrap();
 
         let tree = retiring_stack(&old, &old_named);
@@ -13701,7 +13773,7 @@ mod tests {
                 }
             }
         }
-        assert_eq!(deletes, vec![("notes/gone.md".to_string(), DELETED_AT)], "the deletion's time was not kept");
+        assert_eq!(deletes, vec![("notes/gone.md".to_string(), deleted_at)], "the deletion's time was not kept");
     }
 
     /// **An opening over a tree whose segments it cannot open refuses and
