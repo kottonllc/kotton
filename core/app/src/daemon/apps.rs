@@ -2628,7 +2628,7 @@ async fn spawn_and_present(
         // Read under the lock: an instance that is over by then is not kept, and one that is over
         // after is taken out by the next to lock the map.
         if started.is_over() {
-            return Err(io::Error::other("it ended while it was starting: the person it was started for is not in"));
+            return Err(started.why_over());
         }
         live.insert(app_id.clone(), instance);
         drop(live);
@@ -3559,7 +3559,12 @@ async fn drain_until_result(
             }
             RunnerHostCall::Surface { verb } => {
                 let mut held = started.held().await?;
-                service_surface_call(verb, &mut instance.surface_view(&mut held), host).await?
+                let reply = service_surface_call(verb, &mut instance.surface_view(&mut held), host).await?;
+                // A desk is what stands behind the windows, so one that shows nothing has ended.
+                if instance.designated && held.is_empty() {
+                    return Err(io::Error::other("the desk gave back its last surface"));
+                }
+                reply
             }
             // The person's files: whose they are and what the grant covers are
             // the instance's, so they are answered here for the reason the
@@ -6362,6 +6367,26 @@ desc    = "The folder this editor reads and saves files in."
         assert_eq!(live.lock().await.keys().collect::<Vec<_>>(), ["nobodys"]);
         assert_eq!(host.surface_calls(), [SurfaceCall::Closed(held)]);
         assert!(live.end_what_is_over(&host, |_| true).await.is_empty(), "it is ended once");
+    }
+
+    /// **A desk that gives back its last surface has ended**, and is not kept running with
+    /// nothing behind the windows. One that gives back another goes on.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_desk_that_gives_back_its_last_surface_has_ended() {
+        let host = a_host_with(None);
+        let (last, other) = (SurfaceHandle::mint(), SurfaceHandle::mint());
+        for (holds, goes_on) in [(vec![last], false), (vec![last, other], true)] {
+            let verb = RunnerSurfaceVerb::Close { surface: last };
+            let mut desk = an_instance_running(&format!(
+                "echo '{}'; head -n 1 > /dev/null; echo '{}'; exec sleep 600",
+                serde_json::to_string(&RunnerOutput::HostCall { call: RunnerHostCall::Surface { verb } }).unwrap(),
+                serde_json::to_string(&RunnerOutput::SurfaceErrorHandled).unwrap()
+            ));
+            desk.designated = true;
+            desk.started = holding(Started::new(DESK, Some("ana")), holds).await;
+            assert_eq!(drain_until_result(&mut desk, &host, None).await.is_ok(), goes_on);
+        }
     }
 
     /// **An end waits on no call an app is answering**, its own or another's. Each closes its

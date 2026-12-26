@@ -240,11 +240,13 @@ under the desk's id is an app like any other. Where there is no desk there, the 
   the ending of a runner over its frame cap, and what the daemon does in place of a frame over
   its own, have tests on Unix only. That an app whose first frame is over the cap does not start
   has no launch test.
-- Owed before the switch is turned on: a desk that ends while the session its window was let in on
-  is open, by itself or because its surfaces were closed, leaves that window with no desk and no
-  question until the next attach of a compositor or the next unlock at the window; and a window
-  whose own session ended while another of the person's is live asks for their passphrase over a
-  desk that stays up.
+- A window has a desk or a question. A desk that ends while its person is in, by itself or because
+  its surfaces were closed, is started again for them. One that ends within ten seconds of its
+  start is started once more; where the next ends as soon, the window says there is no desk, and one
+  is tried again when that has been answered. Before any question for somebody to come in, what was
+  started for the person before is ended by the step a lock uses, though a session of theirs opened
+  elsewhere lives on, so no question is up over a desk. An app whose window is closed while it is
+  starting is ended too. A test holds each.
 - Owed: a set of recovery words whose window went before the person said they had them stays
   valid, though nobody may have read it. Retiring a set is decided with the You screen, where
   words are made again.

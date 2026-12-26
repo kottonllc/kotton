@@ -249,6 +249,18 @@ async fn a_lock_ends_the_desk_and_the_apps_and_then_the_window_asks_again() {
     assert_ne!(window.the_desk().await, desk);
 }
 
+/// A key pressed at the surface `handle` names.
+fn typed_at(handle: &Value) -> CompositorEvent {
+    let event = kotton_wire::ipc::types::InputEventPayload::Key {
+        key: "a".into(),
+        pressed: true,
+        shift: false,
+        ctrl: false,
+        alt: false,
+    };
+    CompositorEvent::SurfaceInputEvent { handle: serde_json::from_value(handle.clone()).expect("a handle"), event }
+}
+
 /// The frames `window` was sent before it was asked question `id`.
 fn sent_before(window: &Window, id: u64) -> Vec<Value> {
     let mut sent: Vec<Value> = window.every_frame().iter().map(|f| serde_json::from_str(f).unwrap()).collect();
@@ -282,15 +294,7 @@ async fn the_question_waits_on_no_app_and_one_still_starting_is_not_shown() {
     other.unlock_with_pin(&ana, TEST_PASSPHRASE).await.expect("another terminal of hers unlocks");
     let launch = tokio::spawn(async move { other.app_launch(&starting, vec![as_the_mock("slow-start")]).await });
     let opened = window.next("SurfaceOpen").await["handle"].clone();
-    let input = kotton_wire::ipc::types::InputEventPayload::Key {
-        key: "a".into(),
-        pressed: true,
-        shift: false,
-        ctrl: false,
-        alt: false,
-    };
-    let handle = serde_json::from_value(clicked.clone()).expect("a handle");
-    window.say(CompositorEvent::SurfaceInputEvent { handle, event: input }).await;
+    window.say(typed_at(&clicked)).await;
     let mut asks = kotton::KottonClient::connect_to(env.endpoint.clone()).await.expect("connect");
     asks.unlock_with_pin(&ana, TEST_PASSPHRASE).await.expect("a third terminal unlocks");
     let listed = tokio::time::timeout(A_WHILE, asks.app_list()).await;
@@ -306,6 +310,125 @@ async fn the_question_waits_on_no_app_and_one_still_starting_is_not_shown() {
     let launched = tokio::time::timeout(PROMPTLY, launch).await.expect("the launch waited on its app").unwrap();
     assert!(launched.is_err(), "it was launched for a person who had locked");
     assert!(window.next_within("SurfaceOpen", A_WHILE).await.is_none(), "an app was drawn over the question");
+}
+
+/// **An app whose window is closed while it is starting has ended**: its launch fails at once, and
+/// it is not kept running with nothing on screen.
+#[tokio::test]
+#[serial_test::serial]
+async fn an_app_whose_window_is_closed_while_it_starts_is_not_kept() {
+    let mut env = TestEnv::spawn().await;
+    put_a_desk_at(&env.desk);
+    let mut window = Window::open(&env.daemon).await;
+    let offer = welcome_ana(&mut window).await;
+    window.answer(offer, PromptAnswer::Later).await;
+    window.the_desk().await;
+    let (ana, _) = people(&env).remove(0);
+    env.client.unlock_with_pin(&ana, TEST_PASSPHRASE).await.expect("her own terminal unlocks");
+    let app = install(&mut env, &ana, "starting").await;
+
+    let closes = async {
+        let opened = window.next("SurfaceOpen").await["handle"].clone();
+        let handle = serde_json::from_value(opened).expect("a handle");
+        window.say(CompositorEvent::SurfaceClosed { handle }).await;
+    };
+    let launch = tokio::time::timeout(Duration::from_secs(12), env.client.app_launch(&app, vec![as_the_mock("slow-start")]));
+    let (launched, ()) = tokio::join!(launch, closes);
+    launched.expect("the launch waited on its app").expect_err("its window was closed");
+    assert!(env.client.app_list().await.expect("her apps").iter().all(|app| !app.running));
+}
+
+/// **A desk that ends while its person is in is started again, and one that does not stay up is
+/// said to be none.** It ends when its surface is closed at the glass and when its process does.
+/// The second that ends within ten seconds of its start is not started again until its person has
+/// answered that there is none; one that stayed longer has not used that up. Each desk that
+/// ended has its surface closed before the next is drawn.
+#[tokio::test]
+#[serial_test::serial]
+#[allow(unsafe_code)] // env::set_var is unsafe in Rust 1.81+; serialised by #[serial]
+async fn a_desk_that_ends_is_started_again_and_one_that_does_not_stay_is_said_to_be_none() {
+    struct Mode;
+    impl Drop for Mode {
+        fn drop(&mut self) {
+            // SAFETY: serialised by `#[serial]`.
+            unsafe { std::env::remove_var("MOCK_RUNNER_MODE") };
+        }
+    }
+    // SAFETY: serialised by `#[serial]`, and removed when the test ends, however it does.
+    unsafe { std::env::set_var("MOCK_RUNNER_MODE", "ends-on-input") };
+    let _mode = Mode;
+    let env = TestEnv::spawn().await;
+    put_a_desk_at(&env.desk);
+    let mut window = Window::open(&env.daemon).await;
+    let offer = welcome_ana(&mut window).await;
+    window.answer(offer, PromptAnswer::Later).await;
+    let questions = |window: &Window| window.every_frame().iter().filter(|f| f.contains("PromptRaise")).count();
+    let asked = questions(&window);
+
+    /// The next desk, once it has answered its launch: its surface opens before, and what is
+    /// typed at it by then reaches nothing.
+    async fn up(window: &mut Window) -> Value {
+        let desk = window.the_desk().await;
+        tokio::time::sleep(A_WHILE).await;
+        json!(desk)
+    }
+
+    let first = up(&mut window).await;
+    window.say(CompositorEvent::SurfaceClosed { handle: serde_json::from_value(first).expect("a handle") }).await;
+    let second = up(&mut window).await;
+    window.say(typed_at(&second)).await;
+    let closed = window.next("SurfaceClose").await;
+    assert_eq!(closed["handle"], second);
+    let (id, none) = window.asked().await;
+    assert_eq!(none, json!("NoDesk"), "two in a row did not stay up");
+    assert_eq!(questions(&window), asked + 1, "something was asked while a desk was being started again");
+
+    window.answer(id, PromptAnswer::Seen).await;
+    let third = up(&mut window).await;
+    tokio::time::sleep(Duration::from_secs(9)).await;
+    window.say(typed_at(&third)).await;
+    let fourth = up(&mut window).await;
+    window.say(typed_at(&fourth)).await;
+    window.the_desk().await;
+    assert!(window.asks_nothing(A_WHILE).await, "the desk that stayed up was counted with the one that did not");
+}
+
+/// **No question is up over a desk.** The session her window let her in on ends while another of
+/// hers lives, and then she is taken off the device: she is asked for her passphrase, and then
+/// nobody is welcomed, each after the desk and the app started for her are closed.
+#[tokio::test]
+#[serial_test::serial]
+async fn what_was_started_for_the_person_before_is_closed_before_any_question() {
+    let mut env = TestEnv::spawn().await;
+    put_a_desk_at(&env.desk);
+    let mut window = Window::open(&env.daemon).await;
+    let offer = welcome_ana(&mut window).await;
+    window.answer(offer, PromptAnswer::Later).await;
+    let mut desk = json!(window.the_desk().await);
+    let (ana, _) = people(&env).remove(0);
+    env.client.unlock_with_pin(&ana, TEST_PASSPHRASE).await.expect("her own terminal unlocks");
+    let app = install(&mut env, &ana, "reader").await;
+
+    for next in ["Unlock", "Welcome"] {
+        env.client.app_launch(&app, vec![]).await.expect("it launches");
+        let drawn = window.next("SurfaceOpen").await["handle"].clone();
+        if next == "Unlock" {
+            env.daemon.end_every_session_but(env.client.session_token.as_deref().expect("her terminal's session"));
+        } else {
+            env.client.logout_user(&ana).await.expect("she is taken off the device");
+        }
+        let (id, asked) = window.asked().await;
+        assert!(asked.get(next).is_some(), "{asked}");
+        let sent = sent_before(&window, id);
+        for held in [&desk, &drawn] {
+            assert!(sent.iter().any(|f| f["SurfaceClose"]["handle"] == *held), "{next} with {held} not closed: {sent:?}");
+        }
+        if next == "Unlock" {
+            env.client.app_list().await.expect("the premise: her terminal's session lives on");
+            window.answer(id, typed(TEST_PASSPHRASE)).await;
+            desk = json!(window.the_desk().await);
+        }
+    }
 }
 
 /// **A file a person opened with an app is the app's until that app ends, and a lock ends it.**

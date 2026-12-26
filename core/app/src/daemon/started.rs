@@ -15,8 +15,8 @@ use std::io;
 use std::sync::Arc;
 use tokio::sync::{watch, MappedMutexGuard, Mutex, MutexGuard};
 
-/// What an app is told, and its launch answers, once the person it was started for is not in.
-const OVER: &str = "the person this app was started for is not in, so it has ended";
+/// Why nothing more is done for a start that is over.
+const OVER: &str = "it has ended: its window was closed, or the person it was started for is not in";
 
 /// One start of an app, or of the desk.
 pub struct Started {
@@ -57,13 +57,17 @@ impl Started {
         *self.over.borrow()
     }
 
+    pub(crate) fn why_over(&self) -> io::Error {
+        io::Error::other(format!("{}: {OVER}", self.app_id))
+    }
+
     /// `work`, unless this ends first. `work` is dropped where it does, so it is a read or a
     /// write of the runner's own pipes, which nobody uses after.
     pub(crate) async fn unless_over<T>(&self, work: impl Future<Output = io::Result<T>>) -> io::Result<T> {
         let mut over = self.over.subscribe();
         tokio::select! {
             biased;
-            _ = over.wait_for(|over| *over) => Err(io::Error::other(OVER)),
+            _ = over.wait_for(|over| *over) => Err(self.why_over()),
             done = work => done,
         }
     }
@@ -80,7 +84,7 @@ impl Started {
 
     /// The surfaces it holds, to change. Refused once it is over.
     pub(crate) async fn held(&self) -> io::Result<MappedMutexGuard<'_, Vec<SurfaceHandle>>> {
-        MutexGuard::try_map(self.surfaces.lock().await, Option::as_mut).map_err(|_| io::Error::other(OVER))
+        MutexGuard::try_map(self.surfaces.lock().await, Option::as_mut).map_err(|_| self.why_over())
     }
 
     /// Open `handle` for it, unless it is over.
@@ -134,7 +138,7 @@ impl LiveInstances {
         }
         if person.is_some_and(|person| !host.keys_loaded(person)) {
             new.over.send_replace(true);
-            return Err(io::Error::other(OVER));
+            return Err(new.why_over());
         }
         Ok(new)
     }
@@ -166,13 +170,17 @@ impl LiveInstances {
         ended
     }
 
-    /// Forget a surface the person closed, whatever held it.
-    pub async fn forget(&self, handle: SurfaceHandle) {
+    /// Forget a surface the person closed, and answer what held it and holds no other now.
+    pub async fn forget(&self, handle: SurfaceHandle) -> Option<Arc<Started>> {
         let all = self.started.lock().unwrap().clone();
         for one in all {
-            if let Some(held) = &mut *one.surfaces.lock().await {
-                held.retain(|h| *h != handle);
-            }
+            let mut surfaces = one.surfaces.lock().await;
+            let Some(held) = surfaces.as_mut().filter(|held| held.contains(&handle)) else { continue };
+            held.retain(|h| *h != handle);
+            let holds_none = held.is_empty();
+            drop(surfaces);
+            return holds_none.then_some(one);
         }
+        None
     }
 }

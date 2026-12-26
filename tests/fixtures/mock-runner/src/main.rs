@@ -21,6 +21,7 @@
 //! | `panels`       | Asks for a top panel, a bottom panel and a window, then gives the window back |
 //! | `report-input` | Paints what the launch frame gave it: mount, designation, approvals, launch args, and the grants not revoked |
 //! | `slow-end` | As the default, and answers `Terminate` only after ten seconds |
+//! | `ends-on-input` | As the default, and exits without an answer on its first `Input` |
 //! | `slow-start` | As the default, and answers `Launch` only after [`AS_LONG_AS_A_CALL`] |
 //! | `slow-input` | As the default, and answers each `Input` only after [`AS_LONG_AS_A_CALL`] |
 //!
@@ -674,6 +675,9 @@ fn main() {
                 .unwrap_or(RunnerOp::Message { msg: String::new() });
             let should_exit = matches!(op, RunnerOp::Terminate);
             counter += 1;
+            if mode == "ends-on-input" && matches!(op, RunnerOp::Input { .. }) {
+                std::process::exit(0);
+            }
             if mode == "slow-input" && matches!(op, RunnerOp::Input { .. }) {
                 std::thread::sleep(AS_LONG_AS_A_CALL);
             }

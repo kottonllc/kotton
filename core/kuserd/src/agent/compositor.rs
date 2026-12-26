@@ -118,7 +118,7 @@ impl DeviceDaemon {
                 // who held it goes too — `SurfaceProxy::close` covers the other
                 // direction only.
                 self.surface_proxy.forget(handle);
-                self.live_instances.forget(handle).await;
+                let emptied = self.live_instances.forget(handle).await;
                 // **The instance ends when its *last* surface does, not when any one of
                 // them does.** An app may have several surfaces: tearing the runner down
                 // when one closes would mean the person closes one window of the desktop
@@ -131,9 +131,15 @@ impl DeviceDaemon {
                 let mut live = self.live_instances.lock().await;
                 let gone = match live.get(&app_id) {
                     Some(instance) => instance.surfaces().await.is_empty(),
-                    // Nothing live to ask: fall through to the teardown, which is a no-op,
-                    // and to the grant sweep, which is not.
-                    None => true,
+                    // Nothing live to ask. One that was still starting ends here, under the lock
+                    // its launch would keep it under, and is not kept; the grant sweep below
+                    // runs whatever there was.
+                    None => {
+                        if let Some(starting) = emptied {
+                            starting.end(&self.app_host()).await;
+                        }
+                        true
+                    }
                 };
                 let dying = if gone { live.remove(&app_id) } else { None };
                 drop(live);
@@ -245,28 +251,31 @@ impl DeviceDaemon {
                     _ = tick.tick() => {}
                 }
                 closes.mark_unchanged();
-                this.end_what_was_started_for_a_person().await;
+                this.end_what_was_started_for_a_person(None).await;
             }
         });
     }
 
     /// End everything started for a person who has been closed since the last time this ran, or
-    /// who is not in now, an app that is still starting among it. When it returns, the close of
-    /// each of their surfaces has been written to the compositor, and no app has been waited for
+    /// who is not in now, or who is `also`, an app that is still starting among it. When it
+    /// returns, the close of each of their surfaces has been written to the compositor, and no
+    /// app has been waited for
     /// ([`LiveInstances::end_what_is_over`](kotton_app::daemon::started::LiveInstances::end_what_is_over)).
     ///
-    /// The front door runs it before every question it asks of nobody let in and before it
-    /// starts a desk, so both come after those closes. One at a time: a second caller waits for
-    /// the first.
+    /// The front door runs it before every question it asks of nobody let in, for the person it
+    /// had let in before, and before it starts a desk, so each comes after those closes. One at a
+    /// time: a second caller waits for the first.
     ///
     /// An app that was answering a call is dropped at once, and is not asked for its
     /// `on-terminate`; one that was answering nothing is. Somebody who unlocks again at once has
     /// ended all the same.
-    pub(super) async fn end_what_was_started_for_a_person(&self) {
+    pub(super) async fn end_what_was_started_for_a_person(&self, also: Option<&str>) {
         let mut seen = self.closes_ended.lock().await;
         let now = self.gates.closes().borrow().clone();
         let is_over = |user: &str| {
-            now.get(user) != seen.get(user) || !super::occupant_host::is_in(&self.sessions, &self.users, user)
+            Some(user) == also
+                || now.get(user) != seen.get(user)
+                || !super::occupant_host::is_in(&self.sessions, &self.users, user)
         };
         let ended = self.live_instances.end_what_is_over(&self.app_host(), is_over).await;
         *seen = now;
