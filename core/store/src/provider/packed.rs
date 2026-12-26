@@ -711,8 +711,8 @@ struct TakenOut {
     streaming: bool,
 }
 
-/// The path a streamed write commits on, held from the start of its commit to
-/// its end. Taking it takes the path out of any pass in flight, whose commit
+/// The path a streamed write, or a put back, commits on, held from the start of
+/// its commit to its end. Taking it takes the path out of any pass in flight, whose commit
 /// would otherwise name or delete the path over the stream's. While the
 /// stream decides the path, it may clear the tombstone there and remove the
 /// loose copy there, which it supersedes; once a put or a delete lands on the
@@ -945,7 +945,8 @@ struct PackState {
     sweep_lock: Arc<tokio::sync::RwLock<()>>,
     /// Held by a packing pass for its whole length.
     pass_lock: tokio::sync::Mutex<()>,
-    /// The ids of the deletes a commit here made or saw in a second not yet past
+    /// The ids of the deletes this device made, or saw in a base or a replay,
+    /// in a second not yet past
     /// ([`PackState::is_a_second_delete`]).
     delete_ids: Mutex<BTreeMap<String, u64>>,
     /// Held by a pack arriving through the sealed door while it lands
@@ -1017,6 +1018,21 @@ impl PackState {
         for d in deleted.iter().filter(|d| d.for_good.is_none()) {
             let content = base.files.get(&d.path).map(FileEntry::content_id);
             committed.insert(delete_id(&d.path, content.as_deref(), d.at), d.at);
+        }
+    }
+
+    /// Remember the deletes of a person's files a reconcile replayed, for
+    /// [`is_a_second_delete`](Self::is_a_second_delete): one let go of, or put
+    /// back, by the time it arrived is in no base.
+    fn deletes_replayed<'a>(&self, segments: impl Iterator<Item = &'a Segment>) {
+        let now = now_secs().unwrap_or(0);
+        let mut seen = self.delete_ids.lock().unwrap();
+        for entry in segments.flat_map(|segment| &segment.entries) {
+            if let HistoryEntry::ObjectDelete { path, parent, at } = entry {
+                if *at >= now && kept_when_deleted(path) {
+                    seen.insert(delete_id(path, parent.as_deref(), *at), *at);
+                }
+            }
         }
     }
 
@@ -2470,6 +2486,8 @@ impl<S: LooseObjectSource + 'static> PackedObjectStorage<S> {
                 .collect::<Vec<_>>(),
         );
 
+        self.state.deletes_replayed(segments.iter().map(|(_, _, segment)| segment));
+
         // Where the bytes are: any manifest in the pack set that describes this
         // content will do, because a content id is content-addressed and a peer
         // materialising the same bytes produces the same entry.
@@ -3876,6 +3894,12 @@ impl<S: LooseObjectSource + 'static> PackStreamSink<S> {
             // A streamed write supersedes like any other: the file's switch
             // decides whether what it replaced is kept.
             keep_what_was_superseded(&base_manifest, &mut new_manifest);
+            if !deleted.is_empty() {
+                // The replaced file was deleted, and its switch and versions
+                // go with it, as they do in `delete_kept`.
+                new_manifest.versions.remove(&self.path);
+                new_manifest.files.insert(self.path.clone(), entry.clone());
+            }
 
             match commit_new_state(
                 &*self.store,
@@ -4973,13 +4997,18 @@ impl<S: LooseObjectSource + 'static> PackedObjectStorage<S> {
         let targets: Vec<String> = places(&self.base().await?.2)?.into_values().map(|(_, to)| to).collect();
         self.settle(&targets).await?;
 
-        // No put lands from the look at each place to the commit, so none is
-        // written over; one that waited is a write made after.
-        let _no_put_lands = self.loose_lock.write().await;
+        // No put lands during the look at each place. One that lands after it
+        // is a write made after, and stands over the file put back.
         let mut taken: BTreeSet<&String> = BTreeSet::new();
-        for path in &targets {
-            if self.is_loose(path).await? {
-                taken.insert(path);
+        let mut claims = Vec::new();
+        {
+            let _no_put_lands = self.loose_lock.write().await;
+            for path in &targets {
+                if self.is_loose(path).await? {
+                    taken.insert(path);
+                } else {
+                    claims.push(StreamClaim::take(Arc::clone(&self.packing), path.clone()));
+                }
             }
         }
         let mut writer = PackWriter::content(Arc::clone(&self.inner), self.k_pack);
@@ -7139,6 +7168,94 @@ mod tests {
         }
     }
 
+    /// A verb that deletes, puts back or replaces a person's file.
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum Verb {
+        Delete,
+        PutBack,
+        Replace,
+    }
+
+    /// A put that lands on a file while it is deleted, put back or replaced,
+    /// at any one of the verb's writes or reads, is lost by none of them. It is
+    /// what the store reads after the verb and after the next pass, unless a
+    /// delete or a replace had not yet read its path: then it is what that verb
+    /// deleted, and is kept. What was there before is kept too, except where it
+    /// was put back and the put is the write made after. A put waits for no
+    /// commit of a put back.
+    #[tokio::test]
+    async fn a_put_during_a_delete_a_put_back_or_a_replace_is_not_lost() {
+        const FIRST: &[u8] = b"first";
+        const PUT: &[u8] = b"put while the verb ran";
+        const NEW: &[u8] = b"what replaces it";
+        let path = Path::new(TRIP);
+        for verb in [Verb::Delete, Verb::PutBack, Verb::Replace] {
+            for (loose, reads) in [(false, false), (false, true), (true, false), (true, true)] {
+                let mut held = 0;
+                for n in 0.. {
+                    let (s, stop) = stopping_store();
+                    s.put(path, FIRST).await.unwrap();
+                    if !loose {
+                        s.pack_loose().await.unwrap();
+                    }
+                    let mut back = Vec::new();
+                    if verb == Verb::PutBack {
+                        s.delete_kept(&[path]).await.unwrap();
+                        back.push(at_its_place(&s.deleted().await.unwrap()[0].id));
+                    }
+                    if reads {
+                        stop.hold_read_after(n);
+                    } else {
+                        stop.hold_after(n);
+                    }
+                    let run = async {
+                        match verb {
+                            Verb::Delete => s.delete_kept(&[path]).await,
+                            Verb::PutBack => s.put_back(&back).await.map(drop),
+                            Verb::Replace => s.replace_kept(path, NEW).await,
+                        }
+                    };
+                    let put = async { s.put(path, PUT).await.unwrap() };
+                    let may_land_now = || {
+                        let may = s.loose_lock.try_read().is_ok();
+                        assert!(may || verb != Verb::PutBack, "a put waits for a put back's commit");
+                        may
+                    };
+                    if !a_pass_with_writes_at_the_hold(&stop, run, put, may_land_now).await {
+                        break;
+                    }
+                    held += 1;
+                    for after in ["the verb", "the next pass"] {
+                        let when = format!(
+                            "{verb:?}, a put held at {} {n}, loose: {loose}, after {after}",
+                            if reads { "read" } else { "write" }
+                        );
+                        let shown = match s.get(path).await {
+                            Ok(bytes) => Some(bytes.to_vec()),
+                            Err(ObjectStorageError::NotFound(_)) => None,
+                            Err(e) => panic!("{when}: {e}"),
+                        };
+                        let base = s.base().await.unwrap().2;
+                        let kept: Vec<String> =
+                            base.deleted.get(TRIP).into_iter().flatten().map(|d| d.entry.content_id()).collect();
+                        if shown.as_deref() != Some(PUT) {
+                            let left = (verb == Verb::Replace).then(|| NEW.to_vec());
+                            assert!(verb != Verb::PutBack && shown == left, "{when}: the store reads {shown:?}");
+                            assert!(kept.contains(&content_id_of(PUT)), "{when}: the put is lost");
+                        }
+                        // A put over a copy still loose may replace it before
+                        // the verb has read it, as any put does.
+                        if verb != Verb::PutBack && !loose {
+                            assert!(kept.contains(&content_id_of(FIRST)), "{when}: what was there is lost");
+                        }
+                        s.pack_loose().await.unwrap();
+                    }
+                }
+                assert!(held > 1, "{verb:?} was held at only {held} (loose: {loose}, reads: {reads})");
+            }
+        }
+    }
+
     /// Whether nothing the pass may hold at a hold stands in the way of a
     /// streamed write's commit.
     fn a_stream_may_commit_now(s: &StoppingStack) -> bool {
@@ -9127,6 +9244,37 @@ mod tests {
         assert!(a.deleted().await.unwrap().is_empty());
     }
 
+    /// Replacing a file that keeps versions is its delete and a write: the
+    /// file is kept as a deleted one, its versions are released with it, and
+    /// the file written in its place keeps none until its own switch is on.
+    /// The same content again replaces nothing and leaves them.
+    #[tokio::test]
+    async fn replacing_a_file_that_keeps_versions_releases_them_with_its_delete() {
+        let s = logging_store();
+        write_packed(&s, TRIP, b"version one").await;
+        s.set_keep_versions(Path::new(TRIP), true).await.unwrap();
+        let one = chunks_of(&s, TRIP).await;
+        write_packed(&s, TRIP, b"version two").await;
+        let two = chunks_of(&s, TRIP).await;
+        s.replace_kept(Path::new(TRIP), b"version two").await.unwrap();
+        assert_eq!(s.versions(Path::new(TRIP)).await.unwrap().len(), 1);
+        assert!(s.keeps_versions(Path::new(TRIP)).await.unwrap());
+
+        s.replace_kept(Path::new(TRIP), b"imported").await.unwrap();
+        holds(&s, TRIP, Some(b"imported"), "replaced").await;
+        assert!(!s.keeps_versions(Path::new(TRIP)).await.unwrap());
+        assert!(s.versions(Path::new(TRIP)).await.unwrap().is_empty());
+        s.compact().await.unwrap();
+        assert!(!held_anywhere(&s, &one).await, "a version outlived the file it was of");
+        assert!(held_anywhere(&s, &two).await, "the replaced file is not held");
+
+        let ids = deleted_ids(&s).await;
+        assert_eq!(ids.len(), 1);
+        s.delete_kept(&[Path::new(TRIP)]).await.unwrap();
+        assert!(s.put_back(&[at_its_place(&ids[0])]).await.unwrap().is_empty());
+        holds(&s, TRIP, Some(b"version two"), "put back").await;
+    }
+
     /// Two devices and a drive that holds no key: a file deleted on one is
     /// listed on the other under the same id, and, put back there by a clock
     /// an hour behind the delete's, is on both and deleted on neither. So it
@@ -9327,6 +9475,39 @@ mod tests {
         let content = base.files[TRIP].content_id();
         assert!(b.state.is_a_second_delete(&base, TRIP, &content, ahead));
         assert!(!b.state.is_a_second_delete(&base, TRIP, &content, ahead + 1));
+    }
+
+    /// So is one whose delete and delete for good arrive together, so that it
+    /// was never kept here: the same contents written and deleted here in the
+    /// second it names are another delete, kept on both devices.
+    #[tokio::test]
+    async fn a_delete_does_not_take_the_id_of_one_let_go_of_before_it_arrived() {
+        let (a, b) = (device("did:kel:zA"), device("did:kel:zB"));
+        let drive = MemoryObjectStorage::new();
+        a.put(Path::new(TRIP), b"content").await.unwrap();
+        a.pack_loose().await.unwrap();
+        through(&drive, &a, &b).await;
+        let second = now_secs().unwrap() + 2;
+        a.delete_kept_at(&[Path::new(TRIP)], Some(second)).await.unwrap();
+        let let_go = deleted_ids(&a).await;
+        a.delete_for_good_at(&let_go, second).await.unwrap();
+        through(&drive, &a, &b).await;
+        holds(&b, TRIP, None, "let go of").await;
+        assert!(b.deleted().await.unwrap().is_empty());
+
+        while now_secs().unwrap() < second {
+            tokio::time::sleep(SECOND_DELETE_WAIT).await;
+        }
+        b.put(Path::new(TRIP), b"content").await.unwrap();
+        b.delete_kept(&[Path::new(TRIP)]).await.unwrap();
+        let ids = deleted_ids(&b).await;
+        assert!(ids.len() == 1 && ids != let_go, "{ids:?} is the id of the delete let go of");
+        through(&drive, &b, &a).await;
+        through(&drive, &a, &b).await;
+        for s in [&a, &b] {
+            holds(s, TRIP, None, "deleted again").await;
+            assert_eq!(deleted_ids(s).await, ids);
+        }
     }
 
     /// What the daemon deletes of its own is kept nowhere, on the device that

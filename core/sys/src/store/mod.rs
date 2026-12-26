@@ -318,6 +318,10 @@ pub trait ObjectStorage: Send + Sync {
 
     /// Delete an object
     ///
+    /// This keeps nothing to put back. A file of the person's is deleted with
+    /// [`delete_kept`](SealedObjectAccess::delete_kept), which keeps it for
+    /// [`DELETED_KEPT_SECS`].
+    ///
     /// # Arguments
     /// * `key` - Object key/path
     ///

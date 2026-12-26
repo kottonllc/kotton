@@ -248,8 +248,8 @@ fn still_deleted(versions: &[Recorded<'_>], made_out_of: &[Option<usize>], heads
 }
 
 /// The heads by name alone, by index: the versions whose contents no entry
-/// names. Deletes are never named as a parent (a writer that saw a delete
-/// records `None`), so every delete is one.
+/// names. For a path where no entry names a delete ([`heads_by_id`] settles
+/// one where an entry does), so every delete is one.
 fn unnamed(versions: &[Recorded<'_>]) -> BTreeSet<usize> {
     let named: BTreeSet<&str> = versions
         .iter()
@@ -764,8 +764,8 @@ mod tests {
     /// - a delete they show is undone only where a write that names no parent
     ///   is stamped after it;
     /// - where the clocks agree and nothing was folded, the last act shows;
-    /// - the order the segments and the entries of a snapshot arrive in does
-    ///   not matter to the first two.
+    /// - every order the segments arrive in gives the same result, and the
+    ///   order of a snapshot's entries does not matter to the first two.
     #[test]
     fn over_random_histories_nothing_held_is_dropped_and_no_delete_undone() {
         use rand::{rngs::StdRng, seq::SliceRandom, Rng, SeedableRng};
@@ -821,7 +821,11 @@ mod tests {
             }
             log.shuffle(&mut rng);
 
-            let s = replay(&log);
+            let s = replayed(&log);
+            for _ in 0..4 {
+                log.shuffle(&mut rng);
+                assert_eq!(replay(&log), s, "run {run}: another order of {log:?}");
+            }
             let shown = &s.current["f"];
             let now_held: Vec<(Option<String>, u64, String)> = std::iter::once(shown)
                 .chain(s.conflicts.get("f").into_iter().flatten())
@@ -993,6 +997,132 @@ mod tests {
             assert_eq!(s.current["f"].is_delete(), !kept.is_empty());
             assert_eq!(deleted_at(&s), kept);
             assert_eq!(s.conflicts["f"].len(), 1);
+        }
+    }
+
+    /// Over histories of one path by two devices, each act made after seeing
+    /// the one before, some in one second, with clocks that agree and clocks up
+    /// to 30 seconds apart: writes, deletes, put backs and deletes for good,
+    /// each naming what it was made from as the store does, some folded into a
+    /// snapshot that a device holds with or without what it folded:
+    ///
+    /// - every order the segments arrive in gives the same result;
+    /// - nothing the names alone hold is dropped but a delete an entry names;
+    /// - where the clocks agree and no two acts share a second, the last act
+    ///   is not dropped.
+    #[test]
+    fn over_histories_that_name_deletes_no_order_matters_and_nothing_held_is_dropped() {
+        use rand::{rngs::StdRng, seq::SliceRandom, Rng, SeedableRng};
+        let mut rng = StdRng::seed_from_u64(1158);
+        for run in 0..6000 {
+            let agree = run % 2 == 0;
+            let apart = if agree { 0 } else { rng.gen_range(-30i64..=30) };
+            let share_a_second = rng.gen_bool(0.5);
+            let mut now = 1000i64;
+            let mut held: Option<&str> = None;
+            let mut kept: Vec<(&str, u64)> = Vec::new();
+            let mut ids: BTreeSet<String> = BTreeSet::new();
+            // The last act that says what is at the path, and, for a delete, its
+            // id: a delete for good of that one is the last delete there is.
+            let mut last = (None, 0);
+            let mut last_id = None;
+            let mut log: Vec<(SegmentName, Segment)> = Vec::new();
+            for seq in 1..=rng.gen_range(2..9u64) {
+                let same_second = share_a_second && rng.gen_bool(0.5);
+                now += if same_second { 0 } else { rng.gen_range(1..=20) };
+                let (writer, clock) = *[("did:a", 0), ("did:b", apart)].choose(&mut rng).unwrap();
+                let mut at = (now + clock) as u64;
+                let act = rng.gen_range(0..6);
+                let entry = match held {
+                    Some(content) if act < 2 => {
+                        // A delete does not take the id of another.
+                        while !ids.insert(del(content, at)) {
+                            now += 1;
+                            at += 1;
+                        }
+                        held = None;
+                        kept.push((content, at));
+                        delete("f", Some(content), at)
+                    }
+                    None if act < 2 && !kept.is_empty() => {
+                        let (content, was) = kept.remove(rng.gen_range(0..kept.len()));
+                        held = Some(content);
+                        write("f", content, Some(&del(content, was)), at)
+                    }
+                    _ if act == 2 && !kept.is_empty() => {
+                        let (content, was) = kept.remove(rng.gen_range(0..kept.len()));
+                        delete("f", Some(&del(content, was)), at)
+                    }
+                    _ => {
+                        let content = ["d1", "d2", "d3"][rng.gen_range(0..3)];
+                        let newest = kept.iter().max_by_key(|k| k.1).copied();
+                        let parent = held.map(str::to_owned).or(newest.map(|(c, was)| del(c, was)));
+                        if held.is_none() && newest.is_some_and(|k| k.0 == content) {
+                            kept.retain(|k| Some(*k) != newest);
+                        }
+                        held = Some(content);
+                        write("f", content, parent.as_deref(), at)
+                    }
+                };
+                match &entry {
+                    Entry::ObjectDelete { parent: Some(p), .. } if is_delete_id(p) => {
+                        if last_id.as_ref() == Some(p) {
+                            last = (None, at);
+                        }
+                    }
+                    Entry::ObjectDelete { parent, .. } => {
+                        last = (None, at);
+                        last_id = Some(delete_id("f", parent.as_deref(), at));
+                    }
+                    _ => {
+                        last = (held.map(str::to_owned), at);
+                        last_id = None;
+                    }
+                }
+                log.push(seg(writer, seq, vec![entry]));
+            }
+            if rng.gen_bool(0.4) {
+                let upto = rng.gen_range(1..=log.len());
+                let mut carried: Vec<(&str, u64, Entry)> =
+                    log[..upto].iter().map(|(_, s)| (s.writer.as_str(), s.seq, s.entries[0].clone())).collect();
+                carried.sort_by_key(|(writer, seq, e)| (e.at(), *writer, *seq));
+                let entries = carried.into_iter().map(|(.., e)| e).collect();
+                let mut s = Segment::new("did:a", 100);
+                s.snapshot = true;
+                s.parents = log[..upto].iter().map(|(n, _)| n.clone()).collect();
+                s.entries = entries;
+                log.drain(..rng.gen_range(0..=upto));
+                log.push((SegmentName::from_hex("did:a:100"), s));
+            }
+
+            let s = replayed(&log);
+            for _ in 0..4 {
+                log.shuffle(&mut rng);
+                assert_eq!(replay(&log), s, "run {run}: another order of {log:?}");
+            }
+            let is_held = |digest: &Option<String>, at: u64| {
+                let mut held = s.current.values().chain(s.conflicts.values().flatten());
+                held.any(|v| v.digest == *digest && v.at == at)
+            };
+            let entries = || log.iter().flat_map(|(_, s)| &s.entries);
+            let is_named = |id: &str| {
+                entries().any(|e| match e {
+                    Entry::ObjectWrite { parent, .. } | Entry::ObjectDelete { parent, .. } => parent.as_deref() == Some(id),
+                    Entry::Record { .. } => false,
+                })
+            };
+            let deletes_named: BTreeSet<u64> = entries()
+                .filter(|e| matches!(e, Entry::ObjectDelete { parent, at, .. } if is_named(&delete_id("f", parent.as_deref(), *at))))
+                .map(Entry::at)
+                .collect();
+            for (digest, at, _) in held_by_names_alone(&log) {
+                if digest.is_some() || !deletes_named.contains(&at) {
+                    assert!(is_held(&digest, at), "run {run}: dropped {digest:?} at {at} of {log:?}");
+                }
+            }
+            if agree && !share_a_second {
+                assert!(is_held(&last.0, last.1), "run {run}: dropped the last act, {last:?}, of {log:?}");
+            }
         }
     }
 
