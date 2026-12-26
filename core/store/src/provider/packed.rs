@@ -8218,6 +8218,64 @@ mod tests {
         ));
     }
 
+    /// Written, deleted, and written again with the same contents: the file is
+    /// there on the device that did it, once it replays its own log, and on the
+    /// other. The other device either follows each step or was away from the
+    /// first write on and gets the delete and the write together.
+    #[tokio::test]
+    async fn a_file_put_back_after_its_delete_stays_on_both_devices() {
+        let path = Path::new("shared.md");
+        for away in [false, true] {
+            let a = device("did:kel:zA");
+            let b = device("did:kel:zB");
+            a.put(path, b"content").await.unwrap();
+            a.pack_loose().await.unwrap();
+            ship_packs(&a, &b).await;
+            b.reconcile().await.unwrap();
+
+            a.delete(path).await.unwrap();
+            a.pack_loose().await.unwrap();
+            if !away {
+                ship_packs(&a, &b).await;
+                b.reconcile().await.unwrap();
+                assert!(matches!(b.get(path).await, Err(ObjectStorageError::NotFound(_))));
+            }
+            a.put(path, b"content").await.unwrap();
+            a.pack_loose().await.unwrap();
+
+            // A device replays its log when a peer's segment arrives.
+            b.put(Path::new("from_b.md"), b"bravo").await.unwrap();
+            b.pack_loose().await.unwrap();
+            ship_packs(&a, &b).await;
+            ship_packs(&b, &a).await;
+            for (s, which) in [(&a, "the device that put it back"), (&b, "the other device")] {
+                assert!(s.reconcile().await.unwrap().unwrap().segments_adopted > 0);
+                assert_eq!(
+                    s.get(path).await.ok().as_deref(),
+                    Some(&b"content"[..]),
+                    "{which} lost the file (other device away: {away})"
+                );
+            }
+        }
+    }
+
+    /// The same sequence on one device whose log is then collapsed: the
+    /// snapshot, which replaces the log, still holds the file.
+    #[tokio::test]
+    async fn a_snapshot_holds_a_file_put_back_after_its_delete() {
+        let s = logging_store();
+        let path = Path::new("a.md");
+        s.put(path, b"content").await.unwrap();
+        s.pack_loose().await.unwrap();
+        s.delete(path).await.unwrap();
+        s.pack_loose().await.unwrap();
+        s.put(path, b"content").await.unwrap();
+        s.pack_loose().await.unwrap();
+
+        let out = s.snapshot(0, &[]).await.unwrap().unwrap();
+        assert_eq!(out.files_captured, 1, "the snapshot left out a file the store holds");
+    }
+
     /// Two writers editing the same path without seeing each other: detected as
     /// a conflict rather than silently arbitrated, and the loser is retained.
     #[tokio::test]
