@@ -1891,8 +1891,7 @@ mod tests {
             .unwrap()
             .expect("an inception key");
 
-        // Everything the platform held, gone — the state `adopt_roots_into_memory`
-        // produces, and the state a fresh boot of a purged account is in.
+        // Everything custody held of hers, gone: the state a restart is in.
         for label in [
             kdf_labels::master_secret_keychain_key("alice"),
             kdf_labels::identity_signing_key("alice"),

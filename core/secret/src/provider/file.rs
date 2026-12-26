@@ -39,6 +39,21 @@ impl FileSecrets {
         Self::at(base_dir.join("system").join("secrets.json"))
     }
 
+    /// Remove the store under `base_dir`, unread, with what a write broken off left
+    /// beside it (its `.tmp`, which may hold the same entries, and its lock). Whether
+    /// the store or its `.tmp` was there.
+    pub(crate) fn remove_unread(base_dir: &Path) -> std::io::Result<bool> {
+        let path = base_dir.join("system").join("secrets.json");
+        let gone = |path: &Path| match std::fs::remove_file(path) {
+            Ok(()) => Ok(true),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e),
+        };
+        let entries = [gone(&path)?, gone(&path.with_extension("json.tmp"))?];
+        gone(&path.with_extension("json.lock"))?;
+        Ok(entries.contains(&true))
+    }
+
     /// The store at `path`. Only a file that does not exist opens empty.
     ///
     /// **Absent and unreadable are two states, and this is where they are told

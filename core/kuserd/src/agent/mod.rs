@@ -537,9 +537,7 @@ impl DeviceDaemon {
     ///
     /// The base directory is resolved via [`kotton_common::base_dir`] (falls back
     /// to the `KOTTON_BASE_DIR` environment variable for dev overrides).
-    /// `KOTTON_SECRETS` is not read; a value other than `file` is refused by name.
     pub async fn new(endpoint: IpcEndpoint) -> io::Result<Self> {
-        refuse_unless_secrets_is_file(std::env::var_os("KOTTON_SECRETS").as_deref())?;
         let base = base_dir().map_err(|e| io::Error::other(e.to_string()))?;
         Self::new_with_base(base, endpoint).await
     }
@@ -550,12 +548,16 @@ impl DeviceDaemon {
     /// integration-test instance can use its own isolated [`tempfile::TempDir`]
     /// without environment-variable races between parallel tests.
     ///
+    /// `KOTTON_SECRETS` is not read; a value other than `file` is refused by name,
+    /// here, where every start of a shipped daemon comes.
+    ///
     /// # Startup order
     /// 1. Open & migrate `agent.db` first so `device_config` rows are available.
     /// 2. Load NAT settings (relay_url, relay_key, â€¦) from `device_config`.
     /// 3. Build `RuntimeConfig` with the persisted NAT settings.
     /// 4. Create `DeviceRuntime` with that config.
     pub async fn new_with_base(base: PathBuf, endpoint: IpcEndpoint) -> io::Result<Self> {
+        refuse_unless_secrets_is_file(std::env::var_os("KOTTON_SECRETS").as_deref())?;
         // â”€â”€ Step 1: open the machine DB and run its migrations, once â”€â”€
         let events_db = base.join("system").join("agent.db");
         let db = crate::event_log::open_machine_db(&events_db)
@@ -590,6 +592,9 @@ impl DeviceDaemon {
         // daemon's rows, and not the store it is read from.
         let db = Arc::new(db);
         let runtime = machine_runtime(base.clone(), config, &db).await?;
+        // Once the device's store is open: an install this build does not start
+        // keeps its file for the build that made it.
+        remove_an_earlier_builds_file(&base, &db).await;
         // The daemon's registry of who is resident. It is created here, by the
         // daemon, rather than found on the machine: residency is the daemon's
         // bookkeeping, not the machine's.
@@ -2332,6 +2337,28 @@ fn refuse_unless_secrets_is_file(set: Option<&std::ffi::OsStr>) -> io::Result<()
              in the device's store (system/device-store in the Kotton directory) and a person's are in memory while \
              they are unlocked. The way on: unset KOTTON_SECRETS, or set it to `file`, and start again",
         )),
+    }
+}
+
+/// Remove `system/secrets.json`, which an earlier build may have left on this device with
+/// entries in the clear and which nothing here reads, without reading it, and say so. A
+/// vault still keeps its own there: a state whose rows name an operator is a vault's, and one
+/// whose rows cannot be read may be, so neither is touched. A file that cannot be removed is
+/// said, and does not stop the start.
+async fn remove_an_earlier_builds_file(base: &std::path::Path, db: &SqlitePool) {
+    if !matches!(kotton_peer::daemon::db::operator_keys(db).await, Ok(operators) if operators.is_empty()) {
+        return;
+    }
+    match kotton_secret::remove_an_earlier_builds_file(base) {
+        Ok(false) => {}
+        Ok(true) => tracing::warn!(
+            "removed system/secrets.json, which an earlier build left, without reading it; keys sealed under a \
+             passphrase are unaffected"
+        ),
+        Err(e) => tracing::warn!(
+            error = %e,
+            "system/secrets.json, which an earlier build left and nothing reads, could not be removed; delete it by hand"
+        ),
     }
 }
 
@@ -4198,6 +4225,29 @@ fn kotton_secrets_is_refused_by_name_unless_it_says_file() {
         assert!(said.starts_with("KOTTON_SECRETS is set") && said.contains("unset KOTTON_SECRETS"), "{set:?}: {said}");
         assert!(set.len() < 5 || !said.contains(set), "the value is said: {said}");
     }
+}
+
+/// **An earlier build's `system/secrets.json` is removed from a person's device and left at a
+/// vault**, whose rows name an operator, and where the rows do not answer.
+#[cfg(test)]
+#[tokio::test]
+async fn an_earlier_builds_file_goes_from_a_persons_device_and_stays_at_a_vault() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = crate::event_log::open_machine_db(&dir.path().join("system").join("agent.db")).await.unwrap();
+    let file = dir.path().join("system").join("secrets.json");
+
+    std::fs::write(&file, "not a store").unwrap();
+    remove_an_earlier_builds_file(dir.path(), &db).await;
+    assert!(!file.exists(), "the file stayed on a person's device");
+
+    std::fs::write(&file, "not a store").unwrap();
+    kotton_peer::daemon::db::enrol_operator_key(&db, &[7; 32]).await.unwrap();
+    remove_an_earlier_builds_file(dir.path(), &db).await;
+    assert!(file.exists(), "a vault's file was removed");
+
+    kotton_record::close_sqlite(&db).await;
+    remove_an_earlier_builds_file(dir.path(), &db).await;
+    assert!(file.exists(), "a file was removed where the rows did not answer");
 }
 
 #[cfg(test)]

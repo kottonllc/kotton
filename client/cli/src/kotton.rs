@@ -38,8 +38,8 @@ async fn run() -> io::Result<()> {
         Commands::Repl(cmd) | Commands::Shell(cmd) => cmd.execute().await,
         Commands::Peer { user, args } => kotton_cli::bridge::run_verb(user, "peer", args, json).await,
         // `reset` is the one `device` subcommand that is not the REPL's. It acts
-        // on this device's own directory and keychain, so it must not need the
-        // daemon that lives in them — see `commands::device`.
+        // on this device's own directory, so it must not need the
+        // daemon that lives in it — see `commands::device`.
         Commands::Device { user, args } if args.first().map(String::as_str) != Some("reset") => {
             kotton_cli::bridge::run_verb(user, "device", args, json).await
         }

@@ -76,6 +76,9 @@
 //!
 //! A row whose home has no dependent is a broken scan, not a passing one, and fails.
 //!
+//! Two kinds of row beside these hold a name inside a crate every other may depend on: a
+//! [`CallerRow`] to one function, and a [`DoorRow`] to the crates or files a door is for.
+//!
 //! The trees read are [`ROOTS`]: the code under `core`, `client`, `guest`, `system`, `infra`
 //! and the integration suite under `tests`. `xtask` and `tools` are not read: the gates name
 //! the guarded functions in their own rows and fixtures, and the test instruments carry no
@@ -292,8 +295,142 @@ pub const CALLERS: &[CallerRow] = &[
     },
 ];
 
+/// Functions of a crate many depend on, each a door for one of them: named, outside the home
+/// and outside tests, by the users the row lists and by nobody else. The compiler holds that a
+/// crate outside the home names no store but through a door; this holds which door is whose. A
+/// cargo feature could not: the workspace is built as one, so a feature one crate turns on is on
+/// for all of them.
+///
+/// Read as a [`CallerRow`] is: every `.rs` file of [`ROOTS`], comments and string contents
+/// blanked, tests' files and `#[cfg(test)] mod` blocks left out, each name a whole word. Each
+/// name is defined in the home and named by a user listed, and each user names one, so a door
+/// or a user that moved fails rather than holding nothing. Its limits: what a user listed
+/// answers to others under a name of its own, and a call a macro writes, are not read.
+#[derive(Debug, Clone, Copy)]
+pub struct DoorRow {
+    /// The crate directory the doors are defined in.
+    pub home: &'static str,
+    /// The functions.
+    pub doors: &'static [&'static str],
+    /// Who may name them: a crate directory, or one file.
+    pub users: &'static [&'static str],
+    /// What a violation is told.
+    pub hint: &'static str,
+}
+
+/// The doors to what a Kotton process keeps, and whose each is.
+pub const DOORS: &[DoorRow] = &[
+    // Custody at a vault keeps a tenant's entries in a plain file, and the vault's own key is
+    // the vault's: a person's daemon has no use for any of them.
+    DoorRow {
+        home: "core/secret",
+        doors: &["custody_at_a_vault", "the_vaults_own_key", "the_vaults_own_key_made"],
+        users: &["core/kvaultd"],
+        hint: "A vault's doors are `kvaultd`'s alone. A person's device takes \
+               `custody_on_a_persons_device`, through `DeviceRuntime`.",
+    },
+    DoorRow {
+        home: "core/device",
+        doors: &["new_for_a_vault"],
+        users: &["core/kvaultd"],
+        hint: "`DeviceRuntime::new_for_a_vault` takes the custody it is handed, and is `kvaultd`'s \
+               alone. A person's device is built by `DeviceRuntime::new` or `new_asking`.",
+    },
+    DoorRow {
+        home: "core/secret",
+        doors: &["the_operators_key"],
+        users: &["client/cli/src/kctl.rs"],
+        hint: "This machine's operator key is opened by `kctl` alone (client/cli/src/kctl.rs).",
+    },
+    // Read with no key, by `device reset` and by the readout it shares with `kctl daemon status`.
+    DoorRow {
+        home: "core/secret",
+        doors: &["how_it_is_kept"],
+        users: &["client/cli/src/commands/device.rs", "client/cli/src/device_store.rs"],
+        hint: "How the device's store is kept is read by `device reset` and by the readout in \
+               client/cli/src/device_store.rs alone.",
+    },
+    // It removes the file a vault keeps its entries in.
+    DoorRow {
+        home: "core/secret",
+        doors: &["remove_an_earlier_builds_file"],
+        users: &["core/kuserd"],
+        hint: "`system/secrets.json` is an earlier build's on a person's device alone, so `kuserd` \
+               alone removes it; at a vault it is the vault's.",
+    },
+];
+
+/// Hold every door row to the tree under `root`.
+pub fn check_doors(root: &Path, rows: &[DoorRow]) -> Outcome {
+    hold_doors(rows, &sources_under(root))
+}
+
+fn hold_doors(rows: &[DoorRow], sources: &[(String, String)]) -> Outcome {
+    let within = |rel: &str, whose: &str| rel == whose || rel.starts_with(&format!("{whose}/"));
+    // Each file's code outside tests, by line: comments and strings blank, test modules gone.
+    let read: Vec<(&str, Vec<(usize, String)>)> = sources
+        .iter()
+        .filter(|(rel, _)| !is_test_source(rel))
+        .map(|(rel, content)| {
+            let tests = crate::docs_present_check::test_modules(content);
+            let code = crate::relay_address_check::blank(content);
+            let lines = code.lines().enumerate().map(|(n, line)| (n + 1, line.to_string()));
+            (rel.as_str(), lines.filter(|(n, _)| !tests.iter().any(|&(a, z)| (a..=z).contains(n))).collect())
+        })
+        .collect();
+    let mut outcome = Outcome::default();
+    for row in rows {
+        let mut violations = Vec::new();
+        for door in row.doors {
+            let head = format!("fn {door}");
+            if !read.iter().any(|(rel, code)| within(rel, row.home) && code.iter().any(|(_, line)| contains_word(line, &head))) {
+                violations.push(format!("{} defines no {door}: a row for a door that is gone holds nothing", row.home));
+            }
+        }
+        let mut named: Vec<(&str, &str)> = Vec::new();
+        for (rel, code) in read.iter().filter(|(rel, _)| !within(rel, row.home)) {
+            let user = row.users.iter().find(|user| within(rel, user));
+            for (n, line) in code {
+                for door in row.doors.iter().filter(|door| contains_word(line, door)) {
+                    match user {
+                        Some(user) => named.push((user, door)),
+                        None => violations.push(format!(
+                            "{rel}:{n}  names {door}, a door of {}; only {} may",
+                            row.home,
+                            row.users.join(" and ")
+                        )),
+                    }
+                }
+            }
+        }
+        for user in row.users.iter().filter(|user| !named.iter().any(|(who, _)| who == *user)) {
+            violations.push(format!("{user} is listed for {} and names none of them: take it off DOORS", row.doors.join(", ")));
+        }
+        for door in row.doors.iter().filter(|door| !named.iter().any(|(_, what)| what == *door)) {
+            violations.push(format!("{door} is named by nobody it is listed for: take the door away, or its name off DOORS"));
+        }
+        if violations.is_empty() {
+            outcome.held.push(format!(
+                "key-reach-check: OK — outside {} and tests, only {} names {}.",
+                row.home,
+                row.users.join(" and "),
+                row.doors.join(", ")
+            ));
+        } else {
+            outcome.hints.push(row.hint);
+        }
+        outcome.violations.extend(violations);
+    }
+    outcome
+}
+
 /// Hold every caller row to the tree under `root`.
 pub fn check_callers(root: &Path, rows: &[CallerRow]) -> Outcome {
+    hold_callers(rows, &sources_under(root))
+}
+
+/// Every `.rs` file of the trees [`ROOTS`] lists under `root`: its path from there, and its text.
+fn sources_under(root: &Path) -> Vec<(String, String)> {
     let mut files: Vec<PathBuf> = Vec::new();
     for tree in ROOTS {
         let dir = root.join(tree);
@@ -301,15 +438,14 @@ pub fn check_callers(root: &Path, rows: &[CallerRow]) -> Outcome {
             crate::collect_files(&dir, &mut files);
         }
     }
-    let sources: Vec<(String, String)> = files
+    files
         .iter()
         .filter(|f| f.extension().is_some_and(|e| e == "rs"))
         .filter_map(|f| {
             let rel = f.strip_prefix(root).unwrap_or(f).to_string_lossy().replace(std::path::MAIN_SEPARATOR, "/");
             Some((rel.trim_start_matches("./").to_string(), std::fs::read_to_string(f).ok()?))
         })
-        .collect();
-    hold_callers(rows, &sources)
+        .collect()
 }
 
 /// Whether `path` is a test's own file: under a `tests` or `benches` directory, or `tests.rs`.
@@ -404,10 +540,11 @@ pub struct Outcome {
 /// Run the check from the workspace root and exit 1 on any violation.
 pub fn run() {
     let mut outcome = check(Path::new("."), ROWS);
-    let callers = check_callers(Path::new("."), CALLERS);
-    outcome.held.extend(callers.held);
-    outcome.violations.extend(callers.violations);
-    outcome.hints.extend(callers.hints);
+    for more in [check_callers(Path::new("."), CALLERS), check_doors(Path::new("."), DOORS)] {
+        outcome.held.extend(more.held);
+        outcome.violations.extend(more.violations);
+        outcome.hints.extend(more.hints);
+    }
     for line in &outcome.held {
         println!("{line}");
     }
@@ -1049,6 +1186,64 @@ mod tests {
         tree[1].1 = "fn renamed(k: &Kept) { k.sign_it() }\n".to_string();
         let gone = hold_callers(&[CALLER], &tree).violations;
         assert!(gone.iter().any(|v| v.contains("the caller moved or is gone")), "{gone:?}");
+    }
+
+    /// The tree's doors, each defined in its home and named by each user listed for it.
+    fn doors(extra: &[(&str, &str)]) -> Vec<(String, String)> {
+        let mut out: Vec<(String, String)> = Vec::new();
+        for (n, row) in DOORS.iter().enumerate() {
+            let defined: String = row.doors.iter().map(|door| format!("pub fn {door}() {{}}\n")).collect();
+            out.push((format!("{}/src/{n}.rs", row.home), defined));
+            let named: String = row.doors.iter().map(|door| format!("    home::{door}();\n")).collect();
+            for user in row.users {
+                let file = if user.ends_with(".rs") { user.to_string() } else { format!("{user}/src/{n}.rs") };
+                out.push((file, format!("fn f() {{\n{named}}}\n")));
+            }
+        }
+        out.extend(extra.iter().map(|(rel, text)| (rel.to_string(), text.to_string())));
+        out
+    }
+
+    /// **A door is named by whose it is and by nobody else**: `kuserd` naming a vault's door or
+    /// the operator's is refused, as is `kvaultd` naming the removal of its own file, and the
+    /// command line outside the file a door is for. A comment, a string and a test may name one.
+    #[test]
+    fn a_door_named_by_another_crate_is_refused() {
+        let held = hold_doors(DOORS, &doors(&[
+            ("core/kuserd/src/lib.rs", "// custody_at_a_vault\nfn f() { say(\"the_operators_key\") }\n#[cfg(test)]\nmod tests {\n    fn t() { custody_at_a_vault() }\n}\n"),
+            ("core/kuserd/tests/it.rs", "fn t() { the_vaults_own_key() }\n"),
+        ]));
+        assert!(held.violations.is_empty(), "{:?}", held.violations);
+        assert_eq!(held.held.len(), DOORS.len());
+
+        let others = ["custody_at_a_vault", "the_vaults_own_key", "the_vaults_own_key_made", "new_for_a_vault", "the_operators_key", "how_it_is_kept"];
+        let elsewhere = [("core/kvaultd/src/lib.rs", "remove_an_earlier_builds_file"), ("client/cli/src/kotton.rs", "the_operators_key")];
+        for (file, door) in others.map(|door| ("core/kuserd/src/lib.rs", door)).into_iter().chain(elsewhere) {
+            let found = hold_doors(DOORS, &doors(&[(file, &format!("use home::{door};\n"))])).violations;
+            assert_eq!(found.len(), 1, "{door}: {found:?}");
+            assert!(found[0].starts_with(&format!("{file}:1  names {door}, a door of")), "{found:?}");
+        }
+    }
+
+    /// A row whose door is gone, or whose user no longer names it, fails.
+    #[test]
+    fn a_door_row_that_holds_nothing_fails() {
+        let tree = doors(&[]);
+        for row in DOORS {
+            let without_home: Vec<_> = tree.iter().filter(|(rel, _)| !rel.starts_with(row.home)).cloned().collect();
+            let found = hold_doors(&[*row], &without_home).violations;
+            assert!(found.iter().any(|v| v.contains("defines no")), "{found:?}");
+            let without_user: Vec<_> = tree.iter().filter(|(rel, _)| !rel.starts_with(row.users[0])).cloned().collect();
+            let found = hold_doors(&[*row], &without_user).violations;
+            assert!(found.iter().any(|v| v.contains("names none of them")), "{found:?}");
+        }
+    }
+
+    /// The tree as it is.
+    #[test]
+    fn the_door_rows_hold_on_the_tree() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        assert_eq!(check_doors(&root, DOORS).violations, Vec::<String>::new());
     }
 
     /// The tree's rows name files that are there.

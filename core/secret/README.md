@@ -17,6 +17,7 @@ shipped build can open, each door named for whose it is:
 | `custody_on_a_persons_device(base_dir)` | `kuserd`'s | custody over the device's store, and nothing beneath it |
 | `custody_at_a_vault(state_dir)` | `kvaultd`'s | custody over the device's store and the vault's file |
 | `the_vaults_own_key`, `the_vaults_own_key_made` | `kvaultd`'s, before it serves | one entry: the machine's key |
+| `remove_an_earlier_builds_file(base_dir)` | `kuserd`'s, at its start | nothing: it removes `system/secrets.json` unread |
 | `the_operators_key(base_dir)` | `kctl`'s | one entry: this machine's operator key |
 | `how_it_is_kept(base_dir)` | `device reset`'s and `daemon status`'s | how the store is kept, read with no key |
 
@@ -166,7 +167,9 @@ own; off Windows the TPM type is a stub that reports unavailable and errors on u
 has no device binding. A binding made with `create_with_credential`, where
 `supports_credential_policy()` says the platform can, puts the daily credential on the
 hardware key. `SecureEnclaveBinding` is built on every platform, but its enclave backend only
-when building for macOS, with a stub elsewhere; no gate builds for macOS (every workflow under
+when building for macOS, with a stub elsewhere, and it reports unavailable there too: on macOS
+the file alone until a run on a real machine settles the enclave. Asking whether a binding is
+available makes nothing on any platform. No gate builds for macOS (every workflow under
 `.github/workflows/` runs on `ubuntu-latest`), so no check here compiles or runs the enclave
 code. `CountingBinding`, an in-memory binding that counts wrong
 credentials, is compiled only under `cfg(test)` or the crate's `test-support` feature.

@@ -29,8 +29,8 @@ pub use device_store::{
     UNREAD_WAYS_ON,
 };
 pub use doors::{
-    custody_at_a_vault, custody_on_a_persons_device, how_it_is_kept, the_operators_key, the_vaults_own_key,
-    the_vaults_own_key_made, OneEntry,
+    custody_at_a_vault, custody_on_a_persons_device, how_it_is_kept, remove_an_earlier_builds_file,
+    the_operators_key, the_vaults_own_key, the_vaults_own_key_made, OneEntry,
 };
 pub use sealed_custody::{CopySecret, DeviceKeyCalls, DeviceKeyRoot, SealedCustody, DEFAULT_WINDOW_SECS};
 pub use secure_enclave_binding::SecureEnclaveBinding;

@@ -13,6 +13,7 @@
 //! | [`custody_at_a_vault`] | `kvaultd`'s | custody over the device's store and the vault's file |
 //! | [`the_vaults_own_key`], [`the_vaults_own_key_made`] | `kvaultd`'s, before it serves | one entry: the machine's key |
 //! | [`the_operators_key`] | `kctl`'s | one entry: this machine's operator key |
+//! | [`remove_an_earlier_builds_file`] | `kuserd`'s, at its start | nothing: it removes the file unread |
 //! | [`how_it_is_kept`] | `device reset`'s and `daemon status`'s | how the store is kept, read with no key |
 //!
 //! None answers an entry of a person's but custody, and custody holds a person's
@@ -82,6 +83,14 @@ pub fn the_vaults_own_key_made(state_dir: &Path) -> Result<OneEntry, DeviceStore
 /// ([`the_devices_store`]).
 pub fn the_operators_key(base_dir: &Path) -> Result<OneEntry, DeviceStoreError> {
     Ok(OneEntry { store: the_devices_store(base_dir)?, label: kdf_labels::device_operator_key() })
+}
+
+/// Remove `system/secrets.json` under a person's device's `base_dir`, where an earlier
+/// build kept entries in the clear and nothing reads now, without reading it. Whether
+/// anything was there. Never a vault's: `kvaultd` keeps its file there
+/// ([`custody_at_a_vault`]).
+pub fn remove_an_earlier_builds_file(base_dir: &Path) -> std::io::Result<bool> {
+    FileSecrets::remove_unread(base_dir)
 }
 
 /// How the device's store under `base_dir` is kept, read with no key: it derives
@@ -175,6 +184,27 @@ mod tests {
 
         std::fs::write(dir.path().join("system").join("secrets.json"), "not a store").unwrap();
         assert!(custody_at_a_vault(dir.path()).is_err(), "a file that does not read was taken for an empty one");
+    }
+
+    /// **An earlier build's file is removed unread**, with what a broken write left
+    /// beside it; the device's store stays, and where nothing is, nothing is made.
+    #[test]
+    fn an_earlier_builds_file_is_removed_unread() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(!remove_an_earlier_builds_file(dir.path()).unwrap());
+        assert!(!dir.path().join("system").exists());
+
+        drop(custody_on_a_persons_device(dir.path()).unwrap());
+        let system = dir.path().join("system");
+        for left in ["secrets.json", "secrets.json.tmp", "secrets.json.lock"] {
+            std::fs::write(system.join(left), "not a store").unwrap();
+        }
+        assert!(remove_an_earlier_builds_file(dir.path()).unwrap());
+        for left in ["secrets.json", "secrets.json.tmp", "secrets.json.lock"] {
+            assert!(!system.join(left).exists(), "{left}");
+        }
+        assert!(matches!(how_it_is_kept(dir.path()), HowKept::Kept { .. }));
+        assert!(!remove_an_earlier_builds_file(dir.path()).unwrap());
     }
 
     /// **A crate outside this one cannot name a bare store's constructor**: this

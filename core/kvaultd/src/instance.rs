@@ -1054,7 +1054,7 @@ pub(crate) mod tests {
 
     /// **A started vault serves with the key its line names, read from the
     /// device's store**, and keeps none of it among its other entries in
-    /// `system/secrets.json`.
+    /// `system/secrets.json`, which a start leaves as it found it.
     #[tokio::test]
     async fn a_started_vault_serves_with_the_key_in_its_devices_store() {
         let (_door_dir, door) = crate::control::tests::a_door();
@@ -1062,9 +1062,12 @@ pub(crate) mod tests {
         let line = create(base.path(), &a_key().1, String::new()).await.unwrap();
         let secrets: Arc<dyn SecretsStore + Send + Sync> =
             Arc::new(kotton_secret::FileSecrets::for_base_dir(base.path()).unwrap());
+        let pin = kotton_common::crypto::kdf_labels::sealed_mount_domain("avery", "photos");
+        secrets.set_secret(&pin, "7").unwrap();
         let vault = crate::Vault::new_with_base_and_secrets(base.path().to_owned(), door, Arc::clone(&secrets))
             .await
             .expect("a created vault starts");
+        assert_eq!(secrets.get_secret(&pin).unwrap().as_deref(), Some("7"), "the start took the vault's own entry");
         assert_eq!(vault.peer.runtime.machine_key_bytes(), line.key, "the vault serves with another key");
         assert!(
             kotton_device::runtime::stored_machine_key(secrets.as_ref()).unwrap().is_none(),

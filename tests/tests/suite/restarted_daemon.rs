@@ -575,7 +575,7 @@ async fn a_rotated_key_is_still_the_key_after_a_restart_and_an_unlock() {
 
 /// **An install started with nobody unlocked holds the machine's key in the
 /// device's store, and makes no other store**, and a restart reads the same key
-/// from there.
+/// from there. The file an earlier build left is gone once the restart serves.
 ///
 /// A real `kuserd`, over a base directory of its own, with `KOTTON_SECRETS=file`:
 /// the one value it starts under, which chooses nothing.
@@ -631,6 +631,9 @@ async fn an_install_started_with_nobody_unlocked_keeps_the_machines_key_in_the_d
     let other = base.join("system").join("secrets.json");
     let mut kept = None;
     for start_number in 1..=2 {
+        if start_number == 2 {
+            std::fs::write(&other, "an earlier build's").unwrap();
+        }
         let mut child = start();
         crate::common::wait_for_daemon(&endpoint, "kuserd over the device's store").await;
         let in_store = devices.get_secret(&machine).map_err(|e| e.to_string());
@@ -641,7 +644,7 @@ async fn an_install_started_with_nobody_unlocked_keeps_the_machines_key_in_the_d
             matches!(&in_store, Ok(Some(_))),
             "start {start_number}: the device's store holds no machine's key: {in_store:?}"
         );
-        assert!(!other_made, "start {start_number}: a store beside the device's was made at {}", other.display());
+        assert!(!other_made, "start {start_number}: a store beside the device's is at {}", other.display());
         match &kept {
             None => kept = Some(in_store),
             Some(first) => assert_eq!(&in_store, first, "the restart holds another machine's key"),

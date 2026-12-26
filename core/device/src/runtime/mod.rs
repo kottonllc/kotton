@@ -739,9 +739,8 @@ mod tests {
 
     /// **The runtime keeps the machine's key in the device's store.** Started
     /// where the install holds nothing, it makes the store and the key in it, and the
-    /// key it holds is the store's: a second runtime over the same directory,
-    /// whose other store is new and empty (a throwaway root's is in-process),
-    /// holds the same key.
+    /// key it holds is the store's: a second runtime over the same directory holds
+    /// the same key.
     #[tokio::test]
     async fn a_runtime_keeps_its_machine_key_in_the_devices_store() {
         use kotton_common::crypto::kdf_labels;

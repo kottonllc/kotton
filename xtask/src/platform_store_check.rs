@@ -18,17 +18,21 @@
 //!   framework, and the Windows bindings with their credentials feature on) is refused by who
 //!   declares it. TLS asks the operating system which certificate authorities it trusts, and the
 //!   crates that ask are [`TRUST_READERS`]; any other package that declares one, a crate of this
-//!   repository first, is refused. The generated `workspace-hack`, which repeats what others
+//!   repository first, is refused. A feature is read where the dependency asks for it and, in a
+//!   crate of this repository, where its own `[features]` table turns it on
+//!   (`"windows-sys/Win32_Security_Credentials"`). The generated `workspace-hack`, which repeats what others
 //!   asked for and holds no code, is not read for these.
 //!
 //! **The code**, since a crate can call an operating system's library with no dependency to
 //! declare: a file under [`crate::key_reach_check::ROOTS`] that names one of the calls of such a
-//! store ([`CALLS`]) outside a comment is refused, except the hardware bindings, [`BINDINGS`],
-//! each with the calls it makes. A binding listed that no longer makes one is refused too, so the
+//! store, or one that makes or opens a key the operating system keeps ([`CALLS`]), outside a
+//! comment is refused, except the hardware bindings, [`BINDINGS`], each with the calls it makes. A binding listed that no longer makes one is refused too, so the
 //! list only says what is so.
 //!
-//! What it does not see: a store reached by running another program, and a call spelled by a
-//! macro.
+//! What it does not see: a store reached by running another program or over a general message
+//! bus; a call spelled by a macro, or named in a string (a `link_name`, or a symbol looked up at
+//! run time); a call [`CALLS`] does not list; and a feature another project's package turns on
+//! from its own `[features]` table.
 //!
 //! It fails closed: metadata cargo does not give, or that names no crate of this repository, is a
 //! failure and never a pass.
@@ -76,7 +80,8 @@ const TRUST_READERS: &[&str] = &["rustls-native-certs", "rustls-platform-verifie
 /// The generated crate that repeats the features others asked for.
 const HACK: &str = "workspace-hack";
 
-/// Calls of an operating system's secret store, as its own library names them.
+/// Calls of an operating system's secret store, and those that make or open a key it keeps by
+/// name, as its own library names them.
 const CALLS: &[&str] = &[
     "SecItemAdd",
     "SecItemUpdate",
@@ -95,12 +100,18 @@ const CALLS: &[&str] = &[
     "SYS_request_key",
     "secret_password_store_sync",
     "secret_password_lookup_sync",
+    "NCryptCreatePersistedKey",
+    "NCryptOpenKey",
+    "SecKeyCreateRandomKey",
 ];
 
-/// The hardware bindings: a file, and the calls it makes. The Secure Enclave's keys are named
-/// through the same library as macOS's store, and the binding looks up its own key by it.
-const BINDINGS: &[(&str, &[&str])] =
-    &[("core/secret/src/provider/secure_enclave_binding.rs", &["SecItemCopyMatching"])];
+/// The hardware bindings: a file, and the calls it makes. Each makes a key the hardware holds
+/// and opens it again: the TPM's by its name in Windows' provider, the Secure Enclave's through
+/// the same library as macOS's store, where the binding looks up its own key.
+const BINDINGS: &[(&str, &[&str])] = &[
+    ("core/secret/src/provider/tpm_binding.rs", &["NCryptCreatePersistedKey", "NCryptOpenKey"]),
+    ("core/secret/src/provider/secure_enclave_binding.rs", &["SecItemCopyMatching", "SecKeyCreateRandomKey"]),
+];
 
 /// Everything refused in one workspace's metadata, or why nothing was read.
 fn dependencies_refused(metadata: &Value) -> Result<BTreeSet<String>, String> {
@@ -117,7 +128,17 @@ fn dependencies_refused(metadata: &Value) -> Result<BTreeSet<String>, String> {
         for dependency in package["dependencies"].as_array().ok_or_else(|| format!("{name} lists no dependencies"))? {
             // The package's own name, whatever the manifest renames it to.
             let on = dependency["name"].as_str().ok_or_else(|| format!("a dependency of {name} has no name"))?;
-            let with: Vec<&str> = dependency["features"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+            let mut with: Vec<&str> = dependency["features"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+            if is_ours {
+                // `name = ["<dependency>/<feature>"]`, the dependency as the manifest calls it.
+                let called = dependency["rename"].as_str().unwrap_or(on);
+                let table = package["features"].as_object().into_iter().flat_map(|table| table.values());
+                let turned_on = table.filter_map(Value::as_array).flatten().filter_map(Value::as_str);
+                with.extend(turned_on.filter_map(|asked| {
+                    let (dependency, feature) = asked.split_once('/')?;
+                    (dependency.trim_end_matches('?') == called).then_some(feature)
+                }));
+            }
             if is_ours && STORES.contains(&on) {
                 refused.insert(format!("{name} depends on {on}"));
             }
@@ -204,7 +225,7 @@ pub fn run() {
         }
         Ok(refused) if refused.is_empty() => println!(
             "platform-store-check: OK: no crate here reaches an operating system's secret store, on any target; \
-             {} read the certificate authorities, and {} is a hardware binding.",
+             {} read the certificate authorities, and the hardware bindings are {}.",
             TRUST_READERS.join(", "),
             BINDINGS.iter().map(|(file, _)| *file).collect::<Vec<_>>().join(", ")
         ),
@@ -269,6 +290,36 @@ mod tests {
         // The Windows bindings without that feature are no store.
         let plain = vec![package("kotton-ipc", true, json!([on("windows-sys", &["Win32_Security"])]))];
         assert_eq!(refused(plain), Vec::<String>::new());
+    }
+
+    /// **A feature turned on from a crate's own `[features]` table is read as if its dependency
+    /// line asked for it**, under the name the manifest calls the dependency by, weak or not;
+    /// another dependency's feature of that name, and another feature, are not.
+    #[test]
+    fn a_credentials_feature_turned_on_from_the_features_table_is_refused() {
+        let said = |dependency: Value, asked: &str| {
+            let mut ours = package("kotton-secret", true, json!([dependency]));
+            ours["features"] = json!({ "default": [], "keep": ["dep:other", asked] });
+            refused(vec![ours])
+        };
+        let renamed = || on("windows-sys", &["Win32_Security"]);
+        let plain = || json!({ "name": "windows-sys", "rename": null, "features": [] });
+        for (dependency, asked) in [
+            (plain(), "windows-sys/Win32_Security_Credentials"),
+            (plain(), "windows-sys?/Win32_Security_Credentials"),
+            (renamed(), "other/Win32_Security_Credentials"),
+        ] {
+            let found = said(dependency, asked);
+            assert_eq!(found.len(), 1, "{asked}: {found:?}");
+            assert!(found[0].starts_with("kotton-secret depends on windows-sys"), "{found:?}");
+        }
+        for (dependency, asked) in [
+            (plain(), "windows-sys/Win32_Security"),
+            (plain(), "other/Win32_Security_Credentials"),
+            (renamed(), "windows-sys/Win32_Security_Credentials"),
+        ] {
+            assert_eq!(said(dependency, asked), Vec::<String>::new(), "{asked}");
+        }
     }
 
     /// Metadata that names no package, or none of this repository's, measures nothing.
