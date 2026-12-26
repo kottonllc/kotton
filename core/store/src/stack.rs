@@ -223,8 +223,8 @@ impl ObjectStorage for ArcStore {
     async fn put(&self, key: &std::path::Path, data: &[u8]) -> ObjectStorageResult<()> {
         self.0.put(key, data).await
     }
-    // Forwarded, not defaulted: the defaults would re-derive a range and a
-    // streaming ingest from *this* wrapper's whole-object view, throwing away
+    // Forwarded, not defaulted: the defaults would re-derive a range, a page and
+    // a streaming ingest from *this* wrapper's whole-object view, throwing away
     // whatever the erased store can actually do.
     async fn get_range(
         &self,
@@ -233,6 +233,12 @@ impl ObjectStorage for ArcStore {
         length: u64,
     ) -> ObjectStorageResult<(bytes::Bytes, u64)> {
         self.0.get_range(key, offset, length).await
+    }
+    async fn opened_whole(&self, key: &std::path::Path) -> ObjectStorageResult<Option<u64>> {
+        self.0.opened_whole(key).await
+    }
+    async fn list_page(&self, dir: &std::path::Path, after: Option<&str>, limit: usize) -> ObjectStorageResult<Vec<ObjectMetadata>> {
+        self.0.list_page(dir, after, limit).await
     }
     async fn begin_stream(
         &self,

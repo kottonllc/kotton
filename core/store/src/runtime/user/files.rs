@@ -63,6 +63,12 @@ pub struct DirChild {
     pub modified: Option<u64>,
 }
 
+impl From<kotton_sys::store::ObjectMetadata> for DirChild {
+    fn from(child: kotton_sys::store::ObjectMetadata) -> Self {
+        Self { name: child.key, is_dir: child.is_dir, size: child.size, modified: child.modified }
+    }
+}
+
 /// What a path names in a person's tree, as [`UserStore::path_kind`] answers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PathKind {
@@ -252,6 +258,17 @@ impl UserStore {
         self.person_door(path).fs().read_range(path, offset, length).await
     }
 
+    /// The size of the file a ranged read of `path` opens whole, or `None` where the read opens
+    /// only the pieces its range touches, as it does of a packed file. It opens nothing.
+    pub async fn opened_whole(&self, path: &str) -> Result<Option<u64>> {
+        let door = self.person_door(path);
+        let key = door.fs().key(path);
+        door.storage()
+            .opened_whole(std::path::Path::new(&key))
+            .await
+            .map_err(|e| anyhow!("Failed to look up '{path}': {e}"))
+    }
+
     /// Begin writing a file as a stream, or `None` from a store that can only
     /// take an object whole.
     ///
@@ -349,50 +366,29 @@ impl UserStore {
         // nothing of the daemon's does. Through a naming door (a peer) the far
         // side answers in the person's own paths, and the root's rows begin at
         // the top.
-        let key = key.trim_matches('/');
-        let base = if key.is_empty() { String::new() } else { format!("{key}/") };
-        let mut children: std::collections::BTreeMap<String, DirChild> =
-            std::collections::BTreeMap::new();
-        let mut made = false;
-        for meta in listed {
-            let full = meta.key.trim_start_matches('/').trim_end_matches('/');
-            let Some(rest) = full.strip_prefix(base.as_str()) else {
-                continue;
-            };
-            if rest.is_empty() {
-                continue;
-            }
-            if rest == crate::fs_view::FOLDER_ENTRY {
-                made = true;
-                continue;
-            }
-            match rest.split_once('/') {
-                Some((name, _)) => {
-                    children
-                        .entry(name.to_string())
-                        .or_insert_with(|| DirChild {
-                            name: name.to_string(),
-                            is_dir: true,
-                            size: 0,
-                            modified: None,
-                        });
-                }
-                None => {
-                    // A file and a directory of one name cannot both exist in
-                    // one store key space; the file is the object, so it wins.
-                    children.insert(
-                        rest.to_string(),
-                        DirChild {
-                            name: rest.to_string(),
-                            is_dir: meta.is_dir,
-                            size: if meta.is_dir { 0 } else { meta.size },
-                            modified: if meta.is_dir { None } else { meta.modified },
-                        },
-                    );
-                }
-            }
-        }
-        Ok((children.into_values().collect(), made))
+        let mut children = kotton_sys::store::children_of(&key, listed);
+        let made = children.remove(crate::fs_view::FOLDER_ENTRY).is_some();
+        Ok((children.into_values().map(DirChild::from).collect(), made))
+    }
+
+    /// The first `limit` children of `dir` whose names come after `after`, in the order of the
+    /// bytes of their names: a page of [`Self::list_children`].
+    ///
+    /// In the store on this device a page costs what it asks for of what is packed, and is
+    /// refused where more than [`LOOSE_IN_A_PAGE`](crate::packed::LOOSE_IN_A_PAGE) beneath
+    /// `dir` is not packed yet. A mount that is another kind of store lists the folder whole.
+    pub async fn list_children_page(&self, dir: &str, after: Option<&str>, limit: usize) -> Result<Vec<DirChild>> {
+        let door = self.person_door(dir);
+        let key = door.fs().key(dir);
+        // One more than was asked for, since the folder's own entry may be among them.
+        let mut page = door
+            .storage()
+            .list_page(std::path::Path::new(&key), after, limit.saturating_add(1))
+            .await
+            .map_err(|e| anyhow!("Failed to list '{dir}': {e}"))?;
+        page.retain(|child| child.key != crate::fs_view::FOLDER_ENTRY);
+        page.truncate(limit);
+        Ok(page.into_iter().map(DirChild::from).collect())
     }
 
     /// Whether `path` names a file, a directory, or nothing in this person's

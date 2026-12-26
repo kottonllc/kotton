@@ -18,6 +18,7 @@ pub use key::{NotCanonical, StorageKey};
 use std::collections::BTreeMap;
 use async_trait::async_trait;
 use bytes::Bytes;
+use std::ops::Bound;
 use std::path::Path;
 use std::sync::Arc;
 use thiserror::Error;
@@ -197,6 +198,51 @@ pub struct ObjectMetadata {
     pub modified: Option<u64>,
 }
 
+impl ObjectMetadata {
+    /// A directory, for which a store keeps no size and no time.
+    pub fn directory(name: &str) -> Self {
+        Self { key: name.to_owned(), is_dir: true, size: 0, modified: None }
+    }
+}
+
+/// The immediate children of `dir` in `listed`, a listing of it at any depth, by name: each
+/// under its own name, one segment. What lies deeper names the directory it is in.
+///
+/// A file and a directory of one name cannot both exist in one store key space; the file is
+/// the object, so it wins.
+pub fn children_of(dir: &str, listed: Vec<ObjectMetadata>) -> BTreeMap<String, ObjectMetadata> {
+    let dir = dir.trim_matches('/');
+    let base = if dir.is_empty() { String::new() } else { format!("{dir}/") };
+    let mut children = BTreeMap::new();
+    for meta in listed {
+        let full = meta.key.trim_start_matches('/').trim_end_matches('/');
+        let Some(rest) = full.strip_prefix(base.as_str()).filter(|rest| !rest.is_empty()) else {
+            continue;
+        };
+        match rest.split_once('/') {
+            Some((name, _)) => {
+                children.entry(name.to_owned()).or_insert_with(|| ObjectMetadata::directory(name));
+            }
+            None if meta.is_dir => {
+                children.insert(rest.to_owned(), ObjectMetadata::directory(rest));
+            }
+            None => {
+                children.insert(rest.to_owned(), ObjectMetadata { key: rest.to_owned(), ..meta });
+            }
+        }
+    }
+    children
+}
+
+/// The children whose names come after `after`, in order, or all of them.
+pub fn names_after<'a>(
+    children: &'a BTreeMap<String, ObjectMetadata>,
+    after: Option<&'a str>,
+) -> impl Iterator<Item = &'a ObjectMetadata> {
+    let from = after.map_or(Bound::Unbounded, Bound::Excluded);
+    children.range::<str, _>((from, Bound::Unbounded)).map(|(_, meta)| meta)
+}
+
 /// Abstraction for object storage operations
 ///
 /// Implementations provide different storage backends:
@@ -319,6 +365,34 @@ pub trait ObjectStorage: Send + Sync {
         let start = offset.min(total) as usize;
         let end = offset.saturating_add(length).min(total) as usize;
         Ok((whole.slice(start..end), total))
+    }
+
+    /// The size of the object a ranged read of `key` opens whole, or `None` where it opens
+    /// only the pieces the range touches. `None` too where nothing is kept at `key`.
+    ///
+    /// For a caller that bounds what one range may cost. It reads no object. The default is
+    /// [`get_range`](Self::get_range)'s: every object is opened whole.
+    async fn opened_whole(&self, key: &Path) -> ObjectStorageResult<Option<u64>> {
+        match self.metadata(key).await {
+            Ok(meta) => Ok(Some(meta.size)),
+            Err(ObjectStorageError::NotFound(_)) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// The first `limit` immediate children of `dir` whose names come after `after`, in the
+    /// order of the bytes of their names, each under its own name as [`children_of`] folds it.
+    ///
+    /// The default lists `dir` whole and cuts it. A store that keeps its names in order
+    /// overrides it.
+    async fn list_page(
+        &self,
+        dir: &Path,
+        after: Option<&str>,
+        limit: usize,
+    ) -> ObjectStorageResult<Vec<ObjectMetadata>> {
+        let children = children_of(&dir.to_string_lossy(), self.list(dir).await?);
+        Ok(names_after(&children, after).take(limit).cloned().collect())
     }
 
     /// Begin writing an object as a **stream**, or report that this store has

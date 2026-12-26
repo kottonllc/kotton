@@ -287,10 +287,12 @@ use kotton_sys::store::{
     ObjectStorageResult, PackSummary, ReconcileSummary, RecordSegmentView, ScanRecovery,
     SealedObjectAccess, SnapshotSummary, SyncableStore,
 };
-use kotton_sys::store::Backing;
+use kotton_sys::store::{children_of, names_after, Backing};
 use rand::RngCore as _;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::cmp::Ordering;
+use std::ops::Bound;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
@@ -510,6 +512,102 @@ pub struct LooseEntry {
     pub modified: Option<u64>,
 }
 
+/// The most a listing may open to name what it lists.
+#[derive(Debug, Clone, Copy)]
+pub struct Within {
+    /// Objects.
+    pub count: usize,
+    /// The bytes of them all, as they rest.
+    pub bytes: u64,
+}
+
+/// What one page of a folder may open of what is loose beneath it.
+///
+/// It is room for what is written between two packing passes, which run on every mount about
+/// once an hour: opening this much takes a second or two, where a call an app makes may take
+/// thirty.
+pub const LOOSE_IN_A_PAGE: Within = Within { count: 4096, bytes: 512 * 1024 * 1024 };
+
+impl Within {
+    /// Refuse `count` objects of `bytes` in all where they are more than this.
+    pub(crate) fn admits(self, count: usize, bytes: u64) -> ObjectStorageResult<()> {
+        if count <= self.count && bytes <= self.bytes {
+            return Ok(());
+        }
+        Err(ObjectStorageError::BackendError(format!(
+            "over the limit: a page is listed with at most {} files, of {} bytes in all, beneath the folder not yet packed",
+            self.count, self.bytes
+        )))
+    }
+}
+
+/// The children of one folder as a manifest names them, found by seeking in its order.
+struct PackedChildren<'a> {
+    files: &'a BTreeMap<String, FileEntry>,
+    /// Files the manifest names and the store no longer has.
+    deleted: &'a BTreeMap<String, u64>,
+    /// The folder's key and a `/`, or nothing for the root.
+    base: String,
+    /// Whether a name is a directory that holds something, for each asked about, so that one
+    /// whose files are all deleted is passed over once.
+    holds: HashMap<String, bool>,
+}
+
+impl PackedChildren<'_> {
+    /// The first file kept at or after `from`, by its path beneath the folder.
+    fn first(&self, from: Bound<String>) -> Option<&str> {
+        self.files
+            .range((from, Bound::Unbounded))
+            .map(|(path, _)| path.as_str())
+            .take_while(|path| path.starts_with(&self.base))
+            .find(|path| !self.deleted.contains_key(*path))
+            .map(|path| &path[self.base.len()..])
+    }
+
+    fn is_a_directory(&mut self, name: &str) -> bool {
+        if let Some(&known) = self.holds.get(name) {
+            return known;
+        }
+        let within = format!("{}{name}/", self.base);
+        let holds = self
+            .files
+            .range(within.clone()..)
+            .take_while(|(path, _)| path.starts_with(&within))
+            .any(|(path, _)| !self.deleted.contains_key(path));
+        self.holds.insert(name.to_owned(), holds);
+        holds
+    }
+
+    /// The child whose name comes first after `name`, or first of all.
+    ///
+    /// Paths are not in the order of the names they begin with: `a.md` is before `a/b`, and
+    /// the name `a` is before both. So the first path past `name` gives the first segment it
+    /// could be, and a directory whose name that segment begins with is asked for first.
+    fn after(&mut self, name: Option<&str>) -> Option<ObjectMetadata> {
+        let mut from = Bound::Excluded(format!("{}{}", self.base, name.unwrap_or_default()));
+        let segment = loop {
+            let path = self.first(from)?;
+            let segment = path.split('/').next().unwrap_or(path);
+            if name.is_none_or(|name| segment > name) {
+                break segment.to_owned();
+            }
+            // In a directory already passed. `0` is the byte after `/`.
+            from = Bound::Included(format!("{}{segment}0", self.base));
+        };
+        for (at, _) in segment.char_indices().filter(|(at, next)| *at > 0 && *next < '/') {
+            let shorter = &segment[..at];
+            if name.is_none_or(|name| shorter > name) && self.is_a_directory(shorter) {
+                return Some(ObjectMetadata::directory(shorter));
+            }
+        }
+        let path = format!("{}{segment}", self.base);
+        Some(match self.files.get(&path).filter(|_| !self.deleted.contains_key(&path)) {
+            Some(file) => ObjectMetadata { key: segment, is_dir: false, size: file.size, modified: file.modified },
+            None => ObjectMetadata::directory(&segment),
+        })
+    }
+}
+
 /// A store whose loose objects can be enumerated with their logical names —
 /// what the packer consumes.
 ///
@@ -520,6 +618,10 @@ pub struct LooseEntry {
 pub trait LooseObjectSource: ObjectStorage + SealedObjectAccess {
     /// Every loose object: logical path, true size, modified time.
     async fn list_loose(&self) -> ObjectStorageResult<Vec<LooseEntry>>;
+
+    /// [`ObjectStorage::list`], refused where what lies beneath `prefix` is more than `most`.
+    /// It is measured from the listing, so a refusal opens no object.
+    async fn list_within(&self, prefix: &Path, most: Within) -> ObjectStorageResult<Vec<ObjectMetadata>>;
 
     /// Whether this store's own shelf holds an object under the **storage**
     /// key `key`, the key space `get_sealed` addresses. It reads no object,
@@ -4482,6 +4584,53 @@ impl<S: LooseObjectSource + 'static> ObjectStorage for PackedObjectStorage<S> {
         Ok((bytes, entry.size))
     }
 
+    /// A loose object is one envelope, opened whole; a packed one is read by its chunks.
+    async fn opened_whole(&self, key: &Path) -> ObjectStorageResult<Option<u64>> {
+        self.inner.opened_whole(key).await
+    }
+
+    /// A page out of the manifest, whose names are in order, with what is loose beneath `dir`
+    /// merged in: a loose entry wins over a packed one, as in [`list`](ObjectStorage::list).
+    ///
+    /// The manifest is held in memory and sought in, so what is packed costs what was asked.
+    /// The name of what is loose is inside its seal, so all of it beneath `dir` is opened for
+    /// each page, up to [`LOOSE_IN_A_PAGE`]. Past that the page is refused.
+    async fn list_page(
+        &self,
+        dir: &Path,
+        after: Option<&str>,
+        limit: usize,
+    ) -> ObjectStorageResult<Vec<ObjectMetadata>> {
+        let canon = Self::canon(dir);
+        let loose = children_of(&canon, self.inner.list_within(dir, LOOSE_IN_A_PAGE).await?);
+        let manifest = self.manifest().await?;
+        let tombs = self.load_tombstones().await?;
+        let mut packed = manifest.as_ref().map(|(_, manifest)| PackedChildren {
+            files: &manifest.files,
+            deleted: &tombs.deleted,
+            base: if canon.is_empty() { canon } else { format!("{canon}/") },
+            holds: HashMap::new(),
+        });
+        let mut page: Vec<ObjectMetadata> = Vec::new();
+        while page.len() < limit {
+            let at = page.last().map(|last| last.key.as_str()).or(after);
+            let loose = names_after(&loose, at).next().cloned();
+            let packed = packed.as_mut().and_then(|packed| packed.after(at));
+            page.push(match (loose, packed) {
+                (None, None) => break,
+                (Some(only), None) | (None, Some(only)) => only,
+                (Some(loose), Some(packed)) => match loose.key.cmp(&packed.key) {
+                    Ordering::Less => loose,
+                    Ordering::Greater => packed,
+                    // The file, where one of them is.
+                    Ordering::Equal if loose.is_dir => packed,
+                    Ordering::Equal => loose,
+                },
+            });
+        }
+        Ok(page)
+    }
+
     /// Writes always land loose (the loose-then-pack model).
     ///
     /// A put on a path a packing pass in flight decides takes it out of the
@@ -4962,6 +5111,12 @@ impl<S: LooseObjectSource + 'static> ObjectStorage for RetiringTree<S> {
     async fn get_range(&self, key: &Path, offset: u64, length: u64) -> ObjectStorageResult<(Bytes, u64)> {
         self.store.get_range(key, offset, length).await
     }
+    async fn opened_whole(&self, key: &Path) -> ObjectStorageResult<Option<u64>> {
+        self.store.opened_whole(key).await
+    }
+    async fn list_page(&self, dir: &Path, after: Option<&str>, limit: usize) -> ObjectStorageResult<Vec<ObjectMetadata>> {
+        self.store.list_page(dir, after, limit).await
+    }
     async fn put(&self, key: &Path, _data: &[u8]) -> ObjectStorageResult<()> {
         Err(Self::refused("put", Some(key)))
     }
@@ -5250,6 +5405,18 @@ impl<S: LooseObjectSource + 'static> ObjectStorage for StandingStore<S> {
             None => self.store.get_range(key, offset, length).await,
         }
     }
+    async fn opened_whole(&self, key: &Path) -> ObjectStorageResult<Option<u64>> {
+        match self.opening().await? {
+            Some(tree) => tree.opened_whole(key).await,
+            None => self.store.opened_whole(key).await,
+        }
+    }
+    async fn list_page(&self, dir: &Path, after: Option<&str>, limit: usize) -> ObjectStorageResult<Vec<ObjectMetadata>> {
+        match self.opening().await? {
+            Some(tree) => tree.list_page(dir, after, limit).await,
+            None => self.store.list_page(dir, after, limit).await,
+        }
+    }
     async fn put(&self, key: &Path, data: &[u8]) -> ObjectStorageResult<()> {
         match self.opening().await? {
             Some(_) => Err(Self::refused("put", Some(key))),
@@ -5518,6 +5685,96 @@ mod tests {
             s.get(key).await,
             Err(ObjectStorageError::NotFound(_))
         ));
+    }
+
+    // ── a page of a folder ──────────────────────────────────────────────────
+
+    /// **A page is the listing's own fold, cut**, whatever is packed, deleted since or written
+    /// since. The names hold every byte that sorts before `/`, where the order of paths is not
+    /// the order of names.
+    #[tokio::test]
+    async fn the_pages_of_a_folder_are_its_listing_whatever_is_packed() {
+        let s = store();
+        let segments = ["a", "a-b", "a.md", "a b", "a!", "a0", "ab", "é", "b", "b-1", "."];
+        let mut state = 7u64;
+        let mut pick = |of: usize| {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (state >> 33) as usize % of
+        };
+        for round in 0..4 {
+            for _ in 0..40 {
+                let depth = 1 + pick(3);
+                let path: Vec<&str> = (0..depth).map(|_| segments[pick(segments.len() - 1)]).collect();
+                let path = format!("top/{}", path.join("/"));
+                if pick(3) == 0 {
+                    let _ = s.delete(Path::new(&path)).await;
+                } else {
+                    s.put(Path::new(&path), &[round]).await.unwrap();
+                }
+            }
+            s.put(Path::new("topmost/x"), b"beside it").await.unwrap();
+            for packed in [false, true] {
+                if packed {
+                    s.pack_loose().await.unwrap();
+                    let _ = s.delete(Path::new("top/a/a")).await;
+                }
+                for dir in ["top", "top/a", "", "top/none"] {
+                    let whole = children_of(dir, s.list(Path::new(dir)).await.unwrap());
+                    let whole: Vec<_> = whole.values().map(|m| (m.key.clone(), m.is_dir, m.size)).collect();
+                    for limit in [1, 3, 100] {
+                        let mut paged = Vec::new();
+                        loop {
+                            let after = paged.last().map(|(name, _, _): &(String, bool, u64)| name.clone());
+                            let page = s.list_page(Path::new(dir), after.as_deref(), limit).await.unwrap();
+                            let last = page.len() < limit;
+                            paged.extend(page.into_iter().map(|m| (m.key, m.is_dir, m.size)));
+                            if last {
+                                break;
+                            }
+                        }
+                        assert_eq!(paged, whole, "{dir:?} in pages of {limit}, packed: {packed}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// **A page past what it may open is refused with nothing opened**, by the count and by the
+    /// bytes, and is answered once the folder is packed.
+    #[tokio::test]
+    async fn a_page_over_what_it_may_open_is_refused_until_it_is_packed() {
+        let s = store();
+        for name in ["a", "b", "deep/c"] {
+            s.put(Path::new(&format!("top/{name}")), &[1; 100]).await.unwrap();
+        }
+        let all = Within { count: 3, bytes: 3 * 1024 };
+        assert_eq!(s.inner.list_within(Path::new("top"), all).await.unwrap().len(), 3);
+        for less in [Within { count: 2, ..all }, Within { bytes: 300, ..all }] {
+            let why = s.inner.list_within(Path::new("top"), less).await.unwrap_err().to_string();
+            assert!(why.contains("over the limit: ") && why.contains(&less.bytes.to_string()), "{why}");
+        }
+
+        let folder = Path::new("many");
+        for n in 0..=LOOSE_IN_A_PAGE.count {
+            s.put(&folder.join(n.to_string()), b"").await.unwrap();
+        }
+        s.list_page(folder, None, 1).await.expect_err("one file over");
+        s.list_page(Path::new("top"), None, 1).await.expect("the count is the folder's own");
+        s.pack_loose().await.unwrap();
+        assert_eq!(s.list_page(folder, None, 1).await.unwrap()[0].key, "0");
+    }
+
+    /// A loose file is opened whole for a range of it, and a packed one is not.
+    #[tokio::test]
+    async fn only_a_loose_file_is_opened_whole_for_a_range() {
+        let s = store();
+        let key = Path::new("notes/a.md");
+        assert_eq!(s.opened_whole(key).await.unwrap(), None, "there is nothing to open");
+        s.put(key, b"hello").await.unwrap();
+        assert_eq!(s.opened_whole(key).await.unwrap(), Some(5));
+        s.pack_loose().await.unwrap();
+        assert_eq!(s.opened_whole(key).await.unwrap(), None);
+        assert_eq!(s.get_range(key, 1, 3).await.unwrap(), (Bytes::from_static(b"ell"), 5));
     }
 
     // ── the pack pass ───────────────────────────────────────────────────────

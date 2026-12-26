@@ -45,9 +45,8 @@
 //! # Not bounded here
 //!
 //! A write is still one call that carries a whole file, so a file over [`FRAME_MAX`]'s share
-//! is not an app's to write. What the store opens to answer a call is the store's: a file not
-//! yet packed is opened whole for each range of it, and a folder is listed whole for each
-//! page of it. Neither is in the sums.
+//! is not an app's to write. What the store opens to answer a call is the daemon's to bound,
+//! and is not in the sums: `docs/window.md` has its caps.
 //!
 //! `KOTTON_GUEST_CALL_DEADLINE_MS` (30 000 unset) and `KOTTON_GUEST_MEMORY_MAX_MB` (256
 //! unset) set the first two. The rest are constants and not settings.

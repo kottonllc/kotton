@@ -76,6 +76,8 @@ constants in `core/wasm/src/limits.rs`; the daemon's are beside `MAX_RUNNER_STDO
 | Handles an app holds at once: surfaces, directories, roots, streams | 4096 | the call answers an error, or stops the app where the contract has none to give |
 | Bytes one file read asks for | 4 MiB | `read` answers an error |
 | Entries one listing asks for | 1024, and 4 MiB of names | `list-entries` answers an error |
+| A file not yet packed that a read opens | 64 MiB | `read` answers an error until the file is packed |
+| Files not yet packed beneath a folder that a listing opens | 4096, and 512 MiB in all | `list-entries` answers an error until they are packed |
 | A path an app passes | 4096 bytes, beneath the folder it was granted | the call answers an error |
 | One frame the runner writes to the daemon | 64 MiB | a host call is refused to the app and not sent; an answer is sent as an error |
 | An app's standard error, over its instance's life | 256 KiB | one line says so, and the rest is dropped |
@@ -121,8 +123,18 @@ With every cap at its most, for one app and beside its own memory in the engine:
 | The daemon | it reads an answer with every queue full | 52 MiB: 23 of the frame, 29 while it is decoded |
 
 The daemon's caps are on a frame's bytes, and not on what they decode to. What the store opens
-to answer a call is not counted: a file not yet packed is opened whole for each range of it, and
-a folder is listed whole for each page of it.
+to answer a call is not counted in these sums.
+
+**A read and a page of a folder cost the store what they ask for, once files are packed.** A
+packed file is read by the pieces its range touches, and a page of a folder is found by seeking
+in the store's list of packed files, which is in order and in memory. A file not yet packed is
+one sealed whole, with its name inside the seal. So each range of it opens all of it, and each
+page of a folder opens every such file beneath the folder to read its name. Both have a cap for
+that, in the table above, and a call past it is refused before any file is opened. Files are
+packed about once an hour. The cap on one file is over the most an app can write in one call, so
+an app reads back what it wrote. A mount that is another kind of store, as a paired device is,
+reads a file whole for each range up to the same cap, and lists its folder whole for each page.
+Making a folder, and a delete that names one, list what is beneath it whole.
 
 ## Before unlock
 
@@ -225,10 +237,8 @@ under the desk's id is an app like any other. Where there is no desk there, the 
   the ending of a runner over its frame cap, and what the daemon does in place of a frame over
   its own, have tests on Unix only. That an app whose first frame is over the cap does not start
   has no launch test.
-- Owed before the switch is turned on: the store reads a file that is not yet packed whole for
-  each range an app asks for, and lists and sorts a whole folder for each page, so neither is yet
-  bounded in the daemon by what the app asked; and the daemon reads a runner's frame whole before
-  it decodes it by kind.
+- Owed before the switch is turned on: the daemon reads a runner's frame whole before it decodes
+  it by kind.
 - Owed before the switch is turned on: a desk that ends while the session its window was let in on
   is open, by itself or because its surfaces were closed, leaves that window with no desk and no
   question until the next attach of a compositor or the next unlock at the window; and a window

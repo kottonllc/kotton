@@ -192,6 +192,12 @@ impl ObjectStorage for FetchOnMiss {
     async fn get_range(&self, key: &Path, offset: u64, length: u64) -> ObjectStorageResult<(Bytes, u64)> {
         self.read_or_fetch(key, || self.inner.get_range(key, offset, length)).await
     }
+    async fn opened_whole(&self, key: &Path) -> ObjectStorageResult<Option<u64>> {
+        self.inner.opened_whole(key).await
+    }
+    async fn list_page(&self, dir: &Path, after: Option<&str>, limit: usize) -> ObjectStorageResult<Vec<ObjectMetadata>> {
+        self.inner.list_page(dir, after, limit).await
+    }
     async fn begin_stream(&self, key: &Path) -> ObjectStorageResult<Option<Box<dyn ObjectSink>>> {
         self.inner.begin_stream(key).await
     }
