@@ -697,33 +697,6 @@ mod pin_tests {
     use super::*;
     use kotton_device::config::RuntimeConfig;
     use kotton_device::DeviceRuntime;
-    use kotton_sys::secret::{SecretsError, SecretsResult, SecretsStore};
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::Mutex;
-
-    /// A secrets store whose reads can be made to fail — a locked keychain is
-    /// the device's case — and which records every key it is asked to write.
-    struct UnreadableWhenLocked {
-        inner: kotton_secret::MemorySecrets,
-        locked: AtomicBool,
-        written: Mutex<Vec<String>>,
-    }
-
-    impl SecretsStore for UnreadableWhenLocked {
-        fn get_secret(&self, key: &str) -> SecretsResult<Option<String>> {
-            if self.locked.load(Ordering::SeqCst) {
-                return Err(SecretsError::Storage("the keychain is locked".into()));
-            }
-            self.inner.get_secret(key)
-        }
-        fn set_secret(&self, key: &str, value: &str) -> SecretsResult<()> {
-            self.written.lock().unwrap().push(key.to_string());
-            self.inner.set_secret(key, value)
-        }
-        fn delete_secret(&self, key: &str) -> SecretsResult<()> {
-            self.inner.delete_secret(key)
-        }
-    }
 
     async fn write(rt: &Arc<DeviceRuntime>, users: &UserRegistry, path: &str, domain: &str) -> UserResponse {
         let resources = DaemonUserResources::new(
@@ -752,22 +725,15 @@ mod pin_tests {
     }
 
     /// The device's half of the vault's test: a blind user on this node, whose
-    /// mount's domain is its pin. A pin the keychain cannot read refuses the
-    /// write, naming the mount, and pins nothing; once the keychain reads
-    /// again the mount still answers to its first write's domain.
+    /// mount's domain is its pin. A pin that cannot be read refuses the write,
+    /// naming the mount, and pins nothing; once it reads again the mount still
+    /// answers to its first write's domain.
     #[tokio::test]
-    async fn a_pin_the_keychain_cannot_read_refuses_the_write_and_pins_nothing() {
+    async fn a_pin_that_cannot_be_read_refuses_the_write_and_pins_nothing() {
         let dir = tempfile::tempdir().unwrap();
-        let secrets = Arc::new(UnreadableWhenLocked {
-            inner: kotton_secret::MemorySecrets::new(),
-            locked: AtomicBool::new(false),
-            written: Mutex::new(Vec::new()),
-        });
-        let rt = Arc::new(
-            DeviceRuntime::new_with_secrets(dir.path().join("device"), RuntimeConfig::default(), secrets.clone())
-                .await
-                .unwrap(),
-        );
+        let base = dir.path().join("device");
+        let secrets = Arc::new(kotton_secret::MemorySecrets::new());
+        let rt = Arc::new(DeviceRuntime::new_with_secrets(base.clone(), RuntimeConfig::default(), secrets).await.unwrap());
         let blind = kotton_store::runtime::user::UserStore::create(
             "alice",
             "did:key:zAlice",
@@ -778,19 +744,22 @@ mod pin_tests {
         .unwrap();
         let users = UserRegistry::new();
         users.install_for_a_case("alice".to_string(), Arc::new(blind));
+        let hers = base.join("users").join("alice");
+        std::fs::create_dir_all(&hers).unwrap();
 
         let first = write(&rt, &users, "a/first", "aaaa").await;
         assert!(matches!(first, UserResponse::Ok), "the first write pins the mount: {first:?}");
 
-        secrets.written.lock().unwrap().clear();
-        secrets.locked.store(true, Ordering::SeqCst);
+        let file = hers.join("mount-pins.json");
+        let pinned = std::fs::read(&file).expect("her pins are kept with her files");
+        std::fs::write(&file, b"{not json").unwrap();
         match write(&rt, &users, "a/second", "bbbb").await {
             UserResponse::Error { message } => assert!(message.contains("local"), "the refusal names the mount: {message}"),
             other => panic!("a write whose pin could not be read was not refused: {other:?}"),
         }
-        assert!(secrets.written.lock().unwrap().is_empty(), "a pin was written: {:?}", secrets.written.lock().unwrap());
+        assert_eq!(std::fs::read(&file).unwrap(), b"{not json", "a pin was written");
 
-        secrets.locked.store(false, Ordering::SeqCst);
+        std::fs::write(&file, &pinned).unwrap();
         match write(&rt, &users, "a/third", "bbbb").await {
             UserResponse::SealedDomainMismatch { expected, got } => {
                 assert_eq!((expected.as_str(), got.as_str()), ("aaaa", "bbbb"));

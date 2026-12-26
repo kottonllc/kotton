@@ -72,29 +72,25 @@ pub trait StoreHost: Send + Sync {
 /// [`StoreHost`].
 ///
 /// Enumerated rather than assumed: every `runtime.*` call in this file was
-/// counted, and it is four things — an event bus, two uses of the keychain, the
+/// counted, and it is four things — an event bus, a mount's pinned key domain, the
 /// node's key domain for a user, and dialing a peer for its store.
 ///
-/// **The keychain is not handed over, and that is the point.** `&dyn
-/// SecretsStore` would have been two fewer methods and would let these handlers
-/// read *any* secret, identity signing keys included. The four named operations
-/// below are what they actually do: pin and read a mount's key domain,
-/// and hold a remote's credentials. A capability named for its
-/// purpose can be audited; a provider handed over cannot.
+/// **Custody is not handed over, and that is the point.** `&dyn
+/// SecretsStore` would let these handlers read *any* secret, identity signing
+/// keys included. The named operations below are what they actually do: pin and
+/// read a mount's key domain, and delete what an earlier build kept for a remote.
+/// A capability named for its purpose can be audited; a provider handed over cannot.
 ///
 /// This is the [`kotton_peer::membership::MemberStore`] inversion — domain logic naming what it needs, not who supplies it — applied
 /// where it narrows a reach rather than merely relocating one.
 ///
 /// [`StoreHost`], plus what the mount and remote verbs of the local door need:
-/// a remote's credentials, a replication pass, and a dial to a paired node.
+/// a replication pass, and a dial to a paired node.
 /// Never handed to the peer path.
 #[async_trait::async_trait]
 pub trait FileHost: StoreHost {
-    /// Store a remote's credentials.
-    fn set_remote_credentials(&self, user_id: &str, name: &str, value: &str) -> io::Result<()>;
-
-    /// Forget a remote's credentials. Absence is not an error — a remote may
-    /// never have had any.
+    /// Delete the credentials an earlier build kept for a remote. Absence is not an
+    /// error: this build keeps none.
     fn forget_remote_credentials(&self, user_id: &str, name: &str);
 
     /// Replicate a mount, records included.
@@ -947,18 +943,14 @@ pub async fn remote_add(
             .await;
     }
 
-    if let Some(ref creds) = credentials {
-        if let Err(e) = host.set_remote_credentials(&user_id, &name, &creds.to_string()) {
-            return Ok(UserResponse::Error {
-                message: format!("failed to store credentials: {e}"),
-            });
-        }
-    }
     // Validate and prepare the backend before resolving the runtime. Moved here
     // from the runtime's `remote_cmds` wrapper: deciding whether a *request* is
     // well-formed is the daemon's job, and this is the only caller.
     let local_path = match &backend {
         RemoteBackend::Local { path } => {
+            if credentials.is_some() {
+                return Ok(UserResponse::Error { message: no_credentials_kept(&name) });
+            }
             if let Err(e) = std::fs::create_dir_all(path) {
                 return Ok(UserResponse::Error {
                     message: format!("failed to create local remote dir {path:?}: {e}"),
@@ -976,7 +968,7 @@ pub async fn remote_add(
                 message: "IPFS remote not supported in this build".to_string(),
             });
         }
-        // Handled above, before credentials are stored.
+        // Handled above.
         RemoteBackend::Kotton { .. } => unreachable!("Kotton peer remotes return earlier"),
     };
 
@@ -1171,18 +1163,13 @@ pub async fn remote_cache_clear(
     Ok(UserResponse::Ok)
 }
 
-pub async fn remote_credentials_set(
-    host: &dyn FileHost,
-    user_id: String,
-    name: String,
-    credentials: JsonValue,
-) -> io::Result<UserResponse> {
-    match host.set_remote_credentials(&user_id, &name, &credentials.to_string()) {
-        Ok(_) => Ok(UserResponse::Ok),
-        Err(e) => Ok(UserResponse::Error {
-            message: format!("failed to update credentials: {e}"),
-        }),
-    }
+/// The refusal of credentials given for the remote `name`: no backend this build has reads
+/// any, so none is kept, and none is taken as if it were.
+pub fn no_credentials_kept(name: &str) -> String {
+    format!(
+        "this device keeps no credentials for a remote: nothing here uses any, so those given for '{name}' \
+         were not kept"
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -1313,9 +1300,6 @@ mod tests {
 
     #[async_trait::async_trait]
     impl FileHost for Dials {
-        fn set_remote_credentials(&self, _: &str, _: &str, _: &str) -> io::Result<()> {
-            unreachable!("the host was asked to keep credentials")
-        }
         fn forget_remote_credentials(&self, _: &str, _: &str) {
             unreachable!("the host was asked to forget credentials")
         }

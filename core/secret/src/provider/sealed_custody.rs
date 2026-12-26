@@ -32,6 +32,18 @@
 //! store, through the handle's own read of it, at a seal and at an unlock. It is
 //! no key, opens nothing alone, and names nobody (below).
 //!
+//! **On a person's device custody writes no entry of a person's to a store, and
+//! reads none from one.** Custody built for one
+//! ([`SealedCustody::on_a_persons_device`]) keeps what is a person's in memory,
+//! held under their unlock, or not at all: a write of an entry their unlock does
+//! not hold is refused, saying which kind of entry and whose, and a read of one
+//! finds nothing, whether or not they have a sealed copy. That holds of every
+//! label but the device's own ([`kdf_labels::is_the_devices`]), a label no rule
+//! here names among them, and of the device key through the handle. Deletes and
+//! clears still reach the store beneath, so an entry left there can go. What is
+//! said here of a store beneath being read or written is said of custody built
+//! the other ways, as a vault builds it.
+//!
 //! **The device's entries are the device's store's.** Custody built over the
 //! device's store as well ([`SealedCustody::with_the_devices_store`]) reads,
 //! writes and deletes a label on the device's list — the machine's key and the
@@ -258,6 +270,10 @@ pub struct SealedCustody {
     /// read, written and deleted there alone. `None` for a custody built
     /// without it, where those labels go where every other label goes.
     devices: Option<DeviceStore>,
+    /// Whether this is custody on a person's device ([`Self::on_a_persons_device`]):
+    /// an entry that is not the device's is held in memory under its owner's
+    /// unlock or not at all, and the store beneath is neither read nor written for it.
+    memory_alone: bool,
 }
 
 /// The question custody is built with: has this person, named as a root's owner,
@@ -280,6 +296,7 @@ impl SealedCustody {
             platform,
             sealed: None,
             devices: None,
+            memory_alone: false,
         };
         let calls = DeviceKeyCalls { custody: custody.sharing_the_entries(), devices: None };
         (custody, calls)
@@ -295,7 +312,36 @@ impl SealedCustody {
             platform: Arc::clone(&self.platform),
             sealed: None,
             devices: None,
+            memory_alone: self.memory_alone,
         }
+    }
+
+    /// Custody on a person's device: wrap `platform`, holding no roots yet, and
+    /// keep an entry of a person's in memory under their unlock or not at all.
+    /// Every label but the device's own is a person's here: a write of one not
+    /// held is refused by name and writes nothing, and a read of one not held
+    /// answers `None` with `platform` not asked. A delete and a clear reach
+    /// `platform`. Nothing needs asking of who has a sealed copy: the answer is
+    /// the same for everyone.
+    ///
+    /// Answered with its [`DeviceKeyCalls`], under the same rule, as
+    /// [`Self::new`] answers it.
+    pub fn on_a_persons_device(platform: Arc<dyn SecretsStore + Send + Sync>) -> (Self, DeviceKeyCalls) {
+        let (custody, _) = Self::new(platform);
+        let custody = Self { memory_alone: true, ..custody };
+        let calls = DeviceKeyCalls { custody: custody.sharing_the_entries(), devices: None };
+        (custody, calls)
+    }
+
+    /// Whether this is custody on a person's device ([`Self::on_a_persons_device`]).
+    pub fn is_on_a_persons_device(&self) -> bool {
+        self.memory_alone
+    }
+
+    /// Whether the store beneath is neither read nor written for `label`: every
+    /// label but the device's own, on a person's device.
+    fn kept_in_memory_alone(&self, label: &str) -> bool {
+        self.memory_alone && !kdf_labels::is_the_devices(label)
     }
 
     /// This custody, built over the device's store as well as the store it has:
@@ -408,6 +454,7 @@ impl SealedCustody {
             .and_then(|held| held.roots.get(label).cloned());
         let existing = match in_memory {
             Some(value) => Some(value),
+            None if self.memory_alone => None,
             None => self.platform.get_secret(label)?.map(Zeroizing::new),
         };
         let Some(value) = existing else {
@@ -664,8 +711,8 @@ impl SealedCustody {
 impl SealedCustody {
     /// `label`'s value: the general read of a root once its label is decided.
     /// Memory first; then, for an owner with no sealed copy on this device, the
-    /// platform, and for an owner with one, nothing, with the platform's store
-    /// not asked. Only ever looks inside the owning identity's set — a lookup
+    /// platform, and for an owner with one, and for every owner on a person's
+    /// device, nothing, with the platform's store not asked. Only ever looks inside the owning identity's set — a lookup
     /// cannot reach across identities even if two of them somehow named the
     /// same label, because the owner is derived from the label rather than
     /// searched for.
@@ -683,7 +730,7 @@ impl SealedCustody {
         {
             return Ok(Some(held.as_str().to_owned()));
         }
-        if sealed {
+        if sealed || self.memory_alone {
             return Ok(None);
         }
         self.platform.get_secret(label)
@@ -691,7 +738,8 @@ impl SealedCustody {
 
     /// `label`'s value, where it names a sealed copy's entry beside the roots
     /// ([`kdf_labels::copy_entry_owner`]): memory first, then the platform's
-    /// store, whether or not `owner` has a sealed copy here.
+    /// store, whether or not `owner` has a sealed copy here; memory alone on a
+    /// person's device.
     fn read_copy_entry(&self, owner: &str, label: &str) -> SecretsResult<Option<String>> {
         self.evict_if_expired(owner, now_secs());
         if let Some(held) = self
@@ -703,11 +751,15 @@ impl SealedCustody {
         {
             return Ok(Some(held.as_str().to_owned()));
         }
+        if self.memory_alone {
+            return Ok(None);
+        }
         self.platform.get_secret(label)
     }
 
-    /// Replace `label`'s value in `owner`'s entry where it is held, and write it
-    /// to the platform otherwise: the general write of a root once its label is
+    /// Replace `label`'s value in `owner`'s entry where it is held, and otherwise
+    /// write it to the platform, or, on a person's device, refuse it by name
+    /// ([`not_held_under_an_unlock`]) with nothing written: the general write of a root once its label is
     /// decided, and [`DeviceKeyCalls::keep_device_key_root`]'s.
     fn keep_owned_root(&self, owner: &str, label: &str, value: &str) -> SecretsResult<()> {
         // An expired identity is not held: the value goes to the platform
@@ -723,6 +775,9 @@ impl SealedCustody {
                     return Ok(());
                 }
             }
+        }
+        if self.memory_alone {
+            return Err(not_held_under_an_unlock(label, Some(owner)));
         }
         self.platform.set_secret(label, value)
     }
@@ -836,7 +891,8 @@ impl DeviceKeyCalls {
     ///   nothing is answered from memory.
     /// - Where memory holds none: nothing for [`ReadsFrom::Memory`], whatever the
     ///   platform's store holds; for [`ReadsFrom::MemoryThenPlatform`], the text
-    ///   the platform's store keeps, with no time.
+    ///   the platform's store keeps, with no time, and nothing on a person's
+    ///   device ([`SealedCustody::on_a_persons_device`]).
     ///
     /// A platform's store that cannot answer is an error, never "no key". Text in
     /// a type that gives nothing away, not the key's type: custody holds every
@@ -848,6 +904,7 @@ impl DeviceKeyCalls {
         }
         match from {
             ReadsFrom::Memory => Ok(None),
+            ReadsFrom::MemoryThenPlatform if self.custody.memory_alone => Ok(None),
             ReadsFrom::MemoryThenPlatform => Ok(self
                 .custody
                 .platform
@@ -859,8 +916,8 @@ impl DeviceKeyCalls {
     /// Keep `value` as a person's device key under `label`, as
     /// [`SecretsStore::set_secret`] keeps any other root: replaced in memory
     /// where its owner is held and memory holds it, and written to the
-    /// platform's store otherwise. An owner past their deadline is dropped first,
-    /// so the value then goes to the platform's store.
+    /// platform's store otherwise, or refused by name on a person's device. An
+    /// owner past their deadline is dropped first, and is then not held.
     pub fn keep_device_key_root(&self, label: &str, value: &str) -> SecretsResult<()> {
         let owner = kdf_labels::device_key_owner(label).ok_or_else(not_the_label)?;
         self.custody.keep_owned_root(owner, label, value)
@@ -988,6 +1045,19 @@ pub enum ReadsFrom {
     MemoryThenPlatform,
 }
 
+/// The refusal, on a person's device, of a write of an entry not held under an
+/// unlock: which kind of entry and whose, and never its value.
+fn not_held_under_an_unlock(label: &str, owner: Option<&str>) -> SecretsError {
+    let what = match (label.split(':').nth(1), owner) {
+        (Some(kind), Some(owner)) => format!("the {kind} entry of '{owner}'"),
+        _ => format!("the entry {label}"),
+    };
+    SecretsError::Storage(format!(
+        "{what} is not held under an unlock, and this device keeps a person's keys sealed under their \
+         passphrase or not at all, so it was not written"
+    ))
+}
+
 /// The refusal of a general write, delete, take or clear of a label that reads
 /// as a person's device key's. It names no label and no value.
 fn held_by_name() -> SecretsError {
@@ -1046,6 +1116,10 @@ impl SecretsStore for SealedCustody {
     /// `Ok(None)` where it holds none, with the platform's store not asked,
     /// whatever it holds: their roots are opened from the copy alone.
     ///
+    /// On a person's device ([`SealedCustody::on_a_persons_device`]) there is no
+    /// fallthrough: every label but the device's own is answered from memory, or
+    /// `Ok(None)`.
+    ///
     /// `Ok(None)` for a label that reads as a person's device key's, with memory
     /// not read and the platform's store not asked: that entry is read by
     /// [`DeviceKeyCalls::read_device_key_root`] alone, and a store that holds
@@ -1071,6 +1145,7 @@ impl SecretsStore for SealedCustody {
             Some(owner) => self.read_owned_root(owner, key),
             None => match kdf_labels::copy_entry_owner(key) {
                 Some(owner) => self.read_copy_entry(owner, key),
+                None if self.kept_in_memory_alone(key) => Ok(None),
                 None => self.platform.get_secret(key),
             },
         }
@@ -1088,6 +1163,10 @@ impl SecretsStore for SealedCustody {
     /// never reaches the platform's store is [`SealedCustody::replace_held`]: it
     /// replaces a root its owner holds in memory, and places nothing anywhere
     /// where they are not held.
+    ///
+    /// On a person's device ([`SealedCustody::on_a_persons_device`]) no write of
+    /// a label but the device's own reaches the platform: one not already in
+    /// memory is refused, naming the entry and no value.
     ///
     /// Refused, with an error that names no label and no value, for a label that
     /// reads as a person's device key's, and nothing is written to memory or to
@@ -1110,6 +1189,7 @@ impl SecretsStore for SealedCustody {
         }
         match kdf_labels::root_owner(key).or_else(|| kdf_labels::copy_entry_owner(key)) {
             Some(owner) => self.keep_owned_root(owner, key, value),
+            None if self.kept_in_memory_alone(key) => Err(not_held_under_an_unlock(key, None)),
             None => self.platform.set_secret(key, value),
         }
     }
@@ -1148,6 +1228,89 @@ impl SecretsStore for SealedCustody {
 
 #[cfg(test)]
 mod tests {
+    /// A store beneath custody that says every label it was asked to read or write.
+    #[derive(Default)]
+    struct Asked {
+        inner: crate::MemorySecrets,
+        read: std::sync::Mutex<Vec<String>>,
+        written: std::sync::Mutex<Vec<String>>,
+    }
+
+    impl SecretsStore for Asked {
+        fn get_secret(&self, key: &str) -> SecretsResult<Option<String>> {
+            self.read.lock().unwrap().push(key.to_string());
+            self.inner.get_secret(key)
+        }
+        fn set_secret(&self, key: &str, value: &str) -> SecretsResult<()> {
+            self.written.lock().unwrap().push(key.to_string());
+            self.inner.set_secret(key, value)
+        }
+        fn delete_secret(&self, key: &str) -> SecretsResult<()> {
+            self.inner.delete_secret(key)
+        }
+    }
+
+    /// **On a person's device nothing of a person's falls through**: with every
+    /// entry of avery's planted in the store beneath, a read of each finds
+    /// nothing and a write of each is refused by name, with the value unsaid and
+    /// the store neither read nor written; the device's own entry goes through; an
+    /// entry held under an unlock is read and replaced in memory; past the lock it
+    /// is refused again; and a delete reaches the store.
+    #[test]
+    fn on_a_persons_device_an_entry_not_held_is_refused_by_name_and_reads_as_none() {
+        let store = Arc::new(Asked::default());
+        let (custody, calls) = SealedCustody::on_a_persons_device(store.clone() as Arc<dyn SecretsStore + Send + Sync>);
+        let device_key = format!("{}:{}:avery", "kotton", "device_key");
+        let device_key = device_key.as_str();
+        let theirs = [
+            kdf_labels::seed32_keychain_key("avery"),
+            kdf_labels::master_secret_keychain_key("avery"),
+            kdf_labels::identity_signing_key("avery"),
+            kdf_labels::operational_cek("avery"),
+            kdf_labels::operational_cek_epoch("avery"),
+            kdf_labels::sealed_mount_domain("avery", "photos"),
+            "remote.avery.backup".to_string(),
+        ];
+        for label in theirs.iter().map(String::as_str).chain([device_key]) {
+            store.inner.set_secret(label, "planted").unwrap();
+        }
+        let refused = |answer: SecretsResult<()>, label: &str| {
+            let said = answer.expect_err(label).to_string();
+            assert!(said.contains("avery") && said.contains("not held under an unlock"), "{label}: {said}");
+            assert!(!said.contains("5e5e"), "{label}: the value is said: {said}");
+        };
+        for label in &theirs {
+            assert_eq!(custody.get_secret(label).unwrap(), None, "{label} was read from the store");
+            refused(custody.set_secret(label, "5e5e"), label);
+        }
+        assert!(calls.read_device_key_root(device_key, ReadsFrom::MemoryThenPlatform).unwrap().is_none());
+        assert!(!calls.adopt_device_key_root(device_key).unwrap());
+        refused(calls.keep_device_key_root(device_key, "5e5e"), device_key);
+        assert!(store.read.lock().unwrap().is_empty(), "read: {:?}", store.read.lock().unwrap());
+        assert!(store.written.lock().unwrap().is_empty(), "written: {:?}", store.written.lock().unwrap());
+
+        let the_devices = kdf_labels::device_operational_key();
+        custody.set_secret(&the_devices, "the machine's").unwrap();
+        assert_eq!(custody.get_secret(&the_devices).unwrap().as_deref(), Some("the machine's"));
+        assert_eq!(*store.written.lock().unwrap(), [the_devices]);
+
+        let cek = kdf_labels::operational_cek("avery");
+        custody.take_from_copy(&cek, "0c").unwrap();
+        calls.take_device_key_from_copy(device_key, "0d").unwrap();
+        custody.set_secret(&cek, "1c").unwrap();
+        calls.keep_device_key_root(device_key, "1d").unwrap();
+        assert_eq!(custody.get_secret(&cek).unwrap().as_deref(), Some("1c"));
+        assert!(calls.read_device_key_root(device_key, ReadsFrom::Memory).unwrap().unwrap().holds("1d"));
+        refused(custody.set_secret(&kdf_labels::identity_signing_key("avery"), "5e5e"), "an entry beside those held");
+        assert!(custody.lock_identity("avery"));
+        assert_eq!(custody.get_secret(&cek).unwrap(), None, "read past the lock");
+        refused(custody.set_secret(&cek, "5e5e"), "past the lock");
+        assert_eq!(store.written.lock().unwrap().len(), 1, "written: {:?}", store.written.lock().unwrap());
+
+        custody.delete_secret(&cek).unwrap();
+        assert_eq!(store.inner.get_secret(&cek).unwrap(), None, "the delete did not reach the store");
+    }
+
     use super::*;
     use crate::MemorySecrets;
 

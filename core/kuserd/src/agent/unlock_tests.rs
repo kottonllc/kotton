@@ -183,6 +183,54 @@ async fn the_windows_door_over_a_keychain_that_cannot_be_read_opens_from_the_cop
     assert_eq!(alices_roots(keychain.written()), Vec::<String>::new(), "a root was written to the keychain");
 }
 
+/// **Both unlock doors say the way back to a person with no sealed copy here, and nothing
+/// else.** Alice's copy is gone. With her passphrase on record the right one is answered that
+/// sentence, with and without a repair, and a wrong one is counted; with none on record any
+/// is answered it, and so is a name this device does not record. No session is kept.
+#[tokio::test]
+async fn a_person_with_no_sealed_copy_is_told_the_way_back_at_both_doors() {
+    let words = |name: &str| {
+        format!(
+            "this device keeps no sealed copy of your keys, so it cannot open them. `kotton id recover {name}` \
+             restores them from your recovery words, under a passphrase, and `kotton id join {name}` brings them \
+             from another of your devices"
+        )
+    };
+    let temp = tempfile::tempdir().unwrap();
+    let keychain = Arc::new(Keychain::default());
+    alice_created(temp.path(), &keychain).await;
+    std::fs::remove_file(temp.path().join("users").join("alice").join("vault.json")).unwrap();
+    let daemon = booted(temp.path(), &keychain).await;
+    let ctx = daemon.agent_context();
+    let at_the_verb = |name: &'static str, typed: &'static str, repair: bool| {
+        let pin = kotton_wire::ipc::SecretText::new(typed);
+        let asked = UserRequest::UnlockWithPin { user_id: name.into(), pin, repair };
+        dispatch::handle_request(&ctx, asked, kotton_ipc::Caller::anonymous(), Arc::new(std::sync::Mutex::new(None)))
+    };
+    let wrong = at_the_verb("alice", "canyon-orbit-velvet-fish-orbit", false).await.unwrap();
+    assert!(matches!(wrong, UserResponse::UnlockFailed { .. }), "a wrong passphrase is not counted: {wrong:?}");
+
+    for on_record in [true, false] {
+        if !on_record {
+            assert!(kotton_session::lock_policy::forget_credential(temp.path(), "alice").unwrap(), "the premise");
+        }
+        for name in ["alice", "carol"] {
+            if on_record && name == "carol" {
+                continue;
+            }
+            for repair in [false, true] {
+                match at_the_verb(name, PASSPHRASE, repair).await.unwrap() {
+                    UserResponse::Error { message } => assert_eq!(message, words(name), "on record: {on_record}"),
+                    other => panic!("{name}, on record: {on_record}: {other:?}"),
+                }
+            }
+            let (_, said) = front_door::unlock(&ctx, name, PASSPHRASE).await.expect_err("the window's door refuses");
+            assert_eq!(said, words(name), "the window's door, on record: {on_record}");
+            assert_eq!(sessions_for(&ctx, name), 0, "a session was kept");
+        }
+    }
+}
+
 /// Why the one loaded person's database does not open, by the call `compositor.rs` makes.
 async fn why_the_database_is_shut(ctx: &AgentContext) -> io::Error {
     match dispatch::user_db_for_compositor(&ctx.runtime, &ctx.users, &ctx.user_dbs, &ctx.base).await {
@@ -210,37 +258,17 @@ async fn after_a_locked_keychain_boot_the_window_asks_for_the_passphrase() {
     assert!(e.to_string().contains("no key for 'alice'"), "and say why: {e}");
 }
 
-/// **A user database that is genuinely corrupt is not said to be locked.** The keychain
-/// answers and holds the roots of a person with no sealed copy on the device, whose roots
-/// are read from it; the file is not a database.
+/// **A user database that is genuinely corrupt is not said to be locked.** Alice's unlock is
+/// open, so her keys are held; the file is not a database.
 #[tokio::test]
 async fn a_corrupt_user_database_is_not_said_to_be_locked() {
     let temp = tempfile::tempdir().unwrap();
     let keychain = Arc::new(Keychain::default());
-    {
-        let runtime = DeviceRuntime::new_with_secrets(
-            temp.path().to_path_buf(),
-            kotton_device::config::RuntimeConfig::default(),
-            keychain.clone(),
-        )
-        .await
-        .unwrap();
-        runtime.create_user("alice", PASSPHRASE).await.unwrap();
-        // The roots kept in the platform store and the sealed copy removed, as a
-        // device that joined keeps a person, so the key resolves at the next boot.
-        for label in [
-            kdf_labels::master_secret_keychain_key("alice"),
-            kdf_labels::identity_signing_key("alice"),
-            kdf_labels::operational_cek("alice"),
-        ] {
-            let value = runtime.secrets().get_secret(&label).unwrap().expect("held");
-            keychain.inner.set_secret(&label, &value).unwrap();
-        }
-        assert!(kotton_identity::provisioning::remove_sealed_copy(&runtime, "alice").unwrap(), "her copy, the premise");
-    }
+    alice_created(temp.path(), &keychain).await;
     std::fs::write(temp.path().join("users").join("alice").join("agent.db"), b"not a database at all, ever").unwrap();
     let daemon = booted(temp.path(), &keychain).await;
     let ctx = daemon.agent_context();
+    kotton_identity::provisioning::unlock_with_pin(&*ctx.runtime, "alice", PASSPHRASE).await.expect("her keys are held");
 
     let e = why_the_database_is_shut(&ctx).await;
     assert!(

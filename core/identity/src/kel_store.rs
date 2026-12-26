@@ -136,6 +136,18 @@ enum Absent {
     Decline,
 }
 
+/// Remove the key log `user_id`'s create began, where the create is taken back: the log
+/// of an identity nobody was given. A log that is not there is no error.
+pub fn remove_begun(base_dir: &Path, user_id: &str) -> Result<()> {
+    let path = kel_path(base_dir, user_id);
+    match std::fs::remove_file(&path) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            Err(anyhow::Error::new(e).context(format!("remove {path:?}")))
+        }
+        _ => Ok(()),
+    }
+}
+
 /// Where the key log's own lock is taken: a file beside the log, never the log.
 fn lock_path(base_dir: &Path, user_id: &str) -> PathBuf {
     kel_path(base_dir, user_id).with_extension("json.lock")

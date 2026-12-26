@@ -465,7 +465,7 @@ pub mod kdf_labels {
     ///
     /// A write of one goes where the general write puts it: to memory where
     /// custody holds that label for its owner, and otherwise to the platform's
-    /// store. A device that joined holds none of them in the platform's store
+    /// store, or, on a person's device, nowhere: it is refused. A device that joined holds none of them in the platform's store
     /// once its copy is sealed.
     pub fn copy_entry_owner(label: &str) -> Option<&str> {
         let (kind, owner) = label.strip_prefix("kotton:")?.split_once(':')?;
@@ -478,8 +478,10 @@ pub mod kdf_labels {
         format!("kotton:cek_epoch:{user_id}")
     }
 
-    /// OS keychain entry name recording which **key domain** the sealed objects
-    /// on a given replicated mount belong to (hex domain id).
+    /// The name a vault keeps, in its secrets file, which **key domain** the sealed
+    /// objects on a given replicated mount belong to under (hex domain id). A
+    /// person's device keeps the same with the person's files, and nothing under
+    /// this name.
     ///
     /// Only meaningful on a node that holds **no** CEK of its own (RFC-0036
     /// `BlindStorage`): it cannot compare an incoming blob against a key domain it

@@ -459,36 +459,6 @@ fn open_bundle(bundle: &RecoveryBundle, seed32: &[u8; 32]) -> Result<DataRoots> 
     })
 }
 
-/// Store the three operational roots through the general write of the store:
-/// where custody holds a person's roots in memory they are replaced there, and
-/// otherwise they go to the platform's store. A create writes them so; a login by
-/// recovery key, a recovery, an unlock and a seal never do: a recovery holds them in
-/// memory ([`hold_recovered`]), and an unlock and a seal take the roots a sealed copy
-/// seals into memory ([`take_roots_from_copy`]).
-///
-/// Not the device key, which a sealed copy may carry: that is taken into
-/// memory by `hold_device_key_from_copy`, through custody's own calls for its
-/// entry, which asks no store, leaves nothing held under the label where the
-/// take fails, and says so.
-pub fn store_operational_roots(
-    secrets: &(dyn SecretsStore + Send + Sync),
-    user_id: &str,
-    roots: &OperationalRoots,
-) {
-    let _ = secrets.set_secret(
-        &kdf_labels::identity_signing_key(user_id),
-        &hex::encode(roots.identity_key),
-    );
-    let _ = secrets.set_secret(
-        &kdf_labels::master_secret_keychain_key(user_id),
-        &hex::encode(roots.master_secret),
-    );
-    let _ = secrets.set_secret(
-        &kdf_labels::operational_cek(user_id),
-        &hex::encode(roots.cek),
-    );
-}
-
 /// Read the three operational roots back through the general read (e.g. to seal
 /// the vault), with the person's device key where it is held: read as
 /// [`read_device_key`] reads it. So a person with a sealed copy here has all
@@ -675,7 +645,7 @@ pub fn seal_copy_for_cases(rt: &dyn ProvisioningHost, user_id: &str, pin: &str, 
     let roots = OperationalRoots { master_secret: roots.master_secret, identity_key: roots.identity_key, cek: roots.cek };
     let device_key = read_device_key(rt, user_id)?.map(|held| held.key);
     let written = write_sealed(rt, user_id, pin, &roots, device_key.as_ref(), VAULT_FILE);
-    wipe(roots);
+    drop(roots);
     written
 }
 
@@ -717,10 +687,11 @@ pub fn make_device_key() -> DeviceKey {
 /// Keep `key` as `user_id`'s device key, through custody's own write of it
 /// ([`ProvisioningHost::keep_device_key_root`]).
 ///
-/// A call of its own, beside [`store_operational_roots`], so a person who has
-/// no sealed copy here (a device whose join was handed no data keys, which
-/// seals nothing) is given a key without the three roots being
-/// written; a join that seals takes the key into its copy
+/// For a person who has no sealed copy here (a device whose join was handed no
+/// data keys, which seals nothing). On a person's device custody refuses it where
+/// memory does not hold the key already, and nothing is written; a create and a
+/// recovery hold the key until they seal it ([`hold_until_sealed`]), and a join that
+/// seals takes the key into its copy
 /// ([`seal_joined_from_hand`]) and does not call this. Where the person's roots are held in memory and the key
 /// is already among them, it is replaced there; otherwise it goes to the
 /// platform's store, and the next seal of a copy takes it from there
@@ -1079,11 +1050,10 @@ pub async fn bind_device(rt: &dyn ProvisioningHost, user_id: &str, credential: &
 
 /// Seal the user's operational roots under a PIN and write [`VAULT_FILE`].
 ///
-/// The secrets-store entry must already exist — i.e. the user must be logged in
-/// via `create_user` or `login_with_recovery_key`.
+/// The roots must be held: by a create or a recovery that is sealing them for the
+/// first time ([`hold_until_sealed`]), or by the person's unlock.
 ///
-/// This creates a PIN-based fallback so the user can call `unlock_with_pin`
-/// on a cold start when that entry is absent.
+/// The copy is what `unlock_with_pin` opens on a cold start.
 pub async fn set_user_pin(rt: &dyn ProvisioningHost, user_id: &str, pin: &str) -> Result<()> {
     rebind_if_policied(rt, user_id, pin)?;
     seal_and_adopt(rt, user_id, pin)
@@ -1132,7 +1102,7 @@ fn seal_and_adopt(rt: &dyn ProvisioningHost, user_id: &str, pin: &str) -> Result
         Some(why) => tracing::warn!(user_id = %user_id, "{}", copy_behind_the_key_log(user_id, &why)),
     }
     hold_device_key_from_copy(rt, user_id, device_key.as_ref());
-    wipe(roots);
+    drop(roots);
     Ok(())
 }
 
@@ -1141,25 +1111,14 @@ fn seal_and_adopt(rt: &dyn ProvisioningHost, user_id: &str, pin: &str) -> Result
 /// The half of [`set_user_pin`] that makes recovery possible, without the half
 /// that makes the account locked.
 ///
-/// Split out on 2026-08-29 for `create_user`, which needs the first and must not
-/// yet do the second. Purging at creation is *correct* — it is RFC-0053 step 4,
-/// and it is what the guest-shell path has always done — but it makes every
-/// daemon restart require an unlock, and **nothing in the product can unlock
-/// yet**: `lock.rs` is 59 lines and calls no auth verb
-/// (`TASK-surface-identity-and-unlock`). Adopting at creation today would seal
-/// people out of their own accounts on the next restart.
-///
-/// So this is a deliberate, temporary concession with the seam left open: the
-/// credential is recorded and the vault is sealed, which is the security
-/// property that was missing; the purge waits for a surface that can undo it.
-/// See `TASK-creation-seals-the-vault-but-does-not-lock-it`.
+/// Cases alone call it; every door seals through [`set_user_pin`].
 pub fn seal_vault_under(rt: &dyn ProvisioningHost, user_id: &str, pin: &str) -> Result<()> {
     // Seal the three operational roots under U = Argon2id(PIN) into the at-rest
     // vault. `seed32` is never involved (RFC-0039).
     if seals_listed(rt, user_id)? {
         return write_sealed_listed(rt, user_id, pin, &load_copy_entries(rt, user_id)?, VAULT_FILE).map(drop);
     }
-    seal_and_write(rt, user_id, pin).map(|(roots, _)| wipe(roots))
+    seal_and_write(rt, user_id, pin).map(|(roots, _)| drop(roots))
 }
 
 /// [`seal_vault_under`], answering the roots and the device key the copy written seals.
@@ -1187,8 +1146,8 @@ fn seal_and_write(rt: &dyn ProvisioningHost, user_id: &str, pin: &str) -> Result
 /// the copy sealed under it is written. So a seal under the credential the live
 /// copy opens under (a binding, a rotation's stage, a second seal) keeps the
 /// secret, and a change of credential makes a new one; the one no copy names is
-/// removed at the next start ([`sweep_copy_secrets`]). A secret is never
-/// replaced.
+/// removed at the next start ([`sweep_copy_secrets`]). A secret made for a copy that is
+/// then not written is removed again here. A secret is never replaced.
 ///
 /// **A copy's list only grows.** The rule is held here, at the write, and not
 /// at the rename: what the copy would seal is compared with what the live
@@ -1215,18 +1174,38 @@ fn write_sealed(
         labels.push("device_key".into());
     }
     list_only_grows(user_id, live.as_ref(), &labels)?;
+    let made = std::cell::RefCell::new(None);
     let vault = match device_key {
         Some(key) => {
             let keep = copy_secret_to_keep(rt, user_id, pin, binding.as_ref(), live.as_ref())?;
-            let seal = |wrap: &EntryWrap| seal_device_key_entry(rt, key, wrap, keep.as_ref());
+            let seal = |wrap: &EntryWrap| {
+                let sealed = seal_device_key_entry(rt, key, wrap, keep.as_ref())?;
+                if keep.is_none() {
+                    *made.borrow_mut() = Some(copy_secret_label(&sealed.copy_secret_id));
+                }
+                Ok(sealed)
+            };
             seal_vault(pin, roots, binding.as_ref(), Some(&seal))
         }
         None => seal_vault(pin, roots, binding.as_ref(), None),
+    };
+    let written = vault
+        .context("vault sealing failed")
+        .and_then(|vault| serde_json::to_string_pretty(&vault).context("failed to serialise vault"))
+        .and_then(|json| write_replacing(&dir.join(file), json.as_bytes()));
+    if let (Err(_), Some(label)) = (&written, made.into_inner()) {
+        remove_a_secret_no_copy_names(rt, user_id, &label);
     }
-    .context("vault sealing failed")?;
-    let path = dir.join(file);
-    let json = serde_json::to_string_pretty(&vault).context("failed to serialise vault")?;
-    write_replacing(&path, json.as_bytes())
+    written
+}
+
+/// Remove the copy secret under `label`, made for a copy that was then not written, so no
+/// copy names it. One the device's store will not remove is logged, and the next start
+/// removes it ([`sweep_copy_secrets`]).
+fn remove_a_secret_no_copy_names(rt: &dyn ProvisioningHost, user_id: &str, label: &str) {
+    if rt.remove_copy_secret(label, &from_provisioning()).is_err() {
+        tracing::warn!(user_id = %user_id, "the device's store would not remove a copy secret no copy names; the next start removes it");
+    }
 }
 
 /// Refuse a copy whose entries, `labels`, would drop one the live copy holds:
@@ -1304,7 +1283,7 @@ fn device_key_opens_under(copy: &AtRestVault, pin: &str, binding: Option<&[u8; 3
                 let (entry, _, wrap) = fourth.into_parts();
                 open_one_under_the_entry_key(&wrap, secret, &entry, &wrap.aad()).is_some()
             });
-            wipe(opened.roots);
+            drop(opened.roots);
             opens
         }) == Some(true)
     }
@@ -1328,7 +1307,7 @@ fn standing_copy_opens_under(rt: &dyn ProvisioningHost, user_id: &str, pin: &str
     if !standing.is_listed() {
         let opened = open_vault(standing, pin, binding.as_ref()).map_err(|_| refused())?;
         drop(opened.fourth);
-        wipe(opened.roots);
+        drop(opened.roots);
         return Ok(());
     }
     let no_secret = || {
@@ -1689,7 +1668,7 @@ pub fn stage_rotated_vault(
     let (mut roots, device_key) = load_operational_roots(rt, user_id)?;
     roots.identity_key = *identity_key;
     let written = write_sealed(rt, user_id, pin, &roots, device_key.as_ref(), STAGED_VAULT_FILE);
-    wipe(roots);
+    drop(roots);
     written
 }
 
@@ -1866,7 +1845,7 @@ pub fn remove_copy_secrets(rt: &dyn ProvisioningHost, named: CopySecretsOf) -> R
 /// sealed copy of the key the log installs, and deleting it on a transient error
 /// would be the defect this exists to close.
 pub fn settle_staged_vault(rt: &dyn ProvisioningHost, user_id: &str, pin: &str, live: &ThreeRoots) -> bool {
-    settle_staged_copy(rt, user_id, pin, &live.identity_key).map(|staged| wipe(staged.roots)).is_some()
+    settle_staged_copy(rt, user_id, pin, &live.identity_key).map(|staged| drop(staged.roots)).is_some()
 }
 
 /// [`settle_staged_vault`]'s work, given the identity key the live copy seals:
@@ -1888,7 +1867,7 @@ fn settle_staged_copy(
             open_vault(vault, pin, binding.as_ref())
         },
         |staged| Some(zeroize::Zeroizing::new(staged.roots.identity_key)),
-        |staged| wipe(staged.roots),
+        |staged| drop(staged.roots),
     )
 }
 
@@ -2013,18 +1992,38 @@ fn copy_roots(user_id: &str, roots: &OperationalRoots) -> [(String, zeroize::Zer
     ]
 }
 
-/// Hold a recovery's three roots and the device key its identity was rotated onto in
+/// Hold a person's three roots and their device key, not yet sealed in a copy (a create's,
+/// just made, or a recovery's, with the key its identity was rotated onto) in
 /// `user_id`'s entry in memory custody, under their window or the default where none is
 /// open, and write none of them to the platform's store, where the general write would put
-/// them for a person memory does not hold. The seal the recovery makes next in the same act
+/// them for a person memory does not hold. The seal made next in the same act
 /// ([`set_user_pin`]) reads them from memory and writes the copy that seals them; until it
-/// does they are in memory alone, so a restart between the two loses them and the person
-/// recovers again. A take custody refuses is an error naming no value.
-pub fn hold_recovered(rt: &dyn ProvisioningHost, user_id: &str, roots: &OperationalRoots, device_key: &DeviceKey) -> Result<()> {
+/// does they are in memory alone, so a restart between the two loses them: a person being
+/// recovered recovers again, and one being created is not created. A take custody refuses is an error naming no value.
+pub fn hold_until_sealed(rt: &dyn ProvisioningHost, user_id: &str, roots: &OperationalRoots, device_key: &DeviceKey) -> Result<()> {
     take_roots_from_copy(rt, user_id, roots)?;
     let hex_key = zeroize::Zeroizing::new(hex::encode(device_key.signing_key().to_bytes()));
     rt.take_device_key_from_copy(&device_key_label(user_id), &hex_key, &from_provisioning())
         .map_err(|_| anyhow!("could not hold the device key of '{user_id}' in memory custody"))
+}
+
+/// Seal a person being created: their three roots and the device key made with them are held
+/// in memory custody ([`hold_until_sealed`]) and written in their first sealed copy under
+/// `passphrase` ([`set_user_pin`]), as one act. No store is written any of them and none is
+/// read back from one. The roots handed in are zeroed whichever way it ends. Where it fails
+/// some may be held in memory, and the caller, which leaves no person behind, removes them
+/// with everything else of theirs.
+pub async fn seal_a_new_person(
+    rt: &dyn ProvisioningHost,
+    user_id: &str,
+    passphrase: &str,
+    roots: OperationalRoots,
+    device_key: DeviceKey,
+) -> Result<()> {
+    let held = hold_until_sealed(rt, user_id, &roots, &device_key);
+    drop(roots);
+    held?;
+    set_user_pin(rt, user_id, passphrase).await
 }
 
 /// Take the three roots a sealed copy seals, the copy just written or just
@@ -2352,9 +2351,7 @@ fn write_sealed_listed(
         .and_then(|json| write_replacing(&dir.join(file), json.as_bytes()));
     let made = made.into_inner();
     if let (Err(_), Some(label)) = (&written, made.as_ref()) {
-        if rt.remove_copy_secret(label, &from_provisioning()).is_err() {
-            tracing::warn!(user_id = %user_id, "the device's store would not remove a copy secret no copy names; the next start removes it");
-        }
+        remove_a_secret_no_copy_names(rt, user_id, label);
     }
     written.map(|()| made)
 }
@@ -2380,7 +2377,7 @@ fn clear_listed_on_platform(rt: &dyn ProvisioningHost, user_id: &str, entries: &
     if let Some(identity_key) = entries.identity_key.as_ref() {
         let roots = OperationalRoots { master_secret: [0; 32], identity_key: **identity_key, cek: [0; 32] };
         let behind = copy_not_shown_current(rt, user_id, &roots);
-        wipe(roots);
+        drop(roots);
         if let Some(why) = behind {
             tracing::warn!(user_id = %user_id, "{}", copy_behind_the_key_log(user_id, &why));
             return Vec::new();
@@ -2615,11 +2612,30 @@ pub fn copy_opens_under(rt: &dyn ProvisioningHost, user_id: &str, pin: &str) -> 
     match open_live_copy(rt, user_id, pin)? {
         LiveCopy::Roots(Opened { roots, fourth }) => {
             drop(fourth);
-            wipe(roots);
+            drop(roots);
         }
         LiveCopy::Listed(opened) => drop(opened),
     }
     Ok(())
+}
+
+/// How a person this device keeps no sealed copy for gets their keys here again, said to them:
+/// the end of each sentence that says so.
+pub fn the_way_back(user_id: &str) -> String {
+    format!(
+        "`kotton id recover {user_id}` restores them from your recovery words, under a passphrase, and \
+         `kotton id join {user_id}` brings them from another of your devices"
+    )
+}
+
+/// What a person's device says to someone it keeps no sealed copy for, or `None` where a copy
+/// of theirs stands. It is said to the person, at an unlock and in the daemon's log alike, and
+/// is as true of a name this device does not record.
+pub fn no_sealed_copy(base_dir: &Path, user_id: &str) -> Option<String> {
+    if pin_is_set(&base_dir.join("users").join(user_id)) {
+        return None;
+    }
+    Some(format!("this device keeps no sealed copy of your keys, so it cannot open them. {}", the_way_back(user_id)))
 }
 
 /// The live copy, opened under `pin`: its three roots, or what the listed form
@@ -2633,7 +2649,10 @@ enum LiveCopy {
 /// the earlier form is refused in its own words.
 fn open_live_copy(rt: &dyn ProvisioningHost, user_id: &str, pin: &str) -> Result<LiveCopy> {
     let path = rt.base_dir().join("users").join(user_id).join(VAULT_FILE);
-    let json = std::fs::read_to_string(&path).with_context(|| format!("vault.json not found for '{user_id}'"))?;
+    if let Some(none) = no_sealed_copy(rt.base_dir(), user_id) {
+        anyhow::bail!("{none}");
+    }
+    let json = std::fs::read_to_string(&path).with_context(|| format!("read the sealed copy of the keys of '{user_id}'"))?;
     let vault: AtRestVault = serde_json::from_str(&json).context("failed to parse vault.json")?;
     if vault.is_in_the_earlier_form() {
         anyhow::bail!("{}", kotton_crypto::AN_EARLIER_FORM_IS_REFUSED);
@@ -2713,7 +2732,7 @@ pub async fn unlock_with_pin(rt: &dyn ProvisioningHost, user_id: &str, pin: &str
         hold_device_key_from_copy(rt, user_id, device_key.as_ref());
         note_device_key_at_unlock(rt, user_id, device_key.as_ref(), not_opened);
     }
-    wipe(roots);
+    drop(roots);
     taken
 }
 
@@ -2749,7 +2768,7 @@ fn open_the_copy_whole(rt: &dyn ProvisioningHost, user_id: &str, pin: &str) -> R
         }
     };
     if let Some(staged) = settle_staged_copy(rt, user_id, pin, &opened.roots.identity_key) {
-        wipe(std::mem::replace(&mut opened, staged).roots);
+        drop(std::mem::replace(&mut opened, staged).roots);
     }
     let Opened { roots, fourth } = opened;
     let (device_key, not_opened) = match fourth.map(|fourth| open_sealed_device_key(rt, user_id, fourth)) {
@@ -2824,7 +2843,7 @@ pub fn repair_roots_from_vault(rt: &dyn ProvisioningHost, user_id: &str, pin: &s
     if repaired.is_ok() {
         note_device_key_at_unlock(rt, user_id, device_key.as_ref(), not_opened);
     }
-    wipe(roots);
+    drop(roots);
     repaired
 }
 
@@ -2836,7 +2855,7 @@ fn repair_listed_from(rt: &dyn ProvisioningHost, user_id: &str, entries: &CopyEn
     if let Some(identity_key) = entries.identity_key.as_ref() {
         let roots = OperationalRoots { master_secret: [0; 32], identity_key: **identity_key, cek: [0; 32] };
         let behind = copy_not_shown_current(rt, user_id, &roots);
-        wipe(roots);
+        drop(roots);
         if let Some(why) = behind {
             return Err(anyhow!("{}; nothing was taken from the copy", copy_behind_the_key_log(user_id, &why)));
         }
@@ -2935,7 +2954,7 @@ pub fn open_vault_under(rt: &dyn ProvisioningHost, user_id: &str, pin: &str) -> 
         LiveCopy::Roots(Opened { roots, fourth }) => {
             drop(fourth);
             let three = ThreeRoots { master_secret: roots.master_secret, identity_key: roots.identity_key, cek: roots.cek };
-            wipe(roots);
+            drop(roots);
             Ok(three)
         }
         LiveCopy::Listed(opened) => match (opened.master_secret, opened.identity_key, opened.cek) {
@@ -2948,15 +2967,6 @@ pub fn open_vault_under(rt: &dyn ProvisioningHost, user_id: &str, pin: &str) -> 
             ),
         },
     }
-}
-
-/// Zero the roots a sealed copy opened to, or a seal sealed, where they are let go of
-/// rather than adopted: `OperationalRoots` is `core/crypto`'s and is not zeroed when dropped.
-fn wipe(mut roots: OperationalRoots) {
-    use zeroize::Zeroize as _;
-    roots.master_secret.zeroize();
-    roots.identity_key.zeroize();
-    roots.cek.zeroize();
 }
 
 /// Resolve a user's operational VFS Content Encryption Key from the keychain.
@@ -3025,6 +3035,29 @@ pub fn resolve_master_secret(
     Ok(read_root(secrets, &kdf_labels::master_secret_keychain_key(user_id))?
         .and_then(|hex| hex::decode(hex).ok())
         .and_then(|b| b.try_into().ok()))
+}
+
+/// Place `roots` through the general write of the store: a person with no sealed copy
+/// whose roots the store beneath custody holds, or, where custody holds them, those
+/// replaced in memory. For cases.
+#[cfg(test)]
+fn store_operational_roots(
+    secrets: &(dyn SecretsStore + Send + Sync),
+    user_id: &str,
+    roots: &OperationalRoots,
+) {
+    let _ = secrets.set_secret(
+        &kdf_labels::identity_signing_key(user_id),
+        &hex::encode(roots.identity_key),
+    );
+    let _ = secrets.set_secret(
+        &kdf_labels::master_secret_keychain_key(user_id),
+        &hex::encode(roots.master_secret),
+    );
+    let _ = secrets.set_secret(
+        &kdf_labels::operational_cek(user_id),
+        &hex::encode(roots.cek),
+    );
 }
 
 #[cfg(test)]

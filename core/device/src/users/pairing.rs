@@ -296,6 +296,18 @@ pub async fn finalize_joined_node(
         }
         (Handed::Nothing, _, _) => None,
     };
+    // Nothing to seal, and a key made for this join: a person's device keeps it nowhere, so the
+    // join is refused here, before anything is written. A vault's join, which makes no person
+    // a key, does not come this way.
+    if sealed.is_none()
+        && matches!(device_key, Some(kotton_identity::provisioning::JoinedUnder::Made(_)))
+        && (passphrase.is_some() || runtime.custody().is_on_a_persons_device())
+    {
+        return Ok(not_joined(
+            "this device was handed none of your keys and has nothing sealed to keep the key it made for you \
+             in; unlock here first if this device already keeps your keys",
+        ));
+    }
     // What a person's join that sealed nothing says of the passphrase it was given.
     let nothing_sealed = match (&sealed, passphrase) {
         (None, Some(_)) => Some(NOTHING_HANDED),
@@ -371,7 +383,8 @@ pub async fn finalize_joined_node(
     // person's lock (`Residency::reload_and_install`), so no close, unlock or removal of the
     // person falls between the reload and its install. The seal is first, now that nothing of
     // the join is refused, because the reload builds the store whose history it writes; a
-    // join whose person held a key here and sealed nothing, and a node's, keep nothing. A
+    // join whose person held a key here and sealed nothing, and a node's, keep nothing, and on
+    // a person's device a join with a key made and nothing to seal was refused above. A
     // seal or a key that could not be kept refuses the join; a reload that failed is
     // best-effort (the CEK applies on the next load).
     let mut key_kept = false;
@@ -3112,6 +3125,35 @@ mod handed_drive_tests {
         for label in every_label_of_alices() {
             assert_eq!(store.inner.get_secret(&label).unwrap(), None, "{label} in the platform's store");
         }
+    }
+
+    /// **A join asks no store for a key of the person's**, on custody as `kuserd` has it: of
+    /// what is asked of the store beneath, nothing is of a label but the device's own. A
+    /// second join handed nothing, with a key made for it and a copy standing, has nothing to
+    /// keep that key in: it is refused in words, with nothing written.
+    #[tokio::test]
+    async fn a_join_asks_no_store_for_a_persons_key_and_keeps_no_key_unsealed() {
+        use crate::users::asked_store::{a_persons_device, AskedStore};
+        let temp = tempfile::tempdir().unwrap();
+        let (_db_dir, db) = machine_db().await;
+        let store = Arc::new(AskedStore::default());
+        let runtime = a_persons_device(temp.path(), &store).await;
+        let made = kotton_identity::provisioning::make_device_key();
+        let under = kotton_identity::provisioning::JoinedUnder::Made(&made);
+        let joined = a_join_carrying_keys(&a_node("issuer", 1));
+        let answer = join_alice(&runtime, &db, under, &a_passphrase(), joined).await.unwrap();
+        assert!(matches!(answer, UserResponse::PairingComplete { nothing_sealed: None, .. }), "the join: {answer:?}");
+        assert_eq!(store.asked_of_a_persons(), []);
+
+        let (files, rows) = (files_under(temp.path()), stored_rows(&db, "alice").await);
+        let other = kotton_identity::provisioning::make_device_key();
+        let under = kotton_identity::provisioning::JoinedUnder::Made(&other);
+        let mut blind = a_join_carrying_keys(&a_node("another", 2));
+        blind.data_keys = None;
+        let said = refusal(join_alice(&runtime, &db, under, &a_passphrase(), blind).await.unwrap());
+        assert!(said.contains("nothing sealed to keep the key"), "{said}");
+        assert_eq!((files_under(temp.path()), stored_rows(&db, "alice").await), (files, rows), "a refused join wrote");
+        assert_eq!(store.asked_of_a_persons(), []);
     }
 
     /// **A seal that fails refuses the join and keeps none of what it was handed**: a copy

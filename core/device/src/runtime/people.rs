@@ -417,11 +417,19 @@ impl ReadHolds {
 /// build does.
 #[cfg(any(test, feature = "test-support"))]
 impl DeviceRuntime {
+    /// Keep a new device key of `user_id`'s where this runtime's custody takes one: in memory
+    /// for a person held there, and otherwise in the store beneath, where it takes one there.
+    pub fn keep_a_new_device_key(&self, user_id: &str) -> anyhow::Result<()> {
+        use kotton_identity::provisioning as p;
+        p::store_device_key(self, user_id, &p::make_device_key())
+    }
+
     /// Give `user_id` a new device key and stand them under it, served by `handler`, as
     /// [`Self::person_stands`] does.
     ///
-    /// With no `credential` the key is kept in the platform's store, as for a person with no
-    /// sealed copy on this device, and their standing has no time. With one, `user_id` must be a
+    /// With no `credential` the key is kept in the platform's store, which a runtime over
+    /// custody that takes such an entry has and a person's device has not, and their standing
+    /// has no time. With one, `user_id` must be a
     /// person created here: their sealed copy is written again under `credential` with the key
     /// in it and the key is adopted into memory custody, so their standing's time is the time
     /// custody gave it.
@@ -432,10 +440,10 @@ impl DeviceRuntime {
         handler: PeerHandler,
     ) -> anyhow::Result<bool> {
         use kotton_identity::provisioning as p;
-        p::store_device_key(self, user_id, &p::make_device_key())?;
+        self.keep_a_new_device_key(user_id)?;
         if let Some(credential) = credential {
-            // A copy that exists takes a person's key from memory alone, so the copy goes first
-            // and the seal reads the key from the platform's store.
+            // A copy that seals another key refuses this one, so the copy goes first; the seal
+            // reads the new key where it was just kept, which is memory for a person held there.
             p::remove_sealed_copy(self, user_id)?;
             p::set_user_pin(self, user_id, credential).await?;
         }

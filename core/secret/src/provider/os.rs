@@ -106,7 +106,11 @@ impl SecretsStore for OsSecrets {
     fn delete_secret(&self, key: &str) -> SecretsResult<()> {
         let entry =
             Entry::new(&self.service, key).map_err(|e| SecretsError::Storage(e.to_string()))?;
-        entry.delete_password().map_err(convert_error)
+        // Deleting what is not there is not a failure, as in every other store.
+        match entry.delete_password() {
+            Err(keyring::Error::NoEntry) => Ok(()),
+            deleted => deleted.map_err(convert_error),
+        }
     }
 }
 
