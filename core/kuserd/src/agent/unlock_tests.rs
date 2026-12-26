@@ -183,6 +183,54 @@ async fn the_windows_door_over_a_keychain_that_cannot_be_read_opens_from_the_cop
     assert_eq!(alices_roots(keychain.written()), Vec::<String>::new(), "a root was written to the keychain");
 }
 
+/// **Both unlock doors say the way back to a person with no sealed copy here, and nothing
+/// else.** Alice's copy is gone. With her passphrase on record the right one is answered that
+/// sentence, with and without a repair, and a wrong one is counted; with none on record any
+/// is answered it, and so is a name this device does not record. No session is kept.
+#[tokio::test]
+async fn a_person_with_no_sealed_copy_is_told_the_way_back_at_both_doors() {
+    let words = |name: &str| {
+        format!(
+            "this device keeps no sealed copy of your keys, so it cannot open them. `kotton id recover {name}` \
+             restores them from your recovery words, under a passphrase, and `kotton id join {name}` brings them \
+             from another of your devices"
+        )
+    };
+    let temp = tempfile::tempdir().unwrap();
+    let keychain = Arc::new(Keychain::default());
+    alice_created(temp.path(), &keychain).await;
+    std::fs::remove_file(temp.path().join("users").join("alice").join("vault.json")).unwrap();
+    let daemon = booted(temp.path(), &keychain).await;
+    let ctx = daemon.agent_context();
+    let at_the_verb = |name: &'static str, typed: &'static str, repair: bool| {
+        let pin = kotton_wire::ipc::SecretText::new(typed);
+        let asked = UserRequest::UnlockWithPin { user_id: name.into(), pin, repair };
+        dispatch::handle_request(&ctx, asked, kotton_ipc::Caller::anonymous(), Arc::new(std::sync::Mutex::new(None)))
+    };
+    let wrong = at_the_verb("alice", "canyon-orbit-velvet-fish-orbit", false).await.unwrap();
+    assert!(matches!(wrong, UserResponse::UnlockFailed { .. }), "a wrong passphrase is not counted: {wrong:?}");
+
+    for on_record in [true, false] {
+        if !on_record {
+            assert!(kotton_session::lock_policy::forget_credential(temp.path(), "alice").unwrap(), "the premise");
+        }
+        for name in ["alice", "carol"] {
+            if on_record && name == "carol" {
+                continue;
+            }
+            for repair in [false, true] {
+                match at_the_verb(name, PASSPHRASE, repair).await.unwrap() {
+                    UserResponse::Error { message } => assert_eq!(message, words(name), "on record: {on_record}"),
+                    other => panic!("{name}, on record: {on_record}: {other:?}"),
+                }
+            }
+            let (_, said) = front_door::unlock(&ctx, name, PASSPHRASE).await.expect_err("the window's door refuses");
+            assert_eq!(said, words(name), "the window's door, on record: {on_record}");
+            assert_eq!(sessions_for(&ctx, name), 0, "a session was kept");
+        }
+    }
+}
+
 /// Why the one loaded person's database does not open, by the call `compositor.rs` makes.
 async fn why_the_database_is_shut(ctx: &AgentContext) -> io::Error {
     match dispatch::user_db_for_compositor(&ctx.runtime, &ctx.users, &ctx.user_dbs, &ctx.base).await {

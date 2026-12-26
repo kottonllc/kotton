@@ -875,8 +875,8 @@ pub enum UserRequest {
         user_id: String,
         name: String,
         backend: RemoteBackend,
-        /// Serialized backend credentials; daemon writes to OS keychain.
-        /// `None` means no credentials needed (e.g., local backend).
+        /// Credentials for the backend. The daemon keeps none for a remote, and refuses an
+        /// add that gives any.
         credentials: Option<crate::ipc::SecretValue>,
     },
     RemoteRemove {
@@ -893,7 +893,7 @@ pub enum UserRequest {
     RemoteCredentialsSet {
         user_id: String,
         name: String,
-        /// Replaces the existing keychain entry for this remote.
+        /// The daemon keeps no credentials for a remote, and refuses these.
         credentials: crate::ipc::SecretValue,
     },
     /// Signal kuserd to re-read `storage-mounts.toml` and rebuild the mount router

@@ -116,7 +116,7 @@ async fn nobody_stands_at_start() {
 
     assert_eq!(kotton_identity::provisioning::no_sealed_copy(temp.path(), "alice"), None);
     let said = kotton_identity::provisioning::no_sealed_copy(temp.path(), "bob").expect("bob has no sealed copy");
-    assert!(said.contains("bob") && said.contains("recovery") && said.contains("join"), "the way back is not named: {said}");
+    assert!(said.contains("kotton id recover bob") && said.contains("kotton id join bob"), "the way back is not named: {said}");
 }
 
 /// Alice and Bob created at `base` over a platform store that already holds a device key under

@@ -645,7 +645,7 @@ pub fn seal_copy_for_cases(rt: &dyn ProvisioningHost, user_id: &str, pin: &str, 
     let roots = OperationalRoots { master_secret: roots.master_secret, identity_key: roots.identity_key, cek: roots.cek };
     let device_key = read_device_key(rt, user_id)?.map(|held| held.key);
     let written = write_sealed(rt, user_id, pin, &roots, device_key.as_ref(), VAULT_FILE);
-    wipe(roots);
+    drop(roots);
     written
 }
 
@@ -1102,7 +1102,7 @@ fn seal_and_adopt(rt: &dyn ProvisioningHost, user_id: &str, pin: &str) -> Result
         Some(why) => tracing::warn!(user_id = %user_id, "{}", copy_behind_the_key_log(user_id, &why)),
     }
     hold_device_key_from_copy(rt, user_id, device_key.as_ref());
-    wipe(roots);
+    drop(roots);
     Ok(())
 }
 
@@ -1118,7 +1118,7 @@ pub fn seal_vault_under(rt: &dyn ProvisioningHost, user_id: &str, pin: &str) -> 
     if seals_listed(rt, user_id)? {
         return write_sealed_listed(rt, user_id, pin, &load_copy_entries(rt, user_id)?, VAULT_FILE).map(drop);
     }
-    seal_and_write(rt, user_id, pin).map(|(roots, _)| wipe(roots))
+    seal_and_write(rt, user_id, pin).map(|(roots, _)| drop(roots))
 }
 
 /// [`seal_vault_under`], answering the roots and the device key the copy written seals.
@@ -1283,7 +1283,7 @@ fn device_key_opens_under(copy: &AtRestVault, pin: &str, binding: Option<&[u8; 3
                 let (entry, _, wrap) = fourth.into_parts();
                 open_one_under_the_entry_key(&wrap, secret, &entry, &wrap.aad()).is_some()
             });
-            wipe(opened.roots);
+            drop(opened.roots);
             opens
         }) == Some(true)
     }
@@ -1307,7 +1307,7 @@ fn standing_copy_opens_under(rt: &dyn ProvisioningHost, user_id: &str, pin: &str
     if !standing.is_listed() {
         let opened = open_vault(standing, pin, binding.as_ref()).map_err(|_| refused())?;
         drop(opened.fourth);
-        wipe(opened.roots);
+        drop(opened.roots);
         return Ok(());
     }
     let no_secret = || {
@@ -1668,7 +1668,7 @@ pub fn stage_rotated_vault(
     let (mut roots, device_key) = load_operational_roots(rt, user_id)?;
     roots.identity_key = *identity_key;
     let written = write_sealed(rt, user_id, pin, &roots, device_key.as_ref(), STAGED_VAULT_FILE);
-    wipe(roots);
+    drop(roots);
     written
 }
 
@@ -1845,7 +1845,7 @@ pub fn remove_copy_secrets(rt: &dyn ProvisioningHost, named: CopySecretsOf) -> R
 /// sealed copy of the key the log installs, and deleting it on a transient error
 /// would be the defect this exists to close.
 pub fn settle_staged_vault(rt: &dyn ProvisioningHost, user_id: &str, pin: &str, live: &ThreeRoots) -> bool {
-    settle_staged_copy(rt, user_id, pin, &live.identity_key).map(|staged| wipe(staged.roots)).is_some()
+    settle_staged_copy(rt, user_id, pin, &live.identity_key).map(|staged| drop(staged.roots)).is_some()
 }
 
 /// [`settle_staged_vault`]'s work, given the identity key the live copy seals:
@@ -1867,7 +1867,7 @@ fn settle_staged_copy(
             open_vault(vault, pin, binding.as_ref())
         },
         |staged| Some(zeroize::Zeroizing::new(staged.roots.identity_key)),
-        |staged| wipe(staged.roots),
+        |staged| drop(staged.roots),
     )
 }
 
@@ -2021,7 +2021,7 @@ pub async fn seal_a_new_person(
     device_key: DeviceKey,
 ) -> Result<()> {
     let held = hold_until_sealed(rt, user_id, &roots, &device_key);
-    wipe(roots);
+    drop(roots);
     held?;
     set_user_pin(rt, user_id, passphrase).await
 }
@@ -2377,7 +2377,7 @@ fn clear_listed_on_platform(rt: &dyn ProvisioningHost, user_id: &str, entries: &
     if let Some(identity_key) = entries.identity_key.as_ref() {
         let roots = OperationalRoots { master_secret: [0; 32], identity_key: **identity_key, cek: [0; 32] };
         let behind = copy_not_shown_current(rt, user_id, &roots);
-        wipe(roots);
+        drop(roots);
         if let Some(why) = behind {
             tracing::warn!(user_id = %user_id, "{}", copy_behind_the_key_log(user_id, &why));
             return Vec::new();
@@ -2612,29 +2612,30 @@ pub fn copy_opens_under(rt: &dyn ProvisioningHost, user_id: &str, pin: &str) -> 
     match open_live_copy(rt, user_id, pin)? {
         LiveCopy::Roots(Opened { roots, fourth }) => {
             drop(fourth);
-            wipe(roots);
+            drop(roots);
         }
         LiveCopy::Listed(opened) => drop(opened),
     }
     Ok(())
 }
 
-/// How a person this device keeps no sealed copy for gets their keys here again: the end of
-/// each sentence that says so.
+/// How a person this device keeps no sealed copy for gets their keys here again, said to them:
+/// the end of each sentence that says so.
 pub fn the_way_back(user_id: &str) -> String {
     format!(
-        "`kotton id recover {user_id}` restores their keys here from their recovery words, under a \
-         passphrase, or they can join this device again from another of their devices"
+        "`kotton id recover {user_id}` restores them from your recovery words, under a passphrase, and \
+         `kotton id join {user_id}` brings them from another of your devices"
     )
 }
 
-/// What a person's device says of someone it records and keeps no sealed copy for, or `None`
-/// where a copy of theirs stands. Such a person is named here and none of their keys is.
+/// What a person's device says to someone it keeps no sealed copy for, or `None` where a copy
+/// of theirs stands. It is said to the person, at an unlock and in the daemon's log alike, and
+/// is as true of a name this device does not record.
 pub fn no_sealed_copy(base_dir: &Path, user_id: &str) -> Option<String> {
     if pin_is_set(&base_dir.join("users").join(user_id)) {
         return None;
     }
-    Some(format!("this device keeps no sealed copy of the keys of '{user_id}', so it cannot open them. {}", the_way_back(user_id)))
+    Some(format!("this device keeps no sealed copy of your keys, so it cannot open them. {}", the_way_back(user_id)))
 }
 
 /// The live copy, opened under `pin`: its three roots, or what the listed form
@@ -2731,7 +2732,7 @@ pub async fn unlock_with_pin(rt: &dyn ProvisioningHost, user_id: &str, pin: &str
         hold_device_key_from_copy(rt, user_id, device_key.as_ref());
         note_device_key_at_unlock(rt, user_id, device_key.as_ref(), not_opened);
     }
-    wipe(roots);
+    drop(roots);
     taken
 }
 
@@ -2767,7 +2768,7 @@ fn open_the_copy_whole(rt: &dyn ProvisioningHost, user_id: &str, pin: &str) -> R
         }
     };
     if let Some(staged) = settle_staged_copy(rt, user_id, pin, &opened.roots.identity_key) {
-        wipe(std::mem::replace(&mut opened, staged).roots);
+        drop(std::mem::replace(&mut opened, staged).roots);
     }
     let Opened { roots, fourth } = opened;
     let (device_key, not_opened) = match fourth.map(|fourth| open_sealed_device_key(rt, user_id, fourth)) {
@@ -2842,7 +2843,7 @@ pub fn repair_roots_from_vault(rt: &dyn ProvisioningHost, user_id: &str, pin: &s
     if repaired.is_ok() {
         note_device_key_at_unlock(rt, user_id, device_key.as_ref(), not_opened);
     }
-    wipe(roots);
+    drop(roots);
     repaired
 }
 
@@ -2854,7 +2855,7 @@ fn repair_listed_from(rt: &dyn ProvisioningHost, user_id: &str, entries: &CopyEn
     if let Some(identity_key) = entries.identity_key.as_ref() {
         let roots = OperationalRoots { master_secret: [0; 32], identity_key: **identity_key, cek: [0; 32] };
         let behind = copy_not_shown_current(rt, user_id, &roots);
-        wipe(roots);
+        drop(roots);
         if let Some(why) = behind {
             return Err(anyhow!("{}; nothing was taken from the copy", copy_behind_the_key_log(user_id, &why)));
         }
@@ -2953,7 +2954,7 @@ pub fn open_vault_under(rt: &dyn ProvisioningHost, user_id: &str, pin: &str) -> 
         LiveCopy::Roots(Opened { roots, fourth }) => {
             drop(fourth);
             let three = ThreeRoots { master_secret: roots.master_secret, identity_key: roots.identity_key, cek: roots.cek };
-            wipe(roots);
+            drop(roots);
             Ok(three)
         }
         LiveCopy::Listed(opened) => match (opened.master_secret, opened.identity_key, opened.cek) {
@@ -2966,15 +2967,6 @@ pub fn open_vault_under(rt: &dyn ProvisioningHost, user_id: &str, pin: &str) -> 
             ),
         },
     }
-}
-
-/// Zero the roots a sealed copy opened to, or a seal sealed, where they are let go of
-/// rather than adopted: `OperationalRoots` is `core/crypto`'s and is not zeroed when dropped.
-fn wipe(mut roots: OperationalRoots) {
-    use zeroize::Zeroize as _;
-    roots.master_secret.zeroize();
-    roots.identity_key.zeroize();
-    roots.cek.zeroize();
 }
 
 /// Resolve a user's operational VFS Content Encryption Key from the keychain.

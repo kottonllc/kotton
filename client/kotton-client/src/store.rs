@@ -122,8 +122,8 @@ impl Store<'_> {
 impl KottonClient {
     /// Add a remote storage backend for a user.
     ///
-    /// `credentials` is backend-specific JSON (e.g. `{"access_key": "...", "secret_key": "..."}`).
-    /// The daemon stores credentials in the OS keychain — they are never written to disk.
+    /// `credentials` is backend-specific JSON. The daemon keeps none for a remote, and refuses
+    /// an add that gives any.
     pub async fn remote_add(
         &mut self,
         user_id: &str,

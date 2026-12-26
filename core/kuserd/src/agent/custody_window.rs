@@ -872,6 +872,31 @@ async fn forget_open_databases(
     }
 }
 
+/// **The credential checked at a door, for both doors that open a person**: what
+/// `lock_policy::try_unlock_with_pin` answers. Where it had nothing on record to
+/// check against and this device keeps no sealed copy under the name either, the
+/// refusal is the sentence that says so and how the keys come here
+/// (`kotton_identity::provisioning::no_sealed_copy`), alone. A name this device does
+/// not record is answered the same, so the answer does not say who is recorded here.
+/// Where a passphrase is on record it is checked and counted first, and
+/// [`open_person`] says the sentence to the person who proved it.
+pub fn check_the_credential(
+    base: &Path,
+    user_id: &str,
+    credential: &str,
+    sessions: &kotton_session::service::tokens::SessionMap,
+) -> std::io::Result<kotton_session::lock_policy::PinAttempt> {
+    kotton_session::lock_policy::try_unlock_with_pin(base, user_id, credential, sessions).map_err(|e| {
+        match kotton_identity::provisioning::no_sealed_copy(base, user_id) {
+            Some(said) => {
+                tracing::warn!(%user_id, "an unlock was refused, and no sealed copy of the keys stands here: {e}");
+                std::io::Error::other(said)
+            }
+            None => e,
+        }
+    })
+}
+
 /// **An unlock, one function for both doors that open a person**: the
 /// `UnlockWithPin` arm and the window's `front_door::unlock`, each of which has
 /// verified the credential before it calls. Takes the person's lock and, under
@@ -1112,7 +1137,8 @@ async fn rebuild_cold(held: &mut PersonHeld, runtime: &DeviceRuntime, users: &Us
 ///
 /// For a person with no sealed copy, "absent" is the store answering that it
 /// holds no master secret, and a store that could not answer is an error, with
-/// nothing restored.
+/// nothing restored. Where it holds none, the refusal is the sentence that says no
+/// copy stands here and how the keys come here, alone.
 async fn restore_roots_if_absent(runtime: &DeviceRuntime, user_id: &str, credential: &str) -> std::io::Result<()> {
     let roots_present = if kotton_identity::provisioning::pin_is_set(&runtime.base_dir().join("users").join(user_id)) {
         [
@@ -1135,6 +1161,9 @@ async fn restore_roots_if_absent(runtime: &DeviceRuntime, user_id: &str, credent
             .is_some()
     };
     if !roots_present {
+        if let Some(said) = kotton_identity::provisioning::no_sealed_copy(runtime.base_dir(), user_id) {
+            return Err(std::io::Error::other(said));
+        }
         // The passphrase matched the record, and the copy this device holds did
         // not open under it: the record and the copy disagree, and a session
         // opened here would restore no key. Refused, and in words that do not

@@ -181,31 +181,7 @@ async fn make_the_person(
     let system_dir = rt.base_dir().join("system");
     let user_dir = user_dir_for(rt, user_id);
 
-    // A new identity is a `did:kel` AID whose inception installs a **random**
-    // operational key and commits **no recovery authority**. The AID is the
-    // self-addressing digest of that inception — the user's DID.
-    //
-    // All three operational roots are random and independent of the mnemonic,
-    // the identity key included.
-    //
-    // **No mnemonic is minted.** First run asks for nothing at the moment a person
-    // has least to lose; recovery is set up afterwards with `add_recovery_phrase`,
-    // which grows the committed set. An account with none says so —
-    // `empty_recovery_root()` is distinguishable, so the product can tell a person
-    // they have no way back in yet rather than implying they do.
-    let roots = OperationalRoots {
-        master_secret: generate_cek()?, // cryptographically-random 32 bytes
-        identity_key: generate_cek()?,  // cryptographically-random 32 bytes
-        cek: generate_cek()?,           // cryptographically-random 32 bytes
-    };
-    // The person's device key on this device: made with the roots, from the system's
-    // randomness, and none of them nor the machine's key.
-    let device_key = kotton_identity::provisioning::make_device_key();
-    let inception = kotton_crypto::kel_verify::build_fresh_inception(
-        &ed25519_dalek::SigningKey::from_bytes(&roots.identity_key),
-    );
-    let did = inception.aid.to_string();
-
+    // What can refuse goes before any key is made: the directory, and the passphrase's policy.
     storage::create_user_directory(rt.base_dir(), user_id)
         .with_context(|| format!("Failed to create directory for user '{}'", user_id))?;
 
@@ -220,6 +196,34 @@ async fn make_the_person(
         kotton_sys::secret::AttemptLimiting::None,
     )
     .map_err(|e| anyhow!("{e}"))?;
+
+    // A new identity is a `did:kel` AID whose inception installs a **random**
+    // operational key and commits **no recovery authority**. The AID is the
+    // self-addressing digest of that inception — the user's DID.
+    //
+    // All three operational roots are random and independent of the mnemonic,
+    // the identity key included.
+    //
+    // **No mnemonic is minted.** First run asks for nothing at the moment a person
+    // has least to lose; recovery is set up afterwards with `add_recovery_phrase`,
+    // which grows the committed set. An account with none says so —
+    // `empty_recovery_root()` is distinguishable, so the product can tell a person
+    // they have no way back in yet rather than implying they do.
+    //
+    // Made in place, in a value that is zeroed when dropped: where one cannot be made,
+    // those made before it are zeroed.
+    let mut roots = OperationalRoots { master_secret: [0; 32], identity_key: [0; 32], cek: [0; 32] };
+    roots.master_secret = generate_cek()?; // cryptographically-random 32 bytes
+    roots.identity_key = generate_cek()?; // cryptographically-random 32 bytes
+    roots.cek = generate_cek()?; // cryptographically-random 32 bytes
+    // The person's device key on this device: made with the roots, from the system's
+    // randomness, and none of them nor the machine's key.
+    let device_key = kotton_identity::provisioning::make_device_key();
+    let inception = kotton_crypto::kel_verify::build_fresh_inception(
+        &ed25519_dalek::SigningKey::from_bytes(&roots.identity_key),
+    );
+    let did = inception.aid.to_string();
+
     // The seal, from memory: the copy is written and custody holds what it seals. An
     // account is locked from the moment it exists, so a restart needs the credential.
     //
@@ -304,21 +308,34 @@ async fn make_the_person(
     ))
 }
 
-/// Take back a create that failed: the record, the routes, the directory, the keys memory
-/// custody holds, the copy secret and the lock policy, by the removals a person's own makes.
-/// Every one is asked, and the first refusal is answered after. A directory that stood before
-/// the create (`stood`) is not the create's to delete: the sealed copy and the key log it wrote
-/// there go, and the rest stays.
+/// Take back a create that failed. The keys custody holds are let go of first, whatever else
+/// refuses, with the copy secrets their copies name; then the record, the routes, the sealed
+/// copy, the key log, the directory and the lock policy. Every removal is asked, whichever one
+/// refuses, and every refusal is answered. A directory that stood before the create (`stood`)
+/// is not the create's to delete: the sealed copy and the key log go from it, and the rest
+/// stays, what the create wrote there after the seal (its store, config and device list)
+/// included.
 fn take_back_a_create(rt: &dyn ProvisioningHost, user_id: &str, stood: bool) -> Result<()> {
-    let forgotten = forget_the_record(rt, user_id);
+    let base = rt.base_dir();
+    let system_dir = base.join("system");
+    let mut asked = vec![
+        remove_person_secrets(rt, user_id),
+        unrecord(&system_dir, user_id),
+        unroute(&system_dir, user_id),
+    ];
+    rt.unregister_user_devices(user_id);
+    asked.push(kotton_identity::provisioning::remove_sealed_copy(rt, user_id).map(drop));
+    asked.push(kel_store::remove_begun(base, user_id));
     if !stood {
-        return forgotten.and(remove_what_is_kept(rt, user_id));
+        asked.push(remove_the_directory(&user_dir_for(rt, user_id)));
     }
-    let copy_removed = kotton_identity::provisioning::remove_sealed_copy(rt, user_id).map(drop);
-    let log_removed = kel_store::remove_begun(rt.base_dir(), user_id);
-    let keys_removed = remove_person_secrets(rt, user_id);
-    let policy_removed = lock_policy::remove(rt.base_dir(), user_id).map_err(anyhow::Error::new);
-    forgotten.and(copy_removed).and(log_removed).and(keys_removed).and(policy_removed)
+    asked.push(remove_the_policy(base, user_id));
+
+    let refused: Vec<String> = asked.into_iter().filter_map(Result::err).map(|e| format!("{e:#}")).collect();
+    if refused.is_empty() {
+        return Ok(());
+    }
+    Err(anyhow!("{}", refused.join("; ")))
 }
 
 /// The person on this device whose key log commits `recovery_key` as an
@@ -994,7 +1011,7 @@ pub async fn rotate_identity_via_mnemonic(
 ) -> Result<RotatedIdentity> {
     if !kotton_identity::provisioning::pin_is_set(&user_dir_for(rt, user_id)) {
         return Err(anyhow!(
-            "this device keeps no sealed copy of the keys of '{user_id}', so it has nowhere to keep a new one; \
+            "this device keeps no sealed copy of your keys, so it has nowhere to keep a new one; \
              the rotation was refused and nothing changed. {}",
             kotton_identity::provisioning::the_way_back(user_id)
         ));
@@ -1274,23 +1291,52 @@ pub async fn logout_user(rt: &dyn ProvisioningHost, user_id: &str) -> Result<()>
 /// Take `user_id` off this device's record of who is here, and off its routes.
 fn forget_the_record(rt: &dyn ProvisioningHost, user_id: &str) -> Result<()> {
     let system_dir = rt.base_dir().join("system");
-    let mut registry = storage::load_users(&system_dir)?;
-    if registry.users.iter().any(|u| u.user_id == user_id) {
-        registry.users.retain(|u| u.user_id != user_id);
-        storage::save_users(&system_dir, &registry)?;
-    }
-
-    let mut routing = storage::load_device_routing(&system_dir)?;
-    routing.routes.retain(|_device, uid| uid != user_id);
-    storage::save_device_routing(&system_dir, &routing)?;
-
+    unrecord(&system_dir, user_id)?;
+    unroute(&system_dir, user_id)?;
     rt.unregister_user_devices(user_id);
     Ok(())
 }
 
+/// Take `user_id` off the device's list of people.
+fn unrecord(system_dir: &Path, user_id: &str) -> Result<()> {
+    let mut registry = storage::load_users(system_dir)?;
+    if registry.users.iter().any(|u| u.user_id == user_id) {
+        registry.users.retain(|u| u.user_id != user_id);
+        storage::save_users(system_dir, &registry)?;
+    }
+    Ok(())
+}
+
+/// Take every route to `user_id` off the device's routing table.
+fn unroute(system_dir: &Path, user_id: &str) -> Result<()> {
+    let mut routing = storage::load_device_routing(system_dir)?;
+    routing.routes.retain(|_device, uid| uid != user_id);
+    storage::save_device_routing(system_dir, &routing)
+}
+
+/// Delete a person's directory. The bounded retry and the naming of what still holds it are
+/// `kotton_common::fs::remove_dir_all_retrying`'s, shared with the whole-device form
+/// (`kotton device reset`) rather than written out twice.
+fn remove_the_directory(user_dir: &Path) -> Result<()> {
+    kotton_common::fs::remove_dir_all_retrying(user_dir).map_err(|e| {
+        // `Error::new` rather than `anyhow!(e.to_string())`: `HeldOpen` is an
+        // `Error` whose `source` is the io error and whose `Display` names the
+        // files still open, so the chain keeps both instead of flattening them
+        // into one string.
+        anyhow::Error::new(e).context(format!("Failed to delete user directory {user_dir:?}"))
+    })
+}
+
+/// Remove `user_id`'s lock policy, which is kept apart from their directory, under the
+/// device's: it goes with them, or it would stand for whoever next holds the name.
+fn remove_the_policy(base_dir: &Path, user_id: &str) -> Result<()> {
+    lock_policy::remove(base_dir, user_id)
+        .map_err(|e| anyhow::Error::new(e).context(format!("the lock policy of '{user_id}' was not removed")))
+}
+
 /// Everything of `user_id`'s this device keeps beside its record of them, removed: what a
-/// person's removal does once the record is gone ([`logout_user`]), and what a create that
-/// failed is taken back by.
+/// person's removal does once the record is gone ([`logout_user`]). It stops at a directory
+/// that will not go, so what is left still opens under the person's passphrase.
 fn remove_what_is_kept(rt: &dyn ProvisioningHost, user_id: &str) -> Result<()> {
     // Dropping the cached record store BEFORE deleting the directory is
     // load-bearing: an open per-user file handle makes Windows refuse the
@@ -1302,16 +1348,7 @@ fn remove_what_is_kept(rt: &dyn ProvisioningHost, user_id: &str) -> Result<()> {
     // Where the copy secrets of the person's sealed copies are kept, read from
     // their copies before the directory that holds them goes.
     let copy_secrets = kotton_identity::provisioning::copy_secrets_of(rt.base_dir(), user_id);
-    // The bounded retry and the naming of what still holds the directory are
-    // `kotton_common::fs::remove_dir_all_retrying`'s, shared with the whole-device
-    // form (`kotton device reset`) rather than written out twice.
-    kotton_common::fs::remove_dir_all_retrying(&user_dir).map_err(|e| {
-        // `Error::new` rather than `anyhow!(e.to_string())`: `HeldOpen` is an
-        // `Error` whose `source` is the io error and whose `Display` names the
-        // files still open, so the chain keeps both instead of flattening them
-        // into one string.
-        anyhow::Error::new(e).context(format!("Failed to delete user directory {user_dir:?}"))
-    })?;
+    remove_the_directory(&user_dir)?;
 
     // Purge EVERY per-user secret from the keychain, so removing a user leaves no
     // trace (the PIN vault + recovery bundle are files in the user dir, removed
@@ -1323,12 +1360,7 @@ fn remove_what_is_kept(rt: &dyn ProvisioningHost, user_id: &str) -> Result<()> {
     remove_person_secrets_named(rt, user_id, copy_secrets)
         .context("the person's directory was removed and their keys were not all")?;
 
-    // Their lock policy is kept apart from their directory, under the device's; it goes with
-    // them, or it would stand for whoever next holds the name.
-    kotton_session::lock_policy::remove(rt.base_dir(), user_id)
-        .map_err(|e| anyhow::Error::new(e).context(format!("the lock policy of '{user_id}' was not removed")))?;
-
-    Ok(())
+    remove_the_policy(rt.base_dir(), user_id)
 }
 
 /// Remove every secret of `user_id`'s a host keeps: their device key, by its own removal
@@ -2055,6 +2087,36 @@ mod tests {
             }
             create_user(&rt, "alice", TEST_PASSPHRASE).await.unwrap_or_else(|e| panic!("{what}: the name is not free again: {e:#}"));
         }
+    }
+
+    /// **A create that cannot take its directory back leaves custody holding nothing, and asks
+    /// every other removal.** As the copy secret is kept, which is once custody holds the keys
+    /// and before the copy is written, a file takes the place of Alice's directory: the seal
+    /// fails, and so does the removal of the directory. The refusal says so; custody holds
+    /// nothing of hers, no copy secret is left, and a lock policy under her name is gone.
+    #[tokio::test]
+    async fn a_create_whose_directory_will_not_go_leaves_custody_holding_nothing() {
+        let temp = TempDir::new().unwrap();
+        let rt = make_runtime(&temp).await;
+        let hers = temp.path().join("users").join("alice");
+        let policy = temp.path().join("device").join("users").join("alice").join("auth.json");
+        std::fs::create_dir_all(policy.parent().unwrap()).unwrap();
+        std::fs::write(&policy, b"{}").unwrap();
+        let ends = Ends { rt: &rt, user: "alice", end_before: None, calls: Default::default() };
+        let in_the_way = || {
+            assert!(rt.custody().is_unlocked_for("alice"), "the premise: custody holds her keys");
+            std::fs::remove_dir_all(&hers).unwrap();
+            std::fs::write(&hers, b"in the way").unwrap();
+        };
+        let host = CaseHost { at_the_copy_secret: Some(&in_the_way), ..CaseHost::over(&ends) };
+
+        let said = create_user(&host, "alice", TEST_PASSPHRASE).await.map(drop).expect_err("the seal").to_string();
+        assert!(said.contains("not all of it could be removed") && said.contains("Failed to delete user directory"), "{said}");
+        assert!(hers.is_file(), "the premise: what stands there did not go");
+        assert!(!rt.custody().is_unlocked_for("alice"), "custody holds a key of hers");
+        assert_eq!(kotton_identity::provisioning::sweep_copy_secrets(&rt).unwrap(), 0, "a copy secret was left");
+        assert!(!policy.exists(), "the lock policy was not asked");
+        assert!(storage::load_users(&temp.path().join("system")).unwrap().users.is_empty());
     }
 
     /// **A create writes over nobody's keys**: a directory of the name that holds a sealed copy
@@ -2896,11 +2958,13 @@ mod tests {
     /// that reaches custody counted by [`Ends`] first.
     struct CaseHost<'a> {
         store: CaseStore<'a>,
+        /// What a case does as a copy secret is about to be kept.
+        at_the_copy_secret: Option<&'a (dyn Fn() + Sync)>,
     }
 
     impl<'a> CaseHost<'a> {
         fn over(ends: &'a Ends<'a>) -> Self {
-            Self { store: CaseStore { ends } }
+            Self { store: CaseStore { ends }, at_the_copy_secret: None }
         }
         fn rt(&self) -> &'a DeviceRuntime {
             self.store.ends.rt
@@ -2990,6 +3054,9 @@ mod tests {
         }
         fn keep_copy_secret(&self, label: &str, value: &str, token: &kotton_identity::provisioning::FromProvisioning) -> Result<()> {
             self.call("keep_copy_secret");
+            if let Some(act) = self.at_the_copy_secret {
+                act();
+            }
             self.rt().keep_copy_secret(label, value, token)
         }
         fn remove_copy_secret(&self, label: &str, token: &kotton_identity::provisioning::FromProvisioning) -> Result<()> {
@@ -3228,7 +3295,7 @@ mod tests {
         for credential in [None, Some(TEST_PASSPHRASE)] {
             let refused = rotate_identity_via_mnemonic(&rt, "alice", &phrase, credential).await;
             let said = refused.expect_err("a rotation with nowhere sealed to keep the key").to_string();
-            for says in ["no sealed copy", "nothing changed", "kotton id recover alice", "join this device again"] {
+            for says in ["no sealed copy", "nothing changed", "kotton id recover alice", "kotton id join alice"] {
                 assert!(said.contains(says), "{said}");
             }
         }

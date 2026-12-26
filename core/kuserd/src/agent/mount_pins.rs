@@ -39,18 +39,31 @@ pub fn pinned(base: &Path, user_id: &str, mount: &str) -> io::Result<Option<Stri
     Ok(read(&path_of(base, user_id))?.remove(mount))
 }
 
-/// Pin `mount` of `user_id`'s to `domain`. The file is replaced whole, through one beside it.
+/// Pin `mount` of `user_id`'s to `domain`.
 pub fn pin(base: &Path, user_id: &str, mount: &str, domain: &str) -> io::Result<()> {
     let _one = PINNING.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let path = path_of(base, user_id);
     let mut pins = read(&path)?;
     pins.insert(mount.to_owned(), domain.to_owned());
+    replace(&path, &pins)
+}
+
+/// Replace the file at `path` whole, through one beside it, which is removed where the write
+/// fails.
+fn replace(path: &Path, pins: &BTreeMap<String, String>) -> io::Result<()> {
+    let json = serde_json::to_vec_pretty(pins)?;
     let beside = path.with_extension("json.tmp");
-    let mut file = std::fs::File::create(&beside)?;
-    file.write_all(&serde_json::to_vec_pretty(&pins)?)?;
-    file.sync_all()?;
-    drop(file);
-    std::fs::rename(&beside, &path)
+    let written = (|| {
+        let mut file = std::fs::File::create(&beside)?;
+        file.write_all(&json)?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&beside, path)
+    })();
+    if written.is_err() {
+        let _ = std::fs::remove_file(&beside);
+    }
+    written
 }
 
 #[cfg(test)]
@@ -82,5 +95,17 @@ mod tests {
         assert!(pinned(base, "alice", "m1").is_err());
         assert!(pin(base, "alice", "m1", "another").is_err());
         assert_eq!(std::fs::read(&file).unwrap(), b"{not json", "a pin was written over it");
+    }
+
+    /// A pin that cannot be put in place is an error, and leaves no file beside.
+    #[test]
+    fn a_pin_that_fails_leaves_no_file_beside() {
+        let dir = tempfile::tempdir().unwrap();
+        let hers = dir.path().join("users").join("alice");
+        std::fs::create_dir_all(&hers).unwrap();
+        let (path, pins) = (path_of(dir.path(), "alice"), BTreeMap::from([("local".to_owned(), "aaaa".to_owned())]));
+        std::fs::create_dir_all(path.join("in the way")).unwrap();
+        assert!(replace(&path, &pins).is_err(), "a file was renamed over a directory");
+        assert_eq!(std::fs::read_dir(&hers).unwrap().count(), 1, "the file beside was left");
     }
 }

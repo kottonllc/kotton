@@ -27,7 +27,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use kotton_app::daemon::started::Started;
-use kotton_session::lock_policy::{self, PinAttempt};
+use kotton_session::lock_policy::PinAttempt;
 use kotton_session::service::tokens;
 use kotton_wire::ipc::{unasked, SecretText, UserResponse};
 use kotton_wire::{PlatformPrompt, PromptAnswer, UnlockRefusal, WelcomeRefusal};
@@ -425,7 +425,7 @@ pub(super) async fn unlock(
     // The person's lock and files are found by their name: a name `validate_user_id` refuses
     // is refused before either is reached, as at every door that takes a person's lock.
     device_users::validate_user_id(user_id).map_err(|e| failed(e.to_string()))?;
-    let token = match lock_policy::try_unlock_with_pin(&ctx.base, user_id, passphrase, &ctx.sessions) {
+    let token = match super::custody_window::check_the_credential(&ctx.base, user_id, passphrase, &ctx.sessions) {
         Ok(PinAttempt::Unlocked(token)) => token,
         Ok(PinAttempt::Wrong { attempts_remaining }) => {
             let attempts_remaining = Some(u32::from(attempts_remaining));

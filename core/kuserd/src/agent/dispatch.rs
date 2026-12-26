@@ -3024,7 +3024,7 @@ async fn answer_request(
             if let Some(stale_sess) = stale {
                 sessions.write().unwrap().remove(&stale_sess.token);
             }
-            match lock_policy::try_unlock_with_pin(base, &user_id, pin.expose(), sessions) {
+            match custody_window::check_the_credential(base, &user_id, pin.expose(), sessions) {
                 Ok(lock_policy::PinAttempt::Unlocked(token)) => {
                     // The credential is counted and the session made; the rest
                     // is the one function both doors call

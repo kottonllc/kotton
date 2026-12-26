@@ -34,8 +34,8 @@ pub(crate) struct NewIdentity {
 
 /// `CreateUser`, and the window's create: one held section. The person's lock,
 /// of the name asked for, is taken before the call into `core/device` (which
-/// writes the roots, the identity label and the key log's first event, keeps the
-/// device key, and seals and adopts) and held until the store is installed, the
+/// makes the roots and the device key, holds them in memory, seals them in the
+/// person's copy, and writes the key log's first event) and held until the store is installed, the
 /// person stands, their record is written and their event log runs: a create and
 /// a removal, an unlock or a close of one name run one at a time. Where the
 /// device's list does not hold the name when it returns, the lock's entry goes

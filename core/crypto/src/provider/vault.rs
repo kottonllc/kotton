@@ -144,13 +144,30 @@ pub const AN_EARLIER_FORM_IS_REFUSED: &str = "this copy of the keys was sealed b
      never released, and this build does not read it. Recover with your recovery phrase (`kotton id recover`), \
      or create the identity again";
 
-/// The three operational roots in the clear (in memory only, for a session).
+/// The three operational roots in the clear (in memory only, for a session), zeroed when
+/// dropped, so a caller that returns early leaves none behind.
 #[derive(Clone)]
 pub struct OperationalRoots {
     pub master_secret: [u8; 32],
     pub identity_key: [u8; 32],
     pub cek: [u8; 32],
 }
+
+impl zeroize::Zeroize for OperationalRoots {
+    fn zeroize(&mut self) {
+        self.master_secret.zeroize();
+        self.identity_key.zeroize();
+        self.cek.zeroize();
+    }
+}
+
+impl Drop for OperationalRoots {
+    fn drop(&mut self) {
+        zeroize::Zeroize::zeroize(self);
+    }
+}
+
+impl zeroize::ZeroizeOnDrop for OperationalRoots {}
 
 /// One root sealed under `U`. Binary fields are lowercase hex.
 #[derive(Debug, Clone, Serialize, Deserialize)]
