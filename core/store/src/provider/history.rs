@@ -163,6 +163,10 @@ pub enum Entry {
         /// believed the path did not exist. Two entries for one path sharing a
         /// parent are concurrent *by construction*, which is what makes
         /// conflict detection a fact rather than a guess about clocks.
+        ///
+        /// Where the path was empty and a file deleted from it is still kept,
+        /// this is that delete's id ([`delete_id`]): the write came after the
+        /// delete, whatever the two clocks say.
         parent: Option<String>,
         /// Wall-clock seconds. May order two concurrent writes; may never
         /// decide *whether* they conflict.
@@ -193,7 +197,8 @@ pub enum Entry {
     ObjectDelete {
         /// Canonical logical path.
         path: String,
-        /// As [`Entry::ObjectWrite::parent`].
+        /// The content id of the version this deletes, or the id of a delete
+        /// ([`delete_id`]) whose file this deletes for good.
         parent: Option<String>,
         /// Wall-clock seconds.
         at: u64,
@@ -205,6 +210,40 @@ pub enum Entry {
         /// Wall-clock seconds.
         at: u64,
     },
+}
+
+/// What a delete's id is taken over, ahead of the delete itself.
+const DELETE_LABEL: &[u8] = b"kotton history delete id v1\n";
+
+/// What a delete's id starts with. A content id is hex, so neither is ever
+/// read as the other.
+const DELETE_ID_PREFIX: &str = "del-";
+
+/// A delete's id: what a later version of the path names as its `parent` to
+/// say it came after this delete, and what a person's put back names.
+///
+/// Taken from the entry alone, so it is the same on every device and in a
+/// snapshot that carries the entry. Each part is hashed behind its length, so
+/// two deletes that differ never hash the same bytes.
+pub fn delete_id(path: &str, parent: Option<&str>, at: u64) -> String {
+    let mut said = DELETE_LABEL.to_vec();
+    for part in [Some(path), parent] {
+        match part {
+            None => said.push(0),
+            Some(part) => {
+                said.push(1);
+                said.extend_from_slice(&(part.len() as u64).to_le_bytes());
+                said.extend_from_slice(part.as_bytes());
+            }
+        }
+    }
+    said.extend_from_slice(&at.to_le_bytes());
+    format!("{DELETE_ID_PREFIX}{}", crate::manifest::blake3_hex(&said))
+}
+
+/// Whether a `parent` names a delete rather than contents.
+pub fn is_delete_id(id: &str) -> bool {
+    id.starts_with(DELETE_ID_PREFIX)
 }
 
 impl Entry {
@@ -621,5 +660,22 @@ mod tests {
             Segment::from_chunk(&K_LOG, &a).unwrap(),
             Segment::from_chunk(&K_LOG, &b).unwrap()
         );
+    }
+
+    /// A delete's id is part of the log's format: a put back made by one build
+    /// names it, and another build works it out again. Changing the literal is
+    /// a format change.
+    #[test]
+    fn a_deletes_id_is_pinned() {
+        let id = delete_id("files/notes/trip.md", Some("deadbeef"), 1_700_000_001);
+        assert_eq!(id, "del-bb8cb0e6a84aa75eff4106c921e7d579d7d489f7f8c83d572a14fe358111d577");
+        assert!(is_delete_id(&id) && !is_delete_id(&crate::manifest::content_id_of_digests([])));
+        for other in [
+            delete_id("files/notes/trip.md", Some("deadbeef"), 1_700_000_002),
+            delete_id("files/notes/trip.md", None, 1_700_000_001),
+            delete_id("files/notes/trip.mdd", Some("eadbeef"), 1_700_000_001),
+        ] {
+            assert_ne!(other, id);
+        }
     }
 }

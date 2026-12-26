@@ -5,10 +5,11 @@
 //! Files are stored as objects in the underlying storage backend (local, S3, IPFS, etc.).
 
 use super::UserStore;
-use anyhow::{anyhow, Result};
+use anyhow::{anyhow, Context as _, Result};
 use crate::fs_view::rooted_key;
 use crate::{Fs, StorageKey};
 use kotton_sealed::Sealed;
+use kotton_sys::store::{DeletedFile, PutBack};
 
 /// The key prefix a person's own tree lives under in their store.
 ///
@@ -39,8 +40,6 @@ fn person_key(path: &str) -> String {
 
 // Used only by the `test-support` methods below, which address a store directly
 // and so must canonicalise the key themselves rather than going through `Fs`.
-#[cfg(feature = "test-support")]
-use anyhow::Context;
 #[cfg(feature = "test-support")]
 use std::path::Path;
 
@@ -299,13 +298,116 @@ impl UserStore {
         self.person_door(path).fs().begin_write(path).await
     }
 
-    /// Delete a file from a specific storage mount
+    /// Delete the file at `path` in the person's tree. It is kept for thirty
+    /// days ([`Self::deleted_files`]), where [`Self::put_back`] returns it.
     ///
-    /// # Arguments
-    /// * `mount_name` - Name of the storage mount
-    /// * `path` - File path
+    /// On a mount of the person's other than this device's own store it is
+    /// deleted as that mount deletes: a paired device keeps what it deletes by
+    /// its own store.
     pub async fn delete_file(&self, path: &str) -> Result<()> {
-        self.person_door(path).fs().delete(path).await
+        let door = self.person_door(path);
+        let Some(local) = self.keeping(&door) else {
+            return door.fs().delete(path).await;
+        };
+        let key = person_key(path);
+        local
+            .delete_kept(&[std::path::Path::new(&key)])
+            .await
+            .with_context(|| format!("Failed to delete file '{path}'"))
+    }
+
+    /// Delete the folder at `path` and everything in it, in one step, each
+    /// file kept by its own path as [`Self::delete_file`] keeps one.
+    ///
+    /// `not found`, in those words, where no folder is: the root, which is not
+    /// deleted, and a file, among them. Refused on a paired device's mount,
+    /// whose wire has no verb for a folder.
+    pub async fn delete_dir(&self, path: &str) -> Result<()> {
+        let door = self.person_door(path);
+        if door.addressing() == crate::runtime::router::Addressing::Names {
+            return Err(anyhow!("'{path}' is on a paired device's mount, which cannot delete a folder yet"));
+        }
+        let root = kotton_schemas::to_object_key(path).is_empty();
+        if root || self.path_kind(path).await? != Some(PathKind::Dir) {
+            return Err(anyhow!("not found"));
+        }
+        let dir = person_key(path);
+        let beneath = format!("{dir}/");
+        let mut keys = Vec::new();
+        let mut open = vec![dir];
+        while let Some(dir) = open.pop() {
+            let listed = door
+                .storage()
+                .list(std::path::Path::new(&dir))
+                .await
+                .map_err(|e| anyhow!("Failed to list '{path}': {e}"))?;
+            for found in listed.into_iter().filter(|m| m.key.starts_with(&beneath) && m.key != dir) {
+                if found.is_dir {
+                    open.push(found.key);
+                } else {
+                    keys.push(found.key);
+                }
+            }
+        }
+        let keys: Vec<&std::path::Path> = keys.iter().map(std::path::Path::new).collect();
+        let deleted = match self.keeping(&door) {
+            Some(local) => local.delete_kept(&keys).await,
+            None => {
+                for key in keys {
+                    door.storage().delete(key).await.with_context(|| format!("Failed to delete folder '{path}'"))?;
+                }
+                Ok(())
+            }
+        };
+        deleted.with_context(|| format!("Failed to delete folder '{path}'"))
+    }
+
+    /// Write `data` at `path`, and keep the file it replaces as
+    /// [`Self::delete_file`] keeps one, in one step.
+    pub async fn replace_file(&self, path: &str, data: &[u8]) -> Result<()> {
+        let door = self.person_door(path);
+        let Some(local) = self.keeping(&door) else {
+            return door.fs().write(path, data).await;
+        };
+        local
+            .replace_kept(std::path::Path::new(&person_key(path)), data)
+            .await
+            .with_context(|| format!("Failed to replace file '{path}'"))
+    }
+
+    /// The files deleted from the person's tree and still kept, newest first,
+    /// each by its path in the tree (without the leading `/`).
+    pub async fn deleted_files(&self) -> Result<Vec<DeletedFile>> {
+        let local = self.local_mount()?;
+        let base = format!("{PERSON_TREE_ROOT}/");
+        Ok(local
+            .deleted()
+            .await
+            .map_err(|e| anyhow!("{e}"))?
+            .into_iter()
+            .filter_map(|file| {
+                let path = file.path.strip_prefix(base.as_str())?.to_string();
+                Some(DeletedFile { path, ..file })
+            })
+            .collect())
+    }
+
+    /// Put deleted files back, each by its id and at its place, or, where a
+    /// path is given with it, at that path in the same folder. Returns the ids
+    /// not put back: one whose place holds a file, and one no longer kept.
+    pub async fn put_back(&self, back: &[(String, Option<String>)]) -> Result<Vec<String>> {
+        let back: Vec<PutBack> = back
+            .iter()
+            .map(|(id, to)| PutBack { id: id.clone(), to: to.as_deref().map(|to| person_key(to).into()) })
+            .collect();
+        self.local_mount()?.put_back(&back).await.map_err(|e| anyhow!("{e}"))
+    }
+
+    /// The store that keeps what is deleted through `door`: this device's own,
+    /// where the door is on it. What another mount keeps, nothing here lists.
+    fn keeping(&self, door: &super::PersonDoor) -> Option<std::sync::Arc<dyn kotton_sys::store::SyncableStore>> {
+        self.get_remote("local")
+            .filter(|local| std::ptr::addr_eq(std::sync::Arc::as_ptr(local), std::ptr::from_ref(door.storage())))
     }
 
     /// Check if a file exists in a specific storage mount
@@ -1546,5 +1648,59 @@ mod tests {
         assert_eq!(to_object_key("/notes/../../etc/identity"), "etc/identity");
         assert_eq!(to_object_key("/a/./b/../c"), "a/c");
         assert_eq!(to_object_key("/"), "");
+    }
+
+    /// A person's delete is kept and put back by their own paths: a file, a
+    /// folder with all in it as one step, and what a replace replaced, beside
+    /// the new file. Nothing of the daemon's is listed, and its records are
+    /// deleted as they were.
+    #[tokio::test]
+    async fn what_a_person_deletes_is_kept_and_put_back() {
+        use super::PathKind;
+        let temp = tempfile::tempdir().unwrap();
+        let store = UserStore::create(
+            "alice",
+            "did:key:z6Mk...",
+            temp.path().to_path_buf(),
+            unlocked_keys(),
+            &crate::LocalShelves(kotton_fs::OsFilesystem),
+        )
+        .unwrap();
+        let paths = |kept: &[kotton_sys::store::DeletedFile]| {
+            let mut paths: Vec<String> = kept.iter().map(|d| d.path.clone()).collect();
+            paths.sort();
+            paths
+        };
+        store.write_daemon_object("network/members/m", b"member").await.unwrap();
+        store.delete_daemon_object("network/members/m").await.unwrap();
+        store.create_dir("/trip/empty").await.unwrap();
+        for path in ["/trip/a.md", "/trip/deep/b.md", "/trip.md"] {
+            store.write_file(path, path.as_bytes()).await.unwrap();
+        }
+
+        for not_a_folder in ["/", "/trip.md", "/none"] {
+            assert_eq!(store.delete_dir(not_a_folder).await.unwrap_err().to_string(), "not found", "{not_a_folder}");
+        }
+        store.delete_dir("/trip").await.unwrap();
+        assert_eq!(store.path_kind("/trip").await.unwrap(), None);
+        assert_eq!(store.read_file("/trip.md").await.unwrap(), b"/trip.md");
+        store.delete_file("/trip.md").await.unwrap();
+        assert!(store.delete_file("/trip.md").await.is_err(), "a file no longer there was deleted");
+        let kept = store.deleted_files().await.unwrap();
+        assert_eq!(paths(&kept), ["trip.md", "trip/a.md", "trip/deep/b.md"]);
+
+        let back: Vec<_> = kept.iter().map(|d| (d.id.clone(), None)).collect();
+        assert!(store.put_back(&back).await.unwrap().is_empty());
+        assert_eq!(store.read_file("/trip/deep/b.md").await.unwrap(), b"/trip/deep/b.md");
+        assert_eq!(store.path_kind("/trip/empty").await.unwrap(), None::<PathKind>);
+
+        store.replace_file("/trip/a.md", b"imported").await.unwrap();
+        let kept = store.deleted_files().await.unwrap();
+        assert_eq!(paths(&kept), ["trip/a.md"]);
+        assert_eq!(store.put_back(&[(kept[0].id.clone(), None)]).await.unwrap(), [kept[0].id.clone()]);
+        let beside = (kept[0].id.clone(), Some("/trip/a 2.md".to_owned()));
+        assert!(store.put_back(&[beside]).await.unwrap().is_empty());
+        assert_eq!(store.read_file("/trip/a.md").await.unwrap(), b"imported");
+        assert_eq!(store.read_file("/trip/a 2.md").await.unwrap(), b"/trip/a.md");
     }
 }
