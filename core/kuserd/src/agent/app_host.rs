@@ -27,6 +27,8 @@ pub struct DaemonAppHost<'a> {
     pub surface: &'a Arc<SurfaceProxy>,
     /// See [`DeviceDaemon::runner`](super::DeviceDaemon) for where it comes from.
     pub runner: &'a Path,
+    /// See [`DeviceDaemon::shipped_apps`](super::DeviceDaemon) for where it comes from.
+    pub shipped_apps: &'a Path,
     /// The machine's keychain. Used at launch only to re-mint a grant envelope
     /// that predates the signed `app_id` binding.
     pub secrets: &'a dyn kotton_sys::secret::SecretsStore,
@@ -94,6 +96,10 @@ impl AppHost for DaemonAppHost<'_> {
 
     fn runner(&self) -> &Path {
         self.runner
+    }
+
+    fn shipped_apps(&self) -> &Path {
+        self.shipped_apps
     }
 
     fn secrets(&self) -> &dyn kotton_sys::secret::SecretsStore {
@@ -473,6 +479,7 @@ pub fn app_host<'a>(
     events: &'a Arc<EventBus>,
     surface: &'a Arc<SurfaceProxy>,
     runner: &'a Path,
+    shipped_apps: &'a Path,
     secrets: &'a dyn kotton_sys::secret::SecretsStore,
     users: &'a crate::residency::UserRegistry,
     hand_overs: kotton_sync::engine::HandOverSignal,
@@ -481,6 +488,7 @@ pub fn app_host<'a>(
         events,
         surface,
         runner,
+        shipped_apps,
         secrets,
         users,
         hand_overs,

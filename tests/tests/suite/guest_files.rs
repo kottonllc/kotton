@@ -10,13 +10,26 @@
 //! No `kuid` is beside this daemon, so it starts no window and the app has none: what the app
 //! commits to its surface comes back in the launch's answer.
 //!
+//! The last two run a desk too, with a window that a test plays: the desk is a small component
+//! made here, and the app it asks for is the same probe, put beside the daemon and installed by
+//! nobody.
+//!
 //! These hold the clause *never weaken capability confinement*.
 
-use std::path::Path;
+#[path = "../../../core/wasm/tests/guest/mod.rs"]
+#[allow(dead_code)] // Of the apps it makes, only one that acts on an input event is wanted here.
+mod guest;
 
+use std::path::Path;
+use std::time::Duration;
+
+use base64::prelude::{Engine as _, BASE64_STANDARD};
+use kotton_wire::ipc::SecretText;
+use kotton_wire::{CompositorEvent, PromptAnswer, SurfaceHandle};
 use serde_json::Value;
 
 use crate::common::cli::{said, Cli};
+use crate::common::window::{put_a_desk_at, Window};
 use crate::common::{InstallApprovingAll as _, TestEnv, TEST_PASSPHRASE};
 
 const USER: &str = "alice";
@@ -173,4 +186,178 @@ async fn the_runner_an_app_reads_through_is_confined_by_the_kernel() {
         assert_eq!(field(status, "Seccomp").as_deref(), Some("2"), "{status}");
         assert_eq!(filters(status), filters(&this) + 1, "{status}");
     }
+}
+
+// ── An app that ships beside the daemon, asked for by the desk ───────────────
+
+/// The probe's id, as its manifest has it.
+const PROBE: &str = "sh.kotton.test-files-probe";
+
+/// Long enough to say that nothing was started.
+const A_WHILE: Duration = Duration::from_secs(2);
+
+/// A desk that asks for `app` with `args` at every input event on its surface, through the
+/// contract's `apps`. It imports nothing else a desk may be given.
+fn a_desk_that_asks_for(app: &str, args: &[(&str, &str)]) -> Vec<u8> {
+    /// Where the words begin in the desk's memory, below what its allocator hands out.
+    const WORDS: usize = 1024;
+    let mut words = String::new();
+    let mut put = |word: &str| {
+        let at = WORDS + words.len();
+        words.push_str(word);
+        [at as u32, word.len() as u32]
+    };
+    let [app_at, app_len] = put(app);
+    let table: Vec<u32> = args.iter().flat_map(|(key, value)| [put(key), put(value)]).flatten().collect();
+    let table_at = (WORDS + words.len()).next_multiple_of(4);
+    let table: String = table.iter().flat_map(|word| word.to_le_bytes()).map(|byte| format!("\\{byte:02x}")).collect();
+    let imports = format!(
+        r#"(import "kotton:app/apps" "launch-with-args" (func $ask (param i32 i32 i32 i32 i32 i32 i32 i32)))
+           (data (i32.const {WORDS}) "{words}")
+           (data (i32.const {table_at}) "{table}")"#
+    );
+    let asks = format!(
+        "(call $ask (i32.const {app_at}) (i32.const {app_len}) (i32.const 0) (i32.const 0) (i32.const 0) \
+         (i32.const {table_at}) (i32.const {}) (global.get $ret))",
+        args.len()
+    );
+    guest::app_on_input(&imports, &asks)
+}
+
+/// A daemon with a desk and the probe beside it, and a person who has kept two files, is in at
+/// the window, and has given the probe nothing. Answers the desk's surface too.
+async fn a_person_at_their_desk() -> (TestEnv, Cli, Window, SurfaceHandle) {
+    let mut env = TestEnv::spawn_with_real_runner().await;
+    put_a_desk_at(&env.desk);
+    let desk = a_desk_that_asks_for(PROBE, &[("list", ""), ("read", NOTE)]);
+    std::fs::write(env.desk.join("app.wasm"), desk).expect("the desk's program");
+    let (manifest, wasm) = probe();
+    let ships = env.desk.with_file_name("apps").join(PROBE);
+    std::fs::create_dir_all(&ships).unwrap();
+    std::fs::write(ships.join("manifest.toml"), manifest).unwrap();
+    std::fs::write(ships.join("app.wasm"), wasm).unwrap();
+
+    env.client.create_user(USER, TEST_PASSPHRASE).await.expect("create_user");
+    let cli = Cli::for_env(&env);
+    cli.seed_session(USER, env.client.session_token.as_deref().expect("create_user binds a session"));
+    for (file, bytes) in [(NOTE, note_bytes().as_slice()), (NESTED, NESTED_BYTES)] {
+        env.client.write_file(USER, &format!("/{GRANTED}/{file}"), bytes).await.expect("the person keeps a file");
+    }
+    let mut window = Window::open(&env.daemon).await;
+    let asked = asked_to_unlock(&mut window).await;
+    let desk = let_in(&mut window, asked).await;
+    (env, cli, window, desk)
+}
+
+/// The window's question for the person's passphrase.
+async fn asked_to_unlock(window: &mut Window) -> u64 {
+    let (id, asked) = window.asked().await;
+    assert!(asked["Unlock"].is_object(), "{asked}");
+    id
+}
+
+/// Answer it, and return their desk's surface once the desk has drawn on it: an event for an app
+/// that is still starting reaches nobody.
+async fn let_in(window: &mut Window, asked: u64) -> SurfaceHandle {
+    window.answer(asked, PromptAnswer::Typed(SecretText::new(TEST_PASSPHRASE))).await;
+    let desk = window.the_desk().await;
+    let drawn = window.next("SurfaceCommit").await;
+    assert_eq!(drawn["handle"], serde_json::to_value(desk).unwrap(), "{drawn}");
+    desk
+}
+
+/// Press a key at the desk's surface, which has it ask for the probe.
+async fn press(window: &Window, desk: SurfaceHandle) {
+    let event = kotton_wire::ipc::types::InputEventPayload::Key {
+        key: "a".into(),
+        pressed: true,
+        shift: false,
+        ctrl: false,
+        alt: false,
+    };
+    window.say(CompositorEvent::SurfaceInputEvent { handle: desk, event }).await;
+}
+
+/// Give the probe what its manifest asks, by its id, as the person does at their terminal.
+fn give_the_probe_what_it_asks(cli: &Cli) {
+    let shown = cli.run(&["app", "--user", USER, "sideload", PROBE]);
+    assert!(shown.status.success(), "{}", said(&shown));
+    let shown = said(&shown);
+    for line in ["ships with Kotton", GRANTED, "To approve:  app sideload sh.kotton.test-files-probe --approve\n"] {
+        assert!(shown.contains(line), "the preview says nothing of `{line}`:\n{shown}");
+    }
+    let given = cli.run(&["app", "--user", USER, "sideload", PROBE, "--approve"]);
+    assert!(given.status.success(), "{}", said(&given));
+}
+
+/// The next patch on `surface`, which is the probe's report.
+async fn reported(window: &mut Window, surface: &Value) -> Value {
+    loop {
+        let commit = window.next("SurfaceCommit").await;
+        if commit["handle"] == *surface {
+            let patch = commit["patch"].as_str().and_then(|text| BASE64_STANDARD.decode(text).ok());
+            let patch = patch.expect("a patch is bytes, in base64");
+            return serde_json::from_slice(&patch[1..]).expect("the report is JSON after its format byte");
+        }
+    }
+}
+
+/// **The desk opens an app that ships beside the daemon, and the app lists and reads what its
+/// person keeps**, in the real runner, with no install. Before the person gives it what its
+/// manifest asks, by its id at their terminal, it is given no files and does not start. Asked for
+/// again while it is open, its window is brought forward and nothing is started. The grant is
+/// theirs to list and to revoke as any other is, and with it revoked the app does not start.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_desk_opens_an_app_that_ships_and_it_reads_what_its_person_keeps() {
+    let (mut env, cli, mut window, desk) = a_person_at_their_desk().await;
+
+    press(&window, desk).await;
+    let ungiven = window.next("SurfaceOpen").await["handle"].clone();
+    assert_eq!(window.next("SurfaceClose").await["handle"], ungiven, "it started with no grant");
+
+    give_the_probe_what_it_asks(&cli);
+    press(&window, desk).await;
+    let opened = window.next("SurfaceOpen").await;
+    assert_eq!(opened["role"], serde_json::json!("Window"), "{opened}");
+    let report = reported(&mut window, &opened["handle"]).await;
+    assert_eq!(report["directories"], 1, "one grant is one directory: {report}");
+    assert_eq!(report["lists"][0]["entries"], serde_json::json!(["2026", NOTE]), "{report}");
+    assert_eq!(report["reads"][0]["bytes"], serde_json::json!(note_bytes()), "{report}");
+    let installed = env.client.app_list().await.expect("the person's apps");
+    assert!(installed.is_empty(), "opening or giving it installed it: {installed:?}");
+
+    press(&window, desk).await;
+    assert_eq!(window.next("SurfaceRestore").await["handle"], opened["handle"]);
+    assert!(window.next_within("SurfaceOpen", A_WHILE).await.is_none(), "a second one was started");
+
+    let held = env.client.app_grants(PROBE).await.expect("what it holds");
+    let [envelope] = held.envelopes.as_slice() else { panic!("one approval is one grant: {:?}", held.envelopes) };
+    let revoked = cli.run(&["grant", "revoke", &envelope.id, "--user", USER]);
+    assert!(revoked.status.success(), "{}", said(&revoked));
+    let handle = serde_json::from_value(opened["handle"].clone()).expect("a handle");
+    window.say(CompositorEvent::SurfaceClosed { handle }).await;
+    // Its window is closed on another task of the daemon's than the one a key is read on.
+    tokio::time::sleep(A_WHILE).await;
+    press(&window, desk).await;
+    let refused = window.next("SurfaceOpen").await["handle"].clone();
+    assert_eq!(window.next("SurfaceClose").await["handle"], refused, "it started with its grant revoked");
+}
+
+/// **With the person locked, the app is not started**: not for the desk they had, which has
+/// ended, and not for their terminal. Let in again, their new desk opens it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn with_the_person_locked_an_app_that_ships_is_not_started() {
+    let (mut env, cli, mut window, desk) = a_person_at_their_desk().await;
+    give_the_probe_what_it_asks(&cli);
+    env.client.lock_custody(USER).await.expect("they lock");
+    let asked = asked_to_unlock(&mut window).await;
+
+    press(&window, desk).await;
+    env.client.app_launch(PROBE, vec![]).await.expect_err("it was launched for a person who had locked");
+    assert!(window.next_within("SurfaceOpen", A_WHILE).await.is_none(), "an app was started for a locked person");
+
+    let desk = let_in(&mut window, asked).await;
+    press(&window, desk).await;
+    let opened = window.next("SurfaceOpen").await["handle"].clone();
+    assert_eq!(reported(&mut window, &opened).await["directories"], 1);
 }

@@ -942,6 +942,8 @@ kinds! {
     AppInstall => RunsToItsEnd("removes the id's grants, writes the app's files, its row, its handlers and its grants, then stops the instance that is live"),
     AppGrants => WritesNothing,
     AppInstallPreview => WritesNothing,
+    AppShippedPreview => WritesNothing,
+    AppShippedApprove => RunsToItsEnd("removes the id's grants, writes the one approved, then stops the instance that is live"),
     AppUninstall => RunsToItsEnd("stops the app, then removes its data, its row, its files, its handlers and its grants"),
     AppVerify => WritesNothing,
     AppList => WritesNothing,
@@ -1202,6 +1204,7 @@ async fn answer_request(
         window_registry,
         file_reassembly,
         runner: _,
+        shipped_apps: _,
         pending_confirms,
         browser_desks: _,
         browser_channels: _,
@@ -2501,7 +2504,7 @@ async fn answer_request(
         UserRequest::AppGrants { app_id } => {
             let user_db =
                 session_db().await?;
-            kotton_app::daemon::apps::app_grants(&user_db, base, app_id).await
+            kotton_app::daemon::apps::app_grants(&user_db, base, &ctx.shipped_apps, app_id).await
         }
         UserRequest::AppInstallPreview {
             manifest_toml,
@@ -2525,34 +2528,13 @@ async fn answer_request(
             } else {
                 session_db().await?
             };
-            // Resolve bindings against the daemon's own reading of the manifest.
-            // The client named shapes and paths; the grants are built here, so a
-            // capability the app never declared has no way in — there is no
-            // shape to name. `app_install` still refuses anything outside what
-            // the manifest requested, which now covers the `approved` list only.
-            //
-            // The bindings travel with the approval `from_bindings` builds, and
-            // `app_install` keeps them beside it: the record of which paths the
-            // person chose. An approval made without binding records none.
-            let approved = if bindings.is_empty() {
-                kotton_schemas::ApprovedCapabilities::approved_by_user(approved)
-            } else {
-                let manifest = kotton_schemas::AppManifest::from_toml(&manifest_toml)
-                    .map_err(|e| std::io::Error::other(format!("manifest parse error: {e}")))?;
-                let non_vfs: Vec<_> = approved
-                    .into_iter()
-                    .filter(|g| !matches!(g.target, kotton_schemas::CapabilityTarget::Vfs { .. }))
-                    .collect();
-                kotton_schemas::ApprovedCapabilities::from_bindings(
-                    &manifest.vfs_shapes(),
-                    &bindings,
-                    non_vfs,
-                )
-                .map_err(std::io::Error::other)?
-            };
+            // The bindings travel with the approval, and `app_install` keeps them beside
+            // it: the record of which paths the person chose.
+            let approved = kotton_app::daemon::apps::approval_of(&manifest_toml, approved, &bindings)?;
             let installed = kotton_app::daemon::apps::app_install(
                 &user_db,
                 base,
+                &ctx.shipped_apps,
                 &user_id,
                 manifest_toml,
                 wasm_bytes,
@@ -2567,6 +2549,42 @@ async fn answer_request(
                 end_the_live_instance(&live_instances, app_id).await;
             }
             Ok(installed)
+        }
+        UserRequest::AppShippedPreview { app_id } => {
+            let user_db =
+                session_db().await?;
+            kotton_app::daemon::apps::app_shipped_preview(&user_db, &ctx.shipped_apps, &app_id).await
+        }
+        UserRequest::AppShippedApprove {
+            app_id,
+            approved,
+            bindings,
+        } => {
+            let user = handed(&session_user)?.as_str().to_owned();
+            let user_db = session_db().await?;
+            let given = kotton_app::daemon::apps::app_shipped_approve(
+                &user_db,
+                base,
+                &ctx.shipped_apps,
+                &user,
+                app_id.clone(),
+                approved,
+                bindings,
+                runtime.secrets(),
+            )
+            .await?;
+            // A live instance holds the reach it started with, so it ends, and its window with it.
+            let host = app_host(
+                runtime.event_bus(),
+                surface_proxy,
+                &ctx.runner,
+                &ctx.shipped_apps,
+                runtime.secrets(),
+                users,
+                sync_engine.hand_over_signal(),
+            );
+            kotton_app::daemon::apps::teardown_live_instance(&host, &live_instances, &app_id).await;
+            Ok(given)
         }
         UserRequest::AppUninstall { app_id } => {
             // If a long-lived runner is active, send on-terminate before uninstalling.
@@ -2600,6 +2618,7 @@ async fn answer_request(
                 session_db().await?;
             let registered = kotton_app::daemon::apps::app_register_bundle(
                 &user_db,
+                &ctx.shipped_apps,
                 app_id,
                 name,
                 version,
@@ -2640,6 +2659,7 @@ async fn answer_request(
                     runtime.event_bus(),
                     surface_proxy,
                     &ctx.runner,
+                    &ctx.shipped_apps,
                     runtime.secrets(),
                     users,
                     sync_engine.hand_over_signal(),
@@ -2661,6 +2681,7 @@ async fn answer_request(
                     runtime.event_bus(),
                     surface_proxy,
                     &ctx.runner,
+                    &ctx.shipped_apps,
                     runtime.secrets(),
                     users,
                     sync_engine.hand_over_signal(),
@@ -3710,7 +3731,7 @@ mod kinds_tests {
                 "ModelWeights", "ModelRemove", "ModelUse", "LocalDoor", "QuicGatewaySet",
                 "WebShellSet", "BrowserDeviceRevoke", "RecordInsert", "RecordDelete", "Import",
                 "SchemaRegister", "UnregisterHandler", "SetDefaultHandler", "AppInstall",
-                "AppUninstall", "AppRegisterBundle", "AppLaunch",
+                "AppShippedApprove", "AppUninstall", "AppRegisterBundle", "AppLaunch",
                 "AppMessage", "ContactAdd", "MessageSend", "MessageChannelSend",
                 "MessageChannelCreate", "MessageChannelGrantKey", "MessageChannelRemoveMember",
                 "MessageChannelLeave", "MessageMarkRead", "WindowOpened", "WindowClosed"

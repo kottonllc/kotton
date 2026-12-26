@@ -83,6 +83,17 @@ pub async fn delete_envelopes_for_app(db: impl sqlx::SqliteExecutor<'_>, app_id:
     Ok(())
 }
 
+/// Delete what is recorded of how long each of `app_id`'s grants lasts, within an uninstall's
+/// transaction.
+pub async fn delete_lifetimes_for_app(db: impl sqlx::SqliteExecutor<'_>, app_id: &str) -> io::Result<()> {
+    sqlx::query("DELETE FROM grant_lifetime WHERE app_id = ?")
+        .bind(app_id)
+        .execute(db)
+        .await
+        .map_err(|e| io::Error::other(format!("delete_lifetimes_for_app: {e}")))?;
+    Ok(())
+}
+
 // ── revocation_list ───────────────────────────────────────────────────────────
 
 /// Return `true` if `envelope_id` is in the revocation list.

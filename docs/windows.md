@@ -52,12 +52,11 @@ no setting that starts it otherwise. This holds the clause *never weaken capabil
 confinement*. `core/proc/src/provider/sandbox/windows.rs`'s module doc says what the container
 holds and what it does not.
 
-- **What a profile names:** the app's body to read, the folder its database is in to write,
-  and for the desk each root tree it is handed. For an app that folder is `app_data\` under
-  Kotton's data folder, one folder shared by every app, where each app's database sits beside
-  the others, the desk's as an app's. The desk's body is read from `desk\` beside the daemon's own
-  executable, which its profile names to read and not to write. A person's own files are on no profile: an app asks the
-  daemon for each one, and the daemon checks the grant and answers from the store.
+- **What a profile names:** the app's body to read, and for the desk each root tree it is handed.
+  For any app but the desk it names no folder at all, so no two apps share one. The body of the desk,
+  and of an app that ships, is read from `desk\` or `apps\` beside the daemon's own executable. A
+  person's own files are on no profile: an app asks the daemon for each one, and the daemon checks
+  the grant and answers from the store.
 - **What a profile does not narrow.** On every system the runner's working directory is the
   daemon's, and its environment is the daemon's less `KOTTON_USER` and `KOTTON_USER_DID`, the
   two variables of Kotton's that say who the person is. The launch adds nothing to it, and

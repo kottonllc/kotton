@@ -293,13 +293,30 @@ impl KottonClient {
         approved: Vec<CapabilityGrant>,
         bindings: Vec<(String, String)>,
     ) -> io::Result<AppInstalled> {
-        let request = UserRequest::AppInstall {
+        self.installed(UserRequest::AppInstall {
             user_id: user_id.to_string(),
             manifest_toml,
             wasm_bytes,
             approved,
             bindings,
-        };
+        })
+        .await
+    }
+
+    /// Give the app that ships with Kotton as `app_id` what a person approved of what
+    /// [`KottonClient::app_shipped_preview`] said it asks. Nothing is installed; the answer is
+    /// what it holds, as an install's is.
+    pub async fn app_shipped_approve(
+        &mut self,
+        app_id: &str,
+        approved: Vec<CapabilityGrant>,
+        bindings: Vec<(String, String)>,
+    ) -> io::Result<AppInstalled> {
+        self.installed(UserRequest::AppShippedApprove { app_id: app_id.to_string(), approved, bindings }).await
+    }
+
+    /// Send a request that is answered with what an app was approved for.
+    async fn installed(&mut self, request: UserRequest) -> io::Result<AppInstalled> {
         match self.client.send(&request).await? {
             UserResponse::AppInstalled {
                 app_id,
@@ -335,11 +352,22 @@ impl KottonClient {
         manifest_toml: String,
         wasm_bytes: Vec<u8>,
     ) -> io::Result<AppInstallPreview> {
-        let request = UserRequest::AppInstallPreview {
+        self.preview(UserRequest::AppInstallPreview {
             user_id: user_id.to_string(),
             manifest_toml,
             wasm_bytes,
-        };
+        })
+        .await
+    }
+
+    /// Ask what the app that ships with Kotton as `app_id` wants, minting nothing. The daemon
+    /// reads it from beside itself, so only the id is sent.
+    pub async fn app_shipped_preview(&mut self, app_id: &str) -> io::Result<AppInstallPreview> {
+        self.preview(UserRequest::AppShippedPreview { app_id: app_id.to_string() }).await
+    }
+
+    /// Send a request that is answered with what an app asks for.
+    async fn preview(&mut self, request: UserRequest) -> io::Result<AppInstallPreview> {
         match self.client.send(&request).await? {
             UserResponse::AppInstallPreview {
                 app_id,

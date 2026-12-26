@@ -141,6 +141,16 @@ pub async fn revoke_grant(pool: &SqlitePool, app_id: &str, nsid: &str) -> io::Re
     Ok(())
 }
 
+/// Remove every grant and quota of `app_id`, within an uninstall's transaction.
+pub async fn delete_all_for_app(db: impl sqlx::SqliteExecutor<'_>, app_id: &str) -> io::Result<()> {
+    sqlx::query("DELETE FROM schema_grants WHERE app_id = ?")
+        .bind(app_id)
+        .execute(db)
+        .await
+        .map_err(|e| io::Error::other(format!("schema_grants delete_all_for_app: {e}")))?;
+    Ok(())
+}
+
 /// Override the quota limits for `(app_id, nsid)`.
 ///
 /// The row is created with all permissions denied if it does not yet exist.

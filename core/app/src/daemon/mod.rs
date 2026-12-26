@@ -12,7 +12,7 @@
 //! at seven call sites — moved into the trait's return type where it is stated
 //! once.
 //!
-//! ## Tables, and the one that stayed
+//! ## Tables
 //!
 //! `app_registry_db`, `role_db` and `handler_registry_db` come along, per the
 //! rule `grant` states: a domain's daemon tier owns its own tables. The
@@ -20,14 +20,7 @@
 //! database, and splitting a sequence across crates would make its ordering a
 //! function of the dependency graph.
 //!
-//! `app_data_db` stayed behind at that move and was deleted on 2026-09-03. The
-//! reasoning recorded here was right — the per-app isolation it described does
-//! hold, via a path `apps.rs` builds inline, and what was stranded was its note
-//! that `db_key` does nothing. What the note underrated is that the stranded
-//! part was a *false security claim*, not a stale comment: the module said
-//! isolation survived a bypassed capability check because "the key would be
-//! wrong", and there was no key. `TASK-app-data-db-is-unreferenced` carries the
-//! resolution; the corrected caveat is where `apps.rs` builds the path.
+//! No table here is an app's own: an app is given no database and no folder.
 pub mod apps;
 pub mod db;
 /// Which app handles which nsid. Its table moved here with the crate; the

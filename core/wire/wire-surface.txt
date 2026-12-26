@@ -2,7 +2,7 @@
 # Regenerate with `cargo xtask wire-surface`; `cargo xtask wire-check` gates it.
 # Variants sorted by name; fields in declaration order, which is the order
 # serde writes them. See xtask/src/wire_check.rs for why this file exists.
-# variants: 183
+# variants: 185
 AddRecoveryPhrase
     user_id: String
 AppGetBundlePath
@@ -39,6 +39,13 @@ AppRegisterBundle
     dev: bool
 AppSetRole
     role: String
+    app_id: String
+AppShippedApprove
+    app_id: String
+    approved: Vec<CapabilityGrant>
+    #[serde(default)]
+    bindings: Vec<(String, String)>
+AppShippedPreview
     app_id: String
 AppUninstall
     app_id: String

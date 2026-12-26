@@ -55,6 +55,12 @@ tracing-subscriber = { workspace = true }
 kotton-schemas = { path = "../core/schemas" }
 kotton-common = { path = "../core/common" }
 
+# The desk `guest_files` runs, made as `core/wasm`'s own tests make their apps. In step with that
+# crate's.
+wat = "1"
+wit-component = { version = "0.252", features = ["dummy-module"] }
+wit-parser = "0.252"
+
 kotton-ipc = { path = "../core/ipc" }
 kotton-net = { path = "../core/net" }
 # The rendezvous-handle policy under test is the shipped one, not a re-derivation.

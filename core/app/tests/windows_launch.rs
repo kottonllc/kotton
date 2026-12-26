@@ -172,6 +172,9 @@ impl AppHost for Host {
     fn runner(&self) -> &Path {
         &self.runner
     }
+    fn shipped_apps(&self) -> &Path {
+        Path::new("no-app-ships")
+    }
     fn user_roots(&self, _: &Path, _: &str, _: &str) -> Result<Vec<RunnerRoot>, RootsUnread> {
         Err(RootsUnread::StoreNotLoaded)
     }
@@ -272,7 +275,7 @@ impl Desk {
 
         let asked = AppManifest::from_toml(&toml).unwrap().capabilities.iter().cloned().collect();
         let approved = ApprovedCapabilities::approved_by_user(asked);
-        let installed = app_install(&db, base.path(), USER, toml, body, None, &NoKeys, approved)
+        let installed = app_install(&db, base.path(), Path::new("no-app-ships"), USER, toml, body, None, &NoKeys, approved)
             .await
             .expect("the probe installs");
         let UserResponse::AppInstalled { app_id, .. } = installed else {
@@ -375,6 +378,8 @@ async fn a_one_op_runner_answers_and_one_past_its_deadline_is_killed() {
 
     std::env::set_var(DEADLINE, PATIENCE.as_millis().to_string());
     let launched = desk.launch(&[]).await;
+    // Its window is closed, so the second launch is not an ask for one that is open.
+    desk.live.end_what_is_over(&desk.host, |_| true).await;
     std::env::set_var(DEADLINE, "1");
     let late = desk.launch(&[]).await;
     std::env::remove_var(DEADLINE);

@@ -31,6 +31,7 @@ arrayvec = { version = "0.7.8", default-features = false, features = ["default",
 base64ct = { version = "1.8.3", default-features = false, features = ["alloc", "std"] }
 bitflags = { version = "2.13.1", default-features = false, features = ["std"] }
 block-buffer = { version = "0.10.4", default-features = false, features = [] }
+bumpalo = { version = "3.20.3", default-features = false, features = ["allocator-api2", "default"] }
 byteorder = { version = "1.5.0", default-features = false, features = ["default", "std"] }
 bytes = { version = "1.12.1", default-features = false, features = ["default", "std"] }
 cfg-if = { version = "1.0.4", default-features = false, features = [] }
@@ -75,6 +76,7 @@ icu_normalizer_data = { version = "2.3.0", default-features = false, features = 
 icu_properties = { version = "2.3.0", default-features = false, features = ["compiled_data", "default"] }
 icu_properties_data = { version = "2.3.0", default-features = false, features = [] }
 icu_provider = { version = "2.3.1", default-features = false, features = ["baked"] }
+id-arena = { version = "2.3.0", default-features = false, features = [] }
 idna = { version = "1.1.0", default-features = false, features = ["alloc", "compiled_data", "std"] }
 idna_adapter = { version = "1.2.2", default-features = false, features = ["compiled_data"] }
 indexmap = { version = "2.14.0", default-features = false, features = ["default", "serde", "std"] }
@@ -153,6 +155,9 @@ unicode-ident = { version = "1.0.24", default-features = false, features = [] }
 unicode-normalization = { version = "0.1.25", default-features = false, features = ["default", "std"] }
 url = { version = "2.5.8", default-features = false, features = ["default", "serde", "std"] }
 utf8_iter = { version = "1.0.4", default-features = false, features = [] }
+wasm-encoder = { version = "0.252.0", default-features = false, features = ["component-model", "default", "std", "wasmparser"] }
+wasmparser = { version = "0.252.0", default-features = false, features = ["component-model", "features", "hash-collections", "serde", "simd", "std", "validate"] }
+wit-parser = { version = "0.252.0", default-features = false, features = ["decoding", "default", "serde", "serde_json", "std"] }
 writeable = { version = "0.6.4", default-features = false, features = [] }
 yoke = { version = "0.8.3", default-features = false, features = ["derive", "zerofrom"] }
 zerocopy = { version = "0.8.56", default-features = false, features = ["derive", "simd", "zerocopy-derive"] }
@@ -224,6 +229,7 @@ icu_normalizer_data = { version = "2.3.0", default-features = false, features = 
 icu_properties = { version = "2.3.0", default-features = false, features = ["compiled_data"] }
 icu_properties_data = { version = "2.3.0", default-features = false, features = [] }
 icu_provider = { version = "2.3.1", default-features = false, features = ["baked"] }
+id-arena = { version = "2.3.0", default-features = false, features = [] }
 idna = { version = "1.1.0", default-features = false, features = ["alloc", "compiled_data"] }
 idna_adapter = { version = "1.2.2", default-features = false, features = ["compiled_data"] }
 indexmap = { version = "2.14.0", default-features = false, features = ["default", "serde", "std"] }
@@ -277,6 +283,8 @@ typenum = { version = "1.20.1", default-features = false, features = [] }
 unicode-ident = { version = "1.0.24", default-features = false, features = [] }
 url = { version = "2.5.8", default-features = false, features = [] }
 utf8_iter = { version = "1.0.4", default-features = false, features = [] }
+wasmparser = { version = "0.252.0", default-features = false, features = ["component-model", "features", "serde", "simd", "std", "validate"] }
+wit-parser = { version = "0.252.0", default-features = false, features = ["decoding", "default", "serde", "serde_json", "std"] }
 writeable = { version = "0.6.4", default-features = false, features = [] }
 yoke = { version = "0.8.3", default-features = false, features = ["derive", "zerofrom"] }
 zerocopy = { version = "0.8.56", default-features = false, features = ["simd"] }

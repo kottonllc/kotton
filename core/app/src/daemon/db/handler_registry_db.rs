@@ -149,15 +149,14 @@ pub async fn set_default(db: &Arc<SqlitePool>, app_id: &str, nsid: &str) -> io::
     Ok(result.rows_affected() > 0)
 }
 
-/// Delete all handler entries for `app_id` across all NSIDs.
+/// Delete all handler entries for `app_id` across all NSIDs, within an uninstall's transaction.
 ///
-/// Called when an app is uninstalled. Does not promote remaining handlers
-/// to default — the caller is responsible for that if needed.
-pub async fn delete_all_for_app(db: &Arc<SqlitePool>, app_id: &str) -> io::Result<u64> {
-    let result = sqlx::query("DELETE FROM handler_registry WHERE app_id = ?")
+/// Does not promote remaining handlers to default — the caller is responsible for that if needed.
+pub async fn delete_all_for_app(db: impl sqlx::SqliteExecutor<'_>, app_id: &str) -> io::Result<()> {
+    sqlx::query("DELETE FROM handler_registry WHERE app_id = ?")
         .bind(app_id)
-        .execute(db.as_ref())
+        .execute(db)
         .await
         .map_err(db_err)?;
-    Ok(result.rows_affected())
+    Ok(())
 }

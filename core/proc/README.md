@@ -17,7 +17,7 @@ one. Two callers, and neither shaped the profile:
 | Caller | Runs | Granted |
 |---|---|---|
 | `kinferd` | a weights file a stranger wrote | its own program. Nothing else — the weights arrive as frames on the pipe it was handed |
-| `kotton-runner` | third-party WASM, on every launch of every app | its own program (nothing on it on Windows), the component, the app's data directory, and — for the occupant — read on each root tree it is handed. Not the person's files, which it asks the daemon for |
+| `kotton-runner` | third-party WASM, on every launch of every app | its own program (nothing on it on Windows), the component, and — for the occupant — read on each root tree it is handed. Not the person's files, which it asks the daemon for |
 
 `Profile` is built by addition from `Profile::nothing`, so a spawn's reach is the list of
 lines at its call site. **There is no way to ask for the network** — not a default that is
