@@ -264,6 +264,8 @@ pub(super) struct AgentContext {
     pub(super) file_reassembly: kotton_device::users::files::SealedReassembly,
     /// The binary that runs an app. See [`DeviceDaemon::runner`].
     pub(super) runner: PathBuf,
+    /// The apps that ship with Kotton. See [`DeviceDaemon::shipped_apps`].
+    pub(super) shipped_apps: PathBuf,
 }
 
 impl AgentContext {
@@ -443,6 +445,9 @@ pub struct DeviceDaemon {
     /// says otherwise. The suite names another to a daemon it builds with
     /// `with_runner`, which is compiled for tests alone.
     runner: PathBuf,
+    /// The folder of the apps that ship with Kotton: `apps`, beside `desk` and the daemon's own
+    /// executable, for the reason [`Self::runner`] is. It may not be there, and then none ships.
+    shipped_apps: PathBuf,
     /// What Kotton's window is started from, the desk among it.
     ///
     /// Beside the daemon's own executable for the reason [`Self::runner`] is, and *the
@@ -464,10 +469,12 @@ impl DeviceDaemon {
         self
     }
 
-    /// Start the desk from this directory instead of the one beside the daemon. For the
-    /// reason, and with the reach, of [`Self::with_runner`].
+    /// Start the desk from this directory instead of the one beside the daemon, and take the
+    /// apps that ship from `apps` beside it. For the reason, and with the reach, of
+    /// [`Self::with_runner`].
     #[cfg(any(test, feature = "test-support"))]
     pub fn with_desk(mut self, body: PathBuf) -> Self {
+        self.shipped_apps = body.with_file_name("apps");
         self.window.desk = body;
         self
     }
@@ -719,6 +726,7 @@ impl DeviceDaemon {
             Arc::new(tokio::sync::Mutex::new(HashMap::new()));
         let runner = beside_the_daemon("kotton-runner")?;
         let window = WindowParts::here()?;
+        let shipped_apps = window.desk.with_file_name("apps");
         let device_db = Arc::new(device_db);
         let connected_peers: Arc<RwLock<HashSet<String>>> = Arc::new(RwLock::new(HashSet::new()));
         // Each person's lock, one set for this daemon.
@@ -783,6 +791,7 @@ impl DeviceDaemon {
             infer_proxy: Arc::new(InferProxy::new()),
             window_registry: kotton_surface::InMemoryWindowRegistry::new(),
             runner,
+            shipped_apps,
             window,
             device_log_task: std::sync::Mutex::new(Some(device_log_task)),
             quit: Arc::new(tokio::sync::watch::channel(false).0),
@@ -990,6 +999,7 @@ impl DeviceDaemon {
             Arc::new(tokio::sync::Mutex::new(HashMap::new()));
         let runner = beside_the_daemon("kotton-runner")?;
         let window = WindowParts::here()?;
+        let shipped_apps = window.desk.with_file_name("apps");
         let device_db = Arc::new(device_db);
         let connected_peers: Arc<RwLock<HashSet<String>>> = Arc::new(RwLock::new(HashSet::new()));
         // Each person's lock, one set for this daemon.
@@ -1054,6 +1064,7 @@ impl DeviceDaemon {
             infer_proxy: Arc::new(InferProxy::new()),
             window_registry: kotton_surface::InMemoryWindowRegistry::new(),
             runner,
+            shipped_apps,
             window,
             device_log_task: std::sync::Mutex::new(Some(device_log_task)),
             quit: Arc::new(tokio::sync::watch::channel(false).0),
@@ -1672,6 +1683,7 @@ impl DeviceDaemon {
             window_registry: Arc::clone(&this.window_registry),
             file_reassembly: Arc::clone(&this.file_reassembly),
             runner: this.runner.clone(),
+            shipped_apps: this.shipped_apps.clone(),
             pending_confirms: Arc::clone(&this.pending_confirms),
             browser_desks: Arc::clone(&this.browser_desks),
             browser_channels: Arc::clone(&this.browser_channels),

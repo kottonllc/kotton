@@ -169,6 +169,7 @@ USAGE:
   app list                      list all installed apps
   app new <name>                scaffold an app: a manifest and one wasm32-wasip2 crate
   app sideload <path>           show what a WASM app asks for, then --approve it
+  app sideload <id>             the same for an app that ships with Kotton, by its id
   app grants <id>               what an installed app asked for, and what it holds
   app launch <id> [key=value …] launch an installed app with optional args
   app install <path>            install a web bundle (production)
@@ -195,7 +196,7 @@ EXAMPLES:
 
 ###### **Arguments:**
 
-* `<ARGS>` — Arguments to the verb: `list` | `launch <id>` | `new <name>` | `sideload <path>` | `rm <id>` | …
+* `<ARGS>` — Arguments to the verb: `list` | `launch <id>` | `new <name>` | `sideload <path or id>` | `rm <id>` | …
 
 ###### **Options:**
 

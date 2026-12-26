@@ -47,7 +47,6 @@ use crate::GrantEnvelope;
 pub struct RunnerInput {
     pub manifest_toml: String,
     pub wasm_path: String,
-    pub app_data_path: String,
     pub envelopes: Vec<GrantEnvelope>,
     /// What the user approved at install, structured.
     ///

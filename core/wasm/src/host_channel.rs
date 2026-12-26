@@ -575,7 +575,6 @@ mod tests {
         let init = RunnerInput {
             manifest_toml: "[app]".into(),
             wasm_path: "/tmp/app.wasm".into(),
-            app_data_path: "/tmp/app.db".into(),
             envelopes: vec![],
             approved: vec![],
             revoked_ids: vec![],

@@ -216,7 +216,8 @@ async fn files_and_apps_are_each_given_for_their_own_grant() {
         let why = refused(component, grants, Ports::default()).await;
         assert!(why.contains(interface), "{why}");
     }
-    // Being the desk is not a grant of either.
+    // Being the desk gives it `apps`, and `files` is a grant's alone.
+    load(&apps, Grants::default(), a_desk()).await.unwrap();
     assert!(refused(&files, Grants::default(), a_desk())
         .await
         .contains("kotton:app/files"));
@@ -1024,6 +1025,15 @@ async fn a_launch_is_queued_only_under_a_grant_that_holds() {
         (second.app_nsid.as_str(), &second.args),
         ("sh.kotton.editor", &args)
     );
+}
+
+/// **The desk may ask that an app be opened by being the desk.** Its manifest asks for nothing,
+/// it was granted nothing, and its launch is queued as it was asked for.
+#[tokio::test]
+async fn the_desk_launches_with_no_grant() {
+    let mut state = AppState::new(&manifest(""), Grants::default(), a_desk());
+    state.launch("sh.kotton.files".into(), None).await.unwrap();
+    assert_eq!(state.pending_launches[0].app_nsid, "sh.kotton.files");
 }
 
 // ── Surfaces ─────────────────────────────────────────────────────────────────

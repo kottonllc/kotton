@@ -53,7 +53,6 @@ fn init(component: &[u8]) -> (RunnerInput, tempfile::TempDir) {
         manifest_toml: "[app]\nid = \"sh.kotton.test-app\"\nname = \"Test\"\nversion = \"0.1.0\"\n"
             .into(),
         wasm_path: wasm.to_str().unwrap().into(),
-        app_data_path: dir.path().join("app.db").to_str().unwrap().into(),
         envelopes: vec![],
         approved: vec![],
         revoked_ids: vec![],

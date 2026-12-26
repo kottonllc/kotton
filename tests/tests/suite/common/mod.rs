@@ -1202,6 +1202,11 @@ impl kotton_app::daemon::apps::AppHost for NullAppHost {
         }
     }
 
+    /// No app ships beside this host.
+    fn shipped_apps(&self) -> &std::path::Path {
+        std::path::Path::new("no-app-ships")
+    }
+
     fn events(&self) -> &Arc<kotton_diag::service::EventBus> {
         self.events
             .get_or_init(|| Arc::new(kotton_diag::service::EventBus::new(64)))

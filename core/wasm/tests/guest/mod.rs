@@ -86,7 +86,19 @@ pub fn app_with_stderr(extra: &str) -> Vec<u8> {
     app_of(&resolve, world, imports, extra)
 }
 
+/// [`app`] with no `extra`, that runs `on_input` at each input event once it has committed. In it
+/// `$surface` is let go, and the event's fields are the function's own.
+#[allow(dead_code)] // Not every test that builds this file sends its app an event.
+pub fn app_on_input(imports: &str, on_input: &str) -> Vec<u8> {
+    let (resolve, world) = world("desk");
+    app_that(&resolve, world, imports, "", on_input)
+}
+
 fn app_of(resolve: &Resolve, world: WorldId, imports: &str, extra: &str) -> Vec<u8> {
+    app_that(resolve, world, imports, extra, "")
+}
+
+fn app_that(resolve: &Resolve, world: WorldId, imports: &str, extra: &str, on_input: &str) -> Vec<u8> {
     let module = format!(
         r#"(module
   (import "kotton:app/surface" "[method]surface.commit" (func $commit (param i32 i32 i32 i32)))
@@ -131,7 +143,8 @@ fn app_of(resolve: &Resolve, world: WorldId, imports: &str, extra: &str) -> Vec<
     (i32.store8 (i32.const 0) (call $ordinal (local.get $surface)))
     (i32.store8 (i32.const 1) (local.get $case))
     (call $commit (local.get $surface) (i32.const 0) (i32.const 2) (i32.const 48))
-    (call $let-go (local.get $surface)))
+    (call $let-go (local.get $surface))
+    {on_input})
 
   (func (export "on-message") (param $ptr i32) (param $len i32) (result i32)
     (local $word i32)

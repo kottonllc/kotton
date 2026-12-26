@@ -150,8 +150,6 @@ async fn start(input: RunnerInput, ports: Ports) -> Result<(WasmSandbox, RunnerO
     let RunnerInput {
         manifest_toml,
         wasm_path,
-        // The contract has no records, so no app has a database for this to name.
-        app_data_path: _,
         envelopes,
         approved,
         revoked_ids,

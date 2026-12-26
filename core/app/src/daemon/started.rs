@@ -12,7 +12,7 @@ use kotton_wire::{SurfaceHandle, SurfaceSpec};
 use std::collections::HashMap;
 use std::future::Future;
 use std::io;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use tokio::sync::{watch, MappedMutexGuard, Mutex, MutexGuard};
 
 /// Why nothing more is done for a start that is over.
@@ -28,6 +28,8 @@ pub struct Started {
     /// The cap on an instance's surfaces ([`kotton_wire::MAX_SURFACES_PER_INSTANCE`]) is counted
     /// here. The runner holds no count and is not trusted with one.
     surfaces: Mutex<Option<Vec<SurfaceHandle>>>,
+    /// The surface counted for a start nobody opened one for ([`Self::hold_unshown`]).
+    unshown: OnceLock<SurfaceHandle>,
     over: watch::Sender<bool>,
     gone: watch::Sender<bool>,
 }
@@ -38,6 +40,7 @@ impl Started {
             app_id: app_id.to_owned(),
             person: person.map(str::to_owned),
             surfaces: Mutex::new(Some(Vec::new())),
+            unshown: OnceLock::new(),
             over: watch::Sender::new(false),
             gone: watch::Sender::new(false),
         })
@@ -95,6 +98,20 @@ impl Started {
         Ok(())
     }
 
+    /// Count a surface it was started without: one that a message started is shown nothing, and
+    /// is counted a surface as one that was launched is.
+    pub(crate) async fn hold_unshown(&self) -> io::Result<()> {
+        let handle = *self.unshown.get_or_init(SurfaceHandle::mint);
+        self.held().await?.push(handle);
+        Ok(())
+    }
+
+    /// A surface of its that is on screen, the launch surface where it still holds that.
+    async fn window(&self) -> Option<SurfaceHandle> {
+        let surfaces = self.surfaces.lock().await;
+        surfaces.as_ref()?.iter().copied().find(|held| self.unshown.get() != Some(held))
+    }
+
     /// End it: nothing it is asked is waited for, no surface is opened for it again, and each it
     /// held is closed before this returns. Its runner is not waited for.
     pub async fn end(&self, host: &dyn AppHost) {
@@ -111,6 +128,8 @@ impl Started {
 pub struct LiveInstances {
     instances: Mutex<HashMap<String, LongLivedInstance>>,
     started: std::sync::Mutex<Vec<Arc<Started>>>,
+    /// Held by a launch from its asking whether its app is open until its own window is.
+    pub(crate) opening: Arc<Mutex<()>>,
 }
 
 impl LiveInstances {
@@ -141,6 +160,24 @@ impl LiveInstances {
             return Err(new.why_over());
         }
         Ok(new)
+    }
+
+    /// The window of the `app_id` that is open for `person`, or that is opening. One whose runner
+    /// has ended is not open, whatever it left on screen.
+    pub(crate) async fn window_of(&self, app_id: &str, person: Option<&str>) -> Option<SurfaceHandle> {
+        let theirs: Vec<_> = {
+            let started = self.started.lock().unwrap();
+            let open = |one: &&Arc<Started>| {
+                one.app_id == app_id && one.person() == person && !one.is_over() && !*one.gone.borrow()
+            };
+            started.iter().filter(open).cloned().collect()
+        };
+        for one in theirs {
+            if let Some(window) = one.window().await {
+                return Some(window);
+            }
+        }
+        None
     }
 
     /// End everything started for a person `is_over` names, the desk among it and an app that is

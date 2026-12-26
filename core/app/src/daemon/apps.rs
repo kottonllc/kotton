@@ -154,6 +154,10 @@ pub trait AppHost: Send + Sync {
     /// start, and this is the only place the answer comes from.
     fn runner(&self) -> &Path;
 
+    /// The folder of the apps that ship with Kotton, each in one named by its id
+    /// ([`shipped`]). Beside the daemon's own executable, for the reason [`Self::runner`] is.
+    fn shipped_apps(&self) -> &Path;
+
     /// This person's roots, as the occupant may read them (RFC-0071 R11–R16).
     ///
     /// **On the host because this domain may not reach the object store.**
@@ -619,7 +623,114 @@ fn manifest_path_for(base: &Path, app_id: &str) -> PathBuf {
     base.join("apps").join(app_id).join("manifest.toml")
 }
 
-/// The path of the database an app keeps its own records in.
+/// The folder of the app that ships with Kotton as `app_id`, where one does: `<app_id>/`
+/// beside the daemon, in `apps`, holding `manifest.toml` and `app.wasm`. Nothing else is asked
+/// whether it ships, and an id that is no app's names no folder.
+async fn shipped(apps: &Path, app_id: &str) -> Option<PathBuf> {
+    let id = kotton_schemas::AppId::new(app_id).ok()?;
+    let dir = apps.join(id.as_str());
+    fs::metadata(&dir).await.is_ok_and(|m| m.is_dir()).then_some(dir)
+}
+
+/// Refuse to install over an app that ships with Kotton: what opens under its id is the one
+/// beside the daemon.
+async fn refuse_over_a_shipped_app(apps: &Path, app_id: &str) -> io::Result<()> {
+    match shipped(apps, app_id).await {
+        Some(_) => Err(io::Error::other(format!(
+            "install refused: {app_id} ships with Kotton, and nothing is installed under its id"
+        ))),
+        None => Ok(()),
+    }
+}
+
+/// The manifest of the app that ships as `app_id` in `dir`, as written and as read. Refused
+/// where it names another app: its grants are under the id it is opened by.
+async fn shipped_manifest(dir: &Path, app_id: &str) -> io::Result<(String, AppManifest)> {
+    let path = dir.join("manifest.toml");
+    let toml = fs::read_to_string(&path)
+        .await
+        .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", path.display())))?;
+    let manifest = AppManifest::from_toml(&toml)
+        .map_err(|e| io::Error::other(format!("parse manifest for {app_id}: {e}")))?;
+    if manifest.app_id() != app_id {
+        return Err(io::Error::other(format!(
+            "{} is the manifest of {}, and not of {app_id}",
+            path.display(),
+            manifest.app_id()
+        )));
+    }
+    Ok((toml, manifest))
+}
+
+/// What runs as an app: one the person installed, or one that ships with Kotton.
+struct AppBody {
+    /// Empty for an installed bundle, which has nothing to run.
+    wasm_path: String,
+    /// The folder it ships in, or `None` for one the person installed.
+    ships_in: Option<PathBuf>,
+    /// Whether it is installed under an id that ships with Kotton too.
+    over_a_shipped_one: bool,
+}
+
+impl AppBody {
+    /// What opens as `app_id` for the person `user_db` is of.
+    ///
+    /// **An installed app is the one that opens**, where the same id ships with Kotton too. The
+    /// grants recorded under the id were given to the installed one, so they are not carried to
+    /// other code; the log says at each launch which was opened, and uninstalling it, which
+    /// takes its grants, leaves the one that ships.
+    async fn of(user_db: &Arc<SqlitePool>, apps: &Path, app_id: &str) -> io::Result<Self> {
+        let ships_in = shipped(apps, app_id).await;
+        match (ardb::get_wasm_path(user_db, app_id).await?, ships_in) {
+            (Some(wasm_path), ships) => {
+                Ok(Self { wasm_path, ships_in: None, over_a_shipped_one: ships.is_some() })
+            }
+            (None, Some(dir)) => Ok(Self {
+                wasm_path: dir.join("app.wasm").to_string_lossy().into_owned(),
+                ships_in: Some(dir),
+                over_a_shipped_one: false,
+            }),
+            (None, None) => Err(io::Error::other(format!("app not found: {app_id}"))),
+        }
+    }
+
+    /// Its manifest, as written and as read, from beside the body that runs.
+    async fn manifest(&self, base: &Path, app_id: &str) -> io::Result<(String, AppManifest)> {
+        if let Some(dir) = &self.ships_in {
+            return shipped_manifest(dir, app_id).await;
+        }
+        let toml = fs::read_to_string(manifest_path_for(base, app_id)).await?;
+        let manifest = AppManifest::from_toml(&toml)
+            .map_err(|e| io::Error::other(format!("parse manifest for {app_id}: {e}")))?;
+        Ok((toml, manifest))
+    }
+
+    /// What the person approved for it: the approval its install recorded, or, for one that
+    /// ships and so has no install, the grants of theirs that stand for its id.
+    async fn approved(&self, user_db: &Arc<SqlitePool>, app_id: &str) -> Vec<CapabilityGrant> {
+        match self.ships_in {
+            Some(_) => standing_grants(user_db, app_id).await.unwrap_or_else(|e| {
+                tracing::error!(%app_id, "reading its grants failed, launching with none: {e}");
+                Vec::new()
+            }),
+            None => approved_for(user_db, app_id).await,
+        }
+    }
+}
+
+/// What the envelopes issued to `app_id` grant: each that names it and is not revoked. The
+/// sandbox and the daemon check each envelope whole when it is used.
+async fn standing_grants(user_db: &Arc<SqlitePool>, app_id: &str) -> io::Result<Vec<CapabilityGrant>> {
+    let mut grants = Vec::new();
+    for envelope in grant_db::get_envelopes_for_app(user_db, app_id).await? {
+        if envelope.app_id.as_deref() == Some(app_id) && !grant_db::is_revoked(user_db, &envelope.id).await? {
+            grants.extend(envelope.grants);
+        }
+    }
+    Ok(grants)
+}
+
+/// The path of the database an earlier build named for an app. Nothing here writes one.
 fn app_data_path_for(base: &Path, app_id: &str) -> PathBuf {
     base.join("app_data").join(format!("{app_id}.db"))
 }
@@ -929,15 +1040,8 @@ async fn drain_stderr(stderr: impl AsyncRead + Unpin, mut log: impl FnMut(&str))
 ///   libraries after. A grant there is an entry written on the file, which a
 ///   daemon run by an ordinary person cannot write on an installed program;
 /// - the component, read-only — the guest's code, which the runner maps;
-/// - the directory the app's SQLite database is in, because SQLite creates and
-///   deletes `-wal` and `-journal` files beside it and a grant on the file
-///   alone cannot cover a file that does not exist yet. It is created here
-///   rather than granted loosely because a grant names an inode and one that
-///   does not exist yet cannot be named without widening to whichever ancestor
-///   does. **That directory is wider than its reason.** It is `app_data/`,
-///   where every app's database and the desk's sit side by side. Placement,
-///   not this function, is what makes it so, and the per-app directory that would narrow it is escalated on
-///   `TASK-the-wasm-runner-is-confined-only-by-wasmtime`;
+/// - **nothing to write**, and no folder any other app is given: the runner keeps no file of
+///   an app's, so an app's profile names what it runs and nothing else;
 /// - **not** the person's own tree. It was granted here, whole and writable,
 ///   until 2026-09-24, because the runner answered `files` calls with
 ///   `tokio::fs` against it — which wrote a guest's bytes into the sealed
@@ -977,15 +1081,6 @@ pub async fn runner_profile(
     let profile = kotton_proc::Profile::nothing("kotton-runner");
     let profile = if cfg!(windows) { profile } else { profile.executing(runner) };
     let mut profile = profile.reading(&input.wasm_path);
-
-    // The host owns placement (RFC-0058), so the host makes the directory. The
-    // runner's own `create_dir_all` still runs and is a no-op.
-    let app_data_dir = Path::new(&input.app_data_path)
-        .parent()
-        .ok_or_else(|| io::Error::other(format!("app data path has no parent: {}", input.app_data_path)))?
-        .to_path_buf();
-    kotton_common::fs::create_dir_all_owner_only(&app_data_dir)?;
-    profile = profile.writing(app_data_dir);
 
     // The person's own tree is deliberately not granted: see the list above.
 
@@ -1213,24 +1308,32 @@ async fn approved_for(user_db: &Arc<SqlitePool>, app_id: &str) -> Vec<Capability
 /// Absent approval is reported as `None`, not as an empty list. An install that
 /// predates the consent gate and an install where the user declined everything
 /// both grant nothing, but only the first is a reason to ask again.
+///
+/// Of an app that ships with Kotton, what it holds is the grants that stand for its id, and one
+/// that was never given any is reported as never approved.
 pub async fn app_grants(
     user_db: &Arc<SqlitePool>,
     base: &Path,
+    shipped_apps: &Path,
     app_id: String,
 ) -> io::Result<UserResponse> {
-    let manifest_path = manifest_path_for(base, &app_id);
-    let manifest_toml = fs::read_to_string(&manifest_path)
+    let body = AppBody::of(user_db, shipped_apps, &app_id).await?;
+    let (_, manifest) = body
+        .manifest(base, &app_id)
         .await
-        .map_err(|e| io::Error::other(format!("no installed app '{app_id}': {e}")))?;
-    let manifest = AppManifest::from_toml(&manifest_toml)
-        .map_err(|e| io::Error::other(format!("manifest parse error: {e}")))?;
+        .map_err(|e| io::Error::other(format!("manifest of '{app_id}': {e}")))?;
 
     let requested: Vec<CapabilityGrant> = manifest.capabilities.iter().cloned().collect();
     let requested_display = requested.iter().map(|g| g.display_string()).collect();
 
-    let approved_set = ardb::get_approved(user_db, &app_id).await?;
-    let approved: Option<Vec<CapabilityGrant>> =
-        approved_set.as_ref().map(|s| s.grants_slice().to_vec());
+    let approved: Option<Vec<CapabilityGrant>> = if body.ships_in.is_some() {
+        match grant_db::get_envelopes_for_app(user_db, &app_id).await?.is_empty() {
+            true => None,
+            false => Some(standing_grants(user_db, &app_id).await?),
+        }
+    } else {
+        ardb::get_approved(user_db, &app_id).await?.map(|s| s.grants_slice().to_vec())
+    };
     let approved_display: Vec<String> = approved
         .as_ref()
         .map(|g| g.iter().map(|x| x.display_string()).collect())
@@ -1354,6 +1457,121 @@ pub fn app_install_preview(manifest_toml: &str, wasm_bytes: &[u8]) -> io::Result
     })
 }
 
+/// What `approved` and `bindings` approve of what `manifest_toml` asks.
+///
+/// Bindings are resolved against the daemon's own reading of the manifest. The client named
+/// shapes and paths; the grants are built here, so a capability the app never declared has no
+/// way in: there is no shape to name. An approval made without binding records none, and is
+/// held to what the manifest requested where it is signed ([`refuse_a_wider_approval`]).
+pub fn approval_of(
+    manifest_toml: &str,
+    approved: Vec<CapabilityGrant>,
+    bindings: &[(String, String)],
+) -> io::Result<ApprovedCapabilities> {
+    if bindings.is_empty() {
+        return Ok(ApprovedCapabilities::approved_by_user(approved));
+    }
+    let manifest = AppManifest::from_toml(manifest_toml)
+        .map_err(|e| io::Error::other(format!("manifest parse error: {e}")))?;
+    let non_vfs: Vec<_> =
+        approved.into_iter().filter(|g| !matches!(g.target, CapabilityTarget::Vfs { .. })).collect();
+    ApprovedCapabilities::from_bindings(&manifest.vfs_shapes(), bindings, non_vfs).map_err(io::Error::other)
+}
+
+/// Refuse an approval of anything `manifest` does not ask: the approval channel may narrow
+/// what the manifest asked for, and may never widen it.
+///
+/// A file grant is judged against the shapes the manifest declared and not the paths, because a
+/// person is invited to move where one points; everything else is judged exactly. See
+/// `is_admissible_for` for what that gives up and what it keeps.
+fn refuse_a_wider_approval(manifest: &AppManifest, approved: &ApprovedCapabilities) -> io::Result<()> {
+    let requested: Vec<_> = manifest.capabilities.iter().cloned().collect();
+    if approved.is_admissible_for(&requested, &manifest.vfs_shapes()) {
+        return Ok(());
+    }
+    Err(io::Error::other(format!(
+        "install refused: {} was approved for a capability it never declared — \
+         the daemon signs only shapes the manifest asked for, however they are bound",
+        manifest.app_id()
+    )))
+}
+
+/// The folder of the app that ships as `app_id`, to say what it asks and to give it that.
+/// Refused where the id is installed, since the installed app is the one that opens
+/// ([`AppBody::of`]).
+async fn shipped_to_give(user_db: &Arc<SqlitePool>, apps: &Path, app_id: &str) -> io::Result<PathBuf> {
+    let dir = shipped(apps, app_id)
+        .await
+        .ok_or_else(|| io::Error::other(format!("no app ships with Kotton as {app_id}")))?;
+    if ardb::get_wasm_hash(user_db, app_id).await?.is_some() {
+        return Err(io::Error::other(format!(
+            "{app_id} is installed, and the installed one is the one that opens — uninstall it \
+             with `app rm {app_id}` to use the one that ships with Kotton"
+        )));
+    }
+    Ok(dir)
+}
+
+/// Report what the app that ships with Kotton as `app_id` asks for: [`app_install_preview`], of
+/// the files beside the daemon. It is said to be signed by no one, whatever its manifest names:
+/// it is trusted as far as the executable it is beside.
+pub async fn app_shipped_preview(
+    user_db: &Arc<SqlitePool>,
+    shipped_apps: &Path,
+    app_id: &str,
+) -> io::Result<UserResponse> {
+    let dir = shipped_to_give(user_db, shipped_apps, app_id).await?;
+    let (manifest_toml, _) = shipped_manifest(&dir, app_id).await?;
+    let mut preview = app_install_preview(&manifest_toml, &fs::read(dir.join("app.wasm")).await?)?;
+    if let UserResponse::AppInstallPreview { publisher_verified, .. } = &mut preview {
+        *publisher_verified = false;
+    }
+    Ok(preview)
+}
+
+/// Give the app that ships with Kotton as `app_id` what the person approved of what its manifest
+/// asks: one signed envelope for its id, in place of any before it. Nothing is installed.
+///
+/// The envelope is the whole of the record, so where the person's key is not at hand to sign it
+/// this is refused and what the app held stands.
+#[allow(clippy::too_many_arguments)]
+pub async fn app_shipped_approve(
+    user_db: &Arc<SqlitePool>,
+    base: &Path,
+    shipped_apps: &Path,
+    user_id: &str,
+    app_id: String,
+    approved: Vec<CapabilityGrant>,
+    bindings: Vec<(String, String)>,
+    secrets: &dyn SecretsStore,
+) -> io::Result<UserResponse> {
+    let _installing = INSTALLING.lock().await;
+    let dir = shipped_to_give(user_db, shipped_apps, &app_id).await?;
+    let (manifest_toml, manifest) = shipped_manifest(&dir, &app_id).await?;
+    let approved = approval_of(&manifest_toml, approved, &bindings)?;
+    refuse_a_wider_approval(&manifest, &approved)?;
+    let envelope = build_signed_envelope(
+        base,
+        user_id,
+        &app_id,
+        approved.grants().to_vec(),
+        secrets,
+        GrantLifetime::UntilRevoked,
+    )
+    .ok_or_else(|| io::Error::other(format!("{app_id} was given nothing: your key is not here to sign the grant")))?;
+    ardb::clear_reach(user_db, &app_id).await?;
+    grant_db::store_envelope(user_db, &app_id, &envelope).await?;
+    tracing::info!(%app_id, "an app that ships with Kotton was given what a person approved");
+    Ok(UserResponse::AppInstalled {
+        app_id,
+        name: manifest.app.name.clone(),
+        capabilities: approved.grants().iter().map(|g| g.display_string()).collect(),
+        bound: approved
+            .bindings()
+            .and_then(|record| bound_from_record(&manifest.vfs_shapes(), approved.grants(), record)),
+    })
+}
+
 /// Held by an install, the registering of a bundle and an uninstall from the first read of
 /// the registry to the last write, so what one read of an id is still so when it writes. One
 /// for every id: each is a person's own rare act.
@@ -1366,7 +1584,7 @@ static INSTALLING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 /// 3. Verify the publisher's signature over the manifest and the code if `[publisher]` is
 ///    present (`crate::app_signature`), refusing a signed manifest with no canonical form;
 ///    warn if absent
-/// 4. If the id is installed, refuse unless the installed app and this one are signed by the
+/// 4. Refuse an id that ships with Kotton; if the id is installed, refuse unless the installed app and this one are signed by the
 ///    same publisher
 /// 5. Remove the grants and the approval recorded for the id, then write
 ///    `{base}/apps/{app_id}/app.wasm` and `manifest.toml` beside it
@@ -1397,6 +1615,7 @@ static INSTALLING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 pub async fn app_install(
     user_db: &Arc<SqlitePool>,
     base: &Path,
+    shipped_apps: &Path,
     user_id: &str,
     manifest_toml: String,
     wasm_bytes: Vec<u8>,
@@ -1411,20 +1630,10 @@ pub async fn app_install(
     let name = manifest.app.name.clone();
     let version = manifest.app.version.clone();
 
-    // The approval channel may narrow what the manifest asked for; it may never
-    // widen it. Refused before anything is written, so a caller cannot use a
-    // rejected install to leave a half-installed app behind.
-    let requested: Vec<_> = manifest.capabilities.iter().cloned().collect();
-    // Shape-aware since 2026-09-03. A VFS grant is judged against the shapes the
-    // manifest declared, not the paths, because a user is invited to move where
-    // one points; everything else is judged exactly against what was requested.
-    // See `is_admissible_for` for what that gives up and what it keeps.
-    if !approved.is_admissible_for(&requested, &manifest.vfs_shapes()) {
-        return Err(io::Error::other(format!(
-            "install refused: {app_id} was approved for a capability it never declared — \
-             the daemon signs only shapes the manifest asked for, however they are bound"
-        )));
-    }
+    // Refused before anything is written, so a caller cannot use a rejected install to leave a
+    // half-installed app behind.
+    refuse_over_a_shipped_app(shipped_apps, &app_id).await?;
+    refuse_a_wider_approval(&manifest, &approved)?;
 
     // Compute BLAKE3 hash of the WASM binary — this is the content-addressed identity.
     let wasm_hash = hex::encode(blake3::hash(&wasm_bytes).as_bytes());
@@ -2092,8 +2301,8 @@ pub async fn app_list(
 /// Launch a WASM app.
 ///
 /// Loads the WASM module from disk, rebuilds the sandbox with all host
-/// bindings wired, and calls the `on_launch` export. An instance of `app_id`
-/// that is already live is ended first ([`launch_instance`]).
+/// bindings wired, and calls the `on_launch` export. An `app_id` that is open for the person
+/// already has its window raised, and nothing is started ([`launch_instance`]).
 #[allow(clippy::too_many_arguments)]
 pub async fn app_launch(
     host: &dyn AppHost,
@@ -2119,10 +2328,49 @@ async fn launch_app(
     user_id: Option<String>,
     asked_by: Option<&Started>,
 ) -> io::Result<UserResponse> {
+    // Before anything is ended for it: an id nothing opens as ends nothing.
+    let body = AppBody::of(user_db, host.shipped_apps(), &app_id).await?;
+    if body.over_a_shipped_one {
+        tracing::warn!(%app_id, "this app is installed and ships with Kotton too; the installed one is the one that opens");
+    }
+    // Two asks at once are one window: the second finds the first's, which is open by then.
+    let opening = Arc::clone(&live_instances.opening).lock_owned().await;
+    let person = user_id.as_deref().filter(|person| host.keys_loaded(person));
+    refuse_for_an_asker_whose_person_is_out(asked_by, person)?;
+    if let Some(window) = live_instances.window_of(&app_id, person).await {
+        // An app that asks for itself cannot bring back the window its person put away.
+        if asked_by.is_some_and(|by| by.app_id() == app_id) {
+            host.surface_raise(window).await;
+        } else {
+            host.surface_restore(window).await;
+        }
+        tracing::info!(%app_id, "already open: its window was raised, and nothing was started");
+        // A running instance holds the files it was started with, so this one was not handed over.
+        if launch_args.iter().any(|(key, _)| key == PICKED_FILE_ARG) {
+            return Err(io::Error::other(format!(
+                "{app_id} is already open and its window was raised, but it was not given the file: \
+                 close it, and open the file again"
+            )));
+        }
+        return Ok(UserResponse::AppLaunched { app_id, patches: vec![] });
+    }
     // Not awaited here: `launch_instance` awaits it after the prior instance is
     // gone, and nothing in it runs before then.
     let prepared = prepare_launch(host, user_db, base, app_id.clone(), launch_args, user_id);
-    launch_instance(host, live_instances, app_id, prepared, None, asked_by).await.map(|(response, _)| response)
+    launch_instance(host, live_instances, app_id, prepared, None, asked_by, Some(opening))
+        .await
+        .map(|(response, _)| response)
+}
+
+/// What an app or the desk asks for ends with the person it was itself started for: once that
+/// person is out it is refused, and not started for nobody.
+fn refuse_for_an_asker_whose_person_is_out(asked_by: Option<&Started>, person: Option<&str>) -> io::Result<()> {
+    match asked_by {
+        Some(by) if by.is_over() || (by.person().is_some() && person.is_none()) => {
+            Err(io::Error::other("what asked for this launch has ended with the person it was started for"))
+        }
+        _ => Ok(()),
+    }
 }
 
 /// **Every launch's one path**: end the instance of `app_id` that is live, then
@@ -2130,7 +2378,7 @@ async fn launch_app(
 ///
 /// [`app_launch`] and [`launch_desk`] both come through here, and nothing else
 /// reaches [`spawn_and_present`]. So a client's `AppLaunch`, the daemon starting
-/// the desk, and another app's `apps.launch` all replace a running instance the
+/// the desk, and another app's `apps.launch` all end a running instance the
 /// same way:
 /// its `on-terminate` is called and every surface it held is closed, through
 /// [`teardown_live_instance`]. `live_instances` holds one instance per app id,
@@ -2138,10 +2386,9 @@ async fn launch_app(
 /// from the map unended: no `on-terminate`, and windows left open with nothing
 /// behind them.
 ///
-/// **Replace, not focus.** Focusing the window already open is a
-/// window-manager act nothing in the daemon performs, so a second launch is a
-/// fresh instance with its own surface, the arguments it was given and the
-/// grants it was prepared with, and the first one ends.
+/// **An app that is open for the person does not reach this**: [`launch_app`] raises its window
+/// and starts nothing. What is ended here is the desk before a new one, an instance started
+/// for somebody else, and one with no window on screen.
 ///
 /// **The teardown is first, and the order is the point.** `prepare` is a
 /// future, so nothing it does has happened until it is awaited below:
@@ -2165,6 +2412,8 @@ async fn launch_instance(
     prepare: impl Future<Output = io::Result<PreparedLaunch>>,
     occupant: Option<&dyn OccupantHost>,
     asked_by: Option<&Started>,
+    // Let go once this launch's window is open, so that the next ask for the app finds it.
+    opening: Option<tokio::sync::OwnedMutexGuard<()>>,
 ) -> io::Result<(UserResponse, Option<Arc<Started>>)> {
     if teardown_live_instance(host, &live_instances, &app_id).await {
         tracing::info!(%app_id, "ended the live instance before launching it again");
@@ -2179,9 +2428,7 @@ async fn launch_instance(
             launch_args,
         } => {
             // What asked for it may have ended with its person since, and so does what it asked.
-            if asked_by.is_some_and(Started::is_over) {
-                return Err(io::Error::other("what asked for this launch has ended with the person it was started for"));
-            }
+            refuse_for_an_asker_whose_person_is_out(asked_by, user_id.as_deref())?;
             // After `prepare`, which decides whether this is for a person or for nobody.
             let started = live_instances.start(host, &app_id, user_id.as_deref())?;
             let presented = spawn_and_present(
@@ -2194,6 +2441,7 @@ async fn launch_instance(
                 user_id,
                 occupant,
                 launch_args,
+                opening,
             )
             .await;
             if presented.is_err() {
@@ -2250,10 +2498,8 @@ async fn prepare_launch(
     // here is of an instance that has ended, however it ended.
     app_closed(user_db, &app_id).await;
 
-    // Resolve the WASM path from the app registry.
-    let wasm_path = ardb::get_wasm_path(user_db, &app_id)
-        .await?
-        .ok_or_else(|| io::Error::other(format!("app not found: {app_id}")))?;
+    // From the person's registry, or from beside the daemon.
+    let body = AppBody::of(user_db, host.shipped_apps(), &app_id).await?;
 
     // Who this launch is for, as the host can vouch for it — before anything is
     // computed from the answer.
@@ -2269,7 +2515,7 @@ async fn prepare_launch(
     // instance whose end would end the grant. A `path` left in the event would
     // be the person's path with no grant behind it, which is what the no-identity
     // branch below drops for the same reason.
-    if wasm_path.is_empty() {
+    if body.wasm_path.is_empty() {
         let mut launch_args = launch_args;
         launch_args.retain(|(k, _)| k != PICKED_FILE_ARG);
         let _ = host.events().publish(
@@ -2289,22 +2535,14 @@ async fn prepare_launch(
 
     // Read the manifest TOML from disk, from beside the body that is about to run: the
     // runner is told what this binary declares.
-    let manifest_toml = fs::read_to_string(manifest_path_for(base, &app_id)).await?;
-    let manifest = AppManifest::from_toml(&manifest_toml)
-        .map_err(|e| io::Error::other(format!("parse manifest for {app_id}: {e}")))?;
-
-    // Per-app data DB path. The runner of this tree opens no database.
-    // Per-app record isolation is this line: the host derives the path from the
-    // app id it resolved, and the guest never names it. That path is
-    // the whole of the isolation: a database there has no key of its own.
-    let app_data_path = app_data_path_for(base, &app_id).to_string_lossy().into_owned();
+    let (manifest_toml, manifest) = body.manifest(base, &app_id).await?;
 
     // What the user approved at install. Not `manifest.capabilities` — that is
     // what the app asked for, and reading the request as the grant is the defect
     // TASK-the-approval-is-signed-but-not-enforced was filed for. A row with no
     // recorded approval yields nothing, which is the safe direction: the app
     // launches and can reach none of the user's data until it is approved.
-    let approved = approved_for(user_db, &app_id).await;
+    let approved = body.approved(user_db, &app_id).await;
 
     // Grants issued before `app_id` entered the signed body name no app, and
     // `check_grant` refuses them (`DEC-0052`, Article IV). Re-mint them here so
@@ -2398,8 +2636,7 @@ async fn prepare_launch(
 
     let input = RunnerInput {
         manifest_toml,
-        wasm_path,
-        app_data_path,
+        wasm_path: body.wasm_path,
         envelopes,
         approved: approved.clone(),
         revoked_ids: revoked_ids.into_iter().collect(),
@@ -2443,8 +2680,8 @@ pub const DESK: &str = "desk";
 /// or declares makes another program one. It is read at every start and copied nowhere, so
 /// what runs is what was installed with the daemon.
 ///
-/// It is granted nothing, whatever its manifest asks for: what the desk may do beyond an app
-/// is in its world and not in a grant. The person's store must be open with its keys. One
+/// It is granted nothing, whatever its manifest asks for: what the desk may do beyond an app,
+/// and that it may open one, is in its being the desk and not in a grant. The person's store must be open with its keys. One
 /// that is not starts nothing.
 pub async fn launch_desk(
     host: &dyn AppHost,
@@ -2455,7 +2692,7 @@ pub async fn launch_desk(
     occupant: &dyn OccupantHost,
 ) -> io::Result<Arc<Started>> {
     let prepared = prepare_desk(host, base, body, user_id);
-    let (_, started) = launch_instance(host, live_instances, DESK.to_owned(), prepared, Some(occupant), None).await?;
+    let (_, started) = launch_instance(host, live_instances, DESK.to_owned(), prepared, Some(occupant), None, None).await?;
     started.ok_or_else(|| io::Error::other("the desk was launched and nothing was started"))
 }
 
@@ -2484,7 +2721,6 @@ async fn prepare_desk(
     let input = RunnerInput {
         manifest_toml,
         wasm_path: wasm_path.to_string_lossy().into_owned(),
-        app_data_path: app_data_path_for(base, DESK).to_string_lossy().into_owned(),
         envelopes: vec![],
         approved: vec![],
         revoked_ids: vec![],
@@ -2535,6 +2771,7 @@ async fn spawn_and_present(
     user_id: Option<String>,
     occupant: Option<&dyn OccupantHost>,
     launch_args: Vec<(String, String)>,
+    opening: Option<tokio::sync::OwnedMutexGuard<()>>,
 ) -> io::Result<UserResponse> {
     let app_id = started.app_id().to_owned();
     // ── The surface this instance draws on ────────────────────────────────────
@@ -2599,6 +2836,7 @@ async fn spawn_and_present(
         },
     )
     .await?;
+    drop(opening);
 
     // Long-lived apps keep a persistent runner process alive so subsequent
     // input events and messages can be delivered to the same instance.  The
@@ -2806,13 +3044,11 @@ fn guest_launch_args(
 ///
 /// This is the kuserd half of the guest-launch boundary (compositor/04 Phase 1):
 /// a launched app is a *separate* confined guest with *its own* grants, not the
-/// caller's. The `apps.launch` capability was already enforced in the runner
-/// sandbox before these reached us.
+/// caller's. That the caller may ask, by a grant or by being the desk, was already
+/// enforced in the runner sandbox before these reached us.
 ///
-/// A target that already has a live instance is replaced, not focused: the
-/// launch ends it first, as every launch does ([`launch_instance`]). A
-/// self-relaunch therefore ends the caller, after the call that asked has
-/// returned.
+/// A target that is open for the person is raised and not started again ([`launch_app`]), the
+/// caller itself among them.
 ///
 /// `from_the_desk` is whether the caller is the desk, read off its own instance. Only the
 /// desk's launch may carry the file the person picked ([`guest_launch_args`]), because only
@@ -2872,26 +3108,14 @@ pub async fn app_message(
     msg: String,
     user_id: Option<String>,
 ) -> io::Result<UserResponse> {
-    let wasm_path = ardb::get_wasm_path(user_db, &app_id)
-        .await?
-        .ok_or_else(|| io::Error::other(format!("app not found: {app_id}")))?;
-
-    let manifest_path = manifest_path_for(base, &app_id);
-    let manifest_toml = fs::read_to_string(&manifest_path).await?;
-
-    let manifest = AppManifest::from_toml(&manifest_toml)
-        .map_err(|e| io::Error::other(format!("manifest parse: {e}")))?;
-
-    // Per-app record isolation is this line: the host derives the path from the
-    // app id it resolved, and the guest never names it. That path is
-    // the whole of the isolation: a database there has no key of its own.
-    let app_data_path = app_data_path_for(base, &app_id).to_string_lossy().into_owned();
-
-    let approved = approved_for(user_db, &app_id).await;
+    let body = AppBody::of(user_db, host.shipped_apps(), &app_id).await?;
+    let (manifest_toml, manifest) = body.manifest(base, &app_id).await?;
     // As a launch does: a message that starts the app starts it with no `while_open` grant.
     if !live_instances.lock().await.contains_key(&app_id) {
         app_closed(user_db, &app_id).await;
     }
+    let approved = body.approved(user_db, &app_id).await;
+    let wasm_path = body.wasm_path;
     let envelopes = grant_db::get_envelopes_for_app(user_db, &app_id)
         .await
         .unwrap_or_default();
@@ -2932,7 +3156,6 @@ pub async fn app_message(
                 approved: approved.clone(),
                 manifest_toml: manifest_toml.clone(),
                 wasm_path: wasm_path.clone(),
-                app_data_path: app_data_path.clone(),
                 envelopes: envelopes.clone(),
                 revoked_ids: revoked_ids.clone().into_iter().collect(),
                 trusted_issuers: trusted_issuers.clone().into_iter().collect(),
@@ -3050,7 +3273,6 @@ pub async fn app_message(
     let input = RunnerInput {
         manifest_toml,
         wasm_path,
-        app_data_path,
         envelopes,
         approved: approved.clone(),
         revoked_ids: revoked_ids.into_iter().collect(),
@@ -3408,7 +3630,7 @@ async fn spawn_long_lived_runner(
         // (`app_message`, when nothing is running yet) counts a surface that is
         // never opened on `kuid`, as one that was launched counts its own.
         // Closing one nobody opened is a no-op on both sides of the wire.
-        started.held().await?.push(SurfaceHandle::mint());
+        started.hold_unshown().await?;
     }
 
     let runner = host.runner();
@@ -3935,6 +4157,8 @@ pub async fn terminate_long_lived_instance(instance: &mut LongLivedInstance) {
     // window; if the runner hangs it will be killed when `child` is dropped.
     let timeout = tokio::time::Duration::from_secs(2);
     let _ = tokio::time::timeout(timeout, instance.next_frame()).await;
+    // Its process ends as the caller drops it, so no later ask finds it open.
+    instance.started.note_gone();
 }
 
 /// Register a pre-built web bundle as an installed app (no WASM).
@@ -3943,9 +4167,12 @@ pub async fn terminate_long_lived_instance(instance: &mut LongLivedInstance) {
 /// exist on disk — the daemon stores the path, not the files.
 ///
 /// Over an installed id it is refused, unless what is installed is a bundle of the same kind
-/// (dev or production), which it replaces: the grants stored for the id go first.
+/// (dev or production), which it replaces: the grants stored for the id go first. An id that
+/// ships with Kotton is refused, as an install of one is.
+#[allow(clippy::too_many_arguments)]
 pub async fn app_register_bundle(
     user_db: &Arc<SqlitePool>,
+    shipped_apps: &Path,
     app_id: String,
     name: String,
     version: String,
@@ -3961,6 +4188,7 @@ pub async fn app_register_bundle(
         )));
     }
 
+    refuse_over_a_shipped_app(shipped_apps, &app_id).await?;
     let kind = if dev { "dev" } else { "production" };
     let _installing = INSTALLING.lock().await;
     if let Some(installed) = ardb::get_app(user_db, &app_id).await? {
@@ -4149,6 +4377,9 @@ mod host_call_tests {
             unreachable!("not exercised by these tests")
         }
         fn runner(&self) -> &Path {
+            unreachable!("not exercised by these tests")
+        }
+        fn shipped_apps(&self) -> &Path {
             unreachable!("not exercised by these tests")
         }
         fn user_roots(&self, _: &Path, _: &str, _: &str) -> Result<Vec<RunnerRoot>, RootsUnread> {
@@ -4659,6 +4890,9 @@ mod host_call_tests {
         fn runner(&self) -> &Path {
             unreachable!("not exercised by these tests")
         }
+        fn shipped_apps(&self) -> &Path {
+            unreachable!("not exercised by these tests")
+        }
         /// No store behind this double, so no roots — which is a fact about
         /// this host and not an empty set (RFC-0071 R11).
         fn user_roots(&self, _: &Path, _: &str, _: &str) -> Result<Vec<RunnerRoot>, RootsUnread> {
@@ -5092,11 +5326,12 @@ mod desk_tests {
     /// stands for a session whose store was opened without them, the launch
     /// that is demoted to nobody with a `notice`.
     ///
-    /// `surfaces` is every surface it was asked to open or close, in order.
+    /// `surfaces` is every surface it was asked to open, close or bring forward, in order.
     struct LaunchHost {
         events: Arc<EventBus>,
         secrets: Box<dyn SecretsStore>,
         runner: PathBuf,
+        shipped_apps: PathBuf,
         tree: Option<Arc<dyn PersonalTree>>,
         keys_loaded: bool,
         surfaces: std::sync::Mutex<Vec<SurfaceCall>>,
@@ -5107,6 +5342,8 @@ mod desk_tests {
     enum SurfaceCall {
         Opened(SurfaceHandle),
         Closed(SurfaceHandle),
+        Raised(SurfaceHandle),
+        Restored(SurfaceHandle),
     }
 
     // Read only by the unix-only test of a second launch, which stands a shell in for the
@@ -5128,6 +5365,9 @@ mod desk_tests {
         }
         fn runner(&self) -> &Path {
             &self.runner
+        }
+        fn shipped_apps(&self) -> &Path {
+            &self.shipped_apps
         }
         /// No store behind this double, so no roots — which is a fact about
         /// this host and not an empty set (RFC-0071 R11).
@@ -5155,11 +5395,15 @@ mod desk_tests {
         }
         async fn surface_resize(&self, _handle: SurfaceHandle, _width: u32, _height: u32) {}
         async fn surface_set_title(&self, _handle: SurfaceHandle, _title: String) {}
-        async fn surface_raise(&self, _handle: SurfaceHandle) {}
+        async fn surface_raise(&self, handle: SurfaceHandle) {
+            self.surfaces.lock().unwrap().push(SurfaceCall::Raised(handle));
+        }
         async fn surface_windows(&self) -> Vec<kotton_wire::HostWindow> {
             vec![]
         }
-        async fn surface_restore(&self, _handle: SurfaceHandle) {}
+        async fn surface_restore(&self, handle: SurfaceHandle) {
+            self.surfaces.lock().unwrap().push(SurfaceCall::Restored(handle));
+        }
     }
 
     /// A user database whose app registry is empty.
@@ -5193,6 +5437,7 @@ mod desk_tests {
             events: Arc::new(EventBus::with_default_capacity()),
             secrets: Box::new(NoSecrets),
             runner: base.join("no-runner-is-spawned"),
+            shipped_apps: base.join("beside/apps"),
             tree: None,
             keys_loaded,
             surfaces: Default::default(),
@@ -5279,7 +5524,6 @@ mod desk_tests {
         assert!(input.occupant && input.roots.is_some(), "the desk's world, whole");
         assert!(input.approved.is_empty() && input.envelopes.is_empty(), "the desk was granted something");
         assert_eq!(user_id.as_deref(), Some(OWNER));
-        assert_eq!(Path::new(&input.app_data_path), base.path().join("app_data").join("desk.db"));
         let sent = serde_json::to_string(&input).unwrap();
         for word in [OWNER, did.as_str()] {
             assert!(!sent.contains(word), "the desk's runner was sent `{word}`: {sent}");
@@ -5755,6 +5999,7 @@ desc    = "The folder this editor reads and saves files in."
             events,
             secrets: Box::new(OneKey),
             runner: tmp.join("no-runner-is-spawned"),
+            shipped_apps: tmp.join("beside/apps"),
             tree: Some(Arc::new(SeededTree(tmp.to_path_buf()))),
             keys_loaded: true,
             surfaces: Default::default(),
@@ -5959,11 +6204,11 @@ desc    = "The folder this editor reads and saves files in."
         }
     }
 
-    /// **A client's second launch of a running app ends the first, through the
-    /// host, before the second starts.**
+    /// **A launch of an app that is running for somebody else ends that one, through the
+    /// host, before its own starts.**
     ///
-    /// The editor is running with two surfaces open, and `app_launch` is called
-    /// for it again, the call a client's `AppLaunch` reaches. The first instance
+    /// The editor is running for nobody with two surfaces open, and `app_launch` is called
+    /// for it for a person, the call a client's `AppLaunch` reaches. The first instance
     /// is sent `Terminate`, the op its runner answers by calling `on-terminate`;
     /// both of its surfaces are closed through the host; and both happen before
     /// the second instance's surface is opened. No runner is there to start, so
@@ -5971,7 +6216,7 @@ desc    = "The folder this editor reads and saves files in."
     /// enough: everything held here has happened by the time it opens.
     #[cfg(unix)]
     #[tokio::test]
-    async fn a_second_launch_of_a_running_app_ends_the_first_before_it_starts() {
+    async fn a_launch_of_an_app_running_for_somebody_else_ends_that_one_before_it_starts() {
         let (tmp, db) = the_editor_installed().await;
         let heard = tmp.path().join("what-the-first-instance-heard");
         let (first, second) = (SurfaceHandle::mint(), SurfaceHandle::mint());
@@ -5984,6 +6229,7 @@ desc    = "The folder this editor reads and saves files in."
             events: Arc::new(EventBus::with_default_capacity()),
             secrets: Box::new(NoSecrets),
             runner: tmp.path().join("no-runner-is-spawned"),
+            shipped_apps: tmp.path().join("beside/apps"),
             tree: None,
             keys_loaded: true,
             surfaces: Default::default(),
@@ -6471,6 +6717,7 @@ desc    = "The folder this editor reads and saves files in."
             events: Arc::new(EventBus::with_default_capacity()),
             secrets: Box::new(NoSecrets),
             runner: PathBuf::from("no-runner-is-spawned"),
+            shipped_apps: PathBuf::from("no-app-ships"),
             tree,
             keys_loaded: true,
             surfaces: Default::default(),
@@ -6543,7 +6790,7 @@ desc    = "The folder this editor reads and saves files in."
     async fn install_at(base: &Path, db: &Arc<SqlitePool>, manifest: String, code: &[u8], at: &str) -> io::Result<UserResponse> {
         let shapes = AppManifest::from_toml(&manifest).unwrap().vfs_shapes();
         let approved = ApprovedCapabilities::from_bindings(&shapes, &[("home".into(), at.into())], vec![]).unwrap();
-        app_install(db, base, OWNER, manifest, code.to_vec(), None, &OneKey, approved).await
+        app_install(db, base, &base.join("beside/apps"), OWNER, manifest, code.to_vec(), None, &OneKey, approved).await
     }
 
     /// Every file under `dir`, with its bytes.
@@ -6578,7 +6825,6 @@ desc    = "The folder this editor reads and saves files in."
         let run = RunnerInput {
             manifest_toml: String::new(),
             wasm_path: String::new(),
-            app_data_path: String::new(),
             envelopes,
             approved: approved_for(db, LEDGER).await,
             revoked_ids: vec![],
@@ -6706,7 +6952,7 @@ desc    = "The folder this editor reads and saves files in."
     /// Register `at` as the ledger's bundle.
     async fn bundle(db: &Arc<SqlitePool>, at: &Path, version: &str, dev: bool) -> io::Result<UserResponse> {
         let at = at.to_str().unwrap().to_owned();
-        app_register_bundle(db, LEDGER.into(), "Ledger".into(), version.into(), "[]".into(), at, dev).await
+        app_register_bundle(db, Path::new("no-app-ships"), LEDGER.into(), "Ledger".into(), version.into(), "[]".into(), at, dev).await
     }
 
     /// **A bundle over an installed id is refused**, over an app and over a bundle of the other
@@ -6766,6 +7012,186 @@ desc    = "The folder this editor reads and saves files in."
         install_at(tmp.path(), &db, ledger("1.0.0", b"one", Some(2)), b"one", "/notes").await.expect("installed anew");
         assert_eq!(files(&folder).into_keys().collect::<Vec<_>>(), vec![neighbour]);
         app_uninstall(&db, tmp.path(), LEDGER.into()).await.expect("no data file is no error");
+    }
+
+    // ── What ships beside the daemon ─────────────────────────────────────────
+
+    /// The ledger, put where an app that ships with Kotton is.
+    fn the_ledger_ships(base: &Path) -> PathBuf {
+        let dir = base.join("beside/apps").join(LEDGER);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("manifest.toml"), ledger("1.0.0", b"ships", None)).unwrap();
+        std::fs::write(dir.join("app.wasm"), b"ships").unwrap();
+        dir
+    }
+
+    /// Give the ledger that ships what the person approves: to read `at`.
+    async fn give_at(base: &Path, db: &Arc<SqlitePool>, at: &str, secrets: &dyn SecretsStore) -> io::Result<UserResponse> {
+        let bindings = vec![("home".to_owned(), at.to_owned())];
+        app_shipped_approve(db, base, &base.join("beside/apps"), OWNER, LEDGER.into(), vec![], bindings, secrets).await
+    }
+
+    /// **An app that ships opens with no install, and holds what the person's grants for its id
+    /// give.** Opened before any is given, it is linked nothing its manifest asks, and nothing is
+    /// recorded for it. Given one folder it holds that; given another, that one alone; and once
+    /// the grant is revoked, nothing.
+    #[tokio::test]
+    async fn an_app_that_ships_opens_with_no_install_and_holds_what_its_grants_give() {
+        let (tmp, db) = a_person_and_their_database().await;
+        a_chain_for_the_person(tmp.path());
+        let dir = the_ledger_ships(tmp.path());
+        let said = |grants: Vec<CapabilityGrant>| grants.iter().map(|g| g.display_string()).collect::<Vec<_>>();
+        let reads = |at: &str| said(vec![CapabilityGrant::vfs(CapabilityKind::Read, at)]);
+        let shipped_apps = tmp.path().join("beside/apps");
+        let held = || async {
+            match app_grants(&db, tmp.path(), &shipped_apps, LEDGER.into()).await.expect("it answers") {
+                UserResponse::AppGrants { approved, requested, .. } => {
+                    assert_eq!(requested.len(), 1, "what it asks is read from beside the daemon");
+                    approved.map(said)
+                }
+                other => panic!("{other:?}"),
+            }
+        };
+
+        let (sent, _) = sent_on_launch(tmp.path(), &db, LEDGER, Some(OWNER), true).await;
+        assert_eq!(Path::new(&sent.wasm_path), dir.join("app.wasm"));
+        assert!(sent.approved.is_empty() && sent.envelopes.is_empty() && !sent.occupant, "{sent:?}");
+        assert_eq!((recorded(&db).await, held().await), ((vec![], vec![]), None), "opening it recorded something");
+
+        for at in ["/notes", "/journal"] {
+            give_at(tmp.path(), &db, at, &OneKey).await.expect("it is given");
+            let (sent, _) = sent_on_launch(tmp.path(), &db, LEDGER, Some(OWNER), true).await;
+            assert_eq!((said(sent.approved), sent.envelopes.len()), (reads(at), 1));
+            assert_eq!(held().await, Some(reads(at)));
+        }
+        assert!(recorded(&db).await.0.is_empty(), "giving it a grant installed it");
+
+        let envelope = grant_db::get_envelopes_for_app(&db, LEDGER).await.unwrap().remove(0);
+        grant_db::revoke_envelope(&db, &envelope.id).await.unwrap();
+        let (sent, _) = sent_on_launch(tmp.path(), &db, LEDGER, Some(OWNER), true).await;
+        assert!(sent.approved.is_empty() && sent.revoked_ids == [envelope.id], "{sent:?}");
+        assert_eq!(held().await, Some(vec![]));
+    }
+
+    /// **An app that ships is given no more than its manifest asks**, and where the person's key
+    /// is not there to sign, nothing, and what it held stands. A folder whose manifest names
+    /// another app ships neither.
+    #[tokio::test]
+    async fn an_app_that_ships_is_given_no_more_than_it_asks_and_only_under_a_signature() {
+        let (tmp, db) = a_person_and_their_database().await;
+        a_chain_for_the_person(tmp.path());
+        let dir = the_ledger_ships(tmp.path());
+        let shipped_apps = tmp.path().join("beside/apps");
+        give_at(tmp.path(), &db, "/notes", &OneKey).await.expect("it is given");
+        let before = recorded(&db).await;
+
+        let wider = vec![CapabilityGrant::action(CapabilityTarget::AppLaunch)];
+        let refused = app_shipped_approve(&db, tmp.path(), &shipped_apps, OWNER, LEDGER.into(), wider, vec![], &OneKey);
+        assert!(refused.await.unwrap_err().to_string().contains("never declared"));
+        let unsigned = give_at(tmp.path(), &db, "/journal", &NoSecrets).await.unwrap_err();
+        assert!(unsigned.to_string().contains("your key is not here"), "{unsigned}");
+        assert_eq!(recorded(&db).await, before, "a refused approval changed what it holds");
+
+        let other = dir.with_file_name("com.example.other");
+        std::fs::rename(&dir, &other).unwrap();
+        let named = app_shipped_preview(&db, &shipped_apps, "com.example.other").await.unwrap_err();
+        assert!(named.to_string().contains("and not of com.example.other"), "{named}");
+        for nothing in [LEDGER, "../desk", "desk"] {
+            let none = app_shipped_preview(&db, &shipped_apps, nothing).await.unwrap_err();
+            assert!(none.to_string().contains("no app ships with Kotton"), "{none}");
+        }
+    }
+
+    /// **Nothing is installed under an id that ships**, an app or a bundle, and the refusal says
+    /// why. An app installed before one shipped under its id **is the one that opens**, with its
+    /// own grants, and the one that ships is given nothing until it is uninstalled.
+    #[tokio::test]
+    async fn an_id_that_ships_is_not_installed_over_and_one_installed_before_it_opens() {
+        let (tmp, db) = a_person_and_their_database().await;
+        a_chain_for_the_person(tmp.path());
+        let manifest = ledger("1.0.0", b"installed", Some(1));
+        install_at(tmp.path(), &db, manifest.clone(), b"installed", "/notes").await.expect("nothing ships yet");
+        let dir = the_ledger_ships(tmp.path());
+
+        let (sent, _) = sent_on_launch(tmp.path(), &db, LEDGER, Some(OWNER), true).await;
+        assert_eq!(PathBuf::from(&sent.wasm_path), wasm_path_for(tmp.path(), LEDGER), "the installed one was shadowed");
+        let why = give_at(tmp.path(), &db, "/journal", &OneKey).await.unwrap_err();
+        assert!(why.to_string().contains(&format!("`app rm {LEDGER}`")), "{why}");
+
+        app_uninstall(&db, tmp.path(), LEDGER.into()).await.expect("uninstalled");
+        let (sent, _) = sent_on_launch(tmp.path(), &db, LEDGER, Some(OWNER), true).await;
+        assert_eq!(PathBuf::from(&sent.wasm_path), dir.join("app.wasm"));
+        assert!(sent.approved.is_empty() && sent.envelopes.is_empty(), "the installed one's grants outlived it: {sent:?}");
+
+        let app = install_at(tmp.path(), &db, manifest, b"installed", "/notes").await.unwrap_err();
+        let at = tmp.path().to_string_lossy().into_owned();
+        let bundle = app_register_bundle(&db, dir.parent().unwrap(), LEDGER.into(), "Ledger".into(), "1".into(), "[]".into(), at, true);
+        for refused in [app, bundle.await.unwrap_err()] {
+            assert!(refused.to_string().contains("ships with Kotton"), "{refused}");
+        }
+        assert_eq!(recorded(&db).await, (vec![], vec![]));
+    }
+
+    /// Ask for the editor for `person`, as the desk of Ana does or as a terminal does.
+    #[cfg(unix)]
+    async fn ask_for_the_editor(
+        host: &LaunchHost,
+        (tmp, db): (&Path, &Arc<SqlitePool>),
+        live: &Arc<LiveInstances>,
+        args: Vec<(String, String)>,
+        person: &str,
+        asked_by: Option<&Started>,
+    ) -> io::Result<UserResponse> {
+        launch_app(host, db, tmp, Arc::clone(live), EDITOR.into(), args, Some(person.into()), asked_by).await
+    }
+
+    /// **An app that is open for the person is raised, and nothing is started or ended.** So it is
+    /// for the desk and for the terminal; an app that asks for itself is raised where it is, and
+    /// not brought back from where its person put it. Asked to open a file, the running one is not
+    /// given it, and the answer says so. An app that a message started, with nothing on screen, is
+    /// not open.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_app_that_is_open_for_the_person_is_raised_and_not_started_again() {
+        let (tmp, db) = the_editor_installed().await;
+        let at = (tmp.path(), &db);
+        let host = a_host(tmp.path(), true);
+        let live = Arc::new(LiveInstances::default());
+        let (started, window) = kept(&live, EDITOR, Some("ana"), "cat > /dev/null").await;
+        let desk = Started::new(DESK, Some("ana"));
+
+        ask_for_the_editor(&host, at, &live, vec![], "ana", Some(&desk)).await.expect("the desk's ask is met");
+        ask_for_the_editor(&host, at, &live, vec![], "ana", None).await.expect("the terminal's is");
+        ask_for_the_editor(&host, at, &live, vec![], "ana", Some(&started)).await.expect("its own is");
+        let picked = vec![pair("path", "/photos/trip-notes.md")];
+        let unread = ask_for_the_editor(&host, at, &live, picked, "ana", Some(&desk)).await.unwrap_err();
+        assert!(unread.to_string().contains("not given the file"), "{unread}");
+        let (raised, restored) = (SurfaceCall::Raised(window), SurfaceCall::Restored(window));
+        assert_eq!(host.surface_calls(), [restored, restored, raised, restored]);
+        assert!(!started.is_over() && live.lock().await.contains_key(EDITOR), "the running instance was replaced");
+
+        let unseen = live.start(&host, LEDGER, Some("ana")).unwrap();
+        unseen.hold_unshown().await.unwrap();
+        assert_eq!(live.window_of(LEDGER, Some("ana")).await, None);
+        started.note_gone();
+        assert_eq!(live.window_of(EDITOR, Some("ana")).await, None, "its runner has ended");
+    }
+
+    /// **What the desk asks for once its person is out is not started**, for them or for nobody:
+    /// where the desk has ended, and where their keys have gone and it has not ended yet.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_app_asked_for_by_a_desk_whose_person_is_out_is_not_started() {
+        let (tmp, db) = the_editor_installed().await;
+        let live = Arc::new(LiveInstances::default());
+        let ended = Started::new(DESK, Some("ana"));
+        ended.end(&a_host(tmp.path(), true)).await;
+        for (keys_loaded, desk) in [(true, ended), (false, Started::new(DESK, Some("ana")))] {
+            let host = a_host(tmp.path(), keys_loaded);
+            let refused = ask_for_the_editor(&host, (tmp.path(), &db), &live, vec![], "ana", Some(&desk)).await.unwrap_err();
+            assert!(refused.to_string().contains("ended with the person"), "{refused}");
+            assert_eq!(host.surface_calls(), []);
+        }
     }
 }
 
@@ -6909,7 +7335,6 @@ mod unconfinable_runner_tests {
         let input = RunnerInput {
             manifest_toml: String::new(),
             wasm_path: dir.path().join("app.wasm").to_string_lossy().into_owned(),
-            app_data_path: dir.path().join("data/app.db").to_string_lossy().into_owned(),
             envelopes: vec![],
             approved: vec![],
             revoked_ids: vec![],
@@ -6926,7 +7351,8 @@ mod unconfinable_runner_tests {
             profile.grants().iter().filter(|g| g.path == runner).map(|g| g.reach).collect();
         let expected = if cfg!(windows) { vec![] } else { vec![kotton_proc::Reach::Execute] };
         assert_eq!(on_the_image, expected);
-        assert_eq!(profile.grants().len(), 2 + expected.len(), "the body, the data folder: {profile:?}");
+        let the_rest: Vec<_> = profile.grants().iter().filter(|g| g.path != runner).map(|g| (g.path.clone(), g.reach)).collect();
+        assert_eq!(the_rest, [(dir.path().join("app.wasm"), kotton_proc::Reach::Read)], "an app's profile names its body alone");
     }
 
     /// On macOS, which has no provider, the concession stands: wasmtime is the
@@ -7003,7 +7429,6 @@ mod files_call_tests {
         RunnerInput {
             manifest_toml: String::new(),
             wasm_path: String::new(),
-            app_data_path: String::new(),
             envelopes,
             approved,
             revoked_ids: vec![],

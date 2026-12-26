@@ -263,6 +263,8 @@ const DOMAINS: &[(&str, &[&str])] = &[
             "SetDefaultHandler",
             "AppInstall",
             "AppInstallPreview",
+            "AppShippedPreview",
+            "AppShippedApprove",
             "AppGrants",
             "AppUninstall",
             "AppVerify",

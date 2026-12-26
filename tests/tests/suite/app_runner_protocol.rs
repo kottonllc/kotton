@@ -17,7 +17,6 @@ fn launch_input() -> RunnerInput {
         manifest_toml: "[app]\nid = \"sh.kotton.test\"\nname = \"Test\"\nversion = \"0.1.0\"\n"
             .to_string(),
         wasm_path: "/tmp/test.wasm".to_string(),
-        app_data_path: "/tmp/test-data".to_string(),
         envelopes: vec![],
         revoked_ids: vec![],
         trusted_issuers: vec![],
@@ -44,7 +43,6 @@ fn message_input(msg: impl Into<String>) -> RunnerInput {
         manifest_toml: "[app]\nid = \"sh.kotton.test\"\nname = \"Test\"\nversion = \"0.1.0\"\n"
             .to_string(),
         wasm_path: "/tmp/test.wasm".to_string(),
-        app_data_path: "/tmp/test-data".to_string(),
         envelopes: vec![],
         revoked_ids: vec![],
         trusted_issuers: vec![],

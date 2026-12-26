@@ -183,6 +183,16 @@ and the trust of the daemon's own executable, and from nowhere else. The desk is
 and `desk/manifest.toml` beside that executable, read at each start. An app a person installs
 under the desk's id is an app like any other. Where there is no desk there, the window says so.
 
+**An app can ship the same way.** `apps/<id>/app.wasm` and `apps/<id>/manifest.toml` beside that
+executable are an app of the system's, trusted as far as the executable is and signed by nobody.
+It opens for a person with no install step, and it holds what that person's grants for its id
+give, which until they give any is nothing. They give what its manifest asks at the terminal:
+`kotton app sideload <id>` shows it and `--approve` signs it, as for an app from a folder, and
+`kotton app grants <id>` and `kotton grant revoke` list it and take it back like any other.
+Nothing is installed over an id that ships. An app installed under an id before one shipped
+stays the one that opens, because its grants were given to that code; the daemon's log says so
+at each launch, and `kotton app rm <id>` leaves the one that ships.
+
 ## Built today
 
 - The daemon's half of the compositor's channel and of the prompt layer, and their wire
@@ -233,8 +243,18 @@ under the desk's id is an app like any other. Where there is no desk there, the 
 - The sandbox host, its runner `kotton-runner` and the app contract are in this tree, in
   `core/wasm`; the contract is `core/wasm/wit/kotton-app.wit`. Besides `surface`, which every
   app has, the host links an interface into an app only when a grant or the daemon's word that
-  it is the desk gives it, so one it was not given is absent. The crate's tests hold that with
-  small components written for them.
+  it is the desk gives it, so one it was not given is absent. Being the desk gives `apps`, to ask
+  that an app be opened, beside the desk's own interfaces; it does not give `files`, and what the
+  desk's manifest asks decides nothing. The crate's tests hold that with small components written
+  for them.
+- An app that ships opens for the desk's person. The integration suite puts a desk and an app
+  beside a daemon, and holds that a click on that desk opens the app, and that the app lists and
+  reads a file of that person's through the real runner; and that with the person locked no such
+  app is started. No app ships from this tree.
+- An app that is open for a person is raised when it is asked for again, and restored if it was
+  minimised; the one that runs goes on, and nothing is started. A file named for an app that is
+  already open is not handed to it: its window is raised and the call says that the file was not
+  opened. A test holds each.
 - A component built from Rust runs through a real daemon and the real runner, with no window,
   and reads what a person keeps. The integration suite keeps two folders with `kotton keep` and
   installs an app granted one of them. It holds that the bytes the app reads are the bytes

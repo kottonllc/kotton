@@ -1737,6 +1737,30 @@ pub enum UserRequest {
         /// Compiled WASM module bytes — hashed, not stored.
         wasm_bytes: Vec<u8>,
     },
+    /// Report what an app that ships with Kotton asks for, by its id.
+    ///
+    /// Such an app is read from beside the daemon and is never installed, so the daemon reads
+    /// its manifest and its code, and the caller sends neither. Mints nothing and writes
+    /// nothing, as [`Self::AppInstallPreview`] does, and refused where none ships under the id
+    /// or the person has installed an app under it.
+    ///
+    /// Answered with [`UserResponse::AppInstallPreview`].
+    AppShippedPreview {
+        app_id: String,
+    },
+    /// Give an app that ships with Kotton what the person approved of what its manifest asks.
+    ///
+    /// The approval of [`Self::AppInstall`] with no install: `approved` and `bindings` are that
+    /// verb's, held to the manifest beside the daemon as they are there, and what is recorded is
+    /// one signed envelope for the id, in place of any before it. For the person of the session.
+    ///
+    /// Answered with [`UserResponse::AppInstalled`].
+    AppShippedApprove {
+        app_id: String,
+        approved: Vec<CapabilityGrant>,
+        #[serde(default)]
+        bindings: Vec<(String, String)>,
+    },
     /// Uninstall a previously installed app.
     ///
     /// Removes the app's data, any `.wasm` file, the `app_registry` row, and all
@@ -2772,6 +2796,8 @@ impl UserRequest {
             | Self::ListHandlers
             | Self::SetDefaultHandler { .. }
             | Self::AppGrants { .. }
+            | Self::AppShippedPreview { .. }
+            | Self::AppShippedApprove { .. }
             | Self::AppUninstall { .. }
             | Self::AppVerify { .. }
             | Self::AppList
@@ -2994,6 +3020,8 @@ impl UserRequest {
             Self::AppInstall { .. } => "AppInstall",
             Self::AppInstallPreview { .. } => "AppInstallPreview",
             Self::AppGrants { .. } => "AppGrants",
+            Self::AppShippedPreview { .. } => "AppShippedPreview",
+            Self::AppShippedApprove { .. } => "AppShippedApprove",
             Self::AppUninstall { .. } => "AppUninstall",
             Self::AppVerify { .. } => "AppVerify",
             Self::AppList => "AppList",
@@ -3482,6 +3510,10 @@ impl UserRequest {
             // that block exists to refuse. It mints nothing, but "harmless to
             // run" is not the test — reachability is.
             Self::AppInstallPreview { .. } => Local,
+            // The approval of an app that ships with Kotton, and what is shown before it:
+            // **Local only**. The first mints a grant, which is a decision made at the machine
+            // as `AppInstall`'s is, and the second is shown to whoever makes it.
+            Self::AppShippedPreview { .. } | Self::AppShippedApprove { .. } => Local,
             // `Import` — **Local only**, and for the same reason as
             // `AppInstallPreview` above: a caller shipping a file here to be
             // parsed is exactly the shape that block refuses. The reader is new
@@ -3983,6 +4015,14 @@ mod trust_origin_tests {
             !REMOTE_ELIGIBLE.contains(&preview.variant_name()),
             "AppInstallPreview must not appear in the Remote allow-list"
         );
+        for shipped in [
+            UserRequest::AppShippedPreview { app_id: String::new() },
+            UserRequest::AppShippedApprove { app_id: String::new(), approved: vec![], bindings: vec![] },
+        ] {
+            assert_eq!(shipped.required_trust(), ConnTrustOrigin::Local, "{}", shipped.variant_name());
+            assert!(!REMOTE_ELIGIBLE.contains(&shipped.variant_name()), "{}", shipped.variant_name());
+            assert!(shipped.requires_session(), "{}", shipped.variant_name());
+        }
     }
 
     #[test]

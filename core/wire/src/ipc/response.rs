@@ -1091,7 +1091,8 @@ pub enum UserResponse {
     DefaultHandlerSet,
 
     // -- App lifecycle (v0.6) -------------------------------------------------
-    /// The app was installed successfully.
+    /// Answer to [`UserRequest::AppShippedApprove`], and what an install is answered with
+    /// too: what the app holds now.
     ///
     /// The client should present `capabilities` to the user before the app
     /// runs for the first time.
@@ -1110,7 +1111,8 @@ pub enum UserResponse {
     },
     /// What an app package is asking for, before anything is minted or written.
     ///
-    /// The answer to [`UserRequest::AppInstallPreview`]. `requested` is rendered
+    /// Answer to [`UserRequest::AppInstallPreview`] and [`UserRequest::AppShippedPreview`].
+    /// `requested` is rendered
     /// with [`CapabilityGrant::display_string`] alongside the structured grants,
     /// so what the user is shown and what the client echoes back (see
     /// `AppInstall { approved }`) are the same values, not two renderings that
