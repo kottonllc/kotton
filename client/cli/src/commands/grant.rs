@@ -14,11 +14,10 @@ use std::path::PathBuf;
 
 #[derive(Subcommand)]
 pub enum GrantCommand {
-    /// Add an envelope ID to the local revocation list.
+    /// Take back a grant, by its envelope ID.
     ///
-    /// Any IPC calls from apps whose `GrantEnvelope` matches this ID will be
-    /// denied after this point. Revocation is immediately effective and
-    /// irreversible on this device.
+    /// The app that held it closes if it is open, before this returns. Opened
+    /// again, it holds what is left. Revocation is irreversible on this device.
     Revoke {
         /// The UUID from `GrantEnvelope.id` to revoke.
         envelope_id: String,

@@ -46,6 +46,10 @@ pub enum ObjectStorageError {
     #[error("Invalid key: {0}")]
     InvalidKey(String),
 
+    /// Refused, because answering would cost more than the store may spend on one call
+    #[error("over the limit: {0}")]
+    OverTheLimit(String),
+
     /// Backend-specific error
     #[error("Backend error: {0}")]
     BackendError(String),

@@ -36,6 +36,7 @@ use super::read_mark_host::read_marks;
 use super::{ConnSessionData, UserRequest, UserResponse};
 use hex;
 use kotton_app::daemon::db::app_registry_db;
+use kotton_app::daemon::started::OpenApps;
 use kotton_device::users::DeviceUsers as _;
 use kotton_device::DeviceRuntime;
 use kotton_ipc::Caller;
@@ -732,16 +733,6 @@ async fn session_ended(sessions: &sessions::SessionMap, session: &SessionUser) {
     }
 }
 
-/// End the live instance of `app_id`, if there is one, sending it on-terminate.
-async fn end_the_live_instance(
-    live_instances: &kotton_app::daemon::started::LiveInstances,
-    app_id: &str,
-) {
-    if let Some(mut instance) = live_instances.lock().await.remove(app_id) {
-        kotton_app::daemon::apps::terminate_long_lived_instance(&mut instance).await;
-    }
-}
-
 /// What a verb does when the session it was passed on ends while it runs, the
 /// answer [`kind_of`] gives for each verb.
 ///
@@ -939,15 +930,15 @@ kinds! {
     GetHandlerFor => WritesNothing,
     ListHandlers => WritesNothing,
     SetDefaultHandler => RunsToItsEnd("clears the default, then names the new one"),
-    AppInstall => RunsToItsEnd("removes the id's grants, writes the app's files, its row, its handlers and its grants, then stops the instance that is live"),
+    AppInstall => RunsToItsEnd("removes the id's grants and ends the app, then writes its files, its row, its handlers and its grant"),
     AppGrants => WritesNothing,
     AppInstallPreview => WritesNothing,
     AppShippedPreview => WritesNothing,
-    AppShippedApprove => RunsToItsEnd("removes the id's grants, writes the one approved, then stops the instance that is live"),
-    AppUninstall => RunsToItsEnd("stops the app, then removes its data, its row, its files, its handlers and its grants"),
+    AppShippedApprove => RunsToItsEnd("removes the id's grants and writes the one approved, then ends the app"),
+    AppUninstall => RunsToItsEnd("removes the app's data, its row, its handlers and its grants, then ends the app and removes its files"),
     AppVerify => WritesNothing,
     AppList => WritesNothing,
-    AppRegisterBundle => RunsToItsEnd("removes the id's grants, writes its row, then stops the instance that is live"),
+    AppRegisterBundle => RunsToItsEnd("removes the id's grants, ends the app, then writes its row"),
     AppGetBundlePath => WritesNothing,
     AppLaunch => RunsToItsEnd("starts an instance and enters it among the live ones, and the app writes through its host"),
     AppMessage => RunsToItsEnd("takes the instance out of the live ones and puts it back, and the app writes through its host"),
@@ -956,7 +947,7 @@ kinds! {
     TrustAdd => WritesOnce("one insert or ignore; said again it finds its row there and leaves it"),
     TrustRemove => WritesOnce("one delete; said again it deletes nothing more"),
     TrustList => WritesNothing,
-    GrantRevoke => WritesOnce("one insert or ignore; said again it finds its row there and leaves it"),
+    GrantRevoke => RunsToItsEnd("writes the revocation, then ends the app the grant names"),
     GrantImport => WritesOnce("one insert or replace after its reads; said again it writes the same row"),
     QueryEvents => WritesNothing,
     VerifyEventLog => WritesNothing,
@@ -1220,6 +1211,18 @@ async fn answer_request(
     let handed_user = &session_user;
     let session_db = move || async move {
         user_db_for_session(runtime, user_dbs, base, handed(handed_user)?).await
+    };
+    // What app lifecycle asks of this daemon, borrowed for one call.
+    let host = || {
+        app_host(
+            runtime.event_bus(),
+            surface_proxy,
+            &ctx.runner,
+            &ctx.shipped_apps,
+            runtime.secrets(),
+            users,
+            sync_engine.hand_over_signal(),
+        )
     };
     // Whose asking a person's lock is taken under: the gate's session, read again
     // once the lock is given (`custody_window::Asking`), or none.
@@ -2523,15 +2526,18 @@ async fn answer_request(
             // no user handed on and takes the one loaded principal, by name, and
             // is refused with two loaded (#432). A named install requires the
             // session, and is the gate's user's.
-            let user_db = if user_id.is_empty() {
-                user_db_for_principal(runtime, users, user_dbs, base).await?
+            let (user_db, person) = if user_id.is_empty() {
+                (user_db_for_principal(runtime, users, user_dbs, base).await?, users.the_one_loaded())
             } else {
-                session_db().await?
+                (session_db().await?, Some(user_id.clone()))
             };
             // The bindings travel with the approval, and `app_install` keeps them beside
             // it: the record of which paths the person chose.
             let approved = kotton_app::daemon::apps::approval_of(&manifest_toml, approved, &bindings)?;
-            let installed = kotton_app::daemon::apps::app_install(
+            // An app reaches what a person approved for it: an instance that is live holds the
+            // body and the reach it started with, so an update ends it, as an uninstall does.
+            kotton_app::daemon::apps::app_install(
+                &OpenApps { host: &host(), live: &live_instances, person: person.as_deref() },
                 &user_db,
                 base,
                 &ctx.shipped_apps,
@@ -2542,13 +2548,7 @@ async fn answer_request(
                 runtime.secrets(),
                 approved,
             )
-            .await?;
-            // An app reaches what a person approved for it: an instance that is live holds the
-            // body and the reach it started with, so an update ends it, as an uninstall does.
-            if let UserResponse::AppInstalled { app_id, .. } = &installed {
-                end_the_live_instance(&live_instances, app_id).await;
-            }
-            Ok(installed)
+            .await
         }
         UserRequest::AppShippedPreview { app_id } => {
             let user_db =
@@ -2562,36 +2562,24 @@ async fn answer_request(
         } => {
             let user = handed(&session_user)?.as_str().to_owned();
             let user_db = session_db().await?;
-            let given = kotton_app::daemon::apps::app_shipped_approve(
+            kotton_app::daemon::apps::app_shipped_approve(
+                &OpenApps { host: &host(), live: &live_instances, person: Some(&user) },
                 &user_db,
                 base,
                 &ctx.shipped_apps,
                 &user,
-                app_id.clone(),
+                app_id,
                 approved,
                 bindings,
                 runtime.secrets(),
             )
-            .await?;
-            // A live instance holds the reach it started with, so it ends, and its window with it.
-            let host = app_host(
-                runtime.event_bus(),
-                surface_proxy,
-                &ctx.runner,
-                &ctx.shipped_apps,
-                runtime.secrets(),
-                users,
-                sync_engine.hand_over_signal(),
-            );
-            kotton_app::daemon::apps::teardown_live_instance(&host, &live_instances, &app_id).await;
-            Ok(given)
+            .await
         }
         UserRequest::AppUninstall { app_id } => {
-            // If a long-lived runner is active, send on-terminate before uninstalling.
-            end_the_live_instance(&live_instances, &app_id).await;
-            let user_db =
-                session_db().await?;
-            kotton_app::daemon::apps::app_uninstall(&user_db, base, app_id).await
+            let user = handed(&session_user)?.as_str().to_owned();
+            let user_db = session_db().await?;
+            let open = OpenApps { host: &host(), live: &live_instances, person: Some(&user) };
+            kotton_app::daemon::apps::app_uninstall(&open, &user_db, base, app_id).await
         }
         UserRequest::AppVerify { app_id } => {
             let user_db =
@@ -2614,9 +2602,10 @@ async fn answer_request(
             bundle_path,
             dev,
         } => {
-            let user_db =
-                session_db().await?;
-            let registered = kotton_app::daemon::apps::app_register_bundle(
+            let user = handed(&session_user)?.as_str().to_owned();
+            let user_db = session_db().await?;
+            kotton_app::daemon::apps::app_register_bundle(
+                &OpenApps { host: &host(), live: &live_instances, person: Some(&user) },
                 &user_db,
                 &ctx.shipped_apps,
                 app_id,
@@ -2626,12 +2615,7 @@ async fn answer_request(
                 bundle_path,
                 dev,
             )
-            .await?;
-            // A bundle that replaces its own row is an update, as in `AppInstall` above.
-            if let UserResponse::AppBundleRegistered { app_id } = &registered {
-                end_the_live_instance(&live_instances, app_id).await;
-            }
-            Ok(registered)
+            .await
         }
         UserRequest::AppGetBundlePath { app_id } => {
             let user_db =
@@ -2655,15 +2639,7 @@ async fn answer_request(
             let user_id = Some(handed(&session_user)?.as_str().to_owned());
             let user_db = session_db().await?;
             kotton_app::daemon::apps::app_launch(
-                &app_host(
-                    runtime.event_bus(),
-                    surface_proxy,
-                    &ctx.runner,
-                    &ctx.shipped_apps,
-                    runtime.secrets(),
-                    users,
-                    sync_engine.hand_over_signal(),
-                ),
+                &host(),
                 &user_db,
                 base,
                 Arc::clone(&live_instances),
@@ -2677,15 +2653,7 @@ async fn answer_request(
             let user_id = Some(handed(&session_user)?.as_str().to_owned());
             let user_db = session_db().await?;
             kotton_app::daemon::apps::app_message(
-                &app_host(
-                    runtime.event_bus(),
-                    surface_proxy,
-                    &ctx.runner,
-                    &ctx.shipped_apps,
-                    runtime.secrets(),
-                    users,
-                    sync_engine.hand_over_signal(),
-                ),
+                &host(),
                 &user_db,
                 base,
                 Arc::clone(&live_instances),
@@ -3262,9 +3230,10 @@ async fn answer_request(
             kotton_grant::daemon::grants::trust_list(&user_db).await
         }
         UserRequest::GrantRevoke { envelope_id, .. } => {
-            let user_db =
-                session_db().await?;
-            kotton_grant::daemon::grants::grant_revoke(&user_db, envelope_id).await
+            let user = handed(&session_user)?.as_str().to_owned();
+            let user_db = session_db().await?;
+            let open = OpenApps { host: &host(), live: &live_instances, person: Some(&user) };
+            kotton_app::daemon::apps::grant_revoke(&open, &user_db, &envelope_id).await
         }
         UserRequest::GrantImport { envelope_json, .. } => {
             let user_db =
@@ -3731,7 +3700,7 @@ mod kinds_tests {
                 "ModelWeights", "ModelRemove", "ModelUse", "LocalDoor", "QuicGatewaySet",
                 "WebShellSet", "BrowserDeviceRevoke", "RecordInsert", "RecordDelete", "Import",
                 "SchemaRegister", "UnregisterHandler", "SetDefaultHandler", "AppInstall",
-                "AppShippedApprove", "AppUninstall", "AppRegisterBundle", "AppLaunch",
+                "AppShippedApprove", "AppUninstall", "AppRegisterBundle", "GrantRevoke", "AppLaunch",
                 "AppMessage", "ContactAdd", "MessageSend", "MessageChannelSend",
                 "MessageChannelCreate", "MessageChannelGrantKey", "MessageChannelRemoveMember",
                 "MessageChannelLeave", "MessageMarkRead", "WindowOpened", "WindowClosed"

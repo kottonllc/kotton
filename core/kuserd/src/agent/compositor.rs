@@ -49,6 +49,7 @@
 
 use std::sync::Arc;
 
+use kotton_app::daemon::started::OpenApps;
 use kotton_wire::CompositorEvent;
 use tokio::sync::mpsc;
 
@@ -225,7 +226,10 @@ impl DeviceDaemon {
         };
         for user in whose {
             match super::dispatch::user_db_named(&self.runtime, &self.user_dbs, &self.base, &user).await {
-                Ok(user_db) => kotton_app::daemon::apps::app_closed(&user_db, app_id).await,
+                Ok(user_db) => {
+                    let open = OpenApps { host: &self.app_host(), live: &self.live_instances, person: Some(&user) };
+                    kotton_app::daemon::apps::app_closed(&open, &user_db, app_id).await
+                }
                 Err(e) => tracing::warn!(
                     %app_id, user_id = %user, error = %e,
                     "kuserd: could not open a user database to end an app's while-open grants"

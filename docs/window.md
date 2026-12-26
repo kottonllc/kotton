@@ -202,6 +202,14 @@ the grant cannot be signed or the manifest asks what no app is given, the app do
 the answer or the daemon's log says why. An app a person installed is given nothing by opening
 it.
 
+**Taking a grant back closes the app that held it.** An app holds what it was opened with, so
+every instance of it that is open for the person ends, and its windows close, before
+`kotton grant revoke` answers. The person sees the window go. The rest of what they gave the app
+stands, and opened again it holds that. It is so however the grant is taken back: by a revoke, an
+uninstall, an approval or an update in its place, or the end of a grant that lasts while the app is
+open. An app that is still opening is closed or does not open. Nothing it asked of their files is
+still being done when the revoke answers. The same app open for another person stays open.
+
 **The desk opens an app that ships, and no other.** What it asks for is the body beside the
 daemon, and an id that is not there is refused, installed or not; the daemon's log says why. An
 app a person installed is opened from their terminal, or by another app whose grant lets it ask.
@@ -275,6 +283,14 @@ grants, where it was. Its first opening is then behind it, whatever was installe
   an installed app is given nothing by opening it, that the desk is refused an installed app that does
   not ship, that an id both installed and shipped opens neither, and that a launch of an id with
   a separator or `..` is refused. No app ships from this tree.
+- An app closes when a grant of it is taken back. The integration suite holds, through the real
+  runner, that an app at the desk that is reading is closed when `kotton grant revoke` answers and
+  is shown no file kept after, and that an uninstall closes the app too. The daemon's own tests hold
+  it for each way a grant is taken back, for an app that is still opening, and for a call of the
+  app's for a file that is under way.
+- What `keep` records about each device's folders, under `/.kept` in the person's tree, is Kotton's
+  and is not shown to an app: whatever folder an app was granted, nothing is there for it to list,
+  read or change. A test holds it.
 - An app that is open for a person is raised when it is asked for again, and restored if it was
   minimised; the one that runs goes on, and nothing is started. A file named for an app that is
   already open is not handed to it: its window is raised and the call says that the file was not

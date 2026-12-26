@@ -1896,8 +1896,9 @@ pub enum UserRequest {
     },
     /// Add an envelope ID to the local revocation list.
     ///
-    /// Any IPC calls from apps whose `GrantEnvelope` matches this ID will be
-    /// rejected after this point. Revocation is irreversible on this device.
+    /// The app the envelope was issued to, where it is open for this user, has ended and its
+    /// windows are closed when this is answered; its next opening holds what is left.
+    /// Revocation is irreversible on this device.
     GrantRevoke {
         user_id: String,
         /// The UUID from `GrantEnvelope.id`.

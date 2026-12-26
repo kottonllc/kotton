@@ -46,7 +46,7 @@ pub use canonical::{canonical_json, CanonicalError};
 pub use capability::{
     normalize_vfs_path, to_object_key, ApprovedCapabilities, CallDirection, CapabilityGrant,
     CapabilityKind, CapabilitySet, CapabilityTarget, ConsentSource, MediaDevice,
-    MessageDirection,
+    MessageDirection, KEPT_DIR,
 };
 pub use core::CoreSchema;
 pub use definition::{DigestError, SchemaDefinition};

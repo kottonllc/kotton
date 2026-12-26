@@ -534,8 +534,8 @@ impl Within {
         if count <= self.count && bytes <= self.bytes {
             return Ok(());
         }
-        Err(ObjectStorageError::BackendError(format!(
-            "over the limit: a page is listed with at most {} files, of {} bytes in all, beneath the folder not yet packed",
+        Err(ObjectStorageError::OverTheLimit(format!(
+            "a page is listed with at most {} files, of {} bytes in all, beneath the folder not yet packed",
             self.count, self.bytes
         )))
     }
