@@ -2795,8 +2795,8 @@ async fn prepare_launch(
 
 /// What the desk's instance is called where an installed app's is called by its id.
 ///
-/// It is no app id, which has a dot in it, so an app a person installs is never kept under
-/// it, whatever id its manifest declares, and no verb that takes an app id names the desk.
+/// It is no app id, which has a dot in it, so an app a person installs or a bundle they register
+/// is never kept under it, whatever id it declares, and no verb that takes an app id names the desk.
 pub const DESK: &str = "desk";
 
 /// Start the desk for `user_id`: the program at `body`, in the desk's own world.
@@ -2817,8 +2817,8 @@ pub async fn launch_desk(
     user_id: &str,
     occupant: &dyn OccupantHost,
 ) -> io::Result<Arc<Started>> {
-    let prepared = prepare_desk(host, base, body, user_id);
-    let (_, started) = launch_instance(host, live_instances, DESK.to_owned(), prepared, Some(occupant), None, None).await?;
+    let prepared = prepare_desk(host, base, body, &live_instances, user_id);
+    let (_, started) = launch_instance(host, Arc::clone(&live_instances), DESK.to_owned(), prepared, Some(occupant), None, None).await?;
     started.ok_or_else(|| io::Error::other("the desk was launched and nothing was started"))
 }
 
@@ -2827,11 +2827,13 @@ async fn prepare_desk(
     host: &dyn AppHost,
     base: &Path,
     body: &Path,
+    live: &LiveInstances,
     user_id: &str,
 ) -> io::Result<PreparedLaunch> {
     if !host.keys_loaded(user_id) {
         return Err(io::Error::other("the desk starts for a person whose store is open, and this one's holds no keys"));
     }
+    let as_of = live.taken_back(DESK, Some(user_id));
     let read = |name: &str, e: io::Error| io::Error::new(e.kind(), format!("{}: {e}", body.join(name).display()));
     let manifest_toml = fs::read_to_string(body.join("manifest.toml"))
         .await
@@ -2869,8 +2871,7 @@ async fn prepare_desk(
         input: Box::new(input),
         user_id: Some(user_id.to_owned()),
         launch_args: vec![],
-        // It is given no grant, so none is taken back.
-        as_of: 0,
+        as_of,
     })
 }
 
@@ -4299,7 +4300,7 @@ pub async fn terminate_long_lived_instance(instance: &mut LongLivedInstance) {
 ///
 /// Over an installed id it is refused, unless what is installed is a bundle of the same kind
 /// (dev or production), which it replaces: the grants stored for the id go first. An id that
-/// ships with Kotton is refused, as an install of one is.
+/// ships with Kotton is refused, as an install of one is, and so is an id that is no app id.
 #[allow(clippy::too_many_arguments)]
 pub async fn app_register_bundle(
     open: &OpenApps<'_>,
@@ -4312,6 +4313,9 @@ pub async fn app_register_bundle(
     bundle_path: String,
     dev: bool,
 ) -> io::Result<UserResponse> {
+    kotton_schemas::AppId::new(app_id.as_str())
+        .map_err(|e| io::Error::other(format!("bundle refused: a bundle is registered under an app id: {e}")))?;
+
     // Validate that bundle_path exists and is a directory.
     let path = std::path::Path::new(&bundle_path);
     if !path.is_dir() {
@@ -5678,7 +5682,7 @@ mod desk_tests {
         a_body_in(beside.path(), "long-lived");
         let did = a_chain_for_the_person(base.path());
 
-        let prepared = prepare_desk(&a_host(base.path(), true), base.path(), beside.path(), OWNER)
+        let prepared = prepare_desk(&a_host(base.path(), true), base.path(), beside.path(), &LiveInstances::default(), OWNER)
             .await
             .expect("the desk is prepared");
         let PreparedLaunch::Run { input, user_id, .. } = prepared else {
@@ -5726,7 +5730,7 @@ mod desk_tests {
         let why = |keys_loaded: bool| {
             let (base, beside) = (base.path().to_owned(), beside.path().join("desk"));
             async move {
-                prepare_desk(&a_host(&base, keys_loaded), &base, &beside, OWNER)
+                prepare_desk(&a_host(&base, keys_loaded), &base, &beside, &LiveInstances::default(), OWNER)
                     .await
                     .err()
                     .expect("no desk starts")
@@ -6882,9 +6886,24 @@ desc    = "The folder this editor reads and saves files in."
     #[cfg(unix)]
     #[tokio::test]
     async fn an_app_whose_grant_is_taken_back_ends_however_it_is_taken_back() {
-        for way in ["a revoke", "an uninstall", "an update", "a while-open grant ending"] {
+        for way in ["a revoke", "an uninstall", "an update", "an approval", "a bundle", "a while-open grant ending"] {
             let (tmp, db) = a_person_and_their_database().await;
-            install_at(tmp.path(), &db, ledger("1.0.0", b"one", Some(1)), b"one", "/notes").await.expect("installed");
+            match way {
+                "an approval" => {
+                    the_ledger_ships(tmp.path());
+                    give_at(tmp.path(), &db, "/notes", &OneKey).await.expect("given");
+                }
+                "a bundle" => {
+                    bundle(&db, tmp.path(), "1.0.0", false).await.expect("registered");
+                    let grants = vec![CapabilityGrant::vfs(CapabilityKind::Read, "/notes")];
+                    let held = build_signed_envelope(tmp.path(), OWNER, LEDGER, grants, &OneKey, GrantLifetime::UntilRevoked);
+                    grant_db::store_envelope(db.as_ref(), LEDGER, &held.unwrap()).await.unwrap();
+                }
+                _ => {
+                    let one = ledger("1.0.0", b"one", Some(1));
+                    install_at(tmp.path(), &db, one, b"one", "/notes").await.expect("installed");
+                }
+            }
             let envelope = grant_db::get_envelopes_for_app(&db, LEDGER).await.unwrap().remove(0);
             let open = nothing_open(tmp.path());
             let (Open { host, live }, open) = (&open, open.of(OWNER));
@@ -6907,6 +6926,12 @@ desc    = "The folder this editor reads and saves files in."
                     let update = app_install(&open, &db, tmp.path(), &beside, OWNER, two, b"two".to_vec(), None, &OneKey, approved);
                     update.await.expect("updated");
                 }
+                "an approval" => {
+                    let (beside, at) = (tmp.path().join("beside/apps"), vec![("home".to_owned(), "/journal".to_owned())]);
+                    let approve = app_shipped_approve(&open, &db, tmp.path(), &beside, OWNER, LEDGER.into(), vec![], at, &OneKey);
+                    approve.await.expect("approved");
+                }
+                "a bundle" => drop(register(&open, &db, LEDGER, tmp.path(), "2.0.0", false).await.expect("registered")),
                 _ => {
                     grant_db::set_lifetime(&db, LEDGER, &envelope.id, GrantLifetime::WhileOpen).await.unwrap();
                     app_closed(&open, &db, LEDGER).await;
@@ -7234,8 +7259,44 @@ desc    = "The folder this editor reads and saves files in."
 
     /// Register `at` as the ledger's bundle.
     async fn bundle(db: &Arc<SqlitePool>, at: &Path, version: &str, dev: bool) -> io::Result<UserResponse> {
+        register(&nothing_open(Path::new("")).of(OWNER), db, LEDGER, at, version, dev).await
+    }
+
+    /// Register `at` as the bundle of `app_id`, with what is `open`.
+    async fn register(open: &OpenApps<'_>, db: &Arc<SqlitePool>, app_id: &str, at: &Path, version: &str, dev: bool) -> io::Result<UserResponse> {
         let at = at.to_str().unwrap().to_owned();
-        app_register_bundle(&nothing_open(Path::new("")).of(OWNER), db, Path::new("no-app-ships"), LEDGER.into(), "Ledger".into(), version.into(), "[]".into(), at, dev).await
+        app_register_bundle(open, db, Path::new("no-app-ships"), app_id.into(), "Ledger".into(), version.into(), "[]".into(), at, dev).await
+    }
+
+    /// **A bundle is registered under an app id and no other**, the desk's own above all: the
+    /// refusal says so, nothing is recorded, and the desk that is running goes on.
+    ///
+    /// **No taking back is counted against the desk's start**, of an app's grant or under the
+    /// desk's own id: it gets as far as its window, which is all it can on a host with no runner.
+    #[tokio::test]
+    async fn a_bundle_is_no_desk_and_the_desk_starts_whatever_was_taken_back() {
+        let (tmp, db) = a_person_and_their_database().await;
+        let beside = tempfile::tempdir().unwrap();
+        a_body_in(beside.path(), "long-lived");
+        let open = nothing_open(tmp.path());
+        let occupant = super::host_call_tests::Spy::new();
+        let running = open.live.start(&open.host, DESK, Some(OWNER), 0).unwrap();
+        for id in [DESK, "", "../desk", "Com.Example.Ledger"] {
+            let refused = register(&open.of(OWNER), &db, id, tmp.path(), "1.0.0", false).await.unwrap_err();
+            assert!(refused.to_string().contains("registered under an app id"), "{refused}");
+        }
+        assert_eq!(recorded(&db).await, (vec![], vec![]), "a refused bundle was recorded");
+        assert!(!running.is_over(), "a refused bundle ended the desk");
+
+        for taken_back in [None, Some(LEDGER), Some(DESK)] {
+            if let Some(id) = taken_back {
+                open.of(OWNER).taking_back(id, async { Ok(()) }).await.unwrap();
+            }
+            open.host.surfaces.lock().unwrap().clear();
+            let desk = launch_desk(&open.host, tmp.path(), beside.path(), Arc::clone(&open.live), OWNER, &occupant);
+            assert!(desk.await.is_err(), "there is no runner to start");
+            assert!(opened(&open.host), "the desk was refused after a taking back under {taken_back:?}");
+        }
     }
 
     /// **A bundle over an installed id is refused**, over an app and over a bundle of the other
