@@ -157,7 +157,17 @@ fn line_of(made_out_of: &[Option<usize>], v: usize) -> Vec<usize> {
 /// writes of them its writer saw: every one not made after the entry; or,
 /// where all were, so that the entry's clock is behind, the earliest.
 fn heads_by_id(versions: &[Recorded<'_>], made_out_of: &[Option<usize>]) -> Vec<usize> {
-    let is_same = |a: usize, b: &Version| versions[a].version.id == b.id && versions[a].version.at == b.at;
+    // One entry: itself, or the copy of it a snapshot carries. A writer can
+    // write the same contents twice in one second, and those are two.
+    let is_same = |a: usize, i: usize| {
+        let (x, y) = (&versions[a], &versions[i]);
+        a == i
+            || (x.version.id == y.version.id
+                && x.version.at == y.version.at
+                && x.version.parent == y.version.parent
+                && !std::ptr::eq(x.segment, y.segment)
+                && (x.segment.snapshot || y.segment.snapshot))
+    };
     let mut superseded: BTreeSet<usize> = BTreeSet::new();
     for (i, v) in versions.iter().enumerate() {
         if let Some(delete) = v.version.names_delete() {
@@ -166,7 +176,7 @@ fn heads_by_id(versions: &[Recorded<'_>], made_out_of: &[Option<usize>]) -> Vec<
         }
         let (after, seen): (Vec<usize>, Vec<usize>) = (0..versions.len())
             .filter(|&w| w != i && v.names(&versions[w]))
-            .filter(|&w| !line_of(made_out_of, w)[1..].iter().any(|&o| is_same(o, &v.version)))
+            .filter(|&w| !line_of(made_out_of, w)[1..].iter().any(|&o| is_same(o, i)))
             .partition(|&w| versions[w].is_after(v));
         if seen.is_empty() {
             let earliest = after.iter().map(|&w| versions[w].version.at).min();
@@ -1000,6 +1010,36 @@ mod tests {
         }
     }
 
+    /// One device writes the same contents twice inside one second, then
+    /// deletes the file for good in it: what it wrote between is not shown in
+    /// its place, and what it writes there after is not lost.
+    #[test]
+    fn contents_written_twice_in_a_second_are_two_writes() {
+        let of = |contents: &[&str]| {
+            let mut entries: Vec<Entry> = Vec::new();
+            let mut parent = None;
+            for &content in contents {
+                entries.push(write("f", content, parent, 10));
+                parent = Some(content);
+            }
+            let last = contents[contents.len() - 1];
+            entries.push(delete("f", parent, 10));
+            entries.push(delete("f", Some(&del(last, 10)), 10));
+            entries
+        };
+        let one_each = |entries: Vec<Entry>| -> Vec<(SegmentName, Segment)> {
+            entries.into_iter().zip(1..).map(|(e, seq)| seg("did:a", seq, vec![e])).collect()
+        };
+        let s = replayed(&one_each(of(&["A", "B", "A"])));
+        assert!(s.current["f"].is_delete(), "{:?} shows in place of the file deleted", s.current["f"]);
+
+        let mut entries = of(&["A", "B", "A", "B"]);
+        entries.push(write("f", "B", None, 10));
+        let s = replayed(&one_each(entries));
+        let mut held = s.current.values().chain(s.conflicts.values().flatten());
+        assert!(held.any(|v| v.digest.as_deref() == Some("B")), "the last write is nowhere: {:?}", s.current["f"]);
+    }
+
     /// Over histories of one path by two devices, each act made after seeing
     /// the one before, some in one second, with clocks that agree and clocks up
     /// to 30 seconds apart: writes, deletes, put backs and deletes for good,
@@ -1009,7 +1049,9 @@ mod tests {
     /// - every order the segments arrive in gives the same result;
     /// - nothing the names alone hold is dropped but a delete an entry names;
     /// - where the clocks agree and no two acts share a second, the last act
-    ///   is not dropped.
+    ///   is not dropped;
+    /// - where one device made every act and none is folded, the last act
+    ///   shows, whatever shares a second.
     #[test]
     fn over_histories_that_name_deletes_no_order_matters_and_nothing_held_is_dropped() {
         use rand::{rngs::StdRng, seq::SliceRandom, Rng, SeedableRng};
@@ -1018,6 +1060,7 @@ mod tests {
             let agree = run % 2 == 0;
             let apart = if agree { 0 } else { rng.gen_range(-30i64..=30) };
             let share_a_second = rng.gen_bool(0.5);
+            let one_device = rng.gen_bool(0.4);
             let mut now = 1000i64;
             let mut held: Option<&str> = None;
             let mut kept: Vec<(&str, u64)> = Vec::new();
@@ -1030,7 +1073,10 @@ mod tests {
             for seq in 1..=rng.gen_range(2..9u64) {
                 let same_second = share_a_second && rng.gen_bool(0.5);
                 now += if same_second { 0 } else { rng.gen_range(1..=20) };
-                let (writer, clock) = *[("did:a", 0), ("did:b", apart)].choose(&mut rng).unwrap();
+                let (writer, clock) = match one_device {
+                    true => ("did:a", 0),
+                    false => *[("did:a", 0), ("did:b", apart)].choose(&mut rng).unwrap(),
+                };
                 let mut at = (now + clock) as u64;
                 let act = rng.gen_range(0..6);
                 let entry = match held {
@@ -1081,7 +1127,8 @@ mod tests {
                 }
                 log.push(seg(writer, seq, vec![entry]));
             }
-            if rng.gen_bool(0.4) {
+            let folded = rng.gen_bool(0.4);
+            if folded {
                 let upto = rng.gen_range(1..=log.len());
                 let mut carried: Vec<(&str, u64, Entry)> =
                     log[..upto].iter().map(|(_, s)| (s.writer.as_str(), s.seq, s.entries[0].clone())).collect();
@@ -1122,6 +1169,10 @@ mod tests {
             }
             if agree && !share_a_second {
                 assert!(is_held(&last.0, last.1), "run {run}: dropped the last act, {last:?}, of {log:?}");
+            }
+            if one_device && !folded {
+                let shown = &s.current["f"];
+                assert_eq!((shown.digest.clone(), shown.at), last, "run {run}: {log:?}");
             }
         }
     }

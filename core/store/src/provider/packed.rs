@@ -1027,6 +1027,7 @@ impl PackState {
     fn deletes_replayed<'a>(&self, segments: impl Iterator<Item = &'a Segment>) {
         let now = now_secs().unwrap_or(0);
         let mut seen = self.delete_ids.lock().unwrap();
+        seen.retain(|_, made| *made >= now);
         for entry in segments.flat_map(|segment| &segment.entries) {
             if let HistoryEntry::ObjectDelete { path, parent, at } = entry {
                 if *at >= now && kept_when_deleted(path) {
