@@ -95,7 +95,7 @@ pub enum Commands {
         /// Identity to act as, before the verb's words (defaults to the active identity / KOTTON_USER)
         #[arg(long)]
         user: Option<String>,
-        /// Arguments to the verb: `list` | `launch <id>` | `new <name>` | `sideload <path>` | `rm <id>` | …
+        /// Arguments to the verb: `list` | `launch <id>` | `new <name>` | `sideload <path or id>` | `rm <id>` | …
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, value_parser = verb_word)]
         args: Vec<String>,
     },

@@ -29,3 +29,13 @@ pub async fn set_role(db: &Arc<SqlitePool>, role: &str, app_id: &str) -> io::Res
         .map_err(db_err)?;
     Ok(())
 }
+
+/// Take every role from `app_id`, within an uninstall's transaction.
+pub async fn delete_all_for_app(db: impl sqlx::SqliteExecutor<'_>, app_id: &str) -> io::Result<()> {
+    sqlx::query("DELETE FROM app_roles WHERE app_id = ?")
+        .bind(app_id)
+        .execute(db)
+        .await
+        .map_err(db_err)?;
+    Ok(())
+}

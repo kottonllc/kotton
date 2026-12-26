@@ -5,8 +5,8 @@
 
 //! The real `kotton-runner`, started inside the Windows sandbox with the grants the
 //! daemon's `runner_profile` names for an ordinary app (`core/app/src/daemon/apps.rs`): the
-//! component to read and the app's data folder to write, and nothing on its own image. An
-//! entry on the image is held to change nothing.
+//! component to read, and nothing on its own image. An entry on the image is held to change
+//! nothing.
 
 #[allow(dead_code)] // `whole_world` is for the tests of what a world imports.
 mod guest;
@@ -22,7 +22,7 @@ use kotton_wire::{RunnerInput, RunnerOp, RunnerOutput, SurfaceHandle};
 /// Longer than a debug runner takes to compile a component on a busy machine.
 const PATIENCE: Duration = Duration::from_secs(120);
 
-/// With an entry on its own image to execute, the component and the data folder.
+/// With an entry on its own image to execute, and the component.
 #[test]
 fn a_confined_runner_loads_an_app_and_answers() {
     loads_an_app_and_answers(|runner| Profile::nothing("kotton-runner").executing(runner));
@@ -43,13 +43,10 @@ fn loads_an_app_and_answers(on_the_image: impl FnOnce(&Path) -> Profile) {
     let dir = tempfile::tempdir().unwrap();
     let wasm = dir.path().join("app.wasm");
     std::fs::write(&wasm, guest::app("", "")).unwrap();
-    let app_data = dir.path().join("data");
-    std::fs::create_dir(&app_data).unwrap();
     let input = RunnerInput {
         manifest_toml: "[app]\nid = \"sh.kotton.test-app\"\nname = \"Test\"\nversion = \"0.1.0\"\n"
             .into(),
         wasm_path: wasm.to_str().unwrap().into(),
-        app_data_path: app_data.join("app.db").to_str().unwrap().into(),
         envelopes: vec![],
         approved: vec![],
         revoked_ids: vec![],
@@ -64,7 +61,7 @@ fn loads_an_app_and_answers(on_the_image: impl FnOnce(&Path) -> Profile) {
         },
     };
 
-    let profile = on_the_image(runner).reading(&wasm).writing(&app_data);
+    let profile = on_the_image(runner).reading(&wasm);
     let mut child = spawn_confined(&profile, runner, &["--long-lived"], &[("RUST_LOG", "info")], &[])
         .unwrap_or_else(|e| panic!("the confined runner did not start: {e}"));
 

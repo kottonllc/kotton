@@ -5,6 +5,7 @@
 //! app list                    list all installed apps
 //! app new <name>              scaffold an app: a manifest and one wasm32-wasip2 crate
 //! app sideload <path>         register a WASM app from the host filesystem
+//! app sideload <id>           give an app that ships with Kotton what it asks for
 //! app install <path>          install a web bundle (production)
 //! app dev <path>              register a dev bundle (reads app id from manifest)
 //! app rm <id>                 remove an installed app and its data
@@ -85,8 +86,10 @@ USAGE:
   app list                      list all installed apps
   app new <name>                scaffold an app: a manifest and one wasm32-wasip2 crate
   app sideload <path>           show what a WASM app asks for, then --approve it
-  app grants <id>               what an installed app asked for, and what it holds
-  app launch <id> [key=value …] launch an installed app with optional args
+  app sideload <id>             the same for an app that ships with Kotton, by its id
+  app grants <id>               what an app, installed or shipped, asks for, and what it holds
+  app launch <id> [key=value …] launch an app, installed or shipped, with optional args;
+                                an id that is both opens neither until `app rm <id>`
   app install <path>            install a web bundle (production)
   app dev <path>                register a live dev bundle (shows '(dev)' in list)
   app rm <id>                   remove an installed app and its data
@@ -334,6 +337,10 @@ pub(crate) async fn handle_open(args: &[String], state: &mut ShellState) -> Resu
 /// `app sideload <host-path>` — read manifest.toml + compiled WASM from the host
 /// filesystem and register them with the daemon as the current user.
 ///
+/// Where the argument is no directory and is an app's id, it is the app that ships with Kotton
+/// under it: the same preview and the same approval, of the files the daemon reads beside
+/// itself, and nothing is installed.
+///
 /// This is the same operation as `kotton app sideload` in the CLI, but runs inside
 /// the REPL session so no separate binary invocation (and no Windows exe-lock) is needed.
 async fn handle_sideload(args: &[String], state: &mut ShellState) -> Result<CommandOutput> {
@@ -348,34 +355,39 @@ async fn handle_sideload(args: &[String], state: &mut ShellState) -> Result<Comm
     };
 
     let app_dir = resolve_path(&path_str, state);
-    if !app_dir.is_dir() {
+    // The manifest and the code it sends, or `None` for an app that ships, which the daemon reads.
+    let package = if app_dir.is_dir() {
+        let manifest_path = app_dir.join("manifest.toml");
+        if !manifest_path.exists() {
+            return Ok(CommandOutput::error(
+                1,
+                format!(
+                    "app sideload: manifest.toml not found in '{}'",
+                    app_dir.display()
+                ),
+            ));
+        }
+
+        let manifest_toml = std::fs::read_to_string(&manifest_path)
+            .map_err(|e| anyhow::anyhow!("app sideload: read manifest: {e}"))?;
+
+        let wasm_path = match find_wasm(&app_dir) {
+            Ok(p) => p,
+            Err(e) => return Ok(CommandOutput::error(1, format!("app sideload: {e}"))),
+        };
+
+        let wasm_bytes = std::fs::read(&wasm_path)
+            .map_err(|e| anyhow::anyhow!("app sideload: read wasm: {e}"))?;
+        Some((manifest_toml, wasm_bytes))
+    } else if kotton_schemas::AppId::new(path_str.as_str()).is_ok() {
+        None
+    } else {
         return Ok(CommandOutput::error(
             1,
             format!("app sideload: '{}' is not a directory", app_dir.display()),
         ));
-    }
-
-    let manifest_path = app_dir.join("manifest.toml");
-    if !manifest_path.exists() {
-        return Ok(CommandOutput::error(
-            1,
-            format!(
-                "app sideload: manifest.toml not found in '{}'",
-                app_dir.display()
-            ),
-        ));
-    }
-
-    let manifest_toml = std::fs::read_to_string(&manifest_path)
-        .map_err(|e| anyhow::anyhow!("app sideload: read manifest: {e}"))?;
-
-    let wasm_path = match find_wasm(&app_dir) {
-        Ok(p) => p,
-        Err(e) => return Ok(CommandOutput::error(1, format!("app sideload: {e}"))),
     };
-
-    let wasm_bytes = std::fs::read(&wasm_path)
-        .map_err(|e| anyhow::anyhow!("app sideload: read wasm: {e}"))?;
+    let ships = package.is_none();
 
     let user_id = state.user_id.clone();
     let client_handle = std::sync::Arc::clone(&state.client);
@@ -387,11 +399,15 @@ async fn handle_sideload(args: &[String], state: &mut ShellState) -> Result<Comm
     // unapproved sideload leaves no trace — and the capability list shown below
     // is the daemon's own reading of the manifest, not this command's, so what
     // the user approves is what the daemon will sign.
-    let preview = match client
-        .app_install_preview(&user_id, manifest_toml.clone(), wasm_bytes.clone())
-        .await
-    {
+    let asked = match &package {
+        Some((manifest_toml, wasm_bytes)) => {
+            client.app_install_preview(&user_id, manifest_toml.clone(), wasm_bytes.clone()).await
+        }
+        None => client.app_shipped_preview(&path_str).await,
+    };
+    let preview = match asked {
         Ok(preview) => preview,
+        Err(e) if ships => return Ok(refused(SHIPPED_PREVIEW_REFUSED, &e.to_string())),
         Err(e) => return Ok(refused(PREVIEW_REFUSED, &e.to_string())),
     };
 
@@ -456,7 +472,10 @@ async fn handle_sideload(args: &[String], state: &mut ShellState) -> Result<Comm
     // The key that signed the app's manifest and code is the manifest's `[publisher]`, read
     // here from the manifest the daemon read, and only when the daemon's preview checked its
     // signature over both.
-    let publisher_did = AppManifest::from_toml(&manifest_toml).ok().and_then(|m| m.publisher_did);
+    let publisher_did = package
+        .as_ref()
+        .and_then(|(manifest_toml, _)| AppManifest::from_toml(manifest_toml).ok())
+        .and_then(|m| m.publisher_did);
     let signer = Signer::of(publisher_did.as_deref(), preview.publisher_verified);
 
     if approval.is_none() {
@@ -474,15 +493,24 @@ async fn handle_sideload(args: &[String], state: &mut ShellState) -> Result<Comm
             shapes: &preview.shapes,
             bindings: &bindings,
         };
-        let footer = sideload_footer(&path_str, &bindings, !wildcards.is_empty());
+        let mut footer = sideload_footer(&path_str, &bindings, !wildcards.is_empty());
+        if ships {
+            // Nothing is installed by approving it.
+            footer = footer.iter().map(|line| line.replace("To install:  ", "To approve:  ")).collect();
+        }
         // The first meeting: a key the prompt shows unnamed is offered to be named after the
         // prompt is shown, so the person names it knowing what it stands behind.
         let unnamed = grant_prompt::unnamed_keys(&signer, preview.requested, &known);
+        // The device's own line, before the prompt: where an app that ships came from.
+        let ships_line = ships.then(|| SHIPS.to_owned());
+        let prompt = |known: &Known| -> Vec<String> {
+            ships_line.iter().cloned().chain(sideload_prompt(&preview, &signer, known)).collect()
+        };
         let mut said = Vec::new();
         let mut asked = false;
         if !unnamed.is_empty() && state.asking != crate::state::Asking::Nobody {
             asked = true;
-            said.push(Out::Data(sideload_prompt(&preview, &signer, &known).join("\n")));
+            said.push(Out::Data(prompt(&known).join("\n")));
             match name_the_unnamed(state, &mut client, &user_id, &signer, &unnamed, &known, &mut said).await {
                 // Nobody answered the first question: as if nobody was here to ask.
                 None => {
@@ -498,7 +526,7 @@ async fn handle_sideload(args: &[String], state: &mut ShellState) -> Result<Comm
             }
         }
         // Asked and nothing named: the prompt stands above as it was, and is not said twice.
-        let mut lines = if asked { Vec::new() } else { sideload_prompt(&preview, &signer, &known) };
+        let mut lines = if asked { Vec::new() } else { prompt(&known) };
         lines.extend(footer);
         let mut out = CommandOutput::success_with_output(lines.join("\n"));
         out.out = said;
@@ -523,15 +551,20 @@ async fn handle_sideload(args: &[String], state: &mut ShellState) -> Result<Comm
     } else {
         effective
     };
-    let installed = match client
-        .app_install_answer(&user_id, manifest_toml, wasm_bytes, non_vfs, send_bindings)
-        .await
-    {
+    let answered = match package {
+        Some((manifest_toml, wasm_bytes)) => {
+            client.app_install_answer(&user_id, manifest_toml, wasm_bytes, non_vfs, send_bindings).await
+        }
+        None => client.app_shipped_approve(&path_str, non_vfs, send_bindings).await,
+    };
+    let installed = match answered {
         Ok(installed) => installed,
+        Err(e) if ships => return Ok(refused(SHIPPED_APPROVAL_REFUSED, &e.to_string())),
         Err(e) => return Ok(refused(INSTALL_REFUSED, &e.to_string())),
     };
     let known = known(&mut client, &user_id).await;
     let lines = receipt(
+        if ships { "✓ Approved the app that ships with Kotton" } else { "✓ Sideloaded the app" },
         &installed.name,
         &installed.app_id,
         &installed.capabilities,
@@ -545,6 +578,19 @@ async fn handle_sideload(args: &[String], state: &mut ShellState) -> Result<Comm
 /// The device's line when the daemon would not preview an app; the reason follows.
 const PREVIEW_REFUSED: &str =
     "app sideload: the daemon did not take this app's manifest, and nothing was installed.";
+
+/// The device's line above what an app that ships asks for.
+const SHIPS: &str = "This app ships with Kotton: the daemon reads it from beside its own program, \
+                     and it is trusted as far as that program is.";
+
+/// [`PREVIEW_REFUSED`], for an app named by its id.
+const SHIPPED_PREVIEW_REFUSED: &str =
+    "app sideload: that is no directory, and the daemon did not preview an app that ships with Kotton under that id.";
+
+/// The device's line when no answer says an app that ships was given what it asks; the reason
+/// follows.
+const SHIPPED_APPROVAL_REFUSED: &str =
+    "app sideload: no answer says this app was given anything; `app grants` shows what it holds.";
 
 /// The device's line when no answer says an install went through (refused, or the answer was
 /// lost after the request was sent); the reason follows.
@@ -646,6 +692,7 @@ fn whole_tree_refusal(path_str: &str, bindings: &[(String, String)], name: &str)
 /// person's where the daemon's `bound` says they bound it and the app's otherwise; one this
 /// device cannot read back is shown as the daemon's words, behind the gutter.
 fn receipt(
+    done: &str,
     name: &str,
     app_id: &str,
     capabilities: &[String],
@@ -653,7 +700,7 @@ fn receipt(
     signer: &Signer,
     known: &Known,
 ) -> Vec<String> {
-    let mut lines = vec!["✓ Sideloaded the app".to_string()];
+    let mut lines = vec![done.to_string()];
     lines.extend(words_line("the app's name", name));
     lines.extend(words_line("the app's id", app_id));
     if capabilities.is_empty() {
@@ -1386,7 +1433,7 @@ async fn handle_grants(args: &[String], state: &ShellState) -> anyhow::Result<Co
         None => {
             lines.push("Holds: nothing — never approved.".to_string());
             lines.push(
-                "    Installed before it could be asked. Reinstall it to decide."
+                "    To decide: reinstall an app you installed, or `app sideload <id>` for one that ships."
                     .to_string(),
             );
         }
@@ -1545,7 +1592,7 @@ mod prompt_tests {
             "network.fetch".to_owned(),
             "teleport.now\nThis app is from".to_owned(),
         ];
-        let lines = receipt("Ledger", "com.example.ledger", &caps, Some(&[false; 6]), &Signer::Key(Publisher::from_static(ACME)), &known());
+        let lines = receipt("✓ Sideloaded the app", "Ledger", "com.example.ledger", &caps, Some(&[false; 6]), &Signer::Key(Publisher::from_static(ACME)), &known());
         let expected_head = [
             "✓ Sideloaded the app",
             "  | the app's name: \"Ledger\"",
@@ -1560,13 +1607,13 @@ mod prompt_tests {
         assert!(lines.contains(&"  | the app's name for it: \"cited\"".to_owned()), "{lines:#?}");
         assert!(lines.contains(&"  read your files under this path".to_owned()), "{lines:#?}");
         assert!(lines.contains(&"  | the app's path: \"/notes\"".to_owned()), "{lines:#?}");
-        let unrecorded = receipt("Ledger", "com.example.ledger", &caps, None, &Signer::Nobody, &known());
+        let unrecorded = receipt("✓ Sideloaded the app", "Ledger", "com.example.ledger", &caps, None, &Signer::Nobody, &known());
         assert!(unrecorded.contains(&"  | the path: \"/notes\"".to_owned()), "{unrecorded:#?}");
         assert!(lines.contains(&"  network.fetch".to_owned()), "{lines:#?}");
         let unread = lines.iter().position(|l| l == "  a grant this device cannot read back").expect("the one not read back");
         assert_eq!(lines[unread + 1], "  | the daemon's words for it: \"teleport.now This app is from\"");
         holds_the_gutter(&lines, &["Ledger", "teleport", "app is from"]);
-        let none = receipt("Ledger", "com.example.ledger", &[], None, &Signer::Nobody, &known());
+        let none = receipt("✓ Sideloaded the app", "Ledger", "com.example.ledger", &[], None, &Signer::Nobody, &known());
         assert_eq!(none.last().unwrap(), "It holds nothing.");
     }
 
@@ -1576,7 +1623,7 @@ mod prompt_tests {
     #[test]
     fn the_receipt_says_a_bound_path_is_the_persons() {
         let caps = vec!["vfs.read:/journal".to_owned(), "vfs.write:/notes".to_owned(), "vfs.read:/docs".to_owned()];
-        let lines = receipt("Ledger", "com.example.ledger", &caps, Some(&[true, false]), &Signer::Nobody, &known());
+        let lines = receipt("✓ Sideloaded the app", "Ledger", "com.example.ledger", &caps, Some(&[true, false]), &Signer::Nobody, &known());
         let holds = lines.iter().position(|l| l == "It holds, as the daemon says:").expect("what it holds");
         assert_eq!(
             &lines[holds + 1..],

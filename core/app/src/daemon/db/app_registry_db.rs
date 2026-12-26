@@ -3,8 +3,8 @@
 //!
 //! The table is created by `migrations/0006_v0_6_app_registry.sql`.
 
-use super::db_err;
-use kotton_grant::daemon::db::grant_db;
+use super::{db_err, handler_registry_db, role_db};
+use kotton_grant::daemon::db::{grant_db, schema_grants_db};
 use kotton_wire::ipc::InstalledApp;
 use sqlx::{Row, SqlitePool};
 use std::io;
@@ -61,14 +61,21 @@ pub async fn get_wasm_hash(db: &Arc<SqlitePool>, app_id: &str) -> io::Result<Opt
         .map_err(db_err)
 }
 
-/// Delete an app row. Returns `true` if a row was deleted.
-pub async fn delete_app(db: &Arc<SqlitePool>, app_id: &str) -> io::Result<bool> {
-    let result = sqlx::query("DELETE FROM app_registry WHERE app_id = ?")
+/// Delete an app's row and everything else recorded under its id, all or none: its grants and
+/// how long each lasts, its schema grants, the schemas it handles, and its roles.
+pub async fn delete_app(db: &Arc<SqlitePool>, app_id: &str) -> io::Result<()> {
+    let mut tx = db.begin().await.map_err(db_err)?;
+    grant_db::delete_envelopes_for_app(&mut *tx, app_id).await?;
+    grant_db::delete_lifetimes_for_app(&mut *tx, app_id).await?;
+    schema_grants_db::delete_all_for_app(&mut *tx, app_id).await?;
+    handler_registry_db::delete_all_for_app(&mut *tx, app_id).await?;
+    role_db::delete_all_for_app(&mut *tx, app_id).await?;
+    sqlx::query("DELETE FROM app_registry WHERE app_id = ?")
         .bind(app_id)
-        .execute(db.as_ref())
+        .execute(&mut *tx)
         .await
         .map_err(db_err)?;
-    Ok(result.rows_affected() > 0)
+    tx.commit().await.map_err(db_err)
 }
 
 /// Remove what `app_id` may reach: the grants stored for it and the approval its row records,

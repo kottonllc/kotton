@@ -1,15 +1,18 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! An app that reads what it is told to and says what each read answered.
+//! An app that lists and reads what it is told to and says what each answered.
 //!
 //! Each launch argument named `read` is a name to read, asked of every directory the app was
-//! handed. A file is read [`RANGE`] bytes at a time until a range comes back short, and
+//! handed, and each named `list` is a folder to list. A file is read [`RANGE`] bytes at a time until a range comes back short, and
 //! `ranges` is how many that took. The report is one JSON object, committed to the first surface as a patch of format
 //! `0x00`, so whoever launched the app reads it from the launch's answer:
 //!
 //! ```json
 //! { "directories": 1, "reads": [ { "name": "a.txt", "bytes": [104, 105], "ranges": 1 },
-//!                                { "name": "b.txt", "error": "…" } ] }
+//!                                { "name": "b.txt", "error": "…" } ],
+//!   "lists": [ { "name": "", "entries": ["a.txt"] } ] }
 //! ```
+//!
+//! `lists` is there only where a listing was asked for.
 
 wit_bindgen::generate!({
     path: "../../../core/wasm/wit/kotton-app.wit",
@@ -46,15 +49,35 @@ fn read(directory: &Directory, name: &str) -> String {
     }
 }
 
+/// The most entries one listing is asked for.
+const ENTRIES: u32 = 100;
+
+/// What listing one folder answered.
+fn list(directory: &Directory, name: &str) -> String {
+    match directory.list_entries(name, None, ENTRIES) {
+        Ok(entries) => {
+            let names: Vec<String> = entries.into_iter().map(|e| e.name).collect();
+            format!(r#"{{"name":{name:?},"entries":{names:?}}}"#)
+        }
+        Err(error) => format!(r#"{{"name":{name:?},"error":{error:?}}}"#),
+    }
+}
+
+/// `said` of each directory, for each argument named `key`.
+fn each(args: &[(String, String)], key: &str, directories: &[Directory], said: fn(&Directory, &str) -> String) -> Vec<String> {
+    let names = args.iter().filter(|(asked, _)| asked == key);
+    names.flat_map(|(_, name)| directories.iter().map(move |d| said(d, name))).collect()
+}
+
 impl Guest for FilesProbe {
     fn on_launch(first_surface: Surface, args: Vec<(String, String)>) -> Result<(), String> {
         let directories = preopens();
-        let reads: Vec<String> = args
-            .iter()
-            .filter(|(key, _)| key == "read")
-            .flat_map(|(_, name)| directories.iter().map(move |d| read(d, name)))
-            .collect();
-        let report = format!(r#"{{"directories":{},"reads":[{}]}}"#, directories.len(), reads.join(","));
+        let reads = each(&args, "read", &directories, read).join(",");
+        let lists = match each(&args, "list", &directories, list).join(",") {
+            none if none.is_empty() => none,
+            lists => format!(r#","lists":[{lists}]"#),
+        };
+        let report = format!(r#"{{"directories":{},"reads":[{reads}]{lists}}}"#, directories.len());
 
         let mut patch = vec![0x00];
         patch.extend_from_slice(report.as_bytes());

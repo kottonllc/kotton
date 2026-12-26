@@ -316,6 +316,7 @@ impl DeviceDaemon {
             self.runtime.event_bus(),
             &self.surface_proxy,
             &self.runner,
+            &self.shipped_apps,
             self.runtime.secrets(),
             &self.users,
             self.sync_engine.hand_over_signal(),

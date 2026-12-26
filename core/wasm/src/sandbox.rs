@@ -74,8 +74,8 @@ pub use self::kotton::app::identity::IdentityError;
 
 /// What the desk is given and no other app is.
 ///
-/// One value, and its presence is the designation: with it all five of the desk's
-/// interfaces are linked, and without it none is.
+/// One value, and its presence is the designation: with it all five of the desk's own
+/// interfaces are linked, and `apps` with them, and without it none of the five is.
 pub struct DeskPorts {
     pub identity: Arc<dyn IdentityPort>,
     pub devices: Arc<dyn DevicePort>,
@@ -193,6 +193,7 @@ impl WasiView for AppState {
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 struct DeclaredInterfaces {
     files: bool,
+    /// From a grant, or for being the desk.
     apps: bool,
     /// The five `world desk` adds. Set from [`Ports::desk`] and from nothing else.
     desk: bool,
@@ -305,7 +306,12 @@ impl kotton::app::apps::Host for AppState {
         name: Option<String>,
         args: Vec<(String, String)>,
     ) -> Result<(), String> {
-        if let Err(why) = self.granted(&CapabilityKind::Use, &CapabilityTarget::AppLaunch) {
+        let held = match self.ports.desk {
+            // By being the desk, which no grant says and no manifest asks for.
+            Some(_) => Ok(()),
+            None => self.granted(&CapabilityKind::Use, &CapabilityTarget::AppLaunch),
+        };
+        if let Err(why) = held {
             tracing::warn!(app_id = %self.app_id, %why, "a launch was refused");
             return Err("permission denied: this app does not hold 'apps.launch'".to_string());
         }
@@ -335,8 +341,8 @@ pub struct WasmSandbox {
 
 impl WasmSandbox {
     /// Compile `component` and instantiate it with what it is given: `files` and `apps`
-    /// from what `grants` says the person approved, and the desk's interfaces from
-    /// `ports`. The manifest names the app and its file shapes, and decides no reach.
+    /// from what `grants` says the person approved, and the desk's interfaces, with `apps`,
+    /// from `ports`. The manifest names the app and its file shapes, and decides no reach.
     ///
     /// `Err` where the component does not compile, or imports an interface it was not
     /// given.
@@ -348,9 +354,13 @@ impl WasmSandbox {
     ) -> Result<Self, SandboxError> {
         let engine = Engine::new(&limits::engine_config())?;
         let epoch = EpochTicker::spawn(&engine).map_err(wasmtime::Error::from)?;
+        let approved = DeclaredInterfaces::from(&grants.approved);
+        let desk = ports.desk.is_some();
         let given = DeclaredInterfaces {
-            desk: ports.desk.is_some(),
-            ..(&grants.approved).into()
+            // The desk opens apps by being the desk. `files` stays a grant's alone.
+            apps: approved.apps || desk,
+            desk,
+            ..approved
         };
         let linker = linker_for(&engine, given)?;
         let component = Component::from_binary(&engine, component)?;
