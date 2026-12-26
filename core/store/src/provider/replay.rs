@@ -22,9 +22,13 @@
 //! - **Concurrent** — A and B claim the *same* parent. Neither saw the other.
 //!   That is a conflict as a matter of fact, not a guess about clocks.
 //!
-//! Time is still used, but only to pick which concurrent version is shown
-//! first. It never decides *whether* a conflict happened, and the losing
-//! version is retained rather than overwritten.
+//! Time picks which concurrent version is shown first, and the losing version
+//! is retained rather than overwritten.
+//!
+//! A parent names **contents**, and one path can be written with the same
+//! contents more than once: written, deleted, and put back. An entry supersedes
+//! the writes of those contents its writer had seen, never one made after it,
+//! and time is what tells those apart ([`superseded`]).
 
 use crate::history::{Entry, Segment, SegmentName};
 use std::collections::{BTreeMap, BTreeSet};
@@ -50,13 +54,81 @@ impl Version {
     pub fn is_delete(&self) -> bool {
         self.digest.is_none()
     }
+}
 
-    /// Deterministic ordering for concurrent versions: newest wins, and the
-    /// writer DID breaks a tie so every device picks the same one without
-    /// coordinating.
-    fn beats(&self, other: &Self) -> bool {
-        (self.at, &self.writer) > (other.at, &other.writer)
+/// A [`Version`] and where in the log it was recorded.
+struct Recorded<'a> {
+    version: Version,
+    segment: &'a SegmentName,
+    /// The segment's `seq`, then the entry's place in it: the order one writer
+    /// recorded its versions in.
+    order: (u64, usize),
+}
+
+impl Recorded<'_> {
+    /// Newest last. The writer DID breaks a tie on the clock, so every device
+    /// picks the same version without coordinating; one writer's versions
+    /// inside one second are in the order it recorded them.
+    fn moment(&self) -> (u64, &str, (u64, usize)) {
+        (self.version.at, &self.version.writer, self.order)
     }
+
+    /// Whether this was recorded after `other`: by the clock, and inside one
+    /// second only where one writer recorded both.
+    fn is_after(&self, other: &Self) -> bool {
+        self.version.at > other.version.at
+            || (self.version.at == other.version.at
+                && self.version.writer == other.version.writer
+                && self.order > other.order)
+    }
+}
+
+/// Which of one path's `versions` another of them has superseded, by index.
+///
+/// An entry that names contents as its parent supersedes every write of those
+/// contents except one made after it: a file put back after its delete, with
+/// the contents it had, is not what the delete removed.
+///
+/// If every such write is stamped after the entry, its writer's clock was
+/// behind, for it had seen one of them: the earliest is superseded. That does
+/// not hold where the write it saw may have been collected, which is where a
+/// snapshot names the entry's segment and not the write's, nor for a later
+/// write by the entry's own writer. The clock stands there.
+fn superseded(versions: &[Recorded<'_>], snapshots: &[&Segment]) -> BTreeSet<usize> {
+    let mut writes: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
+    for (i, v) in versions.iter().enumerate() {
+        if let Some(digest) = v.version.digest.as_deref() {
+            writes.entry(digest).or_default().push(i);
+        }
+    }
+
+    let mut out = BTreeSet::new();
+    for (i, v) in versions.iter().enumerate() {
+        let Some(named) = v.version.parent.as_deref().and_then(|p| writes.get(p)) else {
+            continue;
+        };
+        let (after, seen): (Vec<usize>, Vec<usize>) = named
+            .iter()
+            .copied()
+            .filter(|&w| w != i)
+            .partition(|&w| versions[w].is_after(v));
+        if !seen.is_empty() {
+            out.extend(seen);
+            continue;
+        }
+        let Some(earliest) = after.iter().map(|&w| versions[w].version.at).min() else {
+            continue;
+        };
+        out.extend(after.into_iter().filter(|&w| {
+            let w = &versions[w];
+            let own_later = w.version.writer == v.version.writer && w.order > v.order;
+            let seen_may_be_collected = snapshots
+                .iter()
+                .any(|s| s.parents.contains(v.segment) && !s.parents.contains(w.segment));
+            w.version.at == earliest && !own_later && !seen_may_be_collected
+        }));
+    }
+    out
 }
 
 /// The result of replaying a set of segments.
@@ -103,7 +175,7 @@ impl ReplayState {
 ///
 /// Each segment is supplied beside its [name](SegmentName), so `parents`
 /// pointing outside the set can be reported as missing. Order does not matter:
-/// reconciliation is by causal parent and then by timestamp, never by the order
+/// reconciliation is by causal parent and by timestamp, never by the order
 /// segments happen to arrive in, which is what lets a device pull them in any
 /// order from any source.
 pub fn replay(segments: &[(SegmentName, Segment)]) -> ReplayState {
@@ -126,10 +198,10 @@ pub fn replay(segments: &[(SegmentName, Segment)]) -> ReplayState {
     // Gather every version claimed for every path, then reconcile per path.
     // Two passes rather than one so the outcome cannot depend on the order
     // segments were handed in.
-    let mut by_path: BTreeMap<String, Vec<Version>> = BTreeMap::new();
-    for (_, seg) in segments {
-        for entry in &seg.entries {
-            match entry {
+    let mut by_path: BTreeMap<String, Vec<Recorded<'_>>> = BTreeMap::new();
+    for (name, seg) in segments {
+        for (place, entry) in seg.entries.iter().enumerate() {
+            let (path, digest, size, parent, at) = match entry {
                 Entry::ObjectWrite {
                     path,
                     digest,
@@ -137,61 +209,52 @@ pub fn replay(segments: &[(SegmentName, Segment)]) -> ReplayState {
                     parent,
                     at,
                     ..
-                } => by_path.entry(path.clone()).or_default().push(Version {
-                    digest: Some(digest.clone()),
-                    size: *size,
-                    writer: seg.writer.clone(),
-                    at: *at,
-                    parent: parent.clone(),
-                }),
-                Entry::ObjectDelete { path, parent, at } => {
-                    by_path.entry(path.clone()).or_default().push(Version {
-                        digest: None,
-                        size: 0,
-                        writer: seg.writer.clone(),
-                        at: *at,
-                        parent: parent.clone(),
-                    })
+                } => (path, Some(digest.clone()), *size, parent, *at),
+                Entry::ObjectDelete { path, parent, at } => (path, None, 0, parent, *at),
+                Entry::Record { payload, .. } => {
+                    state.records.push(payload.clone());
+                    continue;
                 }
-                Entry::Record { payload, .. } => state.records.push(payload.clone()),
-            }
+            };
+            by_path.entry(path.clone()).or_default().push(Recorded {
+                version: Version {
+                    digest,
+                    size,
+                    writer: seg.writer.clone(),
+                    at,
+                    parent: parent.clone(),
+                },
+                segment: name,
+                order: (seg.seq, place),
+            });
         }
     }
 
-    for (path, versions) in by_path {
-        // A version that some other version claims as its parent has been
-        // superseded — its writer was seen. What remains are the heads: the
-        // versions nobody built on.
-        let superseded: BTreeSet<&str> = versions
-            .iter()
-            .filter_map(|v| v.parent.as_deref())
-            .collect();
-        let mut heads: Vec<Version> = versions
-            .iter()
-            .filter(|v| match &v.digest {
-                // A write is superseded when something names its content as a
-                // parent. Deletes are never named as a parent (a writer that
-                // saw a delete records `None`), so they are heads unless a
-                // later write supersedes them by other means.
-                Some(d) => !superseded.contains(d.as_str()),
-                None => true,
-            })
-            .cloned()
-            .collect();
+    let snapshots: Vec<&Segment> =
+        segments.iter().map(|(_, seg)| seg).filter(|seg| seg.snapshot).collect();
+    for (path, mut versions) in by_path {
+        // Deterministic: newest first, the same on every device.
+        versions.sort_by(|a, b| b.moment().cmp(&a.moment()));
 
-        if heads.is_empty() {
-            // Every version was superseded by another — possible only with a
-            // cycle, which a monotonic log cannot produce honestly. Fall back
-            // to the whole set rather than dropping the path.
-            heads = versions.clone();
-        }
+        // What remains are the heads: the versions nobody built on. Deletes
+        // are never named as a parent (a writer that saw a delete records
+        // `None`), so a delete is always a head, and a later write wins over
+        // it by its moment.
+        let superseded = superseded(&versions, &snapshots);
+        // Every version superseded by another is a cycle: two devices each
+        // writing over the other's contents inside one second, or with clocks
+        // apart. Fall back to the whole set rather than dropping the path.
+        let whole = superseded.len() == versions.len();
+        let mut heads = versions
+            .into_iter()
+            .enumerate()
+            .filter(|(i, _)| whole || !superseded.contains(i))
+            .map(|(_, v)| v.version);
 
-        // Deterministic: the winner is the same on every device.
-        heads.sort_by(|a, b| (b.at, &b.writer).cmp(&(a.at, &a.writer)));
-        let winner = heads[0].clone();
-        let losers: Vec<Version> = heads[1..].to_vec();
-
-        debug_assert!(losers.iter().all(|l| winner.beats(l)));
+        let Some(winner) = heads.next() else {
+            continue;
+        };
+        let losers: Vec<Version> = heads.collect();
         state.current.insert(path.clone(), winner);
         if !losers.is_empty() {
             state.conflicts.insert(path, losers);
@@ -313,6 +376,70 @@ mod tests {
         ]);
         assert_eq!(s.current["f"].digest.as_deref(), Some("edited"));
         assert!(s.conflicts["f"][0].is_delete());
+    }
+
+    /// A file put back after its delete, with the contents it had: the delete
+    /// names those contents, and it is the write before it that it removed.
+    /// The second case is all in one second, where one writer's own order
+    /// says which came last.
+    #[test]
+    fn a_write_after_a_delete_stays_with_the_same_contents() {
+        for (first, gone, again) in [(10, 20, 30), (10, 10, 10)] {
+            let mut log = vec![
+                seg("did:a", 1, vec![write("f", "d1", None, first)]),
+                seg("did:a", 2, vec![delete("f", Some("d1"), gone)]),
+                seg("did:a", 3, vec![write("f", "d1", None, again)]),
+            ];
+            assert_eq!(replay(&log).current["f"].digest.as_deref(), Some("d1"));
+            log.reverse();
+            assert_eq!(replay(&log).current["f"].digest.as_deref(), Some("d1"));
+        }
+    }
+
+    /// An edit names the first contents too, and is no more able to remove a
+    /// write made after the delete than the delete is.
+    #[test]
+    fn a_write_after_an_edit_and_a_delete_stays_with_the_first_contents() {
+        let s = replay(&[
+            seg("did:a", 1, vec![write("f", "d1", None, 10)]),
+            seg("did:a", 2, vec![write("f", "d2", Some("d1"), 20)]),
+            seg("did:a", 3, vec![delete("f", Some("d2"), 30)]),
+            seg("did:a", 4, vec![write("f", "d1", None, 40)]),
+        ]);
+        assert_eq!(s.current["f"].digest.as_deref(), Some("d1"));
+    }
+
+    /// A delete made on a device whose clock is behind still removes the write
+    /// it names: the clock tells two writes of one content apart, and there is
+    /// only one here.
+    #[test]
+    fn a_delete_stamped_before_the_write_it_names_still_removes_it() {
+        let mut log = vec![
+            seg("did:a", 1, vec![write("f", "d1", None, 100)]),
+            seg("did:b", 1, vec![delete("f", Some("d1"), 90)]),
+        ];
+        assert!(replay(&log).current["f"].is_delete());
+
+        // Put back after it, the file stays.
+        log.push(seg("did:a", 2, vec![write("f", "d1", None, 110)]));
+        assert_eq!(replay(&log).current["f"].digest.as_deref(), Some("d1"));
+    }
+
+    /// A snapshot can fold away the write a delete removed and leave the
+    /// delete. The write that put the file back is then the only one with
+    /// those contents, and is still not the one the delete removed.
+    #[test]
+    fn a_write_after_a_delete_stays_when_the_first_write_was_collected() {
+        let gone = seg("did:b", 1, vec![delete("f", Some("d1"), 20)]);
+        let mut snapshot = Segment::new("did:a", 2);
+        snapshot.snapshot = true;
+        snapshot.parents = vec![SegmentName::from_hex("did:a:1"), gone.0.clone()];
+        let s = replay(&[
+            (SegmentName::from_hex("did:a:2"), snapshot),
+            gone,
+            seg("did:a", 3, vec![write("f", "d1", None, 30)]),
+        ]);
+        assert_eq!(s.current["f"].digest.as_deref(), Some("d1"));
     }
 
     #[test]
