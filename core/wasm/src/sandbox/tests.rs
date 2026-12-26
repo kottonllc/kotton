@@ -11,7 +11,8 @@ use std::sync::Mutex;
 use ed25519_dalek::SigningKey;
 use kotton_schemas::{CallDirection, CapabilityGrant, MediaDevice, MessageDirection, SchemaId};
 use kotton_wire::runner::{
-    RootsUnread, RunnerAdmittedBrowser, RunnerDirEntry, RunnerHostReply, RunnerIdentity,
+    RootsUnread, RunnerAdmittedBrowser, RunnerDeletedEntry, RunnerDirEntry, RunnerHostReply,
+    RunnerIdentity,
     RunnerKeeping, RunnerOperatedRelay, RunnerPairedDevice, RunnerPathKind, RunnerRelay,
     RunnerResidency, RunnerRoot, RunnerRootMember, RunnerRootTarget, RunnerThisDevice, RunnerVault,
 };
@@ -24,7 +25,7 @@ use super::kotton::app::files::{Host as _, HostDirectory};
 use super::kotton::app::roots::{Host as _, HostRoot, Keeping, Residency};
 use super::kotton::app::surface::{Host as _, HostSurface, Size};
 use super::*;
-use crate::file_port::{Page, StdioFilePort};
+use crate::file_port::{DeletedPage, Page, StdioFilePort};
 use crate::grant_check::tests::envelope;
 use crate::host_channel::test_daemon::answering;
 use crate::limits::{
@@ -281,6 +282,28 @@ async fn the_whole_of_each_world_is_answered() {
     refused(&guest::whole_world("desk"), granted(), Ports::default()).await;
 }
 
+/// **An app built before the calls for what was deleted still loads.** The host links more
+/// than such an app imports, and what it imports is as it was.
+#[tokio::test]
+async fn an_app_built_before_a_files_call_was_added_loads() {
+    let added = [
+        "replace-file",
+        "delete-dir",
+        "list-deleted",
+        "put-back",
+        "delete-now",
+    ];
+    let mut grants = both("/notes");
+    grants.push(launch_grant());
+    load(
+        &guest::whole_app_without(&added),
+        approved(grants),
+        Ports::default(),
+    )
+    .await
+    .unwrap();
+}
+
 /// Article VIII: no app gets a socket. A component importing one does not instantiate.
 ///
 /// The two that must load come first. A component can fail for a reason that is not the
@@ -330,6 +353,8 @@ struct Tree {
     asked: Mutex<Vec<String>>,
     /// The entries of a page, where the daemon stops short of what was asked for.
     page: Option<usize>,
+    /// The ids and names of what was deleted, newest first.
+    deleted: Mutex<Vec<(String, String)>>,
 }
 
 impl Tree {
@@ -370,6 +395,67 @@ impl FilePort for Tree {
     async fn write(&self, path: String, data: Vec<u8>) -> Result<(), String> {
         let path = self.at("write", &path);
         self.files.lock().unwrap().insert(path, data);
+        Ok(())
+    }
+    async fn replace(&self, path: String, data: Vec<u8>) -> Result<(), String> {
+        let path = self.at("replace", &path);
+        self.files.lock().unwrap().insert(path, data);
+        Ok(())
+    }
+    async fn delete_dir(&self, path: String) -> Result<(), String> {
+        let beneath = format!("{}/", self.at("delete-dir", &path));
+        let mut files = self.files.lock().unwrap();
+        let before = files.len();
+        files.retain(|file, _| !file.starts_with(&beneath));
+        if files.len() == before {
+            return Err("not found".into());
+        }
+        Ok(())
+    }
+    async fn list_deleted(&self, after: Option<String>, limit: u32) -> Result<DeletedPage, String> {
+        self.asked.lock().unwrap().push("list-deleted".into());
+        let deleted = self.deleted.lock().unwrap();
+        let from = match after {
+            None => 0,
+            Some(id) => 1 + deleted.iter().position(|d| d.0 == id).ok_or("not found")?,
+        };
+        let most = self.page.unwrap_or(usize::MAX).min(limit as usize);
+        let entries: Vec<_> = deleted[from..]
+            .iter()
+            .take(most)
+            .map(|(id, name)| RunnerDeletedEntry {
+                id: id.clone(),
+                name: name.clone(),
+                size: 3,
+                deleted: 1_700_000_000,
+                expires: 1_702_592_000,
+            })
+            .collect();
+        let more = from + entries.len() < deleted.len();
+        Ok(DeletedPage { entries, more })
+    }
+    async fn put_back(&self, id: String, other_name: Option<String>) -> Result<(), String> {
+        let mut deleted = self.deleted.lock().unwrap();
+        let at = deleted.iter().position(|d| d.0 == id).ok_or("not found")?;
+        let was = format!("/{}", deleted[at].1);
+        let place = match (other_name, was.rsplit_once('/')) {
+            (Some(name), Some((folder, _))) => format!("{folder}/{name}"),
+            _ => was,
+        };
+        self.asked.lock().unwrap().push(format!("put-back {place}"));
+        let mut files = self.files.lock().unwrap();
+        if files.contains_key(&place) {
+            return Err("already exists".into());
+        }
+        files.insert(place, b"was".to_vec());
+        deleted.remove(at);
+        Ok(())
+    }
+    async fn delete_now(&self, id: String) -> Result<(), String> {
+        self.asked.lock().unwrap().push(format!("delete-now {id}"));
+        let mut deleted = self.deleted.lock().unwrap();
+        let at = deleted.iter().position(|d| d.0 == id).ok_or("not found")?;
+        deleted.remove(at);
         Ok(())
     }
     async fn delete(&self, path: String) -> Result<(), String> {
@@ -544,11 +630,23 @@ async fn a_name_resolves_beneath_its_handle_and_nowhere_else() {
         let _ = state
             .write(lent(&dir), name.into(), b"overwritten".to_vec())
             .await;
+        let _ = state
+            .replace_file(lent(&dir), name.into(), b"overwritten".to_vec())
+            .await;
         let _ = state.delete_file(lent(&dir), name.into()).await;
+        let _ = state.delete_dir(lent(&dir), name.into()).await;
 
         let at = format!("/notes/{beneath}");
-        let expected =
-            ["read", "list", "create-dir", "write", "delete"].map(|verb| format!("{verb} {at}"));
+        let expected = [
+            "read",
+            "list",
+            "create-dir",
+            "write",
+            "replace",
+            "delete",
+            "delete-dir",
+        ]
+        .map(|verb| format!("{verb} {at}"));
         assert_eq!(*tree.asked.lock().unwrap(), expected, "{name}");
         assert_eq!(
             tree.files.lock().unwrap()["/secrets/key.pem"],
@@ -632,6 +730,10 @@ async fn a_read_only_handle_asks_for_no_change() {
             .await,
         state.create_dir(lent(&dir), "trip".into()).await,
         state.delete_file(lent(&dir), "ok.txt".into()).await,
+        state
+            .replace_file(lent(&dir), "ok.txt".into(), b"x".to_vec())
+            .await,
+        state.delete_dir(lent(&dir), "trip".into()).await,
     ];
     for refusal in refusals {
         assert!(refusal.unwrap_err().starts_with("permission denied"));
@@ -690,6 +792,8 @@ async fn a_handle_on_one_file_reaches_that_file_alone() {
                 .is_err(),
             "{name}"
         );
+        let why = state.delete_dir(lent(&dir), name.into()).await.unwrap_err();
+        assert!(why.starts_with("permission denied"), "{name}: {why}");
     }
     assert_eq!(
         tree.files.lock().unwrap()["/photos/receipts.md"],
@@ -787,6 +891,9 @@ async fn a_files_call_over_a_cap_is_refused_by_name_and_not_asked() {
     );
     named(state.delete_file(on(), long()).await.unwrap_err(), PATH_MAX);
     named(state.create_dir(on(), long()).await.unwrap_err(), PATH_MAX);
+    named(state.delete_dir(on(), long()).await.unwrap_err(), PATH_MAX);
+    let replaced = state.replace_file(on(), long(), vec![]).await;
+    named(replaced.unwrap_err(), PATH_MAX);
     for (path, after) in [(long(), None), (String::new(), Some(long()))] {
         let listed = state.list_entries(on(), path, after, 1).await;
         named(listed.err().unwrap(), PATH_MAX);
@@ -801,6 +908,157 @@ async fn a_files_call_over_a_cap_is_refused_by_name_and_not_asked() {
     let longest = "a".repeat(PATH_MAX);
     state.write(on(), longest, vec![]).await.unwrap();
     assert_eq!(tree.asked.lock().unwrap().len(), 3);
+}
+
+/// **A folder is deleted with what is in it, and the folder a handle is on is not**, by any
+/// of its spellings.
+#[tokio::test]
+async fn a_folder_is_deleted_and_the_root_of_a_handle_is_not() {
+    let kept = ("/notes/trip-2.md", "beside it");
+    let inside = [("/notes/trip/1.md", "a"), ("/notes/trip/day/2.md", "b")];
+    let tree = Tree::holding(&[kept, inside[0], inside[1]]);
+    for granted in ["/notes", "/"] {
+        let mut state = over(&tree, "", approved(both(granted)));
+        let dir = the_one(&mut state).await;
+        tree.asked.lock().unwrap().clear();
+        for root in ["", "/", ".", "..", "trip/.."] {
+            let why = state.delete_dir(lent(&dir), root.into()).await.unwrap_err();
+            assert!(why.starts_with("permission denied"), "{root}: {why}");
+        }
+        assert!(tree.asked.lock().unwrap().is_empty());
+    }
+    let mut state = over(&tree, "", approved(both("/notes")));
+    let dir = the_one(&mut state).await;
+    let trip = || "trip".to_string();
+    state.delete_dir(lent(&dir), trip()).await.unwrap();
+    assert_eq!(tree.paths(), [kept.0]);
+    let again = state.delete_dir(lent(&dir), trip()).await;
+    assert_eq!(again, Err("not found".into()));
+}
+
+/// **What was deleted is answered to a handle that reads and writes the whole tree, and to no
+/// other.** Every other is refused in the same words whether or not anything was deleted, and
+/// whatever it asks, and the daemon is not asked.
+#[tokio::test]
+async fn only_a_handle_on_the_whole_tree_reaches_what_was_deleted() {
+    let on_one_file = both("/one.md");
+    for grants in [
+        both("/notes"),
+        on_one_file,
+        vec![vfs(CapabilityKind::Read, "/")],
+        vec![vfs(CapabilityKind::Write, "/")],
+    ] {
+        let mut told = Vec::new();
+        for deleted in [vec![], vec![("del-1".to_string(), "notes/a.md".to_string())]] {
+            let tree = Tree::holding(&[("/one.md", "x"), ("/notes/ok.txt", "x")]);
+            *tree.deleted.lock().unwrap() = deleted.clone();
+            let mut state = over(&tree, "", approved(grants.clone()));
+            let dir = the_one(&mut state).await;
+            tree.asked.lock().unwrap().clear();
+            let on = || lent(&dir);
+            let mut whys = Vec::new();
+            for (after, limit) in [(None, 9), (Some("del-1".into()), 9), (None, 0)] {
+                let listed = state.list_deleted(on(), after, limit).await;
+                whys.push(listed.err().unwrap());
+            }
+            for id in ["del-1", "del-2"] {
+                for other in [None, Some("b.md".into()), Some("../b.md".into())] {
+                    whys.push(state.put_back(on(), id.into(), other).await.unwrap_err());
+                }
+                whys.push(state.delete_now(on(), id.into()).await.unwrap_err());
+            }
+            assert!(tree.asked.lock().unwrap().is_empty(), "{grants:?}");
+            assert_eq!(*tree.deleted.lock().unwrap(), deleted);
+            whys.dedup();
+            assert_eq!(whys.len(), 1, "{grants:?}: {whys:?}");
+            assert!(whys[0].starts_with("permission denied"), "{whys:?}");
+            told.extend(whys);
+        }
+        assert_eq!(told[0], told[1]);
+    }
+}
+
+/// A handle on the whole tree and one on a folder are two, and only the first reaches what
+/// was deleted.
+#[tokio::test]
+async fn a_folders_handle_beside_the_whole_trees_reaches_no_more() {
+    let tree = notes_and_secrets();
+    let mut grants = both("/notes");
+    grants.extend(both("/"));
+    let mut state = over(&tree, "", approved(grants));
+    let handles = state.preopens().await.unwrap();
+    assert_eq!(handles.len(), 2);
+    for handle in &handles {
+        let whole = rooted(&state, handle).0 == "/";
+        let listed = state.list_deleted(lent(handle), None, 9).await;
+        assert_eq!(listed.is_ok(), whole);
+    }
+}
+
+/// **What was deleted is listed a page at a time, newest first, each file once, and a short
+/// list is the last**, though the daemon stops a page short. A page after a file that is no
+/// longer kept says that it is not found.
+#[tokio::test]
+async fn what_was_deleted_is_listed_a_page_at_a_time() {
+    for page in [None, Some(1), Some(2)] {
+        let mut tree = Tree::holding(&[]);
+        Arc::get_mut(&mut tree).unwrap().page = page;
+        let ids = ["e", "d", "c", "b", "a"].map(String::from);
+        *tree.deleted.lock().unwrap() =
+            ids.iter().map(|id| (id.clone(), format!("trip/{id}.md"))).collect();
+        let mut state = over(&tree, "", approved(both("/")));
+        let dir = the_one(&mut state).await;
+        let first = state.list_deleted(lent(&dir), None, 3).await.unwrap();
+        let after = first.last().map(|file| file.id.clone());
+        let rest = state.list_deleted(lent(&dir), after, 3).await.unwrap();
+        assert_eq!((first.len(), rest.len()), (3, 2), "{page:?}");
+        assert_eq!(first[0].name, "trip/e.md");
+        assert_eq!((first[0].size, first[0].deleted, first[0].expires), (3, 1_700_000_000, 1_702_592_000));
+        let whole: Vec<_> = first.into_iter().chain(rest).map(|file| file.id).collect();
+        assert_eq!(whole, ids, "{page:?}");
+
+        let gone = state.list_deleted(lent(&dir), Some("f".into()), 3).await;
+        assert_eq!(gone.err().unwrap(), "not found");
+        for limit in [0, LISTING_MAX + 1] {
+            let why = state.list_deleted(lent(&dir), None, limit).await;
+            assert_eq!(why.err().unwrap(), limits::over_listing());
+        }
+    }
+}
+
+/// **A deleted file is put back at its place, or beside what is now there under another name,
+/// and never over it.** The other name is one name, so it does not leave the folder.
+#[tokio::test]
+async fn a_deleted_file_is_put_back_at_its_place_or_beside_what_is_there() {
+    let tree = Tree::holding(&[("/trip/a.md", "written since")]);
+    *tree.deleted.lock().unwrap() =
+        [("1", "trip/a.md"), ("2", "b.md"), ("3", "c.md")].map(|(id, n)| (id.into(), n.into())).into();
+    let mut state = over(&tree, "", approved(both("/")));
+    let dir = the_one(&mut state).await;
+    let on = || lent(&dir);
+
+    let taken = state.put_back(on(), "1".into(), None).await;
+    assert_eq!(taken, Err("already exists".into()));
+    tree.asked.lock().unwrap().clear();
+    for name in ["", ".", "..", "/a", "a/", "../a.md", "x/a.md", "..\\a.md", "x\\a.md"] {
+        let why = state.put_back(on(), "1".into(), Some(name.into())).await;
+        assert_eq!(why, Err("'other-name' is not one name in a folder".into()), "{name}");
+    }
+    let long = Some("a".repeat(PATH_MAX + 1));
+    let why = state.put_back(on(), "1".into(), long).await;
+    assert_eq!(why, Err(limits::over_path()));
+    assert!(tree.asked.lock().unwrap().is_empty());
+
+    state.put_back(on(), "1".into(), Some("a 2.md".into())).await.unwrap();
+    state.put_back(on(), "2".into(), None).await.unwrap();
+    assert_eq!(tree.paths(), ["/b.md", "/trip/a 2.md", "/trip/a.md"]);
+    assert_eq!(tree.files.lock().unwrap()["/trip/a.md"], b"written since");
+    let again = state.put_back(on(), "2".into(), None).await;
+    assert_eq!(again, Err("not found".into()));
+
+    state.delete_now(on(), "3".into()).await.unwrap();
+    let again = state.delete_now(on(), "3".into()).await;
+    assert_eq!(again, Err("not found".into()));
 }
 
 /// A range is the bytes asked for: fewer at the end of the file, and none past it.

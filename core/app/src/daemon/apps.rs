@@ -23,8 +23,8 @@ use kotton_wire::did::Did;
 use kotton_wire::ipc::{unasked, UserResponse};
 use kotton_wire::note::quoted_cut;
 use kotton_wire::runner::{
-    FRAME_HEAD, RootsUnread, RunnerAdmittedBrowser, RunnerAuthError, RunnerAuthVerb, RunnerDeviceVerb, RunnerDirEntry,
-    RunnerFileVerb, RunnerHostCall, RunnerHostReply, RunnerIdentity, RunnerNetworkVerb, RunnerPairedDevice,
+    FRAME_HEAD, RootsUnread, RunnerAdmittedBrowser, RunnerAuthError, RunnerAuthVerb, RunnerDeletedEntry, RunnerDeviceVerb,
+    RunnerDirEntry, RunnerFileVerb, RunnerHostCall, RunnerHostReply, RunnerIdentity, RunnerNetworkVerb, RunnerPairedDevice,
     RunnerPathKind, RunnerRelay, RunnerRoot, RunnerRoots, RunnerSurfaceVerb, RunnerThisDevice, RunnerVault,
 };
 use kotton_wire::{GrantEnvelope, GrantLifetime};
@@ -232,8 +232,17 @@ pub trait PersonalTree: Send + Sync {
     async fn read(&self, path: &str, offset: u64, length: u32) -> Result<Vec<u8>, String>;
     /// Create or overwrite a file.
     async fn write(&self, path: &str, data: &[u8]) -> Result<(), String>;
-    /// Delete a file; `Err("not found")` when there was none.
+    /// [`Self::write`], keeping the file it replaces as [`Self::delete`] keeps one.
+    async fn replace(&self, _path: &str, _data: &[u8]) -> Result<(), String> {
+        Err(KEEPS_NOTHING.to_string())
+    }
+    /// Delete a file, which is kept; `Err("not found")` when there was none.
     async fn delete(&self, path: &str) -> Result<(), String>;
+    /// Delete a folder and what is in it, in one step, each file kept; `Err("not found")`
+    /// when there was none.
+    async fn delete_dir(&self, _path: &str) -> Result<(), String> {
+        Err(KEEPS_NOTHING.to_string())
+    }
     /// Make an empty folder; `Err("already exists")` when anything is there.
     async fn create_dir(&self, path: &str) -> Result<(), String>;
     /// At most `limit` of a directory's immediate children, in the order of the bytes of
@@ -241,7 +250,24 @@ pub trait PersonalTree: Send + Sync {
     async fn list(&self, path: &str, after: Option<&str>, limit: usize) -> Result<Vec<RunnerDirEntry>, String>;
     /// Whether `path` names a file, a directory, or nothing.
     async fn kind(&self, path: &str) -> Result<Option<RunnerPathKind>, String>;
+    /// Every file deleted from the tree and still kept, newest first.
+    async fn deleted(&self) -> Result<Vec<RunnerDeletedEntry>, String> {
+        Err(KEEPS_NOTHING.to_string())
+    }
+    /// Put a deleted file back at its place, or as `other_name`, one name, in the folder it
+    /// was deleted from. `Err("already exists")` when something is there, and
+    /// `Err("not found")` when the file is no longer kept.
+    async fn put_back(&self, _id: &str, _other_name: Option<&str>) -> Result<(), String> {
+        Err(KEEPS_NOTHING.to_string())
+    }
+    /// Let go of a deleted file for good; `Err("not found")` when it is no longer kept.
+    async fn delete_now(&self, _id: &str) -> Result<(), String> {
+        Err(KEEPS_NOTHING.to_string())
+    }
 }
+
+/// What a tree that keeps nothing it deletes answers of keeping.
+const KEEPS_NOTHING: &str = "this tree keeps nothing that is deleted";
 
 /// What the desk may ask, as the daemon's side of its channel (DEC-0045).
 ///
@@ -467,10 +493,14 @@ impl PersonalReach {
 }
 
 /// As many of `entries` as one listing may carry, and whether any are left: `limit` of them,
-/// and no more than keep the frame that carries them within [`MAX_FILE_READ`].
-fn listing(mut entries: Vec<RunnerDirEntry>, limit: usize) -> io::Result<RunnerHostReply> {
+/// and no more than keep the frame that carries them within [`MAX_FILE_READ`]. `reply` is what
+/// carries them.
+fn listing<T: serde::Serialize>(
+    mut entries: Vec<T>,
+    limit: usize,
+    reply: impl Fn(Vec<T>, bool) -> RunnerHostReply,
+) -> io::Result<RunnerHostReply> {
     let encoded = |e: serde_json::Error| io::Error::other(format!("serialize a listing: {e}"));
-    let reply = |entries, more| RunnerHostReply::FileEntries { entries, more };
     let found = entries.len();
     let empty = RunnerMessage { op: RunnerOp::HostReply { reply: reply(vec![], false) } };
     // Its newline, and a comma before every entry but the first.
@@ -528,11 +558,17 @@ pub(crate) async fn service_files_call(
     let (path, kinds): (&str, &[CapabilityKind]) = match &verb {
         RunnerFileVerb::Read { path, .. } | RunnerFileVerb::List { path, .. } => (path, &[CapabilityKind::Read]),
         RunnerFileVerb::Write { path, .. }
+        | RunnerFileVerb::Replace { path, .. }
         | RunnerFileVerb::Delete { path }
+        | RunnerFileVerb::DeleteDir { path }
         | RunnerFileVerb::CreateDir { path } => (path, &[CapabilityKind::Write]),
         // Asked once per grant target to shape a handle, and a target granted
         // write alone is still a handle.
         RunnerFileVerb::Kind { path } => (path, &[CapabilityKind::Read, CapabilityKind::Write]),
+        // What was deleted is in no folder, so a grant on one does not reach it.
+        RunnerFileVerb::ListDeleted { .. } | RunnerFileVerb::PutBack { .. } | RunnerFileVerb::DeleteNow { .. } => {
+            ("/", &[CapabilityKind::Read, CapabilityKind::Write])
+        }
     };
     let refused = |message: String| Ok(RunnerHostReply::FileFailed { message });
     // The sandbox host refuses each of these to the app first. The runner is where the app's
@@ -542,10 +578,13 @@ pub(crate) async fn service_files_call(
         RunnerFileVerb::Read { length, .. } if *length as usize > MAX_FILE_READ => {
             Some(format!("one read may ask for {MAX_FILE_READ} bytes"))
         }
-        RunnerFileVerb::List { limit, .. } if !(1..=MAX_FILE_LISTING).contains(&(*limit as usize)) => {
+        RunnerFileVerb::List { limit, .. } | RunnerFileVerb::ListDeleted { limit, .. } if !(1..=MAX_FILE_LISTING).contains(&(*limit as usize)) => {
             Some(format!("one listing may ask for 1 to {MAX_FILE_LISTING} entries"))
         }
         RunnerFileVerb::List { after: Some(name), .. } if name.len() > MAX_FILE_PATH => {
+            Some(format!("a path may be {MAX_FILE_PATH} bytes"))
+        }
+        RunnerFileVerb::PutBack { other_name: Some(name), .. } if name.len() > MAX_FILE_PATH => {
             Some(format!("a path may be {MAX_FILE_PATH} bytes"))
         }
         _ if path.len() > reach.longest_path() => Some(format!("a path may be {MAX_FILE_PATH} bytes")),
@@ -570,7 +609,12 @@ pub(crate) async fn service_files_call(
     // (`TASK-a-file-an-app-writes-rests-in-the-clear-in-the-sealed-stores-own-directory`,
     // the assessor's forged member).
     let path = format!("/{}", kotton_schemas::to_object_key(path));
-    if !kinds.iter().any(|k| reach.allows(k, &path)) {
+    let allowed = |kind| reach.allows(kind, &path);
+    let covered = match &verb {
+        RunnerFileVerb::Kind { .. } => kinds.iter().any(allowed),
+        _ => kinds.iter().all(allowed),
+    };
+    if !covered {
         tracing::warn!(
             %path,
             "a files call named a path this instance's grant does not cover; refused"
@@ -580,32 +624,49 @@ pub(crate) async fn service_files_call(
     let Some(tree) = tree(&reach.user_id) else {
         return refused("this person's files are not open on this device".to_string());
     };
+    let done = |answer| match answer {
+        Ok(()) => RunnerHostReply::FileDone,
+        Err(message) => RunnerHostReply::FileFailed { message },
+    };
     Ok(match verb {
         RunnerFileVerb::Read { offset, length, .. } => match tree.read(&path, offset, length).await {
             Ok(data) => RunnerHostReply::FileContent { data },
             Err(message) => RunnerHostReply::FileFailed { message },
         },
-        RunnerFileVerb::Write { data, .. } => match tree.write(&path, &data).await {
-            Ok(()) => RunnerHostReply::FileDone,
-            Err(message) => RunnerHostReply::FileFailed { message },
-        },
-        RunnerFileVerb::Delete { .. } => match tree.delete(&path).await {
-            Ok(()) => RunnerHostReply::FileDone,
-            Err(message) => RunnerHostReply::FileFailed { message },
-        },
-        RunnerFileVerb::CreateDir { .. } => match tree.create_dir(&path).await {
-            Ok(()) => RunnerHostReply::FileDone,
-            Err(message) => RunnerHostReply::FileFailed { message },
-        },
+        RunnerFileVerb::Write { data, .. } => done(tree.write(&path, &data).await),
+        RunnerFileVerb::Replace { data, .. } => done(tree.replace(&path, &data).await),
+        RunnerFileVerb::Delete { .. } => done(tree.delete(&path).await),
+        RunnerFileVerb::DeleteDir { .. } => done(tree.delete_dir(&path).await),
+        RunnerFileVerb::CreateDir { .. } => done(tree.create_dir(&path).await),
         // One more than is asked for, which says whether the page is the last.
         RunnerFileVerb::List { after, limit, .. } => match tree.list(&path, after.as_deref(), limit as usize + 1).await {
-            Ok(entries) => listing(entries, limit as usize)?,
+            Ok(entries) => {
+                listing(entries, limit as usize, |entries, more| RunnerHostReply::FileEntries { entries, more })?
+            }
             Err(message) => RunnerHostReply::FileFailed { message },
         },
         RunnerFileVerb::Kind { .. } => match tree.kind(&path).await {
             Ok(kind) => RunnerHostReply::FileKind { kind },
             Err(message) => RunnerHostReply::FileFailed { message },
         },
+        RunnerFileVerb::ListDeleted { after, limit } => {
+            let mut entries = match tree.deleted().await {
+                Ok(entries) => entries,
+                Err(message) => return refused(message),
+            };
+            if let Some(after) = after {
+                let Some(at) = entries.iter().position(|file| file.id == after) else {
+                    return refused("not found".to_string());
+                };
+                entries.drain(..=at);
+            }
+            listing(entries, limit as usize, |entries, more| RunnerHostReply::FileDeleted { entries, more })?
+        }
+        RunnerFileVerb::PutBack { other_name: Some(name), .. } if !kotton_schemas::is_one_name(&name) => {
+            return refused("the other name is not one name in a folder".to_string())
+        }
+        RunnerFileVerb::PutBack { id, other_name } => done(tree.put_back(&id, other_name.as_deref()).await),
+        RunnerFileVerb::DeleteNow { id } => done(tree.delete_now(&id).await),
     })
 }
 
@@ -957,7 +1018,7 @@ const MAX_FILE_READ: usize = 4 * 1024 * 1024;
 /// Cap on the entries one listing asks for.
 const MAX_FILE_LISTING: usize = 1024;
 /// Cap on the bytes of a path an app passes ([`PersonalReach::longest_path`]).
-const MAX_FILE_PATH: usize = 4096;
+pub const MAX_FILE_PATH: usize = 4096;
 /// Cap on the bytes kept of a runner's stderr: all a one-op runner writes, and all
 /// a long-lived one writes over its life. The runner passes on at most a quarter
 /// of this from its app (`APP_STDERR_MAX`), which leaves room for its own lines.
@@ -8041,7 +8102,7 @@ mod files_call_tests {
     };
     use kotton_schemas::{CapabilityGrant, CapabilityKind};
     use kotton_wire::runner::{
-        RunnerDirEntry, RunnerFileVerb, RunnerHostReply, RunnerInput, RunnerMessage, RunnerOp, RunnerPathKind,
+        RunnerDeletedEntry, RunnerDirEntry, RunnerFileVerb, RunnerHostReply, RunnerInput, RunnerMessage, RunnerOp, RunnerPathKind,
     };
     use kotton_wire::GrantEnvelope;
     use std::sync::{Arc, Mutex};
@@ -8054,11 +8115,12 @@ mod files_call_tests {
         asked: Mutex<Vec<String>>,
         file: Vec<u8>,
         folder: Vec<RunnerDirEntry>,
+        deleted: Vec<RunnerDeletedEntry>,
     }
 
     impl Default for Spy {
         fn default() -> Self {
-            Self { asked: Mutex::default(), file: b"sealed bytes".to_vec(), folder: vec![] }
+            Self { asked: Mutex::default(), file: b"sealed bytes".to_vec(), folder: vec![], deleted: vec![] }
         }
     }
 
@@ -8088,6 +8150,26 @@ mod files_call_tests {
         async fn kind(&self, path: &str) -> Result<Option<RunnerPathKind>, String> {
             self.asked.lock().unwrap().push(format!("kind {path}"));
             Ok(Some(RunnerPathKind::Dir))
+        }
+        async fn replace(&self, path: &str, _: &[u8]) -> Result<(), String> {
+            self.asked.lock().unwrap().push(format!("replace {path}"));
+            Ok(())
+        }
+        async fn delete_dir(&self, path: &str) -> Result<(), String> {
+            self.asked.lock().unwrap().push(format!("delete-dir {path}"));
+            Ok(())
+        }
+        async fn deleted(&self) -> Result<Vec<RunnerDeletedEntry>, String> {
+            self.asked.lock().unwrap().push("deleted".to_string());
+            Ok(self.deleted.clone())
+        }
+        async fn put_back(&self, id: &str, other_name: Option<&str>) -> Result<(), String> {
+            self.asked.lock().unwrap().push(format!("put-back {id} {other_name:?}"));
+            Ok(())
+        }
+        async fn delete_now(&self, id: &str) -> Result<(), String> {
+            self.asked.lock().unwrap().push(format!("delete-now {id}"));
+            Ok(())
         }
     }
 
@@ -8182,7 +8264,9 @@ mod files_call_tests {
                 [
                     RunnerFileVerb::Read { path: path.clone(), offset: 0, length: 1 },
                     RunnerFileVerb::Write { path: path.clone(), data: vec![] },
+                    RunnerFileVerb::Replace { path: path.clone(), data: vec![] },
                     RunnerFileVerb::Delete { path: path.clone() },
+                    RunnerFileVerb::DeleteDir { path: path.clone() },
                     RunnerFileVerb::CreateDir { path: path.clone() },
                     RunnerFileVerb::List { path: path.clone(), after: None, limit: 1 },
                     RunnerFileVerb::Kind { path },
@@ -8345,7 +8429,7 @@ mod files_call_tests {
         );
     }
 
-    /// **A folder is made only inside the grant, at the path the store will
+    /// **A folder is made, and deleted, only inside the grant, at the path the store will
     /// resolve** (`TASK-the-files-world-cannot-make-a-folder`). The daemon's
     /// check is the same one `write` passes — write authority over the
     /// canonical path — so a `create-dir` reaches nothing a `write` cannot:
@@ -8368,6 +8452,8 @@ mod files_call_tests {
         .await
         .unwrap();
         assert_eq!(made, RunnerHostReply::FileDone);
+        let deleted = ask(RunnerFileVerb::DeleteDir { path: "/documents/trip/../trip".into() }, Some(&reach), &spy);
+        assert_eq!(deleted.await.unwrap(), RunnerHostReply::FileDone);
         for outside in [
             "/documents/../photos/trip",
             "/documents/..\\photos",
@@ -8375,18 +8461,22 @@ mod files_call_tests {
             "/documents-private/trip",
             "/",
         ] {
-            let answer = ask(RunnerFileVerb::CreateDir { path: outside.into() }, Some(&reach), &spy)
-                .await
-                .unwrap();
-            assert!(
-                matches!(&answer, RunnerHostReply::FileFailed { message } if message.starts_with("permission denied")),
-                "{outside} was not refused: {answer:?}"
-            );
+            for verb in [
+                RunnerFileVerb::CreateDir { path: outside.into() },
+                RunnerFileVerb::DeleteDir { path: outside.into() },
+                RunnerFileVerb::Replace { path: outside.into(), data: vec![] },
+            ] {
+                let answer = ask(verb, Some(&reach), &spy).await.unwrap();
+                assert!(
+                    matches!(&answer, RunnerHostReply::FileFailed { message } if message.starts_with("permission denied")),
+                    "{outside} was not refused: {answer:?}"
+                );
+            }
         }
         assert_eq!(
             spy.asked.lock().unwrap().clone(),
-            vec!["create-dir /documents/trip".to_string()],
-            "the tree was asked to make a folder the grant does not cover"
+            vec!["create-dir /documents/trip".to_string(), "delete-dir /documents/trip".to_string()],
+            "the tree was asked for a folder the grant does not cover"
         );
     }
 
@@ -8405,6 +8495,8 @@ mod files_call_tests {
         assert_eq!(listed, RunnerHostReply::FileEntries { entries: vec![], more: false });
         for verb in [
             RunnerFileVerb::Write { path: "/mine.md".into(), data: b"x".to_vec() },
+            RunnerFileVerb::Replace { path: "/mine.md".into(), data: b"x".to_vec() },
+            RunnerFileVerb::DeleteDir { path: "/trip".into() },
             RunnerFileVerb::Delete { path: "/mine.md".into() },
             RunnerFileVerb::CreateDir { path: "/trip".into() },
         ] {
@@ -8415,6 +8507,109 @@ mod files_call_tests {
             );
         }
         assert_eq!(spy.asked.lock().unwrap().clone(), vec!["list /".to_string()]);
+    }
+
+    fn deleted(id: &str, name: String) -> RunnerDeletedEntry {
+        RunnerDeletedEntry { id: id.to_string(), name, size: 1, deleted: 7, expires: 9 }
+    }
+
+    /// The three verbs that name no path.
+    fn of_what_was_deleted() -> [RunnerFileVerb; 5] {
+        [
+            RunnerFileVerb::ListDeleted { after: None, limit: 9 },
+            RunnerFileVerb::ListDeleted { after: Some("del-1".into()), limit: 9 },
+            RunnerFileVerb::PutBack { id: "del-1".into(), other_name: None },
+            RunnerFileVerb::PutBack { id: "del-1".into(), other_name: Some("b.md".into()) },
+            RunnerFileVerb::DeleteNow { id: "del-1".into() },
+        ]
+    }
+
+    /// **What was deleted is answered for a grant to read and to write the whole tree, and for
+    /// no other.** Any other is refused in the same words whether or not anything was deleted,
+    /// and the tree is not asked.
+    #[tokio::test]
+    async fn what_was_deleted_is_answered_for_a_grant_on_the_whole_tree_alone() {
+        let granted = |grants| PersonalReach::of(APP, Some("owner"), &input(grants, vec![])).unwrap();
+        let on = |kind, path| CapabilityGrant::vfs(kind, path);
+        let kept = || Arc::new(Spy { deleted: vec![deleted("del-1", "notes/a.md".into())], ..Spy::default() });
+        for grants in [
+            vec![],
+            vec![on(CapabilityKind::Read, "/")],
+            vec![on(CapabilityKind::Write, "/")],
+            vec![on(CapabilityKind::Read, "/"), on(CapabilityKind::Write, "/notes")],
+            vec![on(CapabilityKind::Read, "/notes"), on(CapabilityKind::Write, "/")],
+            vec![on(CapabilityKind::Read, "/notes"), on(CapabilityKind::Write, "/notes")],
+        ] {
+            let reach = granted(grants.clone());
+            for verb in of_what_was_deleted() {
+                let (some, none) = (kept(), Arc::new(Spy::default()));
+                let answer = ask(verb.clone(), Some(&reach), &some).await.unwrap();
+                assert!(
+                    matches!(&answer, RunnerHostReply::FileFailed { message } if message.starts_with("permission denied")),
+                    "{grants:?} {verb:?}: {answer:?}"
+                );
+                assert_eq!(answer, ask(verb, Some(&reach), &none).await.unwrap());
+                assert!(some.asked.lock().unwrap().is_empty() && none.asked.lock().unwrap().is_empty());
+            }
+        }
+        let spy = kept();
+        for verb in of_what_was_deleted() {
+            let answer = ask(verb, Some(&both("/")), &spy).await.unwrap();
+            assert!(!matches!(answer, RunnerHostReply::FileFailed { .. }), "{answer:?}");
+        }
+        assert_eq!(
+            *spy.asked.lock().unwrap(),
+            ["deleted", "deleted", "put-back del-1 None", "put-back del-1 Some(\"b.md\")", "delete-now del-1"]
+        );
+    }
+
+    /// **The other name a file is put back under stays in its folder**: one that is not one
+    /// name, or is over the cap on a path, does not reach the tree.
+    #[tokio::test]
+    async fn a_file_is_put_back_under_one_name_only() {
+        let reach = both("/");
+        let spy = Arc::new(Spy::default());
+        let back = |name: &str| RunnerFileVerb::PutBack { id: "del-1".into(), other_name: Some(name.into()) };
+        for name in ["", ".", "..", "/a", "a/b", "../a", "..\\a", "a\\b", "a/"] {
+            let answer = ask(back(name), Some(&reach), &spy).await.unwrap();
+            assert!(matches!(answer, RunnerHostReply::FileFailed { .. }), "{name}: {answer:?}");
+        }
+        names_the_cap(ask(back(&"a".repeat(MAX_FILE_PATH + 1)), Some(&reach), &spy).await.unwrap(), MAX_FILE_PATH);
+        assert!(spy.asked.lock().unwrap().is_empty());
+    }
+
+    /// **What was deleted lists whole in pages, each no larger than its cap on the wire**, and
+    /// a page after a file no longer kept is refused by name.
+    #[tokio::test]
+    async fn what_was_deleted_is_listed_whole_in_pages() {
+        let reach = both("/");
+        let long = "\u{1}".repeat(4000);
+        let kept: Vec<_> = (0..MAX_FILE_LISTING).map(|n| deleted(&format!("del-{n}"), format!("{n}{long}"))).collect();
+        let spy = Arc::new(Spy { deleted: kept.clone(), ..Spy::default() });
+        let list = |after, limit: usize| RunnerFileVerb::ListDeleted { after, limit: limit as u32 };
+        let mut whole: Vec<RunnerDeletedEntry> = Vec::new();
+        let mut pages = 0;
+        loop {
+            let after = whole.last().map(|file| file.id.clone());
+            let reply = ask(list(after, MAX_FILE_LISTING), Some(&reach), &spy).await.unwrap();
+            let line = runner_frame(&RunnerMessage { op: RunnerOp::HostReply { reply: reply.clone() } }).unwrap();
+            assert!(line.unwrap().len() <= MAX_FILE_READ, "a page is over its cap on the wire");
+            let RunnerHostReply::FileDeleted { entries, more } = reply else { panic!("not a listing: {reply:?}") };
+            assert!(!entries.is_empty());
+            whole.extend(entries);
+            pages += 1;
+            if !more {
+                break;
+            }
+        }
+        assert!(pages > 1, "it was one page");
+        assert!(whole == kept, "the pages are not what was deleted");
+
+        let gone = ask(list(Some("del-x".into()), 1), Some(&reach), &spy).await.unwrap();
+        assert_eq!(gone, RunnerHostReply::FileFailed { message: "not found".into() });
+        for limit in [0, MAX_FILE_LISTING + 1] {
+            names_the_cap(ask(list(None, limit), Some(&reach), &spy).await.unwrap(), MAX_FILE_LISTING);
+        }
     }
 
     /// **The envelopes decide when there are any**, as they do in the sandbox:
@@ -8475,6 +8670,8 @@ mod files_call_tests {
             RunnerFileVerb::Kind { path: "/".into() },
             RunnerFileVerb::Read { path: "/records/RFC-0088.md".into(), offset: 0, length: 99 },
             RunnerFileVerb::Write { path: "/a.md".into(), data: b"x".to_vec() },
+            RunnerFileVerb::Replace { path: "/a.md".into(), data: b"x".to_vec() },
+            RunnerFileVerb::DeleteDir { path: "/trip".into() },
             RunnerFileVerb::Delete { path: "/a.md".into() },
             RunnerFileVerb::CreateDir { path: "/trip".into() },
         ] {

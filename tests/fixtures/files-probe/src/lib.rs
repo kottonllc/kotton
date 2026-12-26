@@ -14,6 +14,10 @@
 //!
 //! `lists` is there only where a listing was asked for. At each input event it asks all of it
 //! again, of the directories it was handed at its launch, and commits that report too.
+//!
+//! An argument named as one of [`ACTS`] changes something, or lists what was deleted. Each is done
+//! once, at the launch, before anything is read or listed, in the order they were given and of the
+//! first directory, and `acts` in the launch's report says what each answered.
 
 wit_bindgen::generate!({
     path: "../../../core/wasm/wit/kotton-app.wit",
@@ -23,6 +27,11 @@ wit_bindgen::generate!({
 use std::cell::RefCell;
 
 use kotton::app::files::{preopens, Directory};
+
+/// The arguments that change something, and `deleted`, which lists what was. `put-back` and
+/// `delete-now` name a deleted file by where it was, and the id is looked up; one that is not
+/// listed is asked for by the name itself. `put-back` takes another name after a `>`.
+const ACTS: [&str; 6] = ["replace", "delete", "delete-dir", "deleted", "put-back", "delete-now"];
 
 /// What the probe was launched with, kept for as long as it runs. An app is told of no event on a
 /// surface it let go of.
@@ -78,20 +87,61 @@ fn list(directory: &Directory, name: &str) -> String {
     }
 }
 
+/// The id of the file deleted from `name`, or `name` where none is listed.
+fn id_of(directory: &Directory, name: &str) -> String {
+    let deleted = directory.list_deleted(None, ENTRIES).unwrap_or_default();
+    deleted.into_iter().find(|file| file.name == name).map_or(name.to_string(), |file| file.id)
+}
+
+/// What doing `act` of `name` answered.
+fn act(directory: &Directory, act: &str, name: &str) -> String {
+    let answer = match act {
+        "replace" => directory.replace_file(name, b"replaced"),
+        "delete" => directory.delete_file(name),
+        "delete-dir" => directory.delete_dir(name),
+        "delete-now" => directory.delete_now(&id_of(directory, name)),
+        "put-back" => {
+            let (name, other) = name.split_once('>').map_or((name, None), |(name, other)| (name, Some(other)));
+            directory.put_back(&id_of(directory, name), other)
+        }
+        _ => match directory.list_deleted(None, ENTRIES) {
+            Ok(files) => {
+                let names: Vec<String> = files.into_iter().map(|file| file.name).collect();
+                return format!(r#"{{"act":{act:?},"names":{names:?}}}"#);
+            }
+            Err(error) => Err(error),
+        },
+    };
+    match answer {
+        Ok(()) => format!(r#"{{"act":{act:?},"name":{name:?}}}"#),
+        Err(error) => format!(r#"{{"act":{act:?},"name":{name:?},"error":{error:?}}}"#),
+    }
+}
+
 /// `said` of each directory, for each argument named `key`.
 fn each(args: &[(String, String)], key: &str, directories: &[Directory], said: fn(&Directory, &str) -> String) -> Vec<String> {
     let names = args.iter().filter(|(asked, _)| asked == key);
     names.flat_map(|(_, name)| directories.iter().map(move |d| said(d, name))).collect()
 }
 
-/// Ask everything `args` names of `directories`, and commit what each answered to `surface`.
-fn report(surface: &Surface, args: &[(String, String)], directories: &[Directory]) -> Result<(), String> {
+/// Ask everything `args` names of `directories`, and commit what each answered to `surface`, with
+/// what each of `acts` did.
+fn report(
+    surface: &Surface,
+    args: &[(String, String)],
+    directories: &[Directory],
+    acts: &[String],
+) -> Result<(), String> {
     let reads = each(args, "read", directories, read).join(",");
     let lists = match each(args, "list", directories, list).join(",") {
         none if none.is_empty() => none,
         lists => format!(r#","lists":[{lists}]"#),
     };
-    let report = format!(r#"{{"directories":{},"reads":[{reads}]{lists}}}"#, directories.len());
+    let acts = match acts.join(",") {
+        none if none.is_empty() => none,
+        acts => format!(r#","acts":[{acts}]"#),
+    };
+    let report = format!(r#"{{"directories":{},"reads":[{reads}]{lists}{acts}}}"#, directories.len());
 
     let mut patch = vec![0x00];
     patch.extend_from_slice(report.as_bytes());
@@ -101,7 +151,10 @@ fn report(surface: &Surface, args: &[(String, String)], directories: &[Directory
 impl Guest for FilesProbe {
     fn on_launch(first_surface: Surface, args: Vec<(String, String)>) -> Result<(), String> {
         let directories = preopens();
-        report(&first_surface, &args, &directories)?;
+        let asked = args.iter().filter(|(asked, _)| ACTS.contains(&asked.as_str()));
+        let acts: Vec<String> =
+            asked.filter_map(|(asked, name)| Some(act(directories.first()?, asked, name))).collect();
+        report(&first_surface, &args, &directories, &acts)?;
         LAUNCHED.set(Some(Launched { _surface: first_surface, args, directories }));
         Ok(())
     }
@@ -109,7 +162,7 @@ impl Guest for FilesProbe {
     fn on_input(surface: &Surface, _event: InputEvent) {
         LAUNCHED.with_borrow(|launched| {
             if let Some(launched) = launched {
-                let _ = report(surface, &launched.args, &launched.directories);
+                let _ = report(surface, &launched.args, &launched.directories, &[]);
             }
         });
     }
