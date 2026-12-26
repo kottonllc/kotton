@@ -63,17 +63,15 @@ pub async fn get_wasm_hash(db: &Arc<SqlitePool>, app_id: &str) -> io::Result<Opt
 }
 
 /// Delete an app's row and everything else recorded under its id, all or none: its grants and
-/// how long each lasts, that it was given any while it shipped, its schema grants, the schemas it
-/// handles, and its roles.
+/// how long each lasts, its schema grants, the schemas it handles, and its roles.
+///
+/// What stays is that the person was given grants for an app that ships under the id
+/// ([`shipped_was_given`]): that is of the body beside the daemon, which an uninstall does not
+/// remove, and without it a later opening would give again what the person took back.
 pub async fn delete_app(db: &Arc<SqlitePool>, app_id: &str) -> io::Result<()> {
     let mut tx = db.begin().await.map_err(db_err)?;
     grant_db::delete_envelopes_for_app(&mut *tx, app_id).await?;
     grant_db::delete_lifetimes_for_app(&mut *tx, app_id).await?;
-    sqlx::query("DELETE FROM shipped_apps_given WHERE app_id = ?")
-        .bind(app_id)
-        .execute(&mut *tx)
-        .await
-        .map_err(db_err)?;
     schema_grants_db::delete_all_for_app(&mut *tx, app_id).await?;
     handler_registry_db::delete_all_for_app(&mut *tx, app_id).await?;
     role_db::delete_all_for_app(&mut *tx, app_id).await?;
@@ -115,7 +113,7 @@ pub async fn give_shipped(db: &Arc<SqlitePool>, app_id: &str, envelope: &GrantEn
 }
 
 /// Whether the person was ever given grants for the app that ships as `app_id`, whatever has
-/// become of them since.
+/// become of them since and whatever was installed and uninstalled under the id.
 pub async fn shipped_was_given(db: &Arc<SqlitePool>, app_id: &str) -> io::Result<bool> {
     sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM shipped_apps_given WHERE app_id = ?)")
         .bind(app_id)

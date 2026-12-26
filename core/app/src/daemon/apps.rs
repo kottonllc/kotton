@@ -1509,16 +1509,38 @@ pub fn approval_of(
 /// A file grant is judged against the shapes the manifest declared and not the paths, because a
 /// person is invited to move where one points; everything else is judged exactly. See
 /// `is_admissible_for` for what that gives up and what it keeps.
-fn refuse_a_wider_approval(manifest: &AppManifest, approved: &ApprovedCapabilities) -> io::Result<()> {
+///
+/// What a first opening gives is held to the same, and `given_by` is which of the two the refusal
+/// names: at an opening nothing was approved and nothing was being installed.
+fn refuse_a_wider_approval(
+    manifest: &AppManifest,
+    approved: &ApprovedCapabilities,
+    given_by: GivenBy,
+) -> io::Result<()> {
     let requested: Vec<_> = manifest.capabilities.iter().cloned().collect();
     if approved.is_admissible_for(&requested, &manifest.vfs_shapes()) {
         return Ok(());
     }
-    Err(io::Error::other(format!(
-        "install refused: {} was approved for a capability it never declared — \
-         the daemon signs only shapes the manifest asked for, however they are bound",
-        manifest.app_id()
-    )))
+    let app_id = manifest.app_id();
+    Err(io::Error::other(match given_by {
+        GivenBy::Approval => format!(
+            "install refused: {app_id} was approved for a capability it never declared — \
+             the daemon signs only shapes the manifest asked for, however they are bound"
+        ),
+        GivenBy::Opening => format!(
+            "opening refused: the manifest of {app_id} asks for more than the shapes it declares, \
+             and the daemon signs nothing beyond them"
+        ),
+    }))
+}
+
+/// What gives an app its grants.
+#[derive(Clone, Copy)]
+enum GivenBy {
+    /// The person's approval, at an install or of an app that ships.
+    Approval,
+    /// The first opening of an app that ships.
+    Opening,
 }
 
 /// The folder of the app that ships as `app_id`, to say what it asks and to give it that.
@@ -1570,7 +1592,7 @@ pub async fn app_shipped_approve(
     let dir = shipped_to_give(user_db, shipped_apps, &app_id).await?;
     let (manifest_toml, manifest) = shipped_manifest(&dir, &app_id).await?;
     let approved = approval_of(&manifest_toml, approved, &bindings)?;
-    give_shipped(user_db, base, user_id, &manifest, &approved, secrets).await?;
+    give_shipped(user_db, base, user_id, &manifest, &approved, secrets, GivenBy::Approval).await?;
     Ok(UserResponse::AppInstalled {
         app_id,
         name: manifest.app.name.clone(),
@@ -1592,9 +1614,10 @@ async fn give_shipped(
     manifest: &AppManifest,
     approved: &ApprovedCapabilities,
     secrets: &dyn SecretsStore,
+    given_by: GivenBy,
 ) -> io::Result<()> {
     let app_id = manifest.app_id();
-    refuse_a_wider_approval(manifest, approved)?;
+    refuse_a_wider_approval(manifest, approved, given_by)?;
     let grants = approved.grants().to_vec();
     let envelope = build_signed_envelope(base, user_id, app_id, grants, secrets, GrantLifetime::UntilRevoked)
         .ok_or_else(|| io::Error::other(format!("{app_id} was given nothing: your key is not here to sign the grant")))?;
@@ -1605,7 +1628,8 @@ async fn give_shipped(
 
 /// Give the app that ships with Kotton as `manifest` all that it asks, without a question, where
 /// the person was never given anything for its id. Where they were, by an opening or by their own
-/// approval, this gives nothing: what they took back stays taken back.
+/// approval, this gives nothing: what they took back stays taken back. Called only for an opening
+/// the person asks for ([`AskedBy::is_the_person`]).
 async fn give_at_first_opening(
     user_db: &Arc<SqlitePool>,
     base: &Path,
@@ -1618,7 +1642,7 @@ async fn give_at_first_opening(
         return Ok(());
     }
     let asked = ApprovedCapabilities::approved_by_user(manifest.capabilities.iter().cloned().collect());
-    give_shipped(user_db, base, user_id, manifest, &asked, secrets).await
+    give_shipped(user_db, base, user_id, manifest, &asked, secrets, GivenBy::Opening).await
 }
 
 /// Held by a giving to an app that ships, an install, the registering of a bundle and an
@@ -1682,7 +1706,7 @@ pub async fn app_install(
     // Refused before anything is written, so a caller cannot use a rejected install to leave a
     // half-installed app behind.
     refuse_over_a_shipped_app(shipped_apps, &app_id).await?;
-    refuse_a_wider_approval(&manifest, &approved)?;
+    refuse_a_wider_approval(&manifest, &approved, GivenBy::Approval)?;
 
     // Compute BLAKE3 hash of the WASM binary — this is the content-addressed identity.
     let wasm_hash = hex::encode(blake3::hash(&wasm_bytes).as_bytes());
@@ -2306,7 +2330,8 @@ async fn rebind_legacy_envelopes(
 /// Removes the app's data, then its `app_registry` row with everything else recorded under its id
 /// in one transaction ([`ardb::delete_app`]), then its WASM file and manifest. If the data or
 /// what is recorded cannot be removed the app is still installed, and the uninstall can be asked
-/// for again. So an uninstall that takes the row leaves nothing the app was given under the id.
+/// for again. So an uninstall that takes the row leaves the app no grant under the id. That one
+/// which ships under it was given its own stays recorded, so its next opening is no first one.
 pub async fn app_uninstall(
     user_db: &Arc<SqlitePool>,
     base: &Path,
@@ -2378,6 +2403,14 @@ impl<'a> AskedBy<'a> {
             Self::App(started) | Self::Desk(started) => Some(started),
         }
     }
+
+    /// Whether the ask is the person's own, at the desk or at their terminal, and not an app's.
+    fn is_the_person(self) -> bool {
+        match self {
+            Self::Terminal | Self::Desk(_) => true,
+            Self::App(_) => false,
+        }
+    }
 }
 
 /// [`app_launch`], for whatever asked for it.
@@ -2418,7 +2451,7 @@ async fn launch_app(
     }
     // Not awaited here: `launch_instance` awaits it after the prior instance is
     // gone, and nothing in it runs before then.
-    let prepared = prepare_launch(host, user_db, base, app_id.clone(), body, launch_args, user_id);
+    let prepared = prepare_launch(host, user_db, base, app_id.clone(), body, launch_args, user_id, asked_by);
     launch_instance(host, live_instances, app_id, prepared, None, asked_by.started(), Some(opening))
         .await
         .map(|(response, _)| response)
@@ -2547,8 +2580,9 @@ enum PreparedLaunch {
 }
 
 /// Everything [`app_launch`] does before the spawn of `body`: mint the picked
-/// file's grant, give an app that ships what it asks where this is its first opening for the
-/// person, consume `Uses` grants, and build the [`RunnerInput`].
+/// file's grant, give an app that ships what it asks where this is the first opening the
+/// person asks for, consume `Uses` grants, and build the [`RunnerInput`].
+#[allow(clippy::too_many_arguments)]
 async fn prepare_launch(
     host: &dyn AppHost,
     user_db: &Arc<SqlitePool>,
@@ -2557,6 +2591,7 @@ async fn prepare_launch(
     body: AppBody,
     launch_args: Vec<(String, String)>,
     user_id: Option<String>,
+    asked_by: AskedBy<'_>,
 ) -> io::Result<PreparedLaunch> {
     // Nothing of this app is running ([`launch_instance`]), so a `while_open` grant still
     // here is of an instance that has ended, however it ended.
@@ -2598,9 +2633,10 @@ async fn prepare_launch(
     // runner is told what this binary declares.
     let (manifest_toml, manifest) = body.manifest(base, &app_id).await?;
 
-    // An app that ships is given what it asks at its first opening for a person. An installed
-    // one never is: what it holds is what its person approved.
-    if let (Some(_), Some(uid)) = (&body.ships_in, user_id.as_deref()) {
+    // An app that ships is given what it asks at the first opening its person asks for. One that
+    // another app asks for gives nothing and is not recorded as the first: the app opens with what
+    // it holds. An installed app is given nothing here: what it holds is what its person approved.
+    if let (Some(_), Some(uid), true) = (&body.ships_in, user_id.as_deref(), asked_by.is_the_person()) {
         give_at_first_opening(user_db, base, uid, &manifest, host.secrets()).await?;
     }
 
@@ -5545,6 +5581,18 @@ mod desk_tests {
         user_id: Option<&str>,
         keys_loaded: bool,
     ) -> (RunnerInput, Vec<(String, String)>) {
+        sent_on_an_ask(base, db, app_id, user_id, keys_loaded, AskedBy::Terminal).await
+    }
+
+    /// [`sent_on_launch`], for whatever asked for it.
+    async fn sent_on_an_ask(
+        base: &Path,
+        db: &Arc<SqlitePool>,
+        app_id: &str,
+        user_id: Option<&str>,
+        keys_loaded: bool,
+        asked_by: AskedBy<'_>,
+    ) -> (RunnerInput, Vec<(String, String)>) {
         let host = a_host(base, keys_loaded);
         let body = AppBody::to_open(db, host.shipped_apps(), app_id, false).await.expect("it opens");
         let prepared = prepare_launch(
@@ -5555,6 +5603,7 @@ mod desk_tests {
             body,
             vec![],
             user_id.map(str::to_owned),
+            asked_by,
         )
         .await
         .expect("the launch is prepared");
@@ -6068,7 +6117,7 @@ desc    = "The folder this editor reads and saves files in."
             surfaces: Default::default(),
         };
         let body = AppBody::to_open(db, host.shipped_apps(), app_id, false).await.expect("it opens");
-        prepare_launch(&host, db, tmp, app_id.to_owned(), body, args, Some(OWNER.to_owned()))
+        prepare_launch(&host, db, tmp, app_id.to_owned(), body, args, Some(OWNER.to_owned()), AskedBy::Terminal)
             .await
             .expect("the launch is prepared")
     }
@@ -7095,9 +7144,13 @@ desc    = "The folder this editor reads and saves files in."
         rows
     }
 
-    /// **An uninstall leaves nothing recorded under the id**, in any table that has one, and
-    /// another app's rows as they were. **One that fails at any table leaves every row**, the
-    /// app's own among them, and goes ahead when it is asked again.
+    /// The one table with an `app_id` that an uninstall leaves: it says that the app beside the
+    /// daemon was given grants, and that app is not the one uninstalled.
+    const STAYS: &str = "shipped_apps_given";
+
+    /// **An uninstall leaves nothing recorded under the id**, in any table that has one but
+    /// [`STAYS`], and another app's rows as they were. **One that fails at any table leaves every
+    /// row**, the app's own among them, and goes ahead when it is asked again.
     #[tokio::test]
     async fn an_uninstall_leaves_nothing_recorded_under_the_id_or_all_of_it() {
         let (tmp, db) = a_person_and_their_database().await;
@@ -7115,7 +7168,7 @@ desc    = "The folder this editor reads and saves files in."
         let (before, editors) = (rows_under(&db, LEDGER).await, rows_under(&db, EDITOR).await);
         assert!(before.values().all(|rows| *rows > 0), "a table this test records nothing in: {before:?}");
 
-        for table in before.keys() {
+        for table in before.keys().filter(|table| *table != STAYS) {
             let full = format!("CREATE TRIGGER stuck BEFORE DELETE ON {table} BEGIN SELECT RAISE(ABORT, 'stuck'); END");
             sqlx::query(&full).execute(db.as_ref()).await.unwrap();
             let failed = app_uninstall(&db, tmp.path(), LEDGER.into()).await.expect_err("a row was not removed");
@@ -7125,8 +7178,9 @@ desc    = "The folder this editor reads and saves files in."
         }
 
         app_uninstall(&db, tmp.path(), LEDGER.into()).await.expect("uninstalled");
-        let left = rows_under(&db, LEDGER).await;
-        assert!(left.values().all(|rows| *rows == 0), "{left:?}");
+        let mut left = rows_under(&db, LEDGER).await;
+        left.retain(|_, rows| *rows > 0);
+        assert_eq!(left, [(STAYS.to_owned(), 1)].into(), "what an uninstall leaves under the id");
         assert_eq!(rows_under(&db, EDITOR).await, editors);
     }
 
@@ -7207,6 +7261,82 @@ desc    = "The folder this editor reads and saves files in."
         assert!(sent.approved.is_empty() && sent.envelopes.len() == 1, "{sent:?}");
     }
 
+    /// **What was taken back stays taken back whatever was installed under the id since**: given,
+    /// revoked, and an app installed under the id and uninstalled, the next opening gives nothing.
+    #[tokio::test]
+    async fn an_uninstall_under_the_id_does_not_make_the_next_opening_the_first() {
+        let (tmp, db) = a_person_and_their_database().await;
+        the_ledger_ships(tmp.path());
+        let (sent, _) = sent_on_launch(tmp.path(), &db, LEDGER, Some(OWNER), true).await;
+        assert_eq!((sent.approved.len(), sent.envelopes.len()), (1, 1), "the first opening gives");
+        grant_db::revoke_envelope(&db, &sent.envelopes[0].id).await.unwrap();
+
+        std::fs::remove_dir_all(tmp.path().join("beside")).unwrap();
+        install_at(tmp.path(), &db, ledger("1.0.0", b"one", None), b"one", "/notes").await.expect("installed");
+        app_uninstall(&db, tmp.path(), LEDGER.into()).await.expect("uninstalled");
+        the_ledger_ships(tmp.path());
+
+        let (sent, _) = sent_on_launch(tmp.path(), &db, LEDGER, Some(OWNER), true).await;
+        assert!(sent.approved.is_empty() && sent.envelopes.is_empty(), "{sent:?}");
+        assert_eq!(recorded(&db).await, (vec![], vec![]), "what was taken back was given again");
+    }
+
+    /// **An opening another app asks for gives nothing and records nothing**, so the first the
+    /// person asks for, at the desk or at the terminal, still gives. After it an app's ask opens
+    /// the app with what it holds.
+    #[tokio::test]
+    async fn an_opening_another_app_asks_for_gives_nothing_and_is_not_the_first() {
+        let (desk, app) = (Started::new(DESK, Some(OWNER)), Started::new(EDITOR, Some(OWNER)));
+        for the_person in [AskedBy::Desk(&desk), AskedBy::Terminal] {
+            let (tmp, db) = a_person_and_their_database().await;
+            the_ledger_ships(tmp.path());
+            let live = Arc::new(LiveInstances::default());
+            let (host, at) = (a_host(tmp.path(), true), (tmp.path(), &db));
+
+            let _no_runner = ask_for(LEDGER, &host, at, &live, vec![], OWNER, AskedBy::App(&app)).await;
+            assert!(opened(&host), "an app's ask was refused");
+            assert_eq!(recorded(&db).await, (vec![], vec![]), "an app's ask gave something");
+            assert!(!ardb::shipped_was_given(&db, LEDGER).await.unwrap(), "an app's ask counted as the first");
+            let (sent, _) = sent_on_an_ask(tmp.path(), &db, LEDGER, Some(OWNER), true, AskedBy::App(&app)).await;
+            assert!(sent.approved.is_empty() && sent.envelopes.is_empty(), "{sent:?}");
+
+            let _no_runner = ask_for(LEDGER, &host, at, &live, vec![], OWNER, the_person).await;
+            let given = recorded(&db).await;
+            assert_eq!(given.1.len(), 1, "the person's ask gave nothing");
+            let (sent, _) = sent_on_an_ask(tmp.path(), &db, LEDGER, Some(OWNER), true, AskedBy::App(&app)).await;
+            assert_eq!((sent.approved.len(), sent.envelopes.len()), (1, 1), "it opens with what it holds");
+            assert_eq!(recorded(&db).await, given);
+        }
+    }
+
+    /// **A message that starts an app that ships gives it nothing**, and is not its first opening.
+    #[tokio::test]
+    async fn a_message_that_starts_an_app_that_ships_gives_it_nothing() {
+        let (tmp, db) = a_person_and_their_database().await;
+        the_ledger_ships(tmp.path());
+        let (host, live) = (a_host(tmp.path(), true), Arc::new(LiveInstances::default()));
+        let started = app_message(&host, &db, tmp.path(), live, LEDGER.into(), "hi".into(), Some(OWNER.into())).await;
+        assert!(started.is_err(), "there is no runner to start: {started:?}");
+        assert_eq!(recorded(&db).await, (vec![], vec![]), "a message gave something");
+        assert!(!ardb::shipped_was_given(&db, LEDGER).await.unwrap(), "a message counted as the first opening");
+    }
+
+    /// **Two openings at once give once.** Both are at the giving together, without the lock that
+    /// [`launch_app`] holds over them, and every grant that is stored is counted.
+    #[tokio::test]
+    async fn two_openings_at_once_give_once() {
+        let (tmp, db) = a_person_and_their_database().await;
+        let manifest = AppManifest::from_toml(&ledger("1.0.0", b"ships", None)).unwrap();
+        let count = "CREATE TABLE stored (id TEXT); CREATE TRIGGER counted AFTER INSERT ON app_grant_envelopes \
+                     BEGIN INSERT INTO stored VALUES (NEW.app_id); END";
+        sqlx::raw_sql(count).execute(db.as_ref()).await.unwrap();
+        let give = || give_at_first_opening(&db, tmp.path(), OWNER, &manifest, &OneKey);
+        let (one, other) = tokio::join!(give(), give());
+        one.and(other).expect("neither opening is refused");
+        let stored: Vec<String> = sqlx::query_scalar("SELECT id FROM stored").fetch_all(db.as_ref()).await.unwrap();
+        assert_eq!(stored, [LEDGER], "it was not given exactly once");
+    }
+
     /// **What was given to an app that ships before the giving was recorded counts as given**, and
     /// what an installed app holds does not.
     #[tokio::test]
@@ -7239,7 +7369,7 @@ desc    = "The folder this editor reads and saves files in."
         let no_key = || LaunchHost { secrets: Box::new(NoSecrets), ..a_host(tmp.path(), true) };
         let any = || a_host(tmp.path(), true);
         for (toml, host, stuck, why) in [
-            (&twice, any(), false, "never declared"),
+            (&twice, any(), false, "opening refused: the manifest of"),
             (&kept, any(), false, "kept from every app"),
             (&good, no_key(), false, "your key is not here"),
             (&good, any(), true, "stuck"),

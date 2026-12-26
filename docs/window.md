@@ -188,7 +188,9 @@ executable are an app of the system's, trusted as far as the executable is and s
 It opens for a person with no install step, and it holds what that person's grants for its id
 give. Nothing is installed over an id that ships.
 
-**Its first opening for a person gives it what its manifest asks, and asks them nothing.** What
+**Its first opening for a person gives it what its manifest asks, and asks them nothing.** An
+opening is the person's when they ask for it at the desk or at the terminal. One that another app
+asks for is not the first: it gives nothing, and the app opens with what it already holds. What
 is recorded is an ordinary grant of theirs, signed with their key, that lasts until they take it
 back: `kotton app grants <id>` lists it and `kotton grant revoke` takes it back like any other.
 That happens once for each person and id. A grant taken back is not given again by a later
@@ -208,7 +210,8 @@ app a person installed is opened from their terminal, or by another app whose gr
 the person: the terminal and the daemon's log say that `kotton app rm <id>` uninstalls the
 installed one. That takes its data and everything it was given under the id (its grants, those
 over schemas among them, the schemas it handles and its roles), and the one that ships opens with
-none of it.
+none of it. One record stays under the id through an uninstall: that the app that ships was given
+grants, where it was. Its first opening is then behind it, whatever was installed there since.
 
 ## Built today
 
