@@ -129,8 +129,9 @@ impl DeviceDaemon {
                 // that only the next launch of the app would end. That is a statement about
                 // an app with nothing left on screen, and that is what is checked here.
                 let mut live = self.live_instances.lock().await;
-                let gone = match live.get(&app_id) {
-                    Some(instance) => instance.surfaces().await.is_empty(),
+                let held = live.get(&app_id).map(|instance| instance.surfaces());
+                let gone = match held {
+                    Some(held) => held.await.is_empty(),
                     // Nothing live to ask. One that was still starting ends here, under the lock
                     // its launch would keep it under, and is not kept; the grant sweep below
                     // runs whatever there was.

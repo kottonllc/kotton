@@ -31,6 +31,7 @@ use kotton_wire::{GrantEnvelope, GrantLifetime};
 use kotton_wire::{RunnerInput, RunnerMessage, RunnerOp, RunnerOutput};
 use kotton_wire::{SurfaceHandle, SurfaceRole, MAX_SURFACES_PER_INSTANCE};
 use sqlx::SqlitePool;
+use std::future::Future;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -777,8 +778,12 @@ impl LongLivedInstance {
     }
 
     /// Every surface it holds, launch surface first. None once it is over.
-    pub async fn surfaces(&self) -> Vec<SurfaceHandle> {
-        self.started.held().await.map(|held| held.clone()).unwrap_or_default()
+    ///
+    /// The wait borrows nothing of the instance, whose process handle no two threads share on
+    /// Windows.
+    pub fn surfaces(&self) -> impl Future<Output = Vec<SurfaceHandle>> + Send + use<> {
+        let started = Arc::clone(&self.started);
+        async move { started.held().await.map(|held| held.clone()).unwrap_or_default() }
     }
 
     /// The user this instance was launched for, or `None` for one launched for
@@ -2157,7 +2162,7 @@ async fn launch_instance(
     host: &dyn AppHost,
     live_instances: Arc<LiveInstances>,
     app_id: String,
-    prepare: impl std::future::Future<Output = io::Result<PreparedLaunch>>,
+    prepare: impl Future<Output = io::Result<PreparedLaunch>>,
     occupant: Option<&dyn OccupantHost>,
     asked_by: Option<&Started>,
 ) -> io::Result<(UserResponse, Option<Arc<Started>>)> {
