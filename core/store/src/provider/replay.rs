@@ -1036,8 +1036,96 @@ mod tests {
         let mut entries = of(&["A", "B", "A", "B"]);
         entries.push(write("f", "B", None, 10));
         let s = replayed(&one_each(entries));
-        let mut held = s.current.values().chain(s.conflicts.values().flatten());
-        assert!(held.any(|v| v.digest.as_deref() == Some("B")), "the last write is nowhere: {:?}", s.current["f"]);
+        assert_eq!(s.current["f"].digest.as_deref(), Some("B"), "the last write does not show");
+    }
+
+    /// The second an act by the clock's `at` is stamped with by a device that
+    /// has seen `log`, of one path (`crate::packed`'s `stamp`).
+    fn after_all(log: &[(SegmentName, Segment)], at: u64) -> u64 {
+        let newest = log.iter().flat_map(|(_, s)| &s.entries).map(Entry::at).max();
+        newest.map_or(at, |newest| at.max(newest + 1))
+    }
+
+    /// Over histories of one path by three devices that exchange what they
+    /// have made now and then, each acting on what it shows of what it has
+    /// seen, with clocks up to 30 seconds apart, and each stamping as the store
+    /// does, a write that no act was made after seeing shows, or is kept as a
+    /// conflict or among the deleted files:
+    ///
+    /// - where nobody else wrote its contents at the path;
+    /// - where its writer had seen every other act and some entry names a
+    ///   delete, whoever wrote what.
+    ///
+    /// Of contents two devices wrote with neither having seen the other's, an
+    /// entry that names them supersedes both: it names contents, and not which
+    /// write of them it saw.
+    #[test]
+    fn over_histories_made_apart_a_write_nobody_wrote_over_is_kept() {
+        use rand::{rngs::StdRng, seq::SliceRandom, Rng, SeedableRng};
+        let mut rng = StdRng::seed_from_u64(1161);
+        let writers = ["did:a", "did:b", "did:c"];
+        for run in 0..20_000 {
+            let clocks: Vec<i64> = writers.iter().map(|_| if run % 2 == 0 { 0 } else { rng.gen_range(-30..=30) }).collect();
+            let mut now = 1000i64;
+            let mut log: Vec<(SegmentName, Segment)> = Vec::new();
+            // What each device has seen, by place in `log`, and what some act
+            // was made after seeing.
+            let mut seen: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); writers.len()];
+            let mut built_on: BTreeSet<usize> = BTreeSet::new();
+            for seq in 1..=rng.gen_range(3..10u64) {
+                now += if rng.gen_bool(0.5) { 0 } else { rng.gen_range(1..=20) };
+                let who = rng.gen_range(0..writers.len());
+                if rng.gen_bool(0.4) {
+                    let theirs = seen[rng.gen_range(0..writers.len())].clone();
+                    seen[who].extend(theirs);
+                }
+                let view: Vec<_> = seen[who].iter().map(|&i| log[i].clone()).collect();
+                let at = after_all(&view, (now + clocks[who]) as u64);
+                let state = replay(&view);
+                let shown = state.current.get("f").and_then(|v| v.digest.clone());
+                let kept = state.deleted.get("f").cloned().unwrap_or_default();
+                let entry = match (rng.gen_range(0..6), &shown, kept.choose(&mut rng)) {
+                    (0 | 1, Some(content), _) => delete("f", Some(content), at),
+                    (0 | 1, None, Some(d)) => write("f", d.parent.as_deref().unwrap(), Some(&d.id), at),
+                    (2, _, Some(d)) => delete("f", Some(&d.id), at),
+                    _ => {
+                        let parent = shown.clone().or(kept.first().map(|d| d.id.clone()));
+                        write("f", ["d1", "d2", "d3"][rng.gen_range(0..3)], parent.as_deref(), at)
+                    }
+                };
+                built_on.extend(&seen[who]);
+                seen[who].insert(log.len());
+                log.push(seg(writers[who], seq, vec![entry]));
+            }
+            let s = replayed(&log);
+            let deleted = s.deleted.get("f").into_iter().flatten().filter_map(|v| v.parent.as_deref());
+            let held: BTreeSet<&str> = s
+                .current
+                .values()
+                .chain(s.conflicts.values().flatten())
+                .filter_map(|v| v.digest.as_deref())
+                .chain(deleted)
+                .collect();
+            let contents = |i: usize| match &log[i].1.entries[0] {
+                Entry::ObjectWrite { digest, .. } => Some(digest.as_str()),
+                _ => None,
+            };
+            let last = log.len() - 1;
+            let last_saw_all = seen.iter().any(|seen| seen.contains(&last) && seen.len() == log.len());
+            let names_a_delete = log.iter().any(|(_, s)| match &s.entries[0] {
+                Entry::ObjectWrite { parent, .. } | Entry::ObjectDelete { parent, .. } => {
+                    parent.as_deref().is_some_and(is_delete_id)
+                }
+                Entry::Record { .. } => false,
+            });
+            for i in (0..log.len()).filter(|i| !built_on.contains(i)) {
+                let Some(content) = contents(i) else { continue };
+                let written_once = (0..log.len()).filter(|&j| contents(j) == Some(content)).count() == 1;
+                if written_once || (i == last && last_saw_all && names_a_delete) {
+                    assert!(held.contains(content), "run {run}: dropped {content}, act {i} of {log:?}");
+                }
+            }
+        }
     }
 
     /// Over histories of one path by two devices, each act made after seeing
@@ -1051,7 +1139,9 @@ mod tests {
     /// - where the clocks agree and no two acts share a second, the last act
     ///   is not dropped;
     /// - where one device made every act and none is folded, the last act
-    ///   shows, whatever shares a second.
+    ///   shows, whatever shares a second;
+    /// - where each act is stamped after every one before it, as the store
+    ///   stamps them, the last act is not dropped, whatever the clocks say.
     #[test]
     fn over_histories_that_name_deletes_no_order_matters_and_nothing_held_is_dropped() {
         use rand::{rngs::StdRng, seq::SliceRandom, Rng, SeedableRng};
@@ -1061,6 +1151,7 @@ mod tests {
             let apart = if agree { 0 } else { rng.gen_range(-30i64..=30) };
             let share_a_second = rng.gen_bool(0.5);
             let one_device = rng.gen_bool(0.4);
+            let stamped = rng.gen_bool(0.5);
             let mut now = 1000i64;
             let mut held: Option<&str> = None;
             let mut kept: Vec<(&str, u64)> = Vec::new();
@@ -1078,6 +1169,9 @@ mod tests {
                     false => *[("did:a", 0), ("did:b", apart)].choose(&mut rng).unwrap(),
                 };
                 let mut at = (now + clock) as u64;
+                if stamped {
+                    at = after_all(&log, at);
+                }
                 let act = rng.gen_range(0..6);
                 let entry = match held {
                     Some(content) if act < 2 => {
@@ -1167,7 +1261,7 @@ mod tests {
                     assert!(is_held(&digest, at), "run {run}: dropped {digest:?} at {at} of {log:?}");
                 }
             }
-            if agree && !share_a_second {
+            if stamped || (agree && !share_a_second) {
                 assert!(is_held(&last.0, last.1), "run {run}: dropped the last act, {last:?}, of {log:?}");
             }
             if one_device && !folded {

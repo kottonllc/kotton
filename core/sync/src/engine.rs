@@ -303,6 +303,10 @@ pub struct SyncEngine {
     /// [`Self::hand_over_landed`], cleared when the pack starts — so a write that
     /// lands during that pack sets it again and is taken by the next one.
     hand_overs: Arc<Mutex<HashSet<String>>>,
+    /// The people in whose tree the bytes of a deleted file may be owed
+    /// removal: taken by the next loop as a hand-over is, and set by
+    /// [`Self::removal_owed`].
+    removals: Arc<Mutex<HashSet<String>>>,
     /// Unix seconds of the last pass that actually ran, per user.
     ///
     /// `SyncStatus` reported a hardcoded "never" before this, so the CLI said a
@@ -331,6 +335,7 @@ impl SyncEngine {
             last_maintenance_secs: Arc::new(Mutex::new(HashMap::new())),
             last_activity: Arc::new(Mutex::new(Instant::now())),
             hand_overs: Arc::new(Mutex::new(HashSet::new())),
+            removals: Arc::new(Mutex::new(HashSet::new())),
         })
     }
 
@@ -395,9 +400,31 @@ impl SyncEngine {
         self.wake_background();
     }
 
-    /// Whether any hand-over is waiting to enter a log.
-    fn any_hand_over_waiting(&self) -> bool {
-        !self.hand_overs.lock().unwrap().is_empty()
+    /// A file was deleted in `user_id`'s tree, and its bytes may be owed
+    /// removal from this device: the next loop removes them, whatever the
+    /// maintenance clock says and before any drive is dialled, under the
+    /// mount's lock as a hand-over is packed.
+    pub fn removal_owed(&self, user_id: &str) {
+        self.removals.lock().unwrap().insert(user_id.to_string());
+        self.wake_background();
+    }
+
+    /// [`Self::removal_owed`], as each store the host makes resident is given
+    /// it (`kotton_store::runtime::user::UserStore::on_removal_owed`). It holds
+    /// no engine: a store outliving its engine tells nobody.
+    pub fn removal_signal(self: &Arc<Self>) -> kotton_store::runtime::user::RemovalOwed {
+        let engine = Arc::downgrade(self);
+        Arc::new(move |user_id| {
+            if let Some(engine) = engine.upgrade() {
+                engine.removal_owed(user_id);
+            }
+        })
+    }
+
+    /// Whether any hand-over is waiting to enter a log, or a removal to run:
+    /// what the loop does not wait for its tick to do.
+    fn any_waiting(&self) -> bool {
+        !self.hand_overs.lock().unwrap().is_empty() || !self.removals.lock().unwrap().is_empty()
     }
 
     /// Whether a hand-over of `user_id`'s is waiting to enter their log —
@@ -704,10 +731,9 @@ impl SyncEngine {
         // ever clear their mark and the loop would retry each second until they
         // unlocked. The mark has nothing to say meanwhile: their loose writes
         // are packed once they unlock and the store is resident again.
-        self.hand_overs
-            .lock()
-            .unwrap()
-            .retain(|marked| users.iter().any(|u| u == marked));
+        for marks in [&self.hand_overs, &self.removals] {
+            marks.lock().unwrap().retain(|marked| users.iter().any(|u| u == marked));
+        }
 
         for user_id in users {
             // **A hand-over waiting makes the mount due**, whatever the clock
@@ -716,6 +742,11 @@ impl SyncEngine {
             // who has just chosen a device is waiting on this mount's log, and
             // a pass run now packs exactly what a later one would.
             let handed_over = self.hand_overs.lock().unwrap().contains(&user_id);
+            // So does a removal owed, and first sight, so that what reached its
+            // term while the daemon was stopped goes when it starts: with
+            // nothing past its term that reads one manifest.
+            let removing = self.removals.lock().unwrap().contains(&user_id)
+                || !self.last_maintenance.lock().unwrap().contains_key(&user_id);
             let due = {
                 let mut last = self.last_maintenance.lock().unwrap();
                 match last.get(&user_id) {
@@ -744,7 +775,7 @@ impl SyncEngine {
                     }
                 }
             };
-            if !due && !handed_over {
+            if !due && !handed_over && !removing {
                 continue;
             }
 
@@ -773,6 +804,7 @@ impl SyncEngine {
             // mount again and the next loop — soon, because it is marked — packs
             // it.
             self.hand_overs.lock().unwrap().remove(&user_id);
+            self.removals.lock().unwrap().remove(&user_id);
 
             if !due {
                 // Only the hand-over: pack, which is what puts it in the log,
@@ -780,7 +812,12 @@ impl SyncEngine {
                 // A person handing a file over is the opposite of the quiet the
                 // idle rule waits for, and the maintenance clock is not reset,
                 // so the expensive half still comes when it would have.
-                self.pack_handed_over(&user_id).await;
+                if handed_over {
+                    self.pack_handed_over(&user_id).await;
+                }
+                if removing {
+                    self.let_go(&user_id, u64::try_from(kotton_common::time::now_secs()).unwrap_or(0)).await;
+                }
                 continue;
             }
 
@@ -822,6 +859,26 @@ impl SyncEngine {
         }
     }
 
+    /// Let go of the files deleted from `user_id`'s tree that this device has
+    /// kept for their term at `now`, and remove the bytes of every file let go of. The
+    /// caller holds the mount's lock. What is refused, as it is beside a
+    /// write, is still owed, and the next maintenance does it.
+    async fn let_go(&self, user_id: &str, now: u64) {
+        let Some(store) = self.resources.user_store(user_id).and_then(|user_rt| user_rt.get_remote("local")) else {
+            return;
+        };
+        match store.expire_deleted(kotton_sys::store::DELETED_KEPT_SECS, now).await {
+            Ok(0) => {}
+            Ok(gone) => tracing::info!(user_id, gone, "maintenance: deleted files reached their term"),
+            Err(e) => tracing::warn!(user_id, error = %e, "maintenance: expiry of deleted files failed"),
+        }
+        match store.remove_owed().await {
+            Ok(0) => {}
+            Ok(packs) => tracing::info!(user_id, packs, "maintenance: removed the bytes of deleted files"),
+            Err(e) => tracing::warn!(user_id, error = %e, "maintenance: removing the bytes of deleted files failed"),
+        }
+    }
+
     /// One user's mount, in the one safe order. Every step is best-effort and
     /// logged: a store with no pack layer answers `None` to all three, which is
     /// a correct answer and not a failure.
@@ -848,6 +905,8 @@ impl SyncEngine {
             Ok(_) => {}
             Err(e) => tracing::warn!(user_id, error = %e, "maintenance: packing failed"),
         }
+
+        self.let_go(user_id, u64::try_from(kotton_common::time::now_secs()).unwrap_or(0)).await;
 
         // Record state rides the same snapshot segment as the objects (RFC-0046
         // slice 5), so this one call bounds both halves of the log. `keep_full_secs`
@@ -898,6 +957,7 @@ impl SyncEngine {
         tokio::spawn(async move {
             // Initial reconciliation pass on startup.
             self.run_background_pass().await;
+            self.maintain_quiet_users().await;
 
             let mut ticker = interval(Duration::from_secs(POLL_INTERVAL_SECS));
             ticker.tick().await; // discard the immediate first tick
@@ -910,7 +970,7 @@ impl SyncEngine {
                 // A hand-over goes into the log before the pass dials anyone:
                 // the pass in front of it can be a slow peer, and the person
                 // is watching the sheet. The pass then carries the packed copy.
-                if self.any_hand_over_waiting() {
+                if self.any_waiting() {
                     self.maintain_quiet_users().await;
                 }
                 if turn == Turn::HandOverRetry {
@@ -934,7 +994,7 @@ impl SyncEngine {
         let woken = self.notify.notified();
         tokio::pin!(woken);
         woken.as_mut().enable();
-        let waiting = self.any_hand_over_waiting();
+        let waiting = self.any_waiting();
         tokio::select! {
             _ = tick => Turn::Tick,
             _ = &mut woken => {
@@ -2285,7 +2345,7 @@ mod maintenance_tests {
             !engine.hand_over_waiting("carol"),
             "a mark for a person with no resident store must be dropped"
         );
-        assert!(!engine.any_hand_over_waiting(), "and nothing is left to retry for");
+        assert!(!engine.any_waiting(), "and nothing is left to retry for");
     }
 
     /// **The bound**: on an engine whose loop runs, a hand-over is in the log
@@ -2321,6 +2381,77 @@ mod maintenance_tests {
             );
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
+    }
+
+    /// Write `/notes/a.md`, delete it, and say how many content packs are on
+    /// alice's shelf.
+    async fn deleted_note(alice: &UserStore) -> usize {
+        alice.write_file("/notes/a.md", &[7u8; 100_000]).await.expect("write");
+        alice.delete_file("/notes/a.md").await.expect("delete");
+        content_packs(alice).await
+    }
+
+    async fn content_packs(alice: &UserStore) -> usize {
+        let shelf = alice.get_remote("local").expect("alice's mount");
+        let packs = shelf.list_sealed(std::path::Path::new(kotton_store::packed::PACK_PREFIX)).await.expect("listed");
+        packs.iter().filter(|m| kotton_store::packed::is_content_pack(&m.key)).count()
+    }
+
+    async fn delete_all_now(alice: &UserStore) {
+        let ids: Vec<String> = alice.deleted_files().await.expect("deleted").into_iter().map(|f| f.id).collect();
+        assert!(!ids.is_empty(), "nothing is kept");
+        alice.delete_now(&ids).await.expect("deleted for good");
+    }
+
+    /// **What is owed removal goes at first sight of a mount**, so what was
+    /// owed when the daemon stopped goes when it starts; after that at once
+    /// where a removal is signalled, whatever the maintenance clock says, and
+    /// not beside another writer of the mount.
+    #[tokio::test]
+    async fn what_is_owed_removal_goes_at_first_sight_and_when_signalled() {
+        let (_dir, rt, engine, resources) = engine().await;
+        let alice = resources.user_store("alice").expect("alice's store");
+        assert!(deleted_note(&alice).await > 0);
+        delete_all_now(&alice).await;
+        engine.maintain_quiet_users().await;
+        assert_eq!(content_packs(&alice).await, 0, "still here after first sight");
+
+        assert!(deleted_note(&alice).await > 0);
+        delete_all_now(&alice).await;
+        engine.maintain_quiet_users().await;
+        assert!(content_packs(&alice).await > 0, "control: nothing is due and nothing was signalled");
+        engine.removal_owed("alice");
+        let held = rt.lock_mount("alice", "local").await;
+        engine.maintain_quiet_users().await;
+        assert!(content_packs(&alice).await > 0, "removed underneath another writer");
+        drop(held);
+        assert!(engine.any_waiting());
+        engine.maintain_quiet_users().await;
+        assert_eq!(content_packs(&alice).await, 0, "still here after the signal");
+        assert!(!engine.any_waiting());
+        assert!(engine.last_maintenance_at("alice").is_none(), "a removal ran the whole of maintenance");
+
+        // The hourly pass does it too, of its own accord.
+        assert!(deleted_note(&alice).await > 0);
+        delete_all_now(&alice).await;
+        make_due(&engine, "alice");
+        engine.maintain_quiet_users().await;
+        assert_eq!(content_packs(&alice).await, 0, "still here after maintenance");
+    }
+
+    /// **A file is let go of at its term by the same passes**, and its bytes
+    /// with it, and not a second before.
+    #[tokio::test]
+    async fn a_deleted_file_is_let_go_of_at_its_term() {
+        let (_dir, _rt, engine, resources) = engine().await;
+        let alice = resources.user_store("alice").expect("alice's store");
+        assert!(deleted_note(&alice).await > 0);
+        let expires = alice.deleted_files().await.expect("deleted")[0].expires;
+        engine.let_go("alice", expires - 1).await;
+        assert_eq!(alice.deleted_files().await.expect("deleted").len(), 1);
+        engine.let_go("alice", expires).await;
+        assert!(alice.deleted_files().await.expect("deleted").is_empty());
+        assert_eq!(content_packs(&alice).await, 0);
     }
 
     /// And when nothing is in the way it does run — otherwise the tests above

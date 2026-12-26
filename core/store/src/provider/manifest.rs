@@ -28,7 +28,7 @@
 use crate::packed::PackId;
 use kotton_sys::store::{ObjectStorageError, ObjectStorageResult};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// What a chunk's payload is, recorded inside the seal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -219,7 +219,8 @@ pub fn content_id_of_digests<'a>(digests: impl IntoIterator<Item = &'a str>) -> 
 /// manifest chunks dedupable and comparisons meaningful.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Manifest {
-    /// Format version: 1, or 2 where [`deleted`](Self::deleted) is not empty.
+    /// Format version: 1, or 2 where [`deleted`](Self::deleted) or
+    /// [`owed`](Self::owed) is not empty.
     ///
     /// A field added after a release is written under a raised version whenever
     /// it is not empty, and when it is empty is absent from the bytes, which are
@@ -316,6 +317,15 @@ pub struct Manifest {
     /// version 1, byte for byte what it was before the field existed.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub deleted: BTreeMap<String, Vec<DeletedEntry>>,
+    /// The packs on this device that hold bytes **owed removal**: chunks of a
+    /// file let go of that nothing here names. Compaction rewrites each,
+    /// however much of it is live, and a pack leaves when it is gone from the
+    /// device (`crate::packed`'s `remove_owed`).
+    ///
+    /// Changed only by [`set_owed`](Self::set_owed), which keeps `version` to
+    /// it. Empty is not serialized, as `deleted` is not.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub owed: BTreeSet<PackId>,
 }
 
 impl Manifest {
@@ -330,7 +340,51 @@ impl Manifest {
             versions: BTreeMap::new(),
             retiring: BTreeMap::new(),
             deleted: BTreeMap::new(),
+            owed: BTreeSet::new(),
         }
+    }
+
+    /// The version what is held asks for.
+    fn settle_version(&mut self) {
+        self.version = if self.deleted.is_empty() && self.owed.is_empty() { 1 } else { 2 };
+    }
+
+    /// Owe removal of exactly `owed`.
+    pub fn set_owed(&mut self, owed: BTreeSet<PackId>) {
+        self.owed = owed;
+        self.settle_version();
+    }
+
+    /// Every entry that holds its chunks: each file, and each version,
+    /// losing version and deleted file still kept.
+    pub fn entries(&self) -> impl Iterator<Item = &FileEntry> {
+        self.files
+            .values()
+            .chain(self.conflicts.values().flatten())
+            .chain(self.versions.values().flatten())
+            .chain(self.deleted_entries())
+    }
+
+    /// Of [`entries`](Self::entries), those at `path`.
+    pub fn entries_at(&self, path: &str) -> impl Iterator<Item = &FileEntry> {
+        self.files
+            .get(path)
+            .into_iter()
+            .chain(self.conflicts.get(path).into_iter().flatten())
+            .chain(self.versions.get(path).into_iter().flatten())
+            .chain(self.deleted.get(path).into_iter().flatten().map(|d| &d.entry))
+    }
+
+    /// Every place a chunk is named: each of [`entries`](Self::entries)', and
+    /// the log's.
+    pub fn refs_mut(&mut self) -> impl Iterator<Item = &mut PackChunkRef> {
+        self.files
+            .values_mut()
+            .chain(self.conflicts.values_mut().flatten())
+            .chain(self.versions.values_mut().flatten())
+            .chain(self.deleted.values_mut().flatten().map(|d| &mut d.entry))
+            .flat_map(|entry| &mut entry.chunks)
+            .chain(&mut self.log)
     }
 
     /// Keep exactly `kept` of the files deleted from `path`.
@@ -341,7 +395,7 @@ impl Manifest {
             kept.sort_by_key(|d| d.at);
             self.deleted.insert(path.to_owned(), kept);
         }
-        self.version = if self.deleted.is_empty() { 1 } else { 2 };
+        self.settle_version();
     }
 
     /// Add `entry`, deleted from `path` at `at`, to what is kept.
@@ -407,9 +461,9 @@ impl Manifest {
                 format!("unsupported manifest version {}", manifest.version),
             )));
         }
-        if manifest.version == 1 && !manifest.deleted.is_empty() {
+        if manifest.version == 1 && !(manifest.deleted.is_empty() && manifest.owed.is_empty()) {
             return Err(ManifestDecodeError::Malformed(ObjectStorageError::BackendError(
-                "a version 1 manifest names deleted files, which version 2 added".into(),
+                "a version 1 manifest names deleted files or packs owed removal, which version 2 added".into(),
             )));
         }
         Ok(manifest)
@@ -478,7 +532,8 @@ fn refusal_or_malformed(bytes: &[u8], parse_error: serde_json::Error) -> Manifes
         return malformed();
     };
     let version = value.get("version").and_then(serde_json::Value::as_u64);
-    if !matches!(version, Some(1 | 2)) || (version == Some(1) && value.get("deleted").is_some()) {
+    let of_version_2 = value.get("deleted").or(value.get("owed")).is_some();
+    if !matches!(version, Some(1 | 2)) || (version == Some(1) && of_version_2) {
         return malformed();
     }
     let mut first_refused = None;
@@ -855,6 +910,23 @@ mod tests {
         let id = m.newest_deleted(path).unwrap().id(path);
         assert_eq!(m.take_deleted(path, &id).unwrap().entry, entry);
         assert_eq!(m.to_chunk().unwrap(), before, "a manifest that keeps nothing deleted is not what it was");
+    }
+
+    /// So is one that owes removal of a pack, whose id is read as any other.
+    #[test]
+    fn a_manifest_is_version_2_exactly_while_it_owes_a_removal() {
+        let before = sample().to_chunk().unwrap();
+        let mut m = sample();
+        let pack = m.files["notes/2026/trip.md"].chunks[0].pack_id.clone();
+        m.set_owed(BTreeSet::from([pack.clone()]));
+        assert_eq!(Manifest::from_chunk(&m.to_chunk().unwrap()).unwrap(), m);
+        let json = serde_json::to_string(&m).unwrap();
+        assert!(json.starts_with(r#"{"version":2,"#), "{json}");
+        let as_one = json.replacen(r#""version":2"#, r#""version":1"#, 1);
+        assert!(Manifest::from_chunk(&frame_chunk(ChunkKind::Manifest, as_one.as_bytes())).is_err());
+
+        m.set_owed(BTreeSet::new());
+        assert_eq!(m.to_chunk().unwrap(), before, "a manifest that owes nothing is not what it was");
     }
 
     /// The digest is content identity: same payload, same digest; one byte off,

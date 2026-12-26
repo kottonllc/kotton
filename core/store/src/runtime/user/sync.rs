@@ -4,7 +4,11 @@
 //! A sync pass has two halves. First it **transfers sealed bytes**: every leaf
 //! key on each side is compared and the sealed envelope moved to wherever it is
 //! missing or newer, by `modified` timestamp (ties and timestamp-less objects
-//! go to local — push semantics). For a packed mount those keys are packs and
+//! go to local — push semantics). A **content pack** is pulled only after the
+//! reconcile below, and only when the state it leaves names it: one nothing
+//! names can hold a file this device let go of for good, and a remote that
+//! still lists it does not bring it back. What was let go of and is wanted
+//! again, a put back made apart, is named, and so is pulled. For a packed mount those keys are packs and
 //! generation-keyed superblocks — unique-named, immutable blobs — so the
 //! comparison is a set union that never destroys either side, and a pack the
 //! remote already lists is never pushed to it again.
@@ -165,7 +169,7 @@ impl UserStore {
     /// the unit: a file kept whole brings whatever else its pack holds — what
     /// one packing pass on one device wrote beside it.
     ///
-    /// `None` keeps everything, as every pass did before pins.
+    /// `None` keeps everything this device's state names.
     pub async fn sync_mount_keeping(
         &self,
         local_mount: &str,
@@ -199,8 +203,18 @@ impl UserStore {
         let mut withheld: u32 = 0;
         let mut transfers: Vec<(SyncDirection, String, u64)> = Vec::new();
         let mut on_remote: BTreeSet<StorageKey> = remote_map.keys().cloned().collect();
+        // The content packs to pull once the reconciled index says which of
+        // them it names. A store that cannot say takes each as it is listed.
+        let mut after_reconcile: Vec<&StorageKey> = Vec::new();
+        let names_its_packs = local.packs_named().await?.is_some();
 
         for key in &all_keys {
+            // When this device first held each delete is its own, and crosses
+            // neither way.
+            if key.as_str() == crate::packed::HELD_KEY {
+                skipped += 1;
+                continue;
+            }
             let local_ts = local_map.get(key).copied();
             let remote_ts = remote_map.get(key).copied();
 
@@ -245,6 +259,8 @@ impl UserStore {
                 pushed += 1;
                 transfers.push((SyncDirection::Push, key.to_string(), bytes));
                 on_remote.insert(key.clone());
+            } else if pull && names_its_packs && crate::packed::is_content_pack(key.as_str()) {
+                after_reconcile.push(key);
             } else if pull {
                 let bytes = transfer_sealed(remote.as_ref(), local.as_ref(), key).await?;
                 pulled += 1;
@@ -277,7 +293,8 @@ impl UserStore {
         // handle we do not drive. A store with no data keys (a blind storage node)
         // carries the segments and reconciles nothing — `reconcile` returns
         // `None` and this is a no-op.
-        match local.reconcile().await {
+        let reconciled = local.reconcile().await;
+        match &reconciled {
             Ok(Some(summary)) if summary.segments_adopted > 0 => {
                 tracing::info!(
                     mount = local_mount,
@@ -301,6 +318,29 @@ impl UserStore {
                 error = %e,
                 "reconcile after sync failed; transfer preserved, retried next pass",
             ),
+        }
+
+        // What this device let go of, or now reads another did, goes here and
+        // now: the pass holds the mount. Where the reconcile failed, this
+        // device has not read what the pass brought, so nothing goes, and what
+        // is owed stays owed.
+        if reconciled.is_ok() {
+            if let Err(e) = local.remove_owed().await {
+                tracing::warn!(mount = local_mount, error = %e, "a deleted file's bytes were not removed; retried next pass");
+            }
+        }
+
+        if !after_reconcile.is_empty() {
+            let named = local.packs_named().await?.unwrap_or_default();
+            for key in after_reconcile {
+                if named.contains(key) {
+                    let bytes = transfer_sealed(remote.as_ref(), local.as_ref(), key).await?;
+                    pulled += 1;
+                    transfers.push((SyncDirection::Pull, key.to_string(), bytes));
+                } else {
+                    skipped += 1;
+                }
+            }
         }
 
         let report = match keep {
@@ -523,6 +563,7 @@ mod keep_tests {
     use super::*;
     use crate::runtime::{pack_mount, UserKeys};
     use kotton_crypto::derive_cek;
+    use kotton_sys::store::{ObjectMetadata, ObjectStorageError, ObjectStorageResult};
     use kotton_wire::remote::{KeyFormat, RemoteBackend, RemoteConfig};
     use std::sync::Arc;
 
@@ -733,6 +774,147 @@ mod keep_tests {
             }
             assert_eq!(a.read_file("/photos/a.jpg").await.unwrap(), photo);
         }
+    }
+
+    /// **A pass does not bring back what this device let go of for good**,
+    /// told to pull or not, keeping by pins or not, though the drive lists the
+    /// packs still; and one that brings the delete removes the bytes. A put
+    /// back made apart that wins is fetched by the pass that brings it. When a
+    /// device first held each delete crosses to no drive.
+    #[tokio::test]
+    async fn a_pass_does_not_bring_back_what_was_deleted_for_good() {
+        let (dir_a, dir_b, dir_drive) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (a, b) = (device(&dir_a, "did:key:zA"), device(&dir_b, "did:key:zB"));
+        let the_drive = drive(&dir_drive);
+        reach(&a, &the_drive, &dir_drive);
+        reach(&b, &the_drive, &dir_drive);
+        let content_packs = |store: Arc<dyn SyncableStore>| async move {
+            let packs = store.list_sealed(Path::new(crate::packed::PACK_PREFIX)).await.unwrap();
+            packs.into_iter().map(|m| m.key).filter(|k| crate::packed::is_content_pack(k)).collect::<BTreeSet<String>>()
+        };
+        let on = |rt: &UserStore| content_packs(rt.get_remote("local").unwrap());
+        async fn pass(rt: &UserStore, direction: Option<SyncDirection>, keep: bool) {
+            let keep = keep.then(|| photos_whole(None));
+            rt.sync_mount_keeping("local", "drive", direction, Outbound::Everything, keep.as_ref()).await.unwrap();
+        }
+
+        let photo = noise(300_000, 9);
+        a.write_file("/photos/a.jpg", &photo).await.unwrap();
+        a.delete_file("/photos/a.jpg").await.unwrap();
+        pass(&a, None, false).await;
+        pass(&b, None, false).await;
+        assert!(!on(&b).await.is_empty(), "the pass kept no deleted file, so this shows nothing");
+        let ids: Vec<String> = a.deleted_files().await.unwrap().into_iter().map(|f| f.id).collect();
+        a.delete_now(&ids).await.unwrap();
+        a.get_remote("local").unwrap().remove_owed().await.unwrap();
+        assert!(on(&a).await.is_empty());
+        for (direction, keep) in [(None, false), (Some(SyncDirection::Pull), false), (None, true)] {
+            pass(&a, direction, keep).await;
+            assert!(on(&a).await.is_empty(), "brought back, keeping by pins: {keep}");
+        }
+        assert!(!content_packs(Arc::clone(&the_drive)).await.is_empty(), "the drive holds nothing to bring back");
+        assert!(the_drive.get_sealed(Path::new(crate::packed::HELD_KEY)).await.is_err());
+
+        // B, before it hears of it, puts the file back: the newer act.
+        tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+        assert!(b.put_back(&[(ids[0].clone(), None)]).await.unwrap().is_empty());
+        pass(&b, None, false).await;
+        assert_eq!(b.read_file("/photos/a.jpg").await.unwrap(), photo);
+        pass(&a, None, false).await;
+        assert_eq!(a.read_file("/photos/a.jpg").await.unwrap(), photo, "the put back that won was not fetched");
+
+        // Deleted for good again, it goes from B at the pass that brings it.
+        a.delete_file("/photos/a.jpg").await.unwrap();
+        let ids: Vec<String> = a.deleted_files().await.unwrap().into_iter().map(|f| f.id).collect();
+        a.delete_now(&ids).await.unwrap();
+        pass(&a, None, false).await;
+        pass(&b, None, false).await;
+        assert!(on(&a).await.is_empty() && on(&b).await.is_empty());
+    }
+
+    /// A person's store whose reconcile fails, and which is otherwise the store.
+    struct ReconcilesNothing(Arc<dyn SyncableStore>);
+
+    #[async_trait::async_trait]
+    impl kotton_sys::store::ObjectStorage for ReconcilesNothing {
+        async fn get(&self, key: &Path) -> ObjectStorageResult<bytes::Bytes> {
+            self.0.get(key).await
+        }
+        async fn put(&self, key: &Path, data: &[u8]) -> ObjectStorageResult<()> {
+            self.0.put(key, data).await
+        }
+        async fn delete(&self, key: &Path) -> ObjectStorageResult<()> {
+            self.0.delete(key).await
+        }
+        async fn list(&self, prefix: &Path) -> ObjectStorageResult<Vec<ObjectMetadata>> {
+            self.0.list(prefix).await
+        }
+        async fn metadata(&self, key: &Path) -> ObjectStorageResult<ObjectMetadata> {
+            self.0.metadata(key).await
+        }
+        fn backend_name(&self) -> &str {
+            self.0.backend_name()
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl kotton_sys::store::SealedObjectAccess for ReconcilesNothing {
+        async fn get_sealed(&self, key: &Path) -> ObjectStorageResult<bytes::Bytes> {
+            self.0.get_sealed(key).await
+        }
+        async fn put_sealed(&self, key: &Path, blob: &[u8]) -> ObjectStorageResult<()> {
+            self.0.put_sealed(key, blob).await
+        }
+        async fn list_sealed(&self, prefix: &Path) -> ObjectStorageResult<Vec<ObjectMetadata>> {
+            self.0.list_sealed(prefix).await
+        }
+        async fn packs_named(&self) -> ObjectStorageResult<Option<BTreeSet<StorageKey>>> {
+            self.0.packs_named().await
+        }
+        async fn remove_owed(&self) -> ObjectStorageResult<usize> {
+            self.0.remove_owed().await
+        }
+        async fn reconcile(&self) -> ObjectStorageResult<Option<kotton_sys::store::ReconcileSummary>> {
+            Err(ObjectStorageError::BackendError("the reconcile failed".into()))
+        }
+    }
+
+    /// **A pass whose reconcile failed removes nothing.** What is owed removal
+    /// stays owed, this device's generations and packs are as they were, and
+    /// the next pass whose reconcile runs removes it.
+    #[tokio::test]
+    async fn a_pass_whose_reconcile_failed_removes_nothing() {
+        let (dir_a, dir_drive) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let a = device(&dir_a, "did:key:zA");
+        let the_drive = drive(&dir_drive);
+        reach(&a, &the_drive, &dir_drive);
+        a.write_file("/photos/a.jpg", &noise(300_000, 11)).await.unwrap();
+        a.delete_file("/photos/a.jpg").await.unwrap();
+        let ids: Vec<String> = a.deleted_files().await.unwrap().into_iter().map(|f| f.id).collect();
+        a.delete_now(&ids).await.unwrap();
+        let local = a.get_remote("local").unwrap();
+        let config = RemoteConfig {
+            backend: RemoteBackend::Local { path: dir_a.path().join("unused") },
+            cache_dir: None,
+            key_format: KeyFormat::Blinded,
+        };
+        a.add_remote("failing".into(), Arc::new(ReconcilesNothing(Arc::clone(&local))), config).unwrap();
+        let shelf = || async {
+            let mut keys = BTreeSet::new();
+            for prefix in [crate::packed::PACK_PREFIX, crate::provider::superblock::SUPERBLOCK_PREFIX] {
+                keys.extend(local.list_sealed(Path::new(prefix)).await.unwrap().into_iter().map(|m| m.key));
+            }
+            keys
+        };
+
+        let before = shelf().await;
+        assert!(before.iter().any(|k| crate::packed::is_content_pack(k)));
+        a.sync_mount("failing", "drive", None, Outbound::PacksOnly).await.unwrap();
+        assert_eq!(shelf().await, before, "a pass that did not reconcile removed something");
+
+        a.sync_mount("local", "drive", None, Outbound::PacksOnly).await.unwrap();
+        let after = shelf().await;
+        assert!(!after.iter().any(|k| crate::packed::is_content_pack(k)), "what was owed no longer was: {after:?}");
     }
 
     /// **Nothing a setting says withholds the index** (kotton #171's rule: a

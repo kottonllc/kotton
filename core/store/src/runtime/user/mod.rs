@@ -61,7 +61,14 @@ pub struct UserStore {
     /// Where a pack this store's `local` mount does not hold is fetched from
     /// when read (`crate::fetch`): empty until the host lends a source.
     pub(crate) pack_slot: crate::fetch::PackSlot,
+    /// Told that removal of a deleted file's bytes may be owed
+    /// ([`UserStore::on_removal_owed`]).
+    removal_owed: std::sync::OnceLock<RemovalOwed>,
 }
+
+/// What whoever runs a store's passes is told of: the person whose tree a
+/// removal may be owed in.
+pub type RemovalOwed = Arc<dyn Fn(&str) + Send + Sync>;
 
 impl UserStore {
     pub fn new(
@@ -75,6 +82,23 @@ impl UserStore {
             mount_router: std::sync::RwLock::new(None),
             ctx,
             pack_slot: crate::fetch::PackSlot::default(),
+            removal_owed: std::sync::OnceLock::new(),
+        }
+    }
+
+    /// Have `tell` told after each delete here that removal may be owed
+    /// (`SealedObjectAccess::remove_owed`), so it is done promptly and not at
+    /// the next pass. Told by the store, not by each door that deletes. Once: a
+    /// second call is ignored.
+    pub fn on_removal_owed(&self, tell: RemovalOwed) {
+        let _ = self.removal_owed.set(tell);
+    }
+
+    /// Say that removal may be owed. Said after a delete that failed too: it
+    /// can have committed.
+    pub(crate) fn removal_owed(&self) {
+        if let Some(tell) = self.removal_owed.get() {
+            tell(self.user_id());
         }
     }
 

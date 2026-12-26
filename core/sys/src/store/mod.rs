@@ -15,7 +15,7 @@ pub mod key;
 
 pub use key::{NotCanonical, StorageKey};
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use async_trait::async_trait;
 use bytes::Bytes;
 use std::ops::Bound;
@@ -189,8 +189,8 @@ pub struct FileVersion {
     pub written_from: Option<String>,
 }
 
-/// How long a file deleted from a person's tree is kept, in seconds from the
-/// second it was deleted: thirty days.
+/// How long a file deleted from a person's tree is kept, in seconds from when
+/// a device first held the delete, by that device's clock: thirty days.
 pub const DELETED_KEPT_SECS: u64 = 30 * 24 * 60 * 60;
 
 /// A file that was deleted and is still kept ([`SealedObjectAccess::deleted`]).
@@ -206,7 +206,8 @@ pub struct DeletedFile {
     pub size: u64,
     /// Unix second it was deleted, by the clock of the device that did.
     pub at: u64,
-    /// When it is let go if nothing is done: `at` and [`DELETED_KEPT_SECS`].
+    /// When this device lets go of it if nothing is done: [`DELETED_KEPT_SECS`]
+    /// from when it first held the delete, by its own clock.
     pub expires: u64,
 }
 
@@ -891,7 +892,8 @@ pub trait SealedObjectAccess: ObjectStorage {
     ///
     /// Returns the ids not put back: one whose place holds a file, which is
     /// untouched and the deleted one still kept, and one no longer kept. Two
-    /// asked at one place are taken in the order given. A key outside the
+    /// asked at one place are taken in the order given. A folder at its place
+    /// holds it as a file does. A key outside the
     /// folder the file was deleted from is refused, and nothing is put back.
     async fn put_back(&self, back: &[PutBack]) -> ObjectStorageResult<Vec<String>> {
         Ok(back.iter().map(|b| b.id.clone()).collect())
@@ -899,17 +901,29 @@ pub trait SealedObjectAccess: ObjectStorage {
 
     /// Let go of deleted files now, by id, on this device and on each other at
     /// its next reconcile: none can be put back. An id no longer kept is
-    /// passed over.
+    /// passed over. Their bytes are owed removal, which
+    /// [`remove_owed`](Self::remove_owed) does.
     async fn delete_for_good(&self, ids: &[String]) -> ObjectStorageResult<()> {
         let _ = ids;
         Ok(())
     }
 
-    /// Let go of the files deleted `term` seconds or more before `now`, and
-    /// say how many went. It is written nowhere another device reads: each
-    /// lets go by its own clock.
+    /// Let go of the files whose deletes this device first held `term` seconds
+    /// or more before `now`, and say how many went. It is logged nowhere: each
+    /// device lets go by its own clock, and no other's changes when. Their
+    /// bytes are owed removal, as [`delete_for_good`](Self::delete_for_good)'s
+    /// are.
     async fn expire_deleted(&self, term: u64, now: u64) -> ObjectStorageResult<usize> {
         let _ = (term, now);
+        Ok(0)
+    }
+
+    /// Remove from this device the bytes of the files let go of that nothing
+    /// else holds, and say how many of the packs that held them are gone. What
+    /// is owed is written with each let go, so a call that is refused or
+    /// stopped is finished by the next. Refused, as [`compact`](Self::compact)
+    /// is, while a write is in progress.
+    async fn remove_owed(&self) -> ObjectStorageResult<usize> {
         Ok(0)
     }
 
@@ -973,6 +987,16 @@ pub trait SealedObjectAccess: ObjectStorage {
         &self,
         _kept: &(dyn for<'p> Fn(&'p str) -> bool + Send + Sync),
     ) -> ObjectStorageResult<Option<BTreeMap<StorageKey, Vec<String>>>> {
+        Ok(None)
+    }
+
+    /// Every pack the current state names, for anything it holds: a file, a
+    /// version, a losing version, a deleted file still kept on this device.
+    /// What a device that keeps everything asks a remote for, and no more: a
+    /// pack nothing names can hold what this device let go of.
+    ///
+    /// Default: `None` — a store that cannot say what it names.
+    async fn packs_named(&self) -> ObjectStorageResult<Option<BTreeSet<StorageKey>>> {
         Ok(None)
     }
 }
