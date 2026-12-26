@@ -669,6 +669,10 @@ pub fn to_object_key(path: &str) -> String {
 }
 
 
+/// The folder of a person's tree where `keep` records what each of their devices keeps. The
+/// record is Kotton's, and no app is shown it or reaches it.
+pub const KEPT_DIR: &str = "/.kept";
+
 /// Normalize a VFS path string by resolving `.` and `..` components.
 ///
 /// The result always starts with `/` and never escapes the root. For example:

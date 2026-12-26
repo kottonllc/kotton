@@ -39,11 +39,12 @@ impl Window {
                     if from_daemon.read_exact(&mut body).await.is_err() {
                         return;
                     }
+                    // Before the answer, so that what the daemon does after it finds this kept.
+                    every_frame.lock().unwrap().push(String::from_utf8_lossy(&body).into_owned());
                     let reply = FromCompositor::Response(KuidResponse::SurfaceOk);
                     if send(&mut *write.lock().await, &reply).await.is_err() {
                         return;
                     }
-                    every_frame.lock().unwrap().push(String::from_utf8_lossy(&body).into_owned());
                     let _ = seen_tx.send(serde_json::from_slice(&body).expect("a frame is JSON"));
                 }
             }

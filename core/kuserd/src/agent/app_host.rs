@@ -269,9 +269,22 @@ fn is_a_hand_over(path: &str) -> bool {
         .is_some_and(|name| !name.is_empty())
 }
 
+/// Whether `path` is where `keep` records what is kept ([`kotton_schemas::KEPT_DIR`]), or is
+/// beneath it. To an app nothing is there.
+fn is_the_record_of_what_is_kept(path: &str) -> bool {
+    let kept = kotton_schemas::to_object_key(kotton_schemas::KEPT_DIR);
+    kotton_schemas::to_object_key(path).split('/').next() == Some(kept.as_str())
+}
+
+/// What a write there is answered.
+const THE_RECORD_IS_KOTTONS: &str = "this is where Kotton records what is kept, and no app writes there";
+
 #[async_trait::async_trait]
 impl kotton_app::daemon::apps::PersonalTree for DaemonPersonalTree {
     async fn read(&self, path: &str, offset: u64, length: u32) -> Result<Vec<u8>, String> {
+        if is_the_record_of_what_is_kept(path) {
+            return Err("not found".to_string());
+        }
         if let Some(size) = self.store.opened_whole(path).await.map_err(|e| format!("{e:#}"))? {
             if size > self.opens_at_most {
                 return Err(format!(
@@ -290,6 +303,9 @@ impl kotton_app::daemon::apps::PersonalTree for DaemonPersonalTree {
     /// engine packs what is loose when it runs, and a signal sent ahead of the
     /// bytes could pack without them.
     async fn write(&self, path: &str, data: &[u8]) -> Result<(), String> {
+        if is_the_record_of_what_is_kept(path) {
+            return Err(THE_RECORD_IS_KOTTONS.to_string());
+        }
         self.store.write_file(path, data).await.map_err(|e| format!("{e:#}"))?;
         if is_a_hand_over(path) {
             self.hand_overs.landed(&self.user_id);
@@ -302,6 +318,9 @@ impl kotton_app::daemon::apps::PersonalTree for DaemonPersonalTree {
     /// deletes an absent key as quietly as a present one.
     async fn delete(&self, path: &str) -> Result<(), String> {
         use kotton_store::runtime::user::files::PathKind;
+        if is_the_record_of_what_is_kept(path) {
+            return Err("not found".to_string());
+        }
         match self.store.path_kind(path).await {
             Ok(Some(PathKind::File)) => {}
             Ok(_) => return Err("not found".to_string()),
@@ -311,6 +330,9 @@ impl kotton_app::daemon::apps::PersonalTree for DaemonPersonalTree {
     }
 
     async fn create_dir(&self, path: &str) -> Result<(), String> {
+        if is_the_record_of_what_is_kept(path) {
+            return Err(THE_RECORD_IS_KOTTONS.to_string());
+        }
         self.store.create_dir(path).await.map_err(|e| format!("{e:#}"))
     }
 
@@ -320,7 +342,14 @@ impl kotton_app::daemon::apps::PersonalTree for DaemonPersonalTree {
         after: Option<&str>,
         limit: usize,
     ) -> Result<Vec<kotton_wire::runner::RunnerDirEntry>, String> {
-        let page = self.store.list_children_page(path, after, limit).await.map_err(|e| format!("{e:#}"))?;
+        if is_the_record_of_what_is_kept(path) {
+            return Ok(vec![]);
+        }
+        // One more than is asked for, since the record's folder may be among them.
+        let page = self.store.list_children_page(path, after, limit.saturating_add(1)).await;
+        let mut page = page.map_err(|e| format!("{e:#}"))?;
+        page.retain(|child| !is_the_record_of_what_is_kept(&format!("{path}/{}", child.name)));
+        page.truncate(limit);
         Ok(page
             .into_iter()
             .map(|c| kotton_wire::runner::RunnerDirEntry {
@@ -335,6 +364,9 @@ impl kotton_app::daemon::apps::PersonalTree for DaemonPersonalTree {
     async fn kind(&self, path: &str) -> Result<Option<kotton_wire::runner::RunnerPathKind>, String> {
         use kotton_store::runtime::user::files::PathKind;
         use kotton_wire::runner::RunnerPathKind;
+        if is_the_record_of_what_is_kept(path) {
+            return Ok(None);
+        }
         Ok(match self.store.path_kind(path).await.map_err(|e| format!("{e:#}"))? {
             Some(PathKind::File) => Some(RunnerPathKind::File),
             Some(PathKind::Dir) => Some(RunnerPathKind::Dir),
@@ -1008,6 +1040,70 @@ mod tests {
             }
         }
         assert_eq!(listed, ["B", "a", "a-b", "b", "é"]);
+    }
+
+    /// **The record `keep` writes is not one of the files an app is shown**: it is not listed
+    /// at the root, where a page is as long as it was asked to be, and at its own path nothing is
+    /// there to read, to change or to add to. The person's own read still answers it.
+    #[tokio::test]
+    async fn the_record_of_what_is_kept_is_not_an_apps_to_see() {
+        use kotton_app::daemon::apps::PersonalTree as _;
+        let temp = tempfile::tempdir().unwrap();
+        let store = UserStore::create(
+            "alice",
+            "did:key:z6MkAliceDevice",
+            temp.path().join("users").join("alice"),
+            UserKeys::new(Some([7u8; 32])),
+            &kotton_store::LocalShelves(kotton_fs::OsFilesystem),
+        )
+        .unwrap();
+        let (_engine_dir, _engine, tree) = a_tree_with_its_engine(store).await;
+        let record = format!("{}/z6MkAliceDevice.json", kotton_schemas::KEPT_DIR);
+        tree.store.write_file(&record, b"{}").await.expect("keep writes it");
+        for name in ["/.a", "/.kept-notes", "/z", "/folder/.kept"] {
+            tree.write(name, b"x").await.expect("write");
+        }
+
+        let names = |page: Vec<kotton_wire::runner::RunnerDirEntry>| page.into_iter().map(|c| c.name).collect::<Vec<_>>();
+        assert_eq!(names(tree.list("/", None, 9).await.unwrap()), [".a", ".kept-notes", "folder", "z"]);
+        assert_eq!(names(tree.list("/", None, 2).await.unwrap()), [".a", ".kept-notes"], "a page came up short");
+        assert_eq!(names(tree.list("/folder", None, 9).await.unwrap()), [".kept"], "a file of theirs by that name");
+
+        for path in [kotton_schemas::KEPT_DIR, &record] {
+            assert_eq!(tree.kind(path).await, Ok(None));
+            assert!(tree.list(path, None, 9).await.unwrap().is_empty());
+            assert_eq!(tree.read(path, 0, 9).await, Err("not found".to_string()));
+            assert_eq!(tree.delete(path).await, Err("not found".to_string()));
+            tree.write(path, b"x").await.expect_err("an app wrote there");
+            tree.create_dir(path).await.expect_err("an app made a folder there");
+        }
+        assert_eq!(tree.store.read_file(&record).await.unwrap(), b"{}");
+    }
+
+    /// **A listing the store refuses for what it would cost is answered as that**, in words that
+    /// begin as the contract says a refusal past a bound does, and is answered once packed.
+    #[tokio::test]
+    async fn a_listing_over_what_the_store_may_open_says_that_it_is_over_the_limit() {
+        use kotton_app::daemon::apps::PersonalTree as _;
+        let temp = tempfile::tempdir().unwrap();
+        let store = UserStore::create(
+            "alice",
+            "did:key:z6MkAliceDevice",
+            temp.path().join("users").join("alice"),
+            UserKeys::new(Some([7u8; 32])),
+            &kotton_store::LocalShelves(kotton_fs::OsFilesystem),
+        )
+        .unwrap();
+        let (_engine_dir, _engine, tree) = a_tree_with_its_engine(store).await;
+        for n in 0..=kotton_store::provider::packed::LOOSE_IN_A_PAGE.count {
+            tree.store.write_file(&format!("/many/{n}"), b"").await.expect("write");
+        }
+        let why = tree.list("/many", None, 1).await.unwrap_err();
+        assert!(why.starts_with("over the limit: ") && why.len() <= 256, "{why}");
+
+        let mount = tree.store.get_remote("local").unwrap();
+        kotton_store::runtime::pack_mount(&*mount, "local").await.unwrap().expect("it packs");
+        assert_eq!(tree.list("/many", None, 1).await.unwrap()[0].name, "0");
     }
 
     /// **A file not yet packed is read up to the size the store may open for one read, and past
