@@ -342,7 +342,7 @@ pub(crate) async fn daemon_sidecars(
                 port: state.port,
                 restart_count: state.restart_count,
                 started_at: state.started_at,
-                failed: None,
+                failed: state.failed.clone(),
             });
         }
     }

@@ -65,8 +65,9 @@ inside the engine. Beside the engine's limits on its memory, tables and time, th
 what the host keeps and what the runner writes for an app within one call, on what one files
 call asks for, on what the daemon writes to a runner, and on what the daemon reads of a
 long-lived runner's frames and standard error. The numbers and the reason for each are
-constants in `core/wasm/src/limits.rs`; the daemon's are beside `MAX_RUNNER_STDOUT` in
-`core/app/src/daemon/apps.rs`.
+constants in `core/wasm/src/limits.rs`; the daemon's are beside `MAX_RUNNER_STDIN` in
+`core/app/src/daemon/apps.rs`, and what one frame of the runner's may be, which both hold, is in
+`core/wire/src/runner.rs`.
 
 | What is bounded | Cap | Past it |
 |---|---|---|
@@ -76,12 +77,14 @@ constants in `core/wasm/src/limits.rs`; the daemon's are beside `MAX_RUNNER_STDO
 | Handles an app holds at once: surfaces, directories, roots, streams | 4096 | the call answers an error, or stops the app where the contract has none to give |
 | Bytes one file read asks for | 4 MiB | `read` answers an error |
 | Entries one listing asks for | 1024, and 4 MiB of names | `list-entries` answers an error |
+| A file not yet packed that a read opens | 64 MiB | `read` answers an error until the file is packed |
+| Files not yet packed beneath a folder that a listing opens | 4096, and 512 MiB in all | `list-entries` answers an error until they are packed |
 | A path an app passes | 4096 bytes, beneath the folder it was granted | the call answers an error |
-| One frame the runner writes to the daemon | 64 MiB | a host call is refused to the app and not sent; an answer is sent as an error |
+| One frame the runner writes to the daemon | 64 MiB for a file write, 24 MiB for the answer to a launch, a message or an input, 1 MiB for any other | a host call is refused to the app and not sent; an answer is sent as an error |
 | An app's standard error, over its instance's life | 256 KiB | one line says so, and the rest is dropped |
 | One frame the daemon writes to a runner | 16 MiB | an answer to a call is sent as a failure; an op is not sent, its call fails, and the instance goes on; an app whose first frame is over does not start |
 | One frame a long-lived runner reads from the daemon | 16 MiB | the runner says so on its standard error and ends |
-| One frame the daemon reads from a runner | 64 MiB | the runner is killed and its instance ends |
+| One frame the daemon reads from a runner | the same, by its kind | the runner is killed and its instance ends |
 | A long-lived runner's standard error, as the daemon logs it | 8 KiB a line, 1 MiB in all | a longer line is logged in pieces; past the total one line says so, and the rest is dropped |
 
 Each error names the cap it met. The daemon holds the caps on a files call itself, whatever the
@@ -115,14 +118,27 @@ With every cap at its most, for one app and beside its own memory in the engine:
 | The runner | the app calls the host | 205 MiB: 13 of queues, 128 of the call's arguments (the engine's own limit on one call), 64 of the frame |
 | The runner | a file write is sent | 189 MiB: 13 of queues, 48 of the file, 64 of its base64, 64 of the frame |
 | The runner | it takes a file read | 29 MiB: 13 of queues, 6 of the frame, 6 of the base64, 4 of the file |
-| The runner | it answers | 77 MiB: 13 of queues, 64 of the frame |
+| The runner | it answers | 37 MiB: 13 of queues, 24 of the frame |
 | The daemon | it reads a file write | 176 MiB: 64 of the frame, 64 of the base64, 48 of the file |
 | The daemon | it answers a read of a file already packed | 16 MiB: 4 of the file, 6 of the base64, 6 of the frame |
 | The daemon | it reads an answer with every queue full | 52 MiB: 23 of the frame, 29 while it is decoded |
 
+A frame's first bytes name its kind, so the daemon reads those, takes the cap of that kind, and
+reads no more than one byte past it; a frame that names no kind first is held to the least cap.
 The daemon's caps are on a frame's bytes, and not on what they decode to. What the store opens
-to answer a call is not counted: a file not yet packed is opened whole for each range of it, and
-a folder is listed whole for each page of it.
+to answer a call is not counted in these sums.
+
+**A read and a page of a folder cost the store what they ask for, once files are packed.** A
+packed file is read by the pieces its range touches, and a page of a folder is found by seeking
+in the store's list of packed files, which is in order and in memory. A file not yet packed is
+one sealed whole, with its name inside the seal. So each range of it opens all of it, and each
+page of a folder opens every such file beneath the folder to read its name. Both have a cap for
+that, in the table above, and a call past it is refused before any file is opened. Files are
+packed about once an hour. The cap on one file is over the most an app can write in one call, so
+an app reads back what it wrote. These caps hold for every mount that is a sealed store of this
+device's own. Any other store, as a paired device is, cannot say what a call would cost: `read`
+and `list-entries` on such a mount answer an error, and nothing is asked of it.
+Making a folder, and a delete that names one, list what is beneath it whole.
 
 ## Before unlock
 
@@ -184,12 +200,12 @@ under the desk's id is an app like any other. Where there is no desk there, the 
   each.
 - The close of every surface of the desk and those apps is written to the compositor before the
   question is, and before a new desk's surface opens, and no frame about a surface follows its
-  close. A test holds that order. The apps' processes are ended after, each beside the others: an
-  app has two seconds to finish and is then killed, and nothing waits for it. The closes, and so
-  the question, wait for one thing: a call that a running app is already answering, which the
-  runner stops at 30 seconds unless it is set otherwise. An app still starting when its person
-  locks ends within about a second of having started, unless they are in again by then, so its
-  surface can close after the question.
+  close. Neither the closes nor the question wait for an app. A call an app is answering is
+  dropped, and its process killed, without its moment to finish; the others are asked to finish
+  after, each beside the others, and are killed after two seconds. An app still starting when its
+  person locks is ended the same way: what it had open is closed before the question, and nothing
+  of it is opened after. Nothing the desk or an app asked to start is started once it has ended.
+  A test holds each.
 - A file a person opened with an app is that app's until the instance ends, by a lock as by its
   window closing: the app's next start ends the grant before it reads what it holds. A test holds
   it.
@@ -201,10 +217,19 @@ under the desk's id is an app like any other. Where there is no desk there, the 
   otherwise the first that was made. The device keeps no time a person was last here, and
   choosing between them is not built.
 - The compositor leaving with status 0, or saying that the window was closed, stops the daemon.
-  Any other exit is a failure: the compositor is started again and the front door raised on it.
-  The rule is written in `core/wire/src/kuid_ipc.rs`, and the compositor is held to it there.
-- `display-server.enabled` is off unless set, and nothing here sets it. It is turned on once
-  `kotton-compositor` draws the screens above, and not before.
+  Leaving with status 4, it says that this machine cannot show a window: it is not started again,
+  one line of the daemon's log says so, and Kotton runs on without the window. Any other exit is a
+  failure: the compositor is started again and the front door raised on it. The rule is written in
+  `core/wire/src/kuid_ipc.rs`, and the compositor is held to it there.
+- The daemon starts the window as it starts, where `kuid` and the desk (`desk/app.wasm` and
+  `desk/manifest.toml`) are beside its own executable and there is a display: on Linux `DISPLAY` or
+  `WAYLAND_DISPLAY`, and on Windows and macOS always. Where something is missing it runs without the
+  window, and one line of its log names what. The terminal works beside the window as without it.
+  `display-server.enabled` recorded `false` starts none; recorded `true` it says what is missing as
+  an error, in `kotton sidecars` too, until a window is started. A daemon that `kdeviced` started
+  for one person on a device starts a window only where the switch is recorded and is not `false`.
+  No command records it yet. Tests hold each. Nothing here builds the window or the desk, so a
+  daemon built here runs without one.
 - The sandbox host, its runner `kotton-runner` and the app contract are in this tree, in
   `core/wasm`; the contract is `core/wasm/wit/kotton-app.wit`. Besides `surface`, which every
   app has, the host links an interface into an app only when a grant or the daemon's word that
@@ -225,15 +250,13 @@ under the desk's id is an app like any other. Where there is no desk there, the 
   the ending of a runner over its frame cap, and what the daemon does in place of a frame over
   its own, have tests on Unix only. That an app whose first frame is over the cap does not start
   has no launch test.
-- Owed before the switch is turned on: the store reads a file that is not yet packed whole for
-  each range an app asks for, and lists and sorts a whole folder for each page, so neither is yet
-  bounded in the daemon by what the app asked; and the daemon reads a runner's frame whole before
-  it decodes it by kind.
-- Owed before the switch is turned on: a desk that ends while the session its window was let in on
-  is open, by itself or because its surfaces were closed, leaves that window with no desk and no
-  question until the next attach of a compositor or the next unlock at the window; and a window
-  whose own session ended while another of the person's is live asks for their passphrase over a
-  desk that stays up.
+- A window has a desk or a question. A desk that ends while its person is in, by itself or because
+  its surfaces were closed, is started again for them. One that ends within ten seconds of its
+  start is started once more; where the next ends as soon, the window says there is no desk, and one
+  is tried again when that has been answered. Before any question for somebody to come in, what was
+  started for the person before is ended by the step a lock uses, though a session of theirs opened
+  elsewhere lives on, so no question is up over a desk. An app whose window is closed while it is
+  starting is ended too. A test holds each.
 - Owed: a set of recovery words whose window went before the person said they had them stays
   valid, though nobody may have read it. Retiring a set is decided with the You screen, where
   words are made again.

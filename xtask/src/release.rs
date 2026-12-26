@@ -87,14 +87,15 @@ pub const BINS: &[&str] = &["kuserd", "kdeviced", "kquicd", "ksyncd", "kotton"];
 /// repository kotton-protocol RFC 0001 gives it. `kotton-runner` is built here (`core/wasm`)
 /// and no archive packs it yet; the others are not built here. With a switch off the daemon
 /// never reaches for its binary; with it on, the daemon's supervisor finds no file and says
-/// so. Every switch is off while nothing is recorded for it, so an installed daemon looks for
-/// none of them unasked. An entry leaves this list when the archive carries it or the daemon
+/// so. Every switch is off while nothing is recorded for it but the window's: with nothing
+/// recorded the daemon starts `kuid` where it, the desk and a display are there, and otherwise
+/// says what is missing in one line of its log and runs without it. An entry leaves this list when the archive carries it or the daemon
 /// no longer starts it. `the_pack_carries_every_sidecar_the_daemon_starts_by_name` holds
 /// it to exactly the names the daemon's source still starts and the archive does not carry.
 pub(crate) const STARTED_BUT_NOT_PACKED_HERE: &[(&str, &str)] = &[
     ("kinferd", "`inference.enabled`; the inference runtime is kotton-infer's"),
     ("khttpd", "the web shell's switch; the gateway is kotton-web's"),
-    ("kuid", "`display-server.enabled`, off with nothing recorded and on for any recorded value but `false`; the window is kotton-compositor's"),
+    ("kuid", "`display-server.enabled`; with nothing recorded it is started where it is beside the daemon with the desk; the window is kotton-compositor's"),
     ("kotton-runner", "an app launch; the runner is built here (`core/wasm`) and no archive packs it yet"),
 ];
 

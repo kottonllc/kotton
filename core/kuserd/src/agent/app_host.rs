@@ -161,6 +161,7 @@ impl AppHost for DaemonAppHost<'_> {
             store,
             user_id: user_id.to_string(),
             hand_overs: self.hand_overs.clone(),
+            opens_at_most: OPENED_FOR_A_READ,
         }))
     }
 }
@@ -229,7 +230,16 @@ struct DaemonPersonalTree {
     /// Whose tree this is — the person the hand-over signal names.
     user_id: String,
     hand_overs: kotton_sync::engine::HandOverSignal,
+    /// [`OPENED_FOR_A_READ`], or less in a test.
+    opens_at_most: u64,
 }
+
+/// The largest file not yet packed that a read is answered from, since the store opens such a
+/// file whole for each range of it.
+///
+/// It is over the most an app can write in one call, just under 48 MiB, so an app reads back
+/// what it wrote. A packed file has no such bound: only the pieces a range touches are opened.
+const OPENED_FOR_A_READ: u64 = 64 * 1024 * 1024;
 
 /// The folder of the person's tree a hand-over to a device of theirs lands in:
 /// *a thing sent to a device of your own lands in Personal under Inbox*. A protocol name, so the host may know it; the shell's `INBOX` in
@@ -256,6 +266,15 @@ fn is_a_hand_over(path: &str) -> bool {
 #[async_trait::async_trait]
 impl kotton_app::daemon::apps::PersonalTree for DaemonPersonalTree {
     async fn read(&self, path: &str, offset: u64, length: u32) -> Result<Vec<u8>, String> {
+        if let Some(size) = self.store.opened_whole(path).await.map_err(|e| format!("{e:#}"))? {
+            if size > self.opens_at_most {
+                return Err(format!(
+                    "over the limit: a file not yet packed is opened whole for each read of it, and one of more than \
+                     {} bytes is not; this one is {size}",
+                    self.opens_at_most
+                ));
+            }
+        }
         let read = self.store.read_file_range(path, offset, length.into()).await;
         read.map(|(bytes, _total)| bytes).map_err(|e| format!("{e:#}"))
     }
@@ -289,25 +308,15 @@ impl kotton_app::daemon::apps::PersonalTree for DaemonPersonalTree {
         self.store.create_dir(path).await.map_err(|e| format!("{e:#}"))
     }
 
-    /// The store lists a folder whole, so each page costs the whole listing.
     async fn list(
         &self,
         path: &str,
         after: Option<&str>,
         limit: usize,
     ) -> Result<Vec<kotton_wire::runner::RunnerDirEntry>, String> {
-        let mut children = self
-            .store
-            .list_children(path)
-            .await
-            .map_err(|e| format!("{e:#}"))?;
-        // `str` is ordered by its bytes.
-        children.sort_unstable_by(|a, b| a.name.cmp(&b.name));
-        let from = after.map_or(0, |after| children.partition_point(|c| c.name.as_str() <= after));
-        Ok(children
+        let page = self.store.list_children_page(path, after, limit).await.map_err(|e| format!("{e:#}"))?;
+        Ok(page
             .into_iter()
-            .skip(from)
-            .take(limit)
             .map(|c| kotton_wire::runner::RunnerDirEntry {
                 name: c.name,
                 is_dir: c.is_dir,
@@ -993,6 +1002,66 @@ mod tests {
         assert_eq!(listed, ["B", "a", "a-b", "b", "é"]);
     }
 
+    /// **A file not yet packed is read up to the size the store may open for one read, and past
+    /// it is refused by name.** Packed, it is read, because only what the range touches is opened.
+    #[tokio::test]
+    async fn a_file_too_large_to_open_whole_is_read_once_it_is_packed() {
+        use kotton_app::daemon::apps::PersonalTree as _;
+        let temp = tempfile::tempdir().unwrap();
+        let store = UserStore::create(
+            "alice",
+            "did:key:z6MkAliceDevice",
+            temp.path().join("users").join("alice"),
+            UserKeys::new(Some([7u8; 32])),
+            &kotton_store::LocalShelves(kotton_fs::OsFilesystem),
+        )
+        .unwrap();
+        let (_engine_dir, _engine, mut tree) = a_tree_with_its_engine(store).await;
+        tree.write("/film", b"twelve bytes").await.expect("write");
+        tree.opens_at_most = 12;
+        assert_eq!(tree.read("/film", 7, 5).await.unwrap(), b"bytes");
+        tree.opens_at_most = 11;
+        let why = tree.read("/film", 7, 5).await.unwrap_err();
+        assert!(why.starts_with("over the limit: ") && why.contains("11 bytes"), "{why}");
+
+        let mount = tree.store.get_remote("local").unwrap();
+        kotton_store::runtime::pack_mount(&*mount, "local").await.unwrap().expect("it packs");
+        assert_eq!(tree.read("/film", 7, 5).await.unwrap(), b"bytes");
+    }
+
+    /// **An app's read or listing of a mount that cannot bound what it costs is refused**, and the
+    /// device's own store beside it answers. What such a mount is asked for, which is nothing, is
+    /// held where a paired device's store is.
+    #[tokio::test]
+    async fn a_mount_that_cannot_bound_a_read_or_a_page_answers_neither() {
+        use kotton_app::daemon::apps::PersonalTree as _;
+        use kotton_store::runtime::{StorageMountEntry, StorageMountsFile};
+
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().join("users").join("alice");
+        let shelves = kotton_store::LocalShelves(kotton_fs::OsFilesystem);
+        let store =
+            UserStore::create("alice", "did:key:z6MkAliceDevice", base.clone(), UserKeys::new(Some([7u8; 32])), &shelves).unwrap();
+        let config = kotton_wire::remote::RemoteConfig {
+            backend: kotton_wire::remote::RemoteBackend::Kotton { peer_did: "did:key:z6MkPhone".into(), label: "phone".into() },
+            cache_dir: None,
+            key_format: Default::default(),
+        };
+        store.add_remote("phone".into(), std::sync::Arc::new(kotton_store::MemoryObjectStorage::new()), config).unwrap();
+        StorageMountsFile { mounts: vec![StorageMountEntry { path: "/phone".into(), remote: "phone".into() }] }.save(&base).unwrap();
+        store.invalidate_mount_router();
+        let (_engine_dir, _engine, tree) = a_tree_with_its_engine(store).await;
+
+        tree.write("/phone/film", b"kept").await.unwrap();
+        let read = tree.read("/phone/film", 0, 1).await.unwrap_err();
+        let listed = tree.list("/phone", None, 1).await.unwrap_err();
+        for why in [read, listed] {
+            assert!(why.contains("cannot bound what a read or a page"), "{why}");
+        }
+        tree.write("/here", b"kept").await.unwrap();
+        assert_eq!(tree.read("/here", 0, 4).await.unwrap(), b"kept", "this device's own store answers");
+    }
+
     /// A person's tree as the daemon builds one, over `store`, and the real sync
     /// engine its hand-over signal reaches — built on the daemon's own host
     /// (`DaemonUserResources`) with `store` resident in it, as an unlock leaves
@@ -1041,6 +1110,7 @@ mod tests {
             user_id: store.user_id().to_string(),
             store,
             hand_overs: engine.hand_over_signal(),
+            opens_at_most: super::OPENED_FOR_A_READ,
         };
         (dir, engine, tree)
     }

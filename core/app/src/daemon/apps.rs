@@ -8,6 +8,7 @@
 
 use super::db::{app_registry_db as ardb, handler_registry_db as hrdb, role_db};
 use super::runner_child::{Lifetime, RunnerChild, RunnerStdin, RunnerStdout};
+use super::started::{LiveInstances, Started};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
 use chrono::Utc;
@@ -22,7 +23,7 @@ use kotton_wire::did::Did;
 use kotton_wire::ipc::{unasked, UserResponse};
 use kotton_wire::note::quoted_cut;
 use kotton_wire::runner::{
-    RootsUnread, RunnerAdmittedBrowser, RunnerAuthError, RunnerAuthVerb, RunnerDeviceVerb, RunnerDirEntry,
+    FRAME_HEAD, RootsUnread, RunnerAdmittedBrowser, RunnerAuthError, RunnerAuthVerb, RunnerDeviceVerb, RunnerDirEntry,
     RunnerFileVerb, RunnerHostCall, RunnerHostReply, RunnerIdentity, RunnerNetworkVerb, RunnerPairedDevice,
     RunnerPathKind, RunnerRelay, RunnerRoot, RunnerRoots, RunnerSurfaceVerb, RunnerThisDevice, RunnerVault,
 };
@@ -30,7 +31,7 @@ use kotton_wire::{GrantEnvelope, GrantLifetime};
 use kotton_wire::{RunnerInput, RunnerMessage, RunnerOp, RunnerOutput};
 use kotton_wire::{SurfaceHandle, SurfaceRole, MAX_SURFACES_PER_INSTANCE};
 use sqlx::SqlitePool;
-use std::collections::HashMap;
+use std::future::Future;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -675,19 +676,9 @@ pub struct LongLivedInstance {
     stdin: tokio::io::BufWriter<RunnerStdin>,
     pub stdout: BufReader<RunnerStdout>,
     child: RunnerChild,
-    /// Every surface this instance holds, launch surface first (RFC-0087).
-    ///
-    /// Held so the daemon can close the *right* surfaces when the instance ends.
-    /// Under `app_id` keying this was implicit — one app, one surface, closing
-    /// by name — and that implicitness is exactly what stopped an app ever
-    /// having two. Stage 1 made it one handle; stage 2 makes it the list,
-    /// because `create-surface` appends to it.
-    ///
-    /// **This is also where the cap is counted**
-    /// ([`kotton_wire::MAX_SURFACES_PER_INSTANCE`]). The instance is owned here,
-    /// so this is the only place that can answer *how many does this one have*
-    /// — the runner holds no count and must not be trusted with one.
-    pub surfaces: Vec<kotton_wire::SurfaceHandle>,
+    /// Whom this was started for, the surfaces it holds, and whether it is over. Kept apart from
+    /// the instance, so that ending it waits on nothing the instance is doing.
+    pub(crate) started: Arc<Started>,
     /// The app this instance is running, for `SurfaceOpen`'s private
     /// `handle -> app` record on `kuserd`'s side of the compositor wire.
     pub app_id: String,
@@ -750,7 +741,7 @@ pub struct LongLivedInstance {
 ///
 /// A borrow rather than an owned copy, because `Create` and `Close` **change** the list and
 /// the cap is counted on it: a copy would be a second answer to *how many does this one
-/// hold*, which is the one thing [`LongLivedInstance::surfaces`] says must not exist.
+/// hold*, which is the one thing [`Started`] says must not exist.
 pub(crate) struct InstanceSurfaces<'a> {
     /// Every surface this instance holds — appended to by `Create`, removed from by
     /// `Close`, and what every ownership audit here resolves against.
@@ -774,9 +765,11 @@ impl LongLivedInstance {
     ///
     /// One function, so that *which fields a surface verb may read* is a list in one place
     /// rather than whatever the dispatch happens to reach for.
-    pub(crate) fn surface_view(&mut self) -> InstanceSurfaces<'_> {
+    ///
+    /// `held` is [`Started::held`], which is refused once this is over.
+    pub(crate) fn surface_view<'a>(&'a mut self, held: &'a mut Vec<SurfaceHandle>) -> InstanceSurfaces<'a> {
         InstanceSurfaces {
-            surfaces: &mut self.surfaces,
+            surfaces: held,
             windows_shown: &mut self.windows_shown,
             app_id: &self.app_id,
             title: &self.title,
@@ -784,15 +777,24 @@ impl LongLivedInstance {
         }
     }
 
+    /// Every surface it holds, launch surface first. None once it is over.
+    ///
+    /// The wait borrows nothing of the instance, whose process handle no two threads share on
+    /// Windows.
+    pub fn surfaces(&self) -> impl Future<Output = Vec<SurfaceHandle>> + Send + use<> {
+        let started = Arc::clone(&self.started);
+        async move { started.held().await.map(|held| held.clone()).unwrap_or_default() }
+    }
+
     /// The user this instance was launched for, or `None` for one launched for
-    /// nobody (no data mount, so no [`PersonalReach`]).
+    /// nobody.
     ///
     /// The instance is the one place that answer survives the launch, so a
     /// caller that must act for the instance's person after it ends — the
     /// `while_open` sweep when its last surface closes — reads it here rather
     /// than guessing from who is loaded.
     pub fn launched_for(&self) -> Option<&str> {
-        self.personal.as_ref().map(|p| p.user_id.as_str())
+        self.started.person()
     }
 }
 
@@ -808,14 +810,6 @@ fn runner_deadline() -> Duration {
         .map(Duration::from_millis)
         .unwrap_or(Duration::from_secs(30))
 }
-/// Cap on the bytes buffered from a runner's stdout for one answer: all a one-op
-/// runner writes, and one frame, its newline included, of a long-lived one. So
-/// what an app costs this process is bounded by what it was given.
-///
-/// It is no smaller than `FRAME_MAX` in `core/wasm/src/limits.rs`, the most a
-/// runner writes as one frame, so no frame a runner may write is refused here.
-/// Only a process that is not keeping to that writes a longer one.
-const MAX_RUNNER_STDOUT: u64 = 64 * 1024 * 1024;
 /// Cap on one frame this process writes to a runner's stdin, its newline included: the
 /// input it starts with, an op, or the answer to a call.
 ///
@@ -836,13 +830,26 @@ const MAX_RUNNER_STDERR: u64 = 1024 * 1024;
 /// in pieces of this size. A backtrace's lines are well under it.
 const MAX_RUNNER_STDERR_LINE: u64 = 8 * 1024;
 
-/// Read one frame, a line of at most `most` bytes with its newline, from a runner's
-/// stdout. `Ok(None)` is a frame longer than that, of which one byte past `most` was
-/// read. The end of the stream is an empty frame.
-async fn read_frame(stdout: &mut (impl AsyncBufRead + Unpin), most: u64) -> io::Result<Option<Vec<u8>>> {
+/// Read one frame, a line with its newline, from a runner's stdout: `Err` with the cap where it
+/// is longer than a frame of its kind may be. The end of the stream is an empty frame.
+///
+/// Its kind is read from its first bytes ([`RunnerOutput::frame_max_of`]), and no more is read
+/// than one byte past the cap of that kind. So what an app costs this process is bounded by
+/// what it was given. The runner writes each frame within the same caps, so only a process
+/// that is not keeping to them is refused here.
+async fn read_frame(stdout: &mut (impl AsyncBufRead + Unpin)) -> io::Result<Result<Vec<u8>, usize>> {
     let mut line = Vec::new();
-    let read = stdout.take(most + 1).read_until(b'\n', &mut line).await?;
-    Ok((read as u64 <= most).then_some(line))
+    stdout.take(FRAME_HEAD as u64).read_until(b'\n', &mut line).await?;
+    let most = RunnerOutput::frame_max_of(&line);
+    if line.len() == FRAME_HEAD && line.last() != Some(&b'\n') {
+        stdout.take((most + 1 - FRAME_HEAD) as u64).read_until(b'\n', &mut line).await?;
+    }
+    Ok(if line.len() <= most { Ok(line) } else { Err(most) })
+}
+
+/// What is said of a runner that wrote a frame over the `most` bytes one of its kind may be.
+fn over_stdout(most: usize) -> io::Error {
+    io::Error::other(format!("over the limit: kotton-runner wrote a frame of more than {most} bytes and was ended"))
 }
 
 /// One frame for a runner's stdin, its newline included, or `None` where it would be over
@@ -1083,7 +1090,8 @@ fn on_unsupported(os: &str, refusal: &kotton_proc::SandboxError) -> io::Result<(
 /// the environment.
 ///
 /// The invocation is bounded by [`RUNNER_DEADLINE`] and the child is killed on
-/// timeout; stdout/stderr are capped ([`MAX_RUNNER_STDOUT`]/[`MAX_RUNNER_STDERR`]).
+/// timeout; stdout is read as the one frame it is ([`read_frame`]) and stderr is
+/// capped ([`MAX_RUNNER_STDERR`]).
 /// Together these stop a malicious or buggy guest from DoS-ing the daemon by
 /// spinning, hanging, or emitting an unbounded response (audit H7).
 async fn spawn_runner(runner: &Path, input: RunnerInput) -> io::Result<RunnerOutput> {
@@ -1091,7 +1099,7 @@ async fn spawn_runner(runner: &Path, input: RunnerInput) -> io::Result<RunnerOut
 
     // If the daemon task is dropped (e.g. connection closed), the child is killed and reaped.
     let mut child = RunnerChild::start(runner, &input, Lifetime::OneOp).await?;
-    let (stdin, mut stdout, mut stderr) = child.take_pipes().expect("its pipes are taken once");
+    let (stdin, stdout, mut stderr) = child.take_pipes().expect("its pipes are taken once");
 
     // Write input JSON to stdin, then close to signal EOF.
     {
@@ -1102,30 +1110,34 @@ async fn spawn_runner(runner: &Path, input: RunnerInput) -> io::Result<RunnerOut
 
     // Read stdout/stderr concurrently (avoids a pipe-buffer deadlock), each
     // capped, then reap the child — all under a single wall-clock deadline.
-    let mut stdout_bytes = Vec::new();
+    // What follows the one frame on stdout is read and dropped.
+    let mut stdout = BufReader::new(stdout);
     let mut stderr_bytes = Vec::new();
     let run = async {
-        let mut out_reader = (&mut stdout).take(MAX_RUNNER_STDOUT);
         let mut err_reader = (&mut stderr).take(MAX_RUNNER_STDERR);
-        let (ro, re) = tokio::join!(
-            out_reader.read_to_end(&mut stdout_bytes),
-            err_reader.read_to_end(&mut stderr_bytes),
-        );
-        ro?;
-        re?;
-        child.wait().await
+        let answer = async {
+            let frame = read_frame(&mut stdout).await?.map_err(over_stdout)?;
+            tokio::io::copy(&mut stdout, &mut tokio::io::sink()).await?;
+            Ok::<_, io::Error>(frame)
+        };
+        let (answer, _) = tokio::try_join!(answer, err_reader.read_to_end(&mut stderr_bytes))?;
+        Ok((answer, child.wait().await?))
     };
 
     let deadline = runner_deadline();
-    let status = match tokio::time::timeout(deadline, run).await {
-        Ok(res) => res?,
-        Err(_) => {
-            // Deadline exceeded — kill and reap so no runaway process lingers.
+    let ran: io::Result<_> = match tokio::time::timeout(deadline, run).await {
+        Ok(ran) => ran,
+        Err(_) => Err(io::Error::other(format!(
+            "kotton-runner exceeded its {}ms time budget and was killed",
+            deadline.as_millis()
+        ))),
+    };
+    let (stdout_bytes, status) = match ran {
+        Ok(ran) => ran,
+        Err(e) => {
+            // Over its time or its frame — kill and reap so no runaway process lingers.
             let _ = child.kill().await;
-            return Err(io::Error::other(format!(
-                "kotton-runner exceeded its {}ms time budget and was killed",
-                deadline.as_millis()
-            )));
+            return Err(e);
         }
     };
 
@@ -2087,15 +2099,30 @@ pub async fn app_launch(
     host: &dyn AppHost,
     user_db: &Arc<SqlitePool>,
     base: &Path,
-    live_instances: Arc<tokio::sync::Mutex<HashMap<String, LongLivedInstance>>>,
+    live_instances: Arc<LiveInstances>,
     app_id: String,
     launch_args: Vec<(String, String)>,
     user_id: Option<String>,
 ) -> io::Result<UserResponse> {
+    launch_app(host, user_db, base, live_instances, app_id, launch_args, user_id, None).await
+}
+
+/// [`app_launch`], for the app or the desk that asked for it where one did.
+#[allow(clippy::too_many_arguments)]
+async fn launch_app(
+    host: &dyn AppHost,
+    user_db: &Arc<SqlitePool>,
+    base: &Path,
+    live_instances: Arc<LiveInstances>,
+    app_id: String,
+    launch_args: Vec<(String, String)>,
+    user_id: Option<String>,
+    asked_by: Option<&Started>,
+) -> io::Result<UserResponse> {
     // Not awaited here: `launch_instance` awaits it after the prior instance is
     // gone, and nothing in it runs before then.
     let prepared = prepare_launch(host, user_db, base, app_id.clone(), launch_args, user_id);
-    launch_instance(host, live_instances, app_id, prepared, None).await
+    launch_instance(host, live_instances, app_id, prepared, None, asked_by).await.map(|(response, _)| response)
 }
 
 /// **Every launch's one path**: end the instance of `app_id` that is live, then
@@ -2133,16 +2160,17 @@ pub async fn app_launch(
 /// there is a moment with neither on screen.
 async fn launch_instance(
     host: &dyn AppHost,
-    live_instances: Arc<tokio::sync::Mutex<HashMap<String, LongLivedInstance>>>,
+    live_instances: Arc<LiveInstances>,
     app_id: String,
-    prepare: impl std::future::Future<Output = io::Result<PreparedLaunch>>,
+    prepare: impl Future<Output = io::Result<PreparedLaunch>>,
     occupant: Option<&dyn OccupantHost>,
-) -> io::Result<UserResponse> {
+    asked_by: Option<&Started>,
+) -> io::Result<(UserResponse, Option<Arc<Started>>)> {
     if teardown_live_instance(host, &live_instances, &app_id).await {
         tracing::info!(%app_id, "ended the live instance before launching it again");
     }
     match prepare.await? {
-        PreparedLaunch::Answered(response) => Ok(response),
+        PreparedLaunch::Answered(response) => Ok((response, None)),
         PreparedLaunch::Run {
             title,
             kind,
@@ -2150,10 +2178,16 @@ async fn launch_instance(
             user_id,
             launch_args,
         } => {
-            spawn_and_present(
+            // What asked for it may have ended with its person since, and so does what it asked.
+            if asked_by.is_some_and(Started::is_over) {
+                return Err(io::Error::other("what asked for this launch has ended with the person it was started for"));
+            }
+            // After `prepare`, which decides whether this is for a person or for nobody.
+            let started = live_instances.start(host, &app_id, user_id.as_deref())?;
+            let presented = spawn_and_present(
                 host,
-                live_instances,
-                app_id,
+                &live_instances,
+                &started,
                 title,
                 kind,
                 *input,
@@ -2161,7 +2195,15 @@ async fn launch_instance(
                 occupant,
                 launch_args,
             )
-            .await
+            .await;
+            if presented.is_err() {
+                // **The one place a failed launch's surfaces are closed**: the launch surface
+                // and each the app asked for while it answered. Its instance, where one was
+                // kept, leaves the map with them.
+                started.end(host).await;
+                drop(live_instances.lock().await);
+            }
+            presented.map(|response| (response, Some(started)))
         }
     }
 }
@@ -2408,14 +2450,13 @@ pub async fn launch_desk(
     host: &dyn AppHost,
     base: &Path,
     body: &Path,
-    live_instances: Arc<tokio::sync::Mutex<HashMap<String, LongLivedInstance>>>,
+    live_instances: Arc<LiveInstances>,
     user_id: &str,
     occupant: &dyn OccupantHost,
-) -> io::Result<()> {
+) -> io::Result<Arc<Started>> {
     let prepared = prepare_desk(host, base, body, user_id);
-    launch_instance(host, live_instances, DESK.to_owned(), prepared, Some(occupant))
-        .await
-        .map(drop)
+    let (_, started) = launch_instance(host, live_instances, DESK.to_owned(), prepared, Some(occupant), None).await?;
+    started.ok_or_else(|| io::Error::other("the desk was launched and nothing was started"))
 }
 
 /// Everything [`launch_desk`] does before the spawn.
@@ -2479,8 +2520,8 @@ async fn prepare_desk(
 #[allow(clippy::too_many_arguments)]
 async fn spawn_and_present(
     host: &dyn AppHost,
-    live_instances: Arc<tokio::sync::Mutex<HashMap<String, LongLivedInstance>>>,
-    app_id: String,
+    live_instances: &LiveInstances,
+    started: &Arc<Started>,
     // The name the host shows in the window frame: `manifest.app.name`.
     //
     // Passed rather than re-parsed from `input.manifest_toml`, and passed rather than
@@ -2495,6 +2536,7 @@ async fn spawn_and_present(
     occupant: Option<&dyn OccupantHost>,
     launch_args: Vec<(String, String)>,
 ) -> io::Result<UserResponse> {
+    let app_id = started.app_id().to_owned();
     // ── The surface this instance draws on ────────────────────────────────────
     //
     // **The daemon minted it, once, for this instance** (RFC-0087) — in the
@@ -2541,23 +2583,13 @@ async fn spawn_and_present(
     // one it was launched with — a window arriving before the screen it sits on.
     //
     // The handle has been known since the resolver minted it, so there was never
-    // anything to wait for. The cost is that a launch which then fails has a
-    // surface to take back down, and **who takes it down depends on how far the
-    // launch got**:
-    //
-    // - `spawn_long_lived_runner` returning `Err` has already closed this handle
-    //   *and* every surface the guest asked for while its init frame was being
-    //   serviced. It is the only party that knows the second list, so it owns
-    //   both; closing here as well would be a second close of a handle that is
-    //   already gone.
-    // - Everything else on this path — the one-shot spawn, and a launch that
-    //   answered with something other than `Launched` — is closed below, where
-    //   this handle is the only one open.
+    // anything to wait for. A launch which then fails has every surface it opened
+    // closed by [`launch_instance`], which holds the one list of them.
     // No edge: a launch surface is either the screen's base or an ordinary window, and
     // neither hangs from a side. A `Panel` is only ever asked for, never launched into.
-    host.surface_open(
+    started.open(
+        host,
         handle,
-        &app_id,
         kotton_wire::SurfaceSpec {
             role,
             edge: None,
@@ -2566,7 +2598,7 @@ async fn spawn_and_present(
             height: 800,
         },
     )
-    .await;
+    .await?;
 
     // Long-lived apps keep a persistent runner process alive so subsequent
     // input events and messages can be delivered to the same instance.  The
@@ -2574,7 +2606,7 @@ async fn spawn_and_present(
     let runner_out = if kind == AppKind::LongLived {
         let spawned = spawn_long_lived_runner(
             host,
-            &app_id,
+            started,
             &title,
             input,
             user_id.as_deref(),
@@ -2592,21 +2624,22 @@ async fn spawn_and_present(
                 .in_scope(EventScope::of(user_id.as_deref())),
             );
         });
-        let (instance, init_output) = match spawned {
-            Ok(v) => v,
-            // Nothing to close: see the note at `surface_open` above. The callee
-            // hands back an error only after closing everything the instance
-            // held, which is more than this function can name.
-            Err(e) => return Err(e),
-        };
+        let (instance, init_output) = spawned?;
         // `launch_instance` ended whatever of `app_id` was live when this launch
         // began. Two launches of one app in flight at once can still meet here,
         // the later storing over the earlier: the map is keyed by app id, not by
         // instance.
-        live_instances.lock().await.insert(app_id.clone(), instance);
+        let mut live = live_instances.lock().await;
+        // Read under the lock: an instance that is over by then is not kept, and one that is over
+        // after is taken out by the next to lock the map.
+        if started.is_over() {
+            return Err(started.why_over());
+        }
+        live.insert(app_id.clone(), instance);
+        drop(live);
         init_output
     } else {
-        match spawn_runner(host.runner(), input).await.inspect_err(|e| {
+        started.unless_over(spawn_runner(host.runner(), input)).await.inspect_err(|e| {
             let _ = host.events().publish(
                 Event::with_payload(
                     EventCategory::WASM,
@@ -2616,13 +2649,7 @@ async fn spawn_and_present(
                 )
                 .in_scope(EventScope::of(user_id.as_deref())),
             );
-        }) {
-            Ok(v) => v,
-            Err(e) => {
-                host.surface_close(handle).await;
-                return Err(e);
-            }
-        }
+        })?
     };
 
     match runner_out {
@@ -2668,39 +2695,11 @@ async fn spawn_and_present(
                 )
                 .in_scope(EventScope::of(user_id.as_deref())),
             );
-            // Reachable from the **one-shot** spawn only: the long-lived path
-            // turns an `Error` init frame into an `Err` return, which the callee
-            // has already cleaned up after. A one-shot runner opened no surfaces
-            // of its own — it holds no `surface` resource to ask with — so this
-            // handle is the whole of what is open.
-            abandon_launch(host, &live_instances, &app_id, handle).await;
             Err(runner_failed("runner", &message))
         }
         _ => {
-            // A launch op answered with something that is not a launch. Reachable
-            // from either path, so this goes through the same teardown: on the
-            // long-lived path the instance is already in the map and has to come
-            // back out with its surfaces, or the person is left with windows for
-            // an app that never reported itself launched.
-            abandon_launch(host, &live_instances, &app_id, handle).await;
             Err(io::Error::other("unexpected runner output for launch op"))
         }
-    }
-}
-
-/// Take back a launch that got as far as answering, and could not be used.
-///
-/// Drops the instance if one was stored — terminating its process — and closes
-/// every surface it held, falling back to the launch handle when there is no
-/// instance to read a list off (the one-shot path, where there never is one).
-async fn abandon_launch(
-    host: &dyn AppHost,
-    live_instances: &Arc<tokio::sync::Mutex<HashMap<String, LongLivedInstance>>>,
-    app_id: &str,
-    launch_surface: SurfaceHandle,
-) {
-    if !teardown_live_instance(host, live_instances, app_id).await {
-        host.surface_close(launch_surface).await;
     }
 }
 
@@ -2708,10 +2707,7 @@ async fn abandon_launch(
 /// it held. `true` if there was one.
 ///
 /// **The one teardown, so a relaunch cannot diverge from an abandonment.** Every
-/// launch ends the instance it replaces here ([`launch_instance`]), a launch that
-/// had to be taken back ends here ([`abandon_launch`]). Two copies of *what it means for
-/// an instance to stop* is how one of them comes to close the first surface
-/// instead of all of them.
+/// launch ends the instance it replaces here ([`launch_instance`]).
 ///
 /// Its own surfaces, not "the app's": a relaunch mints a new handle, and closing
 /// by app id would have been ambiguous the moment an app could hold two — which
@@ -2723,49 +2719,16 @@ async fn abandon_launch(
 /// relaunches on the same id does not hold it across a process kill.
 pub async fn teardown_live_instance(
     host: &dyn AppHost,
-    live_instances: &Arc<tokio::sync::Mutex<HashMap<String, LongLivedInstance>>>,
+    live_instances: &LiveInstances,
     app_id: &str,
 ) -> bool {
     let prior = live_instances.lock().await.remove(app_id);
-    let Some(instance) = prior else {
+    let Some(mut instance) = prior else {
         return false;
     };
-    end_instance(host, instance).await;
-    true
-}
-
-/// End `instance`, which is out of the map: its process, and every surface it held.
-async fn end_instance(host: &dyn AppHost, mut instance: LongLivedInstance) {
-    let surfaces = std::mem::take(&mut instance.surfaces);
     terminate_long_lived_instance(&mut instance).await;
-    for handle in surfaces {
-        host.surface_close(handle).await;
-    }
-}
-
-/// Take every live instance launched for a person `is_over` names, the desk among them, out of
-/// the map, write the close of each surface it held to the compositor, and answer the
-/// instances by app id. An instance launched for nobody is left.
-///
-/// No runner is waited on here. Each is the caller's to end
-/// ([`terminate_long_lived_instance`]), and nothing it writes after this is read as a frame to
-/// forward.
-pub async fn take_instances_of(
-    host: &dyn AppHost,
-    live_instances: &tokio::sync::Mutex<HashMap<String, LongLivedInstance>>,
-    is_over: impl Fn(&str) -> bool,
-) -> Vec<(String, LongLivedInstance)> {
-    let mut taken: Vec<_> = live_instances
-        .lock()
-        .await
-        .extract_if(|_, instance| instance.launched_for().is_some_and(&is_over))
-        .collect();
-    for (_, instance) in &mut taken {
-        for handle in std::mem::take(&mut instance.surfaces) {
-            host.surface_close(handle).await;
-        }
-    }
-    taken
+    instance.started.end(host).await;
+    true
 }
 
 /// The launch arguments a *guest-requested* launch may carry.
@@ -2855,21 +2818,25 @@ fn guest_launch_args(
 /// desk's launch may carry the file the person picked ([`guest_launch_args`]), because only
 /// its surface is the one the person picked it in. What it launches is an app like any
 /// other, and never a desk.
+///
+/// `asked_by` is the start the caller was running in. Once it is over nothing it asked for is
+/// launched.
 #[allow(clippy::too_many_arguments)]
 async fn process_pending_launches(
     host: &dyn AppHost,
     user_db: &Arc<SqlitePool>,
     base: &Path,
-    live_instances: &Arc<tokio::sync::Mutex<HashMap<String, LongLivedInstance>>>,
+    live_instances: &Arc<LiveInstances>,
     launches: Vec<kotton_wire::runner::LaunchRequest>,
     from_the_desk: bool,
     user_id: Option<String>,
+    asked_by: &Started,
 ) {
     for launch in launches {
         let app_nsid = launch.app_nsid;
         let launch_args = guest_launch_args(launch.name, launch.args, from_the_desk);
         tracing::info!(%app_nsid, "apps.launch: launching separate confined guest");
-        if let Err(e) = app_launch(
+        if let Err(e) = launch_app(
             host,
             user_db,
             base,
@@ -2877,6 +2844,7 @@ async fn process_pending_launches(
             app_nsid.clone(),
             launch_args,
             user_id.clone(),
+            Some(asked_by),
         )
         .await
         {
@@ -2899,7 +2867,7 @@ pub async fn app_message(
     host: &dyn AppHost,
     user_db: &Arc<SqlitePool>,
     base: &Path,
-    live_instances: Arc<tokio::sync::Mutex<HashMap<String, LongLivedInstance>>>,
+    live_instances: Arc<LiveInstances>,
     app_id: String,
     msg: String,
     user_id: Option<String>,
@@ -2974,21 +2942,22 @@ pub async fn app_message(
                 occupant: false,
                 op: RunnerOp::Message { msg: msg.clone() },
             };
-            // `?` and nothing else: an init that failed here has already had its
-            // surfaces closed by the callee. This path opens no launch surface of
-            // its own — the op is a message, so the handle is minted and never
-            // sent to `kuid` — but the guest can still ask for one while its init
-            // frame is serviced, and that one is real. Which is why the closing
-            // lives with the instance rather than at each call site.
-            let (instance, init_output) = spawn_long_lived_runner(
+            let started = live_instances.start(host, &app_id, user_id.as_deref())?;
+            // This path opens no launch surface of its own, but the guest can still ask for one
+            // while its init frame is serviced, and a start that failed closes those.
+            let spawned = spawn_long_lived_runner(
                 host,
-                &app_id,
+                &started,
                 &title,
                 init_input,
                 user_id.as_deref(),
                 None,
             )
-            .await?;
+            .await;
+            if spawned.is_err() {
+                started.end(host).await;
+            }
+            let (instance, init_output) = spawned?;
             instances.insert(app_id.clone(), instance);
             if let RunnerOutput::MessageHandled {
                 patches,
@@ -3012,6 +2981,7 @@ pub async fn app_message(
                         launches,
                         false,
                         user_id,
+                        &started,
                     )
                     .await;
                 }
@@ -3027,6 +2997,7 @@ pub async fn app_message(
         // without being re-inserted, so the next call triggers a fresh spawn
         // (crash recovery).  On success we re-insert after reading the response.
         let mut instance = instances.remove(&app_id).unwrap();
+        let started = Arc::clone(&instance.started);
 
         let runner_out = exchange(
             &mut instance,
@@ -3059,6 +3030,7 @@ pub async fn app_message(
                         launches,
                         false,
                         user_id,
+                        &started,
                     )
                     .await;
                 }
@@ -3090,7 +3062,8 @@ pub async fn app_message(
         op: RunnerOp::Message { msg: msg.clone() },
     };
 
-    let runner_out = spawn_runner(host.runner(), input).await.inspect_err(|e| {
+    let started = live_instances.start(host, &app_id, user_id.as_deref())?;
+    let runner_out = started.unless_over(spawn_runner(host.runner(), input)).await.inspect_err(|e| {
         let _ = host.events().publish(
             Event::with_payload(
                 EventCategory::WASM,
@@ -3152,6 +3125,7 @@ pub async fn app_message(
                     launches,
                     false,
                     user_id,
+                    &started,
                 )
                 .await;
             }
@@ -3189,7 +3163,7 @@ pub async fn app_input_event(
     // it — only a launch the guest *raises* does.
     user_db: Option<&Arc<SqlitePool>>,
     base: &Path,
-    live_instances: Arc<tokio::sync::Mutex<HashMap<String, LongLivedInstance>>>,
+    live_instances: Arc<LiveInstances>,
     app_id: String,
     // Which of the app's surfaces the event happened on. The compositor knows
     // — it hit-tested a window — and the daemon has used this handle to find
@@ -3218,6 +3192,7 @@ pub async fn app_input_event(
     // so a future launch respawns it.
     let mut instance = instances.remove(&app_id).unwrap();
     let from_the_desk = instance.designated;
+    let started = Arc::clone(&instance.started);
 
     let runner_out = exchange(
         &mut instance,
@@ -3255,6 +3230,7 @@ pub async fn app_input_event(
                             launches,
                             from_the_desk,
                             user_id,
+                            &started,
                         )
                         .await;
                     }
@@ -3299,7 +3275,7 @@ pub async fn app_input_event(
 /// Its patches are served — repainting is what it is told for.
 pub async fn app_windows_changed(
     host: &dyn AppHost,
-    live_instances: Arc<tokio::sync::Mutex<HashMap<String, LongLivedInstance>>>,
+    live_instances: Arc<LiveInstances>,
     occupant: Option<&dyn OccupantHost>,
 ) -> io::Result<()> {
     let mut instances = live_instances.lock().await;
@@ -3376,7 +3352,7 @@ fn nudged<'a>(instances: impl Iterator<Item = (&'a str, bool)>) -> Result<Option
 /// `on-surface-error`.  Fire-and-forget from the compositor's perspective;
 /// this function returns `UserResponse::SurfaceOk` in all non-fatal cases.
 pub async fn app_surface_error(
-    live_instances: Arc<tokio::sync::Mutex<HashMap<String, LongLivedInstance>>>,
+    live_instances: Arc<LiveInstances>,
     app_id: String,
     reason: String,
 ) -> io::Result<UserResponse> {
@@ -3389,9 +3365,13 @@ pub async fn app_surface_error(
 
     let op = op_frame(RunnerOp::SurfaceError { reason })?;
     let mut instance = instances.remove(&app_id).unwrap();
-    instance.write(&op).await?;
+    let started = Arc::clone(&instance.started);
+    let answered = started.unless_over(async {
+        instance.write(&op).await?;
+        instance.next_frame().await
+    });
 
-    match instance.next_frame().await? {
+    match answered.await? {
         RunnerOutput::SurfaceErrorHandled => {
             instances.insert(app_id, instance);
             Ok(UserResponse::SurfaceOk)
@@ -3410,9 +3390,12 @@ pub async fn app_surface_error(
 ///
 /// Returns the live instance together with the parsed [`RunnerOutput`] of the
 /// initial op so callers can collect launch/message patches.
+///
+/// `started` holds every surface it was opened and asks for, and is the caller's to end where
+/// this fails.
 async fn spawn_long_lived_runner(
     host: &dyn AppHost,
-    app_id: &str,
+    started: &Arc<Started>,
     // `manifest.app.name` — what the host draws in the frame of every surface
     // this instance opens, at launch and afterwards.
     title: &str,
@@ -3420,89 +3403,37 @@ async fn spawn_long_lived_runner(
     user_id: Option<&str>,
     occupant: Option<&dyn OccupantHost>,
 ) -> io::Result<(LongLivedInstance, RunnerOutput)> {
-    match open_long_lived_runner(host, app_id, title, init_input, user_id, occupant).await {
-        Ok(ok) => Ok(ok),
-        Err((error, surfaces)) => {
-            // **The one place a failed launch's surfaces are closed.**
-            //
-            // The obligation is carried by the error type rather than by a rule
-            // callers are asked to remember: `open_long_lived_runner` hands back
-            // what it left open, and this closes it. Four call sites each
-            // closing what they thought the instance held is how one of them
-            // ends up closing the launch handle and not the two the guest asked
-            // for during `on-launch` — which is exactly what the first version
-            // of this stage did.
-            for handle in surfaces {
-                host.surface_close(handle).await;
-            }
-            Err(error)
-        }
-    }
-}
-
-/// The fallible half of [`spawn_long_lived_runner`].
-///
-/// **On `Err` it returns every surface still open**, so the caller above can
-/// close them and nothing else has to know. The list is the launch surface the
-/// resolver minted — already opened on the compositor by `spawn_and_present`
-/// before this was called — plus every surface the guest asked for while its
-/// init frame was being serviced (`service_surface_call`), which is why a bare
-/// "close the launch handle" is not enough and never was.
-///
-/// On `Ok` the surfaces belong to the returned instance, and closing them is
-/// teardown's job rather than this path's.
-async fn open_long_lived_runner(
-    host: &dyn AppHost,
-    app_id: &str,
-    title: &str,
-    init_input: RunnerInput,
-    user_id: Option<&str>,
-    occupant: Option<&dyn OccupantHost>,
-) -> Result<(LongLivedInstance, RunnerOutput), (io::Error, Vec<SurfaceHandle>)> {
-    // The surface this instance was launched with, read off the init frame
-    // rather than passed a second time: the op is where the handle already is,
-    // and two sources for one fact is how they drift.
-    //
-    // Read **before** the spawn, because a spawn that fails still has to hand
-    // the handle back: `spawn_and_present` opened it on the compositor before
-    // calling this.
-    let surface = match &init_input.op {
-        RunnerOp::Launch { surface, .. } => *surface,
+    if !matches!(init_input.op, RunnerOp::Launch { .. }) {
         // A long-lived instance spawned by a *message* rather than a launch
-        // (`app_message`, when nothing is running yet). It gets a handle so its
-        // patches have somewhere to go, and that surface is never opened on
-        // `kuid` — which is exactly what happened before handles existed: the
-        // commits arrived for a surface no `SurfaceOpen` had created and the
-        // compositor buffered them, undrawn, in `deferred_patches`. Minting
-        // here reproduces that rather than quietly making a window appear.
-        //
-        // Closing one nobody opened is a no-op on both sides of the wire, so it
-        // rides the same list rather than needing a case.
-        _ => kotton_wire::SurfaceHandle::mint(),
-    };
+        // (`app_message`, when nothing is running yet) counts a surface that is
+        // never opened on `kuid`, as one that was launched counts its own.
+        // Closing one nobody opened is a no-op on both sides of the wire.
+        started.held().await?.push(SurfaceHandle::mint());
+    }
 
     let runner = host.runner();
-    // A runner that cannot be confined is a failed spawn: the launch surface
-    // goes back to the caller exactly as it would for a runner binary that is
-    // not there.
-    let mut child =
-        match RunnerChild::start(runner, &init_input, Lifetime::UntilClosed).await {
-            Ok(child) => child,
-            Err(e) => return Err((e, vec![surface])),
-        };
+    // A runner that cannot be confined is a failed spawn, exactly as one whose binary is not
+    // there is.
+    let mut child = RunnerChild::start(runner, &init_input, Lifetime::UntilClosed).await?;
     let (stdin, stdout, stderr) = child.take_pipes().expect("its pipes are taken once");
 
-    // Drain the runner's stderr asynchronously, logging each line.
-    tokio::spawn(drain_stderr(stderr, |line| {
-        tracing::warn!(runner = "kotton-runner", stderr = %line, "runner stderr");
-    }));
+    // Drain the runner's stderr asynchronously, logging each line. It ends where the runner
+    // does, which is how the daemon knows of an end nothing was being asked at.
+    let ends = Arc::clone(started);
+    tokio::spawn(async move {
+        drain_stderr(stderr, |line| {
+            tracing::warn!(runner = "kotton-runner", stderr = %line, "runner stderr");
+        })
+        .await;
+        ends.note_gone();
+    });
 
     let mut instance = LongLivedInstance {
         stdin: tokio::io::BufWriter::new(stdin),
         stdout: BufReader::new(stdout),
         child,
-        surfaces: vec![surface],
-        app_id: app_id.to_string(),
+        started: Arc::clone(started),
+        app_id: started.app_id().to_owned(),
         title: title.to_string(),
         // Whether the daemon started this as the desk. Not a second source:
         // `input.occupant` is the same value the runner was told,
@@ -3515,25 +3446,16 @@ async fn open_long_lived_runner(
         // The grant this instance's file calls are checked against, from the
         // input the runner was just sent — so the daemon and the sandbox mint
         // from one snapshot.
-        personal: PersonalReach::of(app_id, user_id, &init_input),
+        personal: PersonalReach::of(started.app_id(), user_id, &init_input),
         windows_shown: Vec::new(),
     };
 
-    // From here on the instance owns the list, and `service_surface_call`
-    // appends to it as the guest asks. Every failure below therefore reports
-    // `instance.surfaces` rather than the one handle this started with.
-    match init_long_lived_runner(&mut instance, init_input, host, occupant).await {
-        Ok(init_output) => Ok((instance, init_output)),
-        Err(e) => Err((e, std::mem::take(&mut instance.surfaces))),
-    }
+    let init_output = init_long_lived_runner(&mut instance, init_input, host, occupant).await?;
+    Ok((instance, init_output))
 }
 
 /// Send the init frame and read its answer, servicing anything the guest asks
 /// for along the way.
-///
-/// Split out so that every `?` in it is covered by one `match` above: the
-/// instance is about to be dropped and its process killed, and the surfaces it
-/// acquired while running have to go with it.
 async fn init_long_lived_runner(
     instance: &mut LongLivedInstance,
     init_input: RunnerInput,
@@ -3541,7 +3463,9 @@ async fn init_long_lived_runner(
     occupant: Option<&dyn OccupantHost>,
 ) -> io::Result<RunnerOutput> {
     // Send the initialization frame.
-    instance.write(&input_frame(&init_input)?).await?;
+    let frame = input_frame(&init_input)?;
+    let started = Arc::clone(&instance.started);
+    started.unless_over(instance.write(&frame)).await?;
 
     // Read the response to the init op. `on-launch` may itself raise a host
     // call, as a desk asking who the person is does, and a single read here would
@@ -3573,17 +3497,18 @@ impl LongLivedInstance {
 
     /// The next frame the runner writes.
     ///
-    /// A frame over [`MAX_RUNNER_STDOUT`] ends the instance: the rest of it is still
+    /// A frame over the cap of its kind ([`read_frame`]) ends the instance: the rest of it is still
     /// in the pipe and nothing after it can be told apart, so the runner is killed
     /// here and every caller drops the instance on `Err`.
     async fn next_frame(&mut self) -> io::Result<RunnerOutput> {
-        let Some(line) = read_frame(&mut self.stdout, MAX_RUNNER_STDOUT).await? else {
-            if let Err(e) = self.child.kill().await {
-                tracing::warn!(app_id = %self.app_id, "a runner over its frame limit was not killed: {e}");
+        let line = match read_frame(&mut self.stdout).await? {
+            Ok(line) => line,
+            Err(most) => {
+                if let Err(e) = self.child.kill().await {
+                    tracing::warn!(app_id = %self.app_id, "a runner over its frame limit was not killed: {e}");
+                }
+                return Err(over_stdout(most));
             }
-            return Err(io::Error::other(format!(
-                "over the limit: kotton-runner wrote a frame of more than {MAX_RUNNER_STDOUT} bytes and was ended"
-            )));
         };
         if line.is_empty() {
             return Err(io::Error::other("runner exited (EOF)"));
@@ -3607,13 +3532,17 @@ impl LongLivedInstance {
 /// rather than re-inserting it — the stream is in an unknown state after a
 /// frame nobody could answer, and a dropped instance respawns clean on the
 /// next call.
+///
+/// Once the instance is over ([`Started::end`]) this is an error too, at once unless a call of its
+/// is being answered, and then as soon as that has been. The answer is not sent.
 async fn drain_until_result(
     instance: &mut LongLivedInstance,
     host: &dyn AppHost,
     occupant: Option<&dyn OccupantHost>,
 ) -> io::Result<RunnerOutput> {
+    let started = Arc::clone(&instance.started);
     loop {
-        let frame = instance.next_frame().await?;
+        let frame = started.unless_over(instance.next_frame()).await?;
         let RunnerOutput::HostCall { call } = frame else {
             return Ok(frame);
         };
@@ -3634,7 +3563,13 @@ async fn drain_until_result(
                 failed(PERSON_NOT_IN.to_string())
             }
             RunnerHostCall::Surface { verb } => {
-                service_surface_call(verb, &mut instance.surface_view(), host).await?
+                let mut held = started.held().await?;
+                let reply = service_surface_call(verb, &mut instance.surface_view(&mut held), host).await?;
+                // A desk is what stands behind the windows, so one that shows nothing has ended.
+                if instance.designated && held.is_empty() {
+                    return Err(io::Error::other("the desk gave back its last surface"));
+                }
+                reply
             }
             // The person's files: whose they are and what the grant covers are
             // the instance's, so they are answered here for the reason the
@@ -3653,7 +3588,7 @@ async fn drain_until_result(
                 op_frame(RunnerOp::HostReply { reply: failed(over_stdin("the answer to this call")) })?
             }
         };
-        instance.write(&reply).await?;
+        started.unless_over(instance.write(&reply)).await?;
     }
 }
 
@@ -3967,7 +3902,8 @@ async fn exchange(
     host: &dyn AppHost,
     occupant: Option<&dyn OccupantHost>,
 ) -> io::Result<RunnerOutput> {
-    instance.write(&op).await?;
+    let started = Arc::clone(&instance.started);
+    started.unless_over(instance.write(&op)).await?;
     drain_until_result(instance, host, occupant).await
 }
 
@@ -5907,7 +5843,7 @@ desc    = "The folder this editor reads and saves files in."
 
         launch(vec![pair("path", "/photos/trip-notes.md")]).await;
         let host = a_host(tmp.path(), true);
-        let live = Arc::new(tokio::sync::Mutex::new(HashMap::new()));
+        let live = Arc::new(LiveInstances::default());
         let started =
             app_message(&host, &db, tmp.path(), live, EDITOR.to_owned(), String::new(), Some(OWNER.to_owned())).await;
         assert!(started.is_err(), "there is no runner to start: {started:?}");
@@ -5981,6 +5917,13 @@ desc    = "The folder this editor reads and saves files in."
         );
     }
 
+    /// `started`, holding `surfaces`.
+    #[cfg(unix)]
+    async fn holding(started: Arc<Started>, surfaces: Vec<SurfaceHandle>) -> Arc<Started> {
+        started.held().await.expect("it is not over").extend(surfaces);
+        started
+    }
+
     /// A live instance of `app_id` whose process writes the first frame it is
     /// sent to `heard` and answers it, holding `surfaces`.
     ///
@@ -5988,7 +5931,7 @@ desc    = "The folder this editor reads and saves files in."
     /// for. A runner answers `Terminate` by calling `on-terminate`, so the frame
     /// written down is what says whether `on-terminate` was asked for.
     #[cfg(unix)]
-    fn an_instance_that_writes_down_what_it_hears(
+    async fn an_instance_that_writes_down_what_it_hears(
         app_id: &str,
         heard: &Path,
         surfaces: Vec<SurfaceHandle>,
@@ -6006,7 +5949,7 @@ desc    = "The folder this editor reads and saves files in."
             stdin: tokio::io::BufWriter::new(child.stdin.take().expect("piped")),
             stdout: BufReader::new(child.stdout.take().expect("piped")),
             child: RunnerChild::standing_in(child),
-            surfaces,
+            started: holding(Started::new(app_id, None), surfaces).await,
             app_id: app_id.to_owned(),
             title: "Editor".to_owned(),
             designated: false,
@@ -6032,10 +5975,10 @@ desc    = "The folder this editor reads and saves files in."
         let (tmp, db) = the_editor_installed().await;
         let heard = tmp.path().join("what-the-first-instance-heard");
         let (first, second) = (SurfaceHandle::mint(), SurfaceHandle::mint());
-        let live = Arc::new(tokio::sync::Mutex::new(HashMap::new()));
+        let live = Arc::new(LiveInstances::default());
         live.lock().await.insert(
             EDITOR.to_owned(),
-            an_instance_that_writes_down_what_it_hears(EDITOR, &heard, vec![first, second]),
+            an_instance_that_writes_down_what_it_hears(EDITOR, &heard, vec![first, second]).await,
         );
         let host = LaunchHost {
             events: Arc::new(EventBus::with_default_capacity()),
@@ -6096,19 +6039,46 @@ desc    = "The folder this editor reads and saves files in."
 
     // ── What a runner may write ───────────────────────────────────────────────
 
-    /// A frame of exactly the cap is read whole and the next one after it; one byte
-    /// more is not a frame.
-    #[tokio::test]
-    async fn a_frame_is_read_up_to_its_cap_and_no_further() {
-        let mut frames: &[u8] = b"1234567\nnext\n12345678\n";
-        assert_eq!(read_frame(&mut frames, 8).await.unwrap().unwrap(), b"1234567\n");
-        assert_eq!(read_frame(&mut frames, 8).await.unwrap().unwrap(), b"next\n");
-        assert_eq!(read_frame(&mut frames, 8).await.unwrap(), None);
-        assert_eq!(read_frame(&mut &b""[..], 8).await.unwrap().unwrap(), b"", "the end of the stream");
+    /// `frame` with spaces before its newline, `len` bytes in all.
+    fn padded(frame: &str, len: usize) -> Vec<u8> {
+        let mut line = frame.as_bytes().to_vec();
+        line.resize(len - 1, b' ');
+        line.push(b'\n');
+        line
     }
 
-    /// **The daemon reads every frame the runner may write, and writes none it may not read.**
-    /// The runner's caps are in a crate this one does not build with, so they are read from
+    /// **A frame is read up to the cap of its kind, which its first bytes name.** One of exactly
+    /// the cap is read whole and the next one after it; one byte more is not a frame, and it is
+    /// read no further.
+    #[tokio::test]
+    async fn a_frame_is_read_up_to_the_cap_of_its_kind_and_no_further() {
+        use kotton_wire::runner::{ANSWER_FRAME_MAX, CALL_FRAME_MAX, WRITE_FRAME_MAX};
+        for (head, cap) in [
+            (r#"{"result":"host_call","call":{"call":"files","verb":{"verb":"write","path":"/a","data":""}}}"#, WRITE_FRAME_MAX),
+            (r#"{"result":"input_handled","patches":[]}"#, ANSWER_FRAME_MAX),
+            (r#"{"result":"surface_error_handled"}"#, CALL_FRAME_MAX),
+            ("not a frame of any kind", CALL_FRAME_MAX),
+        ] {
+            let mut whole = padded(head, cap);
+            whole.extend_from_slice(b"next\n");
+            let mut frames = &whole[..];
+            assert_eq!(read_frame(&mut frames).await.unwrap().map(|frame| frame.len()), Ok(cap), "{head}");
+            assert_eq!(read_frame(&mut frames).await.unwrap().unwrap(), b"next\n", "{head}");
+
+            let over = padded(head, cap + 100);
+            let mut frames = &over[..];
+            assert_eq!(read_frame(&mut frames).await.unwrap(), Err(cap), "{head}");
+            assert_eq!(frames.len(), 99, "{head}: it was read past its cap");
+        }
+        for len in [FRAME_HEAD - 1, FRAME_HEAD, FRAME_HEAD + 1] {
+            let line = padded("x", len);
+            assert_eq!(read_frame(&mut &line[..]).await.unwrap().unwrap(), line);
+        }
+        assert_eq!(read_frame(&mut &b""[..]).await.unwrap().unwrap(), b"", "the end of the stream");
+    }
+
+    /// **The daemon writes no frame the runner may not read, and keeps all its app may say.**
+    /// What the runner writes both measure by [`RunnerOutput::frame_max`]. The runner's other caps are in a crate this one does not build with, so they are read from
     /// its source.
     #[test]
     fn the_daemon_and_the_runner_hold_the_same_caps() {
@@ -6119,7 +6089,6 @@ desc    = "The folder this editor reads and saves files in."
             let (product, _) = rest.split_once(';').expect(name);
             product.split('*').map(|n| n.trim().parse::<u64>().expect(name)).product()
         };
-        assert!(MAX_RUNNER_STDOUT >= of("FRAME_MAX"));
         assert!(MAX_RUNNER_STDERR > of("APP_STDERR_MAX"));
         assert!(MAX_RUNNER_STDIN as u64 <= of("DAEMON_FRAME_MAX"), "a frame written is a frame read");
         // What the sandbox host lets through the daemon answers, and it asks for no more.
@@ -6142,7 +6111,7 @@ desc    = "The folder this editor reads and saves files in."
             stdin: tokio::io::BufWriter::new(child.stdin.take().expect("piped")),
             stdout: BufReader::new(child.stdout.take().expect("piped")),
             child: RunnerChild::standing_in(child),
-            surfaces: vec![],
+            started: Started::new(EDITOR, None),
             app_id: EDITOR.to_owned(),
             title: "Editor".to_owned(),
             designated: false,
@@ -6159,19 +6128,20 @@ desc    = "The folder this editor reads and saves files in."
     async fn a_frame_over_the_cap_ends_the_instance_and_its_runner() {
         use std::os::unix::process::ExitStatusExt as _;
         // A frame of `len` bytes: a whole one, and spaces before its newline.
-        let writes = |len: u64| {
+        let cap = kotton_wire::runner::CALL_FRAME_MAX;
+        let writes = |len: usize| {
             let frame = r#"{"result":"surface_error_handled"}"#;
-            let spaces = len - frame.len() as u64 - 1;
+            let spaces = len - frame.len() - 1;
             format!("printf '%s' '{frame}'; head -c {spaces} /dev/zero | tr '\\0' ' '; echo; exec sleep 600")
         };
-        let mut kept = an_instance_running(&writes(MAX_RUNNER_STDOUT));
+        let mut kept = an_instance_running(&writes(cap));
         let frame = kept.next_frame().await.expect("a frame of exactly the cap");
         assert!(matches!(frame, RunnerOutput::SurfaceErrorHandled));
 
-        let mut ended = an_instance_running(&writes(MAX_RUNNER_STDOUT + 1));
+        let mut ended = an_instance_running(&writes(cap + 1));
         let why = ended.next_frame().await.expect_err("a frame over the cap").to_string();
         assert!(
-            why.starts_with("over the limit: ") && why.contains(&MAX_RUNNER_STDOUT.to_string()),
+            why.starts_with("over the limit: ") && why.contains(&cap.to_string()),
             "{why}"
         );
         let status = ended.child.wait().await.expect("it has ended");
@@ -6205,7 +6175,8 @@ desc    = "The folder this editor reads and saves files in."
             "head -n 1 > '{}'; echo '{{\"result\":\"surface_error_handled\"}}'; exec sleep 600",
             heard.display()
         ));
-        let live = Arc::new(tokio::sync::Mutex::new(HashMap::from([(EDITOR.to_owned(), instance)])));
+        let live = Arc::new(LiveInstances::default());
+        live.lock().await.insert(EDITOR.to_owned(), instance);
         let host = a_host_with(None);
         let long = "a".repeat(MAX_RUNNER_STDIN);
 
@@ -6333,6 +6304,7 @@ desc    = "The folder this editor reads and saves files in."
     fn launched_for_ana(mut instance: LongLivedInstance) -> LongLivedInstance {
         let granted = kotton_schemas::CapabilitySet::default();
         instance.personal = Some(PersonalReach { user_id: "ana".to_owned(), granted });
+        instance.started = Started::new(EDITOR, Some("ana"));
         instance
     }
 
@@ -6368,6 +6340,21 @@ desc    = "The folder this editor reads and saves files in."
         assert!(spy.asked().is_empty(), "the desk's host was asked: {:?}", spy.asked());
     }
 
+    /// A recorded start of `app_id` whose instance runs `script`, holding one surface.
+    #[cfg(unix)]
+    async fn kept(live: &LiveInstances, app_id: &str, person: Option<&str>, script: &str) -> (Arc<Started>, SurfaceHandle) {
+        let held = SurfaceHandle::mint();
+        let started = holding(live.start(&a_host_with(None), app_id, person).expect("it starts"), vec![held]).await;
+        let mut instance = an_instance_running(script);
+        instance.started = Arc::clone(&started);
+        live.lock().await.insert(app_id.to_owned(), instance);
+        (started, held)
+    }
+
+    /// Long enough for anything here that waits on no app, and far under how long one takes.
+    #[cfg(unix)]
+    const PROMPTLY: Duration = Duration::from_secs(20);
+
     /// **What was launched for a person ends with them, and nothing else does.** Ana's leaves
     /// the map and each surface it held is closed, and its runner is not waited on. An app
     /// launched for nobody stays.
@@ -6375,19 +6362,106 @@ desc    = "The folder this editor reads and saves files in."
     #[tokio::test]
     async fn what_was_launched_for_a_person_ends_and_what_was_not_stays() {
         let host = a_host_with(None);
-        let mut anas = launched_for_ana(an_instance_running("exec sleep 600"));
-        let held = SurfaceHandle::mint();
-        anas.surfaces.push(held);
-        let live = tokio::sync::Mutex::new(HashMap::from([
-            ("anas".to_owned(), anas),
-            ("nobodys".to_owned(), an_instance_running("exec sleep 600")),
-        ]));
+        let live = Arc::new(LiveInstances::default());
+        let (_, held) = kept(&live, "anas", Some("ana"), "exec sleep 600").await;
+        kept(&live, "nobodys", None, "exec sleep 600").await;
 
-        assert!(take_instances_of(&host, &live, |person| person == "bo").await.is_empty());
-        let taken = take_instances_of(&host, &live, |person| person == "ana").await;
-        assert_eq!(taken.iter().map(|(app_id, _)| app_id.as_str()).collect::<Vec<_>>(), ["anas"]);
+        assert!(live.end_what_is_over(&host, |person| person == "bo").await.is_empty());
+        let ended = live.end_what_is_over(&host, |person| person == "ana").await;
+        assert_eq!(ended.iter().map(|one| one.app_id()).collect::<Vec<_>>(), ["anas"]);
         assert_eq!(live.lock().await.keys().collect::<Vec<_>>(), ["nobodys"]);
         assert_eq!(host.surface_calls(), [SurfaceCall::Closed(held)]);
+        assert!(live.end_what_is_over(&host, |_| true).await.is_empty(), "it is ended once");
+    }
+
+    /// **A desk that gives back its last surface has ended**, and is not kept running with
+    /// nothing behind the windows. One that gives back another goes on.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_desk_that_gives_back_its_last_surface_has_ended() {
+        let host = a_host_with(None);
+        let (last, other) = (SurfaceHandle::mint(), SurfaceHandle::mint());
+        for (holds, goes_on) in [(vec![last], false), (vec![last, other], true)] {
+            let verb = RunnerSurfaceVerb::Close { surface: last };
+            let mut desk = an_instance_running(&format!(
+                "echo '{}'; head -n 1 > /dev/null; echo '{}'; exec sleep 600",
+                serde_json::to_string(&RunnerOutput::HostCall { call: RunnerHostCall::Surface { verb } }).unwrap(),
+                serde_json::to_string(&RunnerOutput::SurfaceErrorHandled).unwrap()
+            ));
+            desk.designated = true;
+            desk.started = holding(Started::new(DESK, Some("ana")), holds).await;
+            assert_eq!(drain_until_result(&mut desk, &host, None).await.is_ok(), goes_on);
+        }
+    }
+
+    /// **An end waits on no call an app is answering**, its own or another's. Each closes its
+    /// surface at once, and what it was answering is an error whose instance is not kept.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_end_waits_on_no_app_that_is_answering() {
+        let answering = |live: &Arc<LiveInstances>, app_id: &str| {
+            let told = app_surface_error(Arc::clone(live), app_id.to_owned(), "a call".to_owned());
+            tokio::spawn(told)
+        };
+        let hears = |heard: &Path| format!("head -n 1 > '{}'; exec sleep 600", heard.display());
+        let tmp = tempfile::tempdir().unwrap();
+        for whose in [None, Some("ana")] {
+            let heard = tmp.path().join(whose.unwrap_or("nobody"));
+            let host = a_host_with(None);
+            let live = Arc::new(LiveInstances::default());
+            let (_, idle) = kept(&live, "idle", Some("ana"), "exec sleep 600").await;
+            let (_, busy) = kept(&live, "busy", whose, &hears(&heard)).await;
+            let call = answering(&live, "busy");
+            tokio::time::timeout(PROMPTLY, async {
+                while std::fs::read(&heard).unwrap_or_default().is_empty() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("it is asked");
+
+            let end = live.end_what_is_over(&host, |person| person == "ana");
+            tokio::time::timeout(PROMPTLY, end).await.expect("an end waited on an app");
+            let mut closed = vec![SurfaceCall::Closed(idle)];
+            if whose.is_some() {
+                closed.push(SurfaceCall::Closed(busy));
+                let answer = tokio::time::timeout(PROMPTLY, call).await.expect("the call is dropped").unwrap();
+                assert!(answer.expect_err("it ended").to_string().contains("is not in"));
+                assert!(live.lock().await.is_empty(), "neither is kept");
+            } else {
+                assert!(!call.is_finished(), "nobody's app goes on");
+                call.abort();
+            }
+            assert_eq!(host.surface_calls(), closed);
+        }
+    }
+
+    /// **An app that is still starting when its person's instances end is shown nothing after**:
+    /// what it had open is closed, it opens no more, and its launch is an error. A start of
+    /// somebody whose keys are not loaded is refused.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_app_still_starting_ends_with_its_person() {
+        let host = a_host_with(None);
+        let live = Arc::new(LiveInstances::default());
+        let starting = live.start(&host, EDITOR, Some("ana")).expect("ana's keys are loaded");
+        let spec = || kotton_wire::SurfaceSpec {
+            role: SurfaceRole::Window,
+            edge: None,
+            title: "Editor".to_owned(),
+            width: 1,
+            height: 1,
+        };
+        let launched = SurfaceHandle::mint();
+        starting.open(&host, launched, spec()).await.expect("it is not over");
+        assert_eq!(live.end_what_is_over(&host, |person| person == "ana").await.len(), 1);
+        starting.open(&host, SurfaceHandle::mint(), spec()).await.expect_err("it is over");
+        starting.unless_over(std::future::pending::<io::Result<()>>()).await.expect_err("it is over");
+        assert_eq!(host.surface_calls(), [SurfaceCall::Opened(launched), SurfaceCall::Closed(launched)]);
+
+        let locked = LaunchHost { keys_loaded: false, ..a_host_with(None) };
+        assert!(live.start(&locked, EDITOR, Some("ana")).is_err(), "her keys are not loaded");
+        assert!(live.start(&locked, EDITOR, None).is_ok(), "nobody has no keys to load");
     }
 
     /// A host with `tree` for the person's files, that starts no runner.

@@ -28,7 +28,7 @@ use crate::file_port::{Page, StdioFilePort};
 use crate::grant_check::tests::envelope;
 use crate::host_channel::test_daemon::answering;
 use crate::limits::{
-    HANDLES_MAX, LAUNCHES, LISTING_MAX, OVER_FRAME, PATCHES, PATH_MAX, RAISES, READ_MAX,
+    HANDLES_MAX, LAUNCHES, LISTING_MAX, PATCHES, PATH_MAX, RAISES, READ_MAX,
 };
 
 // ── What the tests load ──────────────────────────────────────────────────────
@@ -1516,5 +1516,5 @@ async fn a_write_over_one_frame_is_refused_by_name() {
         .write(lent(&dir), "a.bin".into(), vec![0; 48 * 1024 * 1024])
         .await
         .unwrap_err();
-    assert_eq!(why, OVER_FRAME);
+    assert_eq!(why, crate::limits::over_frame(kotton_wire::runner::WRITE_FRAME_MAX));
 }

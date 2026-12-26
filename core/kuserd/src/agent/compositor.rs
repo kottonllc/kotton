@@ -118,6 +118,7 @@ impl DeviceDaemon {
                 // who held it goes too — `SurfaceProxy::close` covers the other
                 // direction only.
                 self.surface_proxy.forget(handle);
+                let emptied = self.live_instances.forget(handle).await;
                 // **The instance ends when its *last* surface does, not when any one of
                 // them does.** An app may have several surfaces: tearing the runner down
                 // when one closes would mean the person closes one window of the desktop
@@ -128,14 +129,18 @@ impl DeviceDaemon {
                 // that only the next launch of the app would end. That is a statement about
                 // an app with nothing left on screen, and that is what is checked here.
                 let mut live = self.live_instances.lock().await;
-                let gone = match live.get_mut(&app_id) {
-                    Some(instance) => {
-                        instance.surfaces.retain(|h| *h != handle);
-                        instance.surfaces.is_empty()
+                let held = live.get(&app_id).map(|instance| instance.surfaces());
+                let gone = match held {
+                    Some(held) => held.await.is_empty(),
+                    // Nothing live to ask. One that was still starting ends here, under the lock
+                    // its launch would keep it under, and is not kept; the grant sweep below
+                    // runs whatever there was.
+                    None => {
+                        if let Some(starting) = emptied {
+                            starting.end(&self.app_host()).await;
+                        }
+                        true
                     }
-                    // Nothing live to ask: fall through to the teardown, which is a no-op,
-                    // and to the grant sweep, which is not.
-                    None => true,
                 };
                 let dying = if gone { live.remove(&app_id) } else { None };
                 drop(live);
@@ -234,9 +239,7 @@ impl DeviceDaemon {
     /// or who has no live session left.
     ///
     /// Woken by each close, and every
-    /// [`LIVENESS_TICK`](super::streamed::LIVENESS_TICK) for a session that ran out. An app
-    /// still starting at a close is not live yet, and ends at the first tick after it is, unless
-    /// its person is in again by then.
+    /// [`LIVENESS_TICK`](super::streamed::LIVENESS_TICK) for a session that ran out.
     pub(super) fn start_ending_what_was_started_for_a_person(self: &Arc<Self>) {
         let this = Arc::clone(self);
         tokio::spawn(async move {
@@ -249,37 +252,37 @@ impl DeviceDaemon {
                     _ = tick.tick() => {}
                 }
                 closes.mark_unchanged();
-                this.end_what_was_started_for_a_person().await;
+                this.end_what_was_started_for_a_person(None).await;
             }
         });
     }
 
-    /// End every live instance of a person who has been closed since the last time this ran,
-    /// or who is not in now. When it returns, the close of each of their surfaces has been
-    /// written to the compositor; their runners are ended after, on a task of their own.
+    /// End everything started for a person who has been closed since the last time this ran, or
+    /// who is not in now, or who is `also`, an app that is still starting among it. When it
+    /// returns, the close of each of their surfaces has been written to the compositor, and no
+    /// app has been waited for
+    /// ([`LiveInstances::end_what_is_over`](kotton_app::daemon::started::LiveInstances::end_what_is_over)).
     ///
-    /// The front door runs it before it asks for a passphrase and before it starts a desk, so
-    /// both come after those closes. One at a time: a second caller waits for the first.
+    /// The front door runs it before every question it asks of nobody let in, for the person it
+    /// had let in before, and before it starts a desk, so each comes after those closes. One at a
+    /// time: a second caller waits for the first.
     ///
-    /// Once an instance is out of the map nothing it asks is answered. Until then the desk's
-    /// calls are refused by [`is_in`](super::occupant_host::is_in), any app's files by a store
-    /// with no key, and what else an app asks is answered. Somebody who unlocks again at once
-    /// has ended all the same.
-    pub(super) async fn end_what_was_started_for_a_person(&self) {
+    /// An app that was answering a call is dropped at once, and is not asked for its
+    /// `on-terminate`; one that was answering nothing is. Somebody who unlocks again at once has
+    /// ended all the same.
+    pub(super) async fn end_what_was_started_for_a_person(&self, also: Option<&str>) {
         let mut seen = self.closes_ended.lock().await;
         let now = self.gates.closes().borrow().clone();
         let is_over = |user: &str| {
-            now.get(user) != seen.get(user) || !super::occupant_host::is_in(&self.sessions, &self.users, user)
+            Some(user) == also
+                || now.get(user) != seen.get(user)
+                || !super::occupant_host::is_in(&self.sessions, &self.users, user)
         };
-        let host = self.app_host();
-        let taken = kotton_app::daemon::apps::take_instances_of(&host, &self.live_instances, is_over).await;
+        let ended = self.live_instances.end_what_is_over(&self.app_host(), is_over).await;
         *seen = now;
-        for (app_id, mut instance) in taken {
-            let user = instance.launched_for().unwrap_or_default();
+        for one in ended {
+            let (app_id, user) = (one.app_id(), one.person().unwrap_or_default());
             tracing::info!(%app_id, user_id = %user, "kuserd: the person it was started for is no longer in, so it ends");
-            tokio::spawn(async move {
-                kotton_app::daemon::apps::terminate_long_lived_instance(&mut instance).await;
-            });
         }
     }
 

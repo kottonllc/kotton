@@ -13,16 +13,15 @@
 //!
 //! A failure prints what the daemon logged, the runner's standard error and exit code included.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use kotton_app::daemon::apps::{
-    app_install, app_launch, AppHost, LongLivedInstance, PersonalTree,
-};
+use kotton_app::daemon::apps::{app_install, app_launch, AppHost, PersonalTree};
+use kotton_app::daemon::started::LiveInstances;
 use kotton_diag::service::EventBus;
 use kotton_schemas::{AppManifest, ApprovedCapabilities};
 use kotton_sys::secret::{SecretsResult, SecretsStore};
@@ -247,7 +246,7 @@ struct Desk {
     base: tempfile::TempDir,
     db: Arc<SqlitePool>,
     host: Host,
-    live: Arc<tokio::sync::Mutex<HashMap<String, LongLivedInstance>>>,
+    live: Arc<LiveInstances>,
     app_id: String,
     _alone: tokio::sync::MutexGuard<'static, ()>,
 }

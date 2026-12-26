@@ -101,6 +101,9 @@ impl DaemonProcess {
             .env("KOTTON_BASE_DIR", &base_path)
             .env("KUSERD_IPC_NAME", &ipc_env_val)
             .env("KOTTON_PEER_LISTEN_PORT", peer_port.to_string())
+            // No display, so it opens no window whatever is beside it.
+            .env_remove("DISPLAY")
+            .env_remove("WAYLAND_DISPLAY")
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()

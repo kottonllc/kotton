@@ -924,7 +924,7 @@ mod tests {
             ("core/kuserd/src/agent/front_door_tests.rs", "`Window::on_with` hands a daemon `kuserd.sock` under its tempdir base and never calls `run`, the one place the daemon listens, and its window is an in-memory pair: nothing binds the path"),
             ("core/kuserd/src/agent/handlers/device_config.rs", "`construct` hands a daemon `kuserd.sock` under its tempdir base and never serves it: nothing in the file listens, so nothing binds the path"),
             ("core/kuserd/src/agent/message_open_tests.rs", "`alice_unlocked` hands a daemon `kuserd.sock` under its tempdir base and never calls `run`, the one place the daemon listens: nothing binds the path"),
-            ("core/kuserd/src/agent/mod.rs", "its `UnixSocket(` are match arms reading an endpoint it was handed; its tempdirs are binary-lookup directories no socket goes in"),
+            ("core/kuserd/src/agent/mod.rs", "its `UnixSocket(` are match arms reading an endpoint it was handed; the one it makes itself, for a daemon it runs, is in a `tempfile::tempdir_in(\"/tmp\")` that test owns; no other tempdir there holds a socket"),
             ("core/kuserd/src/agent/revoke_device_tests.rs", "`alice_at` hands a daemon `kuserd.sock` under its tempdir base and never calls `run`, the one place the daemon listens: nothing binds the path"),
             ("core/kuserd/src/agent/session_read_tests.rs", "`alice_and_bob` hands a daemon `kuserd.sock` under its tempdir base and never calls `run`, the one place the daemon listens: nothing binds the path"),
             ("core/kuserd/src/agent/set_lock_policy_tests.rs", "`alice_booted` hands a daemon `kuserd.sock` under its tempdir base and never calls `run`, the one place the daemon listens: nothing binds the path"),

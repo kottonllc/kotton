@@ -12,7 +12,9 @@
 //! until their keys close or their session ends, so a compositor that starts again is drawn
 //! the desk again and asks nothing. When either ends, the desk and what was started for them
 //! end ([`compositor`](super::compositor)), and then the window asks again: the close of
-//! every surface of theirs is written before the question is raised. A session opened
+//! every surface of theirs is written before the question is raised. A desk that ends while its
+//! person is in is started again for them, and one that will not stay up is said in the window
+//! to be none ([`DESK_STAYS`]), so a window has a desk or a question. A session opened
 //! anywhere else, at the terminal, lets nobody in here. A question whose compositor went
 //! before it was answered is asked again of the next one, and a question that could not be
 //! asked is asked again of the same one after a short wait.
@@ -22,8 +24,9 @@
 //! [`SecretText`](kotton_wire::ipc::SecretText), zeroed when it is dropped.
 
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+use kotton_app::daemon::started::Started;
 use kotton_session::lock_policy::{self, PinAttempt};
 use kotton_session::service::tokens;
 use kotton_wire::ipc::{unasked, SecretText, UserResponse};
@@ -40,6 +43,11 @@ const ASKED_AGAIN_AFTER: Duration = Duration::from_millis(500);
 /// How long after a question could not be asked the front door is walked again, while the
 /// compositor that was to ask it is still attached.
 const WALKED_AGAIN_AFTER: Duration = Duration::from_secs(2);
+
+/// How long a desk stays up to count as one that does. A desk that ends sooner is started once
+/// more, and where that one ends sooner too the window says there is none, so a desk that ends
+/// as it starts is not started without pause.
+const DESK_STAYS: Duration = Duration::from_secs(10);
 
 /// The person the window let in.
 #[derive(Clone)]
@@ -76,16 +84,37 @@ impl DeviceDaemon {
             let mut attachments = this.surface_proxy.attachments();
             let mut seat = None;
             let mut walked = 0;
+            // How many desks in a row did not stay up.
+            let mut short = 0;
             loop {
                 if attachments.wait_for(|attached| *attached > 0).await.is_err() {
                     return;
                 }
                 walked = walked.max(*attachments.borrow_and_update());
                 let next = attachments.wait_for(|attached| *attached > walked);
-                match this.walk_the_front_door(&ctx, &mut seat).await {
-                    Ok(over) => tokio::select! {
+                let walk = this.walk_the_front_door(&ctx, &mut seat, short > 1).await;
+                let before = std::mem::take(&mut short);
+                match walk {
+                    Ok((over, Some(desk))) => {
+                        let up = Instant::now();
+                        let ended = tokio::select! {
+                            _ = next => false,
+                            () = this.in_no_longer(&ctx, &over) => false,
+                            () = desk.gone() => true,
+                        };
+                        if ended {
+                            tracing::warn!(user_id = %over.user_id, "kuserd: the desk ended while its person is in");
+                            desk.end(&this.app_host()).await;
+                            if up.elapsed() < DESK_STAYS {
+                                short = before + 1;
+                            }
+                        }
+                    }
+                    // It was said, and the person has answered: a desk is tried again.
+                    Ok((over, None)) => tokio::select! {
                         _ = next => {}
                         () = this.in_no_longer(&ctx, &over) => {}
+                        () = tokio::time::sleep(ASKED_AGAIN_AFTER) => {}
                     },
                     Err(Stopped::SeatOver) => {}
                     Err(Stopped::CannotAsk) if this.surface_proxy.is_attached().await => {
@@ -109,14 +138,26 @@ impl DeviceDaemon {
         unlock(&self.agent_context(), user_id, passphrase).await.map_err(|(_, why)| why)
     }
 
-    /// Let somebody in, unless the person let in before still is, and start their desk.
-    /// Answers whom it was started for.
-    async fn walk_the_front_door(&self, ctx: &AgentContext, seat: &mut Option<Seat>) -> Result<Seat, Stopped> {
+    /// End every session but the one `token` names, as each ends when it runs out.
+    #[cfg(feature = "test-support")]
+    pub fn end_every_session_but(&self, token: &str) {
+        self.sessions.write().unwrap().retain(|other, _| other == token);
+    }
+
+    /// Let somebody in, unless the person let in before still is, and start their desk, or say
+    /// that there is none: without trying one where it `will_not_stay`.
+    /// Answers whom it was started for, and the desk that was.
+    async fn walk_the_front_door(
+        &self,
+        ctx: &AgentContext,
+        seat: &mut Option<Seat>,
+        will_not_stay: bool,
+    ) -> Result<(Seat, Option<Arc<Started>>), Stopped> {
         let before = seat.take();
         let seat = seat.insert(match before {
             Some(before) if is_open(ctx, &before) => before,
             before => {
-                let mut next = match self.let_somebody_in(ctx).await {
+                let mut next = match self.let_somebody_in(ctx, before.as_ref()).await {
                     Ok(next) => next,
                     Err(stopped) => {
                         *seat = before;
@@ -132,8 +173,8 @@ impl DeviceDaemon {
             self.offer_the_words(ctx, seat).await?;
             seat.offer_words = false;
         }
-        self.start_the_desk(ctx, seat).await?;
-        Ok(seat.clone())
+        let desk = self.start_the_desk(ctx, seat, will_not_stay).await?;
+        Ok((seat.clone(), desk))
     }
 
     async fn ask(&self, prompt: PlatformPrompt) -> Result<Option<PromptAnswer>, Stopped> {
@@ -167,7 +208,10 @@ impl DeviceDaemon {
     /// Ask until somebody is in. Who is on the device is read before every question and
     /// again before anyone is made, so an identity made at another door is asked for its
     /// passphrase and a second is not made beside it.
-    async fn let_somebody_in(&self, ctx: &AgentContext) -> Result<Seat, Stopped> {
+    ///
+    /// Every question comes after the end of what was started for the person let in `before`,
+    /// though a session of theirs opened elsewhere may live on: none is up over a desk.
+    async fn let_somebody_in(&self, ctx: &AgentContext, before: Option<&Seat>) -> Result<Seat, Stopped> {
         let mut unwelcome = None;
         let mut shut = None;
         loop {
@@ -180,6 +224,7 @@ impl DeviceDaemon {
                     return Err(Stopped::CannotAsk);
                 }
             };
+            self.end_what_was_started_for_a_person(before.map(|b| b.user_id.as_str())).await;
             let let_in = match who {
                 None => match self.ask(PlatformPrompt::Welcome { refused: unwelcome.take() }).await? {
                     Some(PromptAnswer::NewIdentity { name, passphrase }) => {
@@ -195,7 +240,6 @@ impl DeviceDaemon {
                     _ => None,
                 },
                 Some((user_id, name)) => {
-                    self.end_what_was_started_for_a_person().await;
                     match self.ask(PlatformPrompt::Unlock { name, refused: shut.take() }).await? {
                         Some(PromptAnswer::Typed(passphrase)) => {
                             let closes = closes_of(ctx, &user_id);
@@ -237,34 +281,44 @@ impl DeviceDaemon {
         }
     }
 
-    /// Start the desk from beside the daemon, or say in the window that there is none.
-    async fn start_the_desk(&self, ctx: &AgentContext, seat: &Seat) -> Result<(), Stopped> {
+    /// Start the desk from beside the daemon, or say in the window that there is none, as where
+    /// it `will_not_stay`.
+    async fn start_the_desk(
+        &self,
+        ctx: &AgentContext,
+        seat: &Seat,
+        will_not_stay: bool,
+    ) -> Result<Option<Arc<Started>>, Stopped> {
         if !is_open(ctx, seat) {
             return Err(Stopped::SeatOver);
         }
-        self.end_what_was_started_for_a_person().await;
+        if will_not_stay {
+            tracing::error!(user_id = %seat.user_id, "kuserd: the desk does not stay up, and the window says there is none");
+            return self.ask_them(ctx, seat, PlatformPrompt::NoDesk).await.map(|_| None);
+        }
+        self.end_what_was_started_for_a_person(None).await;
         let user_id = seat.user_id.as_str();
         let (host, occupant) = (self.app_host(), self.occupant_host());
         let started = kotton_app::daemon::apps::launch_desk(
             &host,
             &self.base,
-            &self.desk_body,
+            &self.window.desk,
             Arc::clone(&self.live_instances),
             user_id,
             &occupant,
         )
         .await;
         match started {
-            Ok(()) => {
+            Ok(desk) => {
                 tracing::info!(%user_id, "kuserd: started the desk");
-                return Ok(());
+                return Ok(Some(desk));
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 tracing::error!(error = %e, "kuserd: there is no desk beside this daemon, and the window says so")
             }
             Err(e) => tracing::error!(error = %e, "kuserd: the desk did not start, and the window says there is none"),
         }
-        self.ask_them(ctx, seat, PlatformPrompt::NoDesk).await.map(drop)
+        self.ask_them(ctx, seat, PlatformPrompt::NoDesk).await.map(|_| None)
     }
 }
 

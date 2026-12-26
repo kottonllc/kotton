@@ -8,7 +8,7 @@
 //! - **Memory.** [`store_limits`] caps the app's linear memory and tables. Growth past the
 //!   cap is refused, as it is when an operating system has no more to give.
 //! - **The host's side.** What a call queues ([`Queue`]), the handles an app holds
-//!   ([`HANDLES_MAX`]), one frame to the daemon ([`FRAME_MAX`]), one frame from it
+//!   ([`HANDLES_MAX`]), one frame to the daemon ([`RunnerOutput::frame_max`]), one frame from it
 //!   ([`DAEMON_FRAME_MAX`]) and the app's standard error ([`APP_STDERR_MAX`]) are each capped
 //!   by a constant here.
 //! - **What one files call asks for.** The bytes of a read ([`READ_MAX`]), the entries of a
@@ -30,7 +30,7 @@
 //!   file, 64 of its base64 string and 64 of the frame.
 //! - **29 MiB while it takes a file read:** the queues, 6 of the daemon's frame, 6 of the
 //!   base64 string and 4 of the file. No frame it reads is over 16.
-//! - **77 MiB while it answers:** the queues and the frame.
+//! - **37 MiB while it answers:** the queues and the frame.
 //!
 //! The daemon, reading the frames this runner writes, holds at most:
 //!
@@ -44,10 +44,9 @@
 //!
 //! # Not bounded here
 //!
-//! A write is still one call that carries a whole file, so a file over [`FRAME_MAX`]'s share
-//! is not an app's to write. What the store opens to answer a call is the store's: a file not
-//! yet packed is opened whole for each range of it, and a folder is listed whole for each
-//! page of it. Neither is in the sums.
+//! A write is still one call that carries a whole file, so a file over [`WRITE_FRAME_MAX`]'s share
+//! is not an app's to write. What the store opens to answer a call is the daemon's to bound,
+//! and is not in the sums: `docs/window.md` has its caps.
 //!
 //! `KOTTON_GUEST_CALL_DEADLINE_MS` (30 000 unset) and `KOTTON_GUEST_MEMORY_MAX_MB` (256
 //! unset) set the first two. The rest are constants and not settings.
@@ -57,6 +56,8 @@ use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::Duration;
 
+#[allow(unused_imports)] // the module's documentation links them
+use kotton_wire::runner::{RunnerOutput, WRITE_FRAME_MAX};
 use kotton_wire::SurfaceHandle;
 use wasmtime::{Engine, StoreLimits, StoreLimitsBuilder};
 
@@ -69,19 +70,14 @@ const DEFAULT_CALL_DEADLINE_MS: u64 = 30_000;
 /// The linear memory an app may hold, in MiB.
 const DEFAULT_MEMORY_MAX_MB: u64 = 256;
 
-/// The bytes of one frame the runner writes to the daemon, its newline included: an op's
-/// answer, or a host call.
+/// What an app is told of a host call whose frame would pass the `most` bytes a frame of its
+/// kind may be ([`RunnerOutput::frame_max`]). Nothing was asked of the daemon.
 ///
-/// The daemon reads no longer a frame than this (`MAX_RUNNER_STDOUT` in
-/// `core/app/src/daemon/apps.rs`, which is at least as large), so a frame written is a frame
-/// read. An answer to a call that stayed inside the queues below always fits. A file an app
-/// writes crosses in base64, so the largest it can write in one call is just under 48 MiB.
-pub(crate) const FRAME_MAX: usize = 64 * 1024 * 1024;
-
-/// What an app is told of a host call that would pass [`FRAME_MAX`]. Nothing was asked of
-/// the daemon.
-pub(crate) const OVER_FRAME: &str =
-    "over the limit: this call is larger than the 67108864 bytes one frame to the daemon may be";
+/// The daemon reads each frame up to the same cap, so a frame written is a frame read. An
+/// answer to a call that stayed inside the queues below always fits.
+pub(crate) fn over_frame(most: usize) -> String {
+    format!("over the limit: this call is larger than the {most} bytes one frame of it to the daemon may be")
+}
 
 /// The bytes of one frame the daemon writes to the runner, its newline included: an op, or
 /// the answer to a host call.
@@ -138,7 +134,7 @@ pub(crate) fn over_path() -> String {
 ///
 /// A call renders once, or once for each of its surfaces, so thousands is far past any use.
 /// The 12 MiB is the patches' own bytes: a list of 10,000 rows at a kibibyte of elements each
-/// fits, and they cross in base64, so they take at most 17 of a frame's 64 MiB.
+/// fits, and they cross in base64, so they take at most 17 of the 24 MiB an answer may be.
 pub(crate) const PATCHES: QueueLimit = QueueLimit {
     what: "patches",
     count: 4096,

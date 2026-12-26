@@ -232,6 +232,49 @@ impl<S: ObjectStorage + 'static> BlindedObjectStorage<S> {
         Ok(out)
     }
 
+    /// Every object beneath `prefix` by the name it carries, refused before any is opened where
+    /// they are more than `most`.
+    async fn list_named(&self, prefix: &Path, most: Option<crate::packed::Within>) -> ObjectStorageResult<Vec<ObjectMetadata>> {
+        let blinded_prefix = self.blind(prefix);
+        // Leaves at every depth. A directory carries no object and therefore no
+        // embedded path — its contents are reached by descending into it, never
+        // by reporting it. (An earlier version skipped `is_dir` entries without
+        // descending, which emptied every listing below the top level on
+        // filesystem backends; the flat in-memory backend hid it.)
+        //
+        // `skip_reserved: true` — the `_` storage namespace (packs,
+        // superblocks, tombstones) holds storage-layer objects with no path
+        // frame; surfacing them in a logical listing would mean trying to open
+        // them as sealed user objects. Unreachable for a blinded object: base32
+        // components cannot start with `_`.
+        let entries = self
+            .collect_leaves(Path::new(&blinded_prefix), true)
+            .await?;
+        if let Some(most) = most {
+            most.admits(entries.len(), entries.iter().map(|(_, meta)| meta.size).sum())?;
+        }
+
+        let mut out = Vec::with_capacity(entries.len());
+        for (key, mut meta) in entries {
+            // An object deleted between the listing above and this read was
+            // deleted during the listing, and is not in it: a listing is what
+            // the prefix held at some moment, not a promise each entry still
+            // exists. Failing the whole listing on it made every reader of a
+            // prefix someone else deletes from — an outbox whose signed-for
+            // entries a pickup takes out — fail for a moment, as if locked.
+            let blob = match self.inner.get(key.as_path()).await {
+                Ok(blob) => blob,
+                Err(ObjectStorageError::NotFound(_)) => continue,
+                Err(e) => return Err(e),
+            };
+            let (path, data) = Self::unframe(&blob)?;
+            meta.size = data.len() as u64;
+            meta.key = path;
+            out.push(meta);
+        }
+        Ok(out)
+    }
+
     fn blind(&self, key: &Path) -> String {
         let canonical = key.to_string_lossy().replace('\\', "/");
         blind_object_key(&self.path_key, canonical.trim_start_matches('/'))
@@ -322,41 +365,7 @@ impl<S: ObjectStorage + 'static> ObjectStorage for BlindedObjectStorage<S> {
     /// Lists by blinding the prefix, then recovering each name from the object
     /// that carries it. See the module docs on why this is O(n) reads.
     async fn list(&self, prefix: &Path) -> ObjectStorageResult<Vec<ObjectMetadata>> {
-        let blinded_prefix = self.blind(prefix);
-        // Leaves at every depth. A directory carries no object and therefore no
-        // embedded path — its contents are reached by descending into it, never
-        // by reporting it. (An earlier version skipped `is_dir` entries without
-        // descending, which emptied every listing below the top level on
-        // filesystem backends; the flat in-memory backend hid it.)
-        //
-        // `skip_reserved: true` — the `_` storage namespace (packs,
-        // superblocks, tombstones) holds storage-layer objects with no path
-        // frame; surfacing them in a logical listing would mean trying to open
-        // them as sealed user objects. Unreachable for a blinded object: base32
-        // components cannot start with `_`.
-        let entries = self
-            .collect_leaves(Path::new(&blinded_prefix), true)
-            .await?;
-
-        let mut out = Vec::with_capacity(entries.len());
-        for (key, mut meta) in entries {
-            // An object deleted between the listing above and this read was
-            // deleted during the listing, and is not in it: a listing is what
-            // the prefix held at some moment, not a promise each entry still
-            // exists. Failing the whole listing on it made every reader of a
-            // prefix someone else deletes from — an outbox whose signed-for
-            // entries a pickup takes out — fail for a moment, as if locked.
-            let blob = match self.inner.get(key.as_path()).await {
-                Ok(blob) => blob,
-                Err(ObjectStorageError::NotFound(_)) => continue,
-                Err(e) => return Err(e),
-            };
-            let (path, data) = Self::unframe(&blob)?;
-            meta.size = data.len() as u64;
-            meta.key = path;
-            out.push(meta);
-        }
-        Ok(out)
+        self.list_named(prefix, None).await
     }
 
     async fn metadata(&self, key: &Path) -> ObjectStorageResult<ObjectMetadata> {
@@ -371,6 +380,15 @@ impl<S: ObjectStorage + 'static> ObjectStorage for BlindedObjectStorage<S> {
             .saturating_sub((PATH_LEN_BYTES + canonical.len()) as u64);
         meta.key = canonical;
         Ok(meta)
+    }
+
+    /// An object here is one envelope, opened whole for any range of it.
+    async fn opened_whole(&self, key: &Path) -> ObjectStorageResult<Option<u64>> {
+        match self.metadata(key).await {
+            Ok(meta) => Ok(Some(meta.size)),
+            Err(ObjectStorageError::NotFound(_)) => Ok(None),
+            Err(e) => Err(e),
+        }
     }
 
     fn backend_name(&self) -> &str {
@@ -433,6 +451,10 @@ impl<S: ObjectStorage + SealedObjectAccess + 'static> crate::packed::LooseObject
 {
     async fn holds_sealed(&self, key: &Path) -> ObjectStorageResult<bool> {
         self.inner.exists(key).await
+    }
+
+    async fn list_within(&self, prefix: &Path, most: crate::packed::Within) -> ObjectStorageResult<Vec<ObjectMetadata>> {
+        self.list_named(prefix, Some(most)).await
     }
 
     async fn list_loose(&self) -> ObjectStorageResult<Vec<crate::packed::LooseEntry>> {
@@ -748,6 +770,11 @@ mod tests {
         assert_eq!(listed, ["notes/a.md"]);
         let loose: Vec<String> = s.list_loose().await.unwrap().into_iter().map(|e| e.path).collect();
         assert_eq!(loose, ["notes/a.md"]);
+        let before = s.inner.asked.lock().unwrap().len();
+        let none = crate::packed::Within { count: 0, bytes: 0 };
+        s.list_within(Path::new(""), none).await.expect_err("one object is more than none");
+        let asked = s.inner.asked.lock().unwrap()[before..].to_vec();
+        assert_eq!(asked, ["", "a"], "a refused listing opened an object");
         assert_eq!(s.migrate_from_plaintext().await.unwrap(), 1, "the canonical leaf migrates");
 
         let asked = s.inner.asked.lock().unwrap().clone();

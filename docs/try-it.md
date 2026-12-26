@@ -48,6 +48,14 @@ kotton id recover
 `<tag>` is the release's tag on the [releases page](https://github.com/kottonllc/kotton-dist/releases).
 Every command takes `--help`.
 
+## On your screen
+
+The nine lines need only a terminal, and no release archive draws Kotton on a screen yet. Where the
+compositor `kuid` and the desk are put beside the daemon, on a machine with a display,
+`kotton-start` opens Kotton there too: it asks who you are, or for your passphrase, and then shows
+your desk. The terminal works beside it. **Closing it quits Kotton**: the daemon stops, as Ctrl-C
+stops it, and `kotton-start` starts it again.
+
 ## The host's side
 
 A host is one always-on machine that runs your own relay and your own vault together. The relay

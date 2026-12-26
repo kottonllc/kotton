@@ -20,7 +20,7 @@ const PASSPHRASE: &str = "canyon-orbit-velvet-fish-hospital";
 
 /// Every line logged on this thread while it is the default subscriber, each with its fields.
 #[derive(Clone, Default)]
-struct Log(Arc<Mutex<Vec<u8>>>);
+pub(super) struct Log(Arc<Mutex<Vec<u8>>>);
 
 impl std::io::Write for Log {
     fn write(&mut self, said: &[u8]) -> std::io::Result<usize> {
@@ -33,7 +33,7 @@ impl std::io::Write for Log {
 }
 
 impl Log {
-    fn read(&self) -> String {
+    pub(super) fn read(&self) -> String {
         String::from_utf8_lossy(&self.0.lock().unwrap()).into_owned()
     }
 
@@ -42,7 +42,7 @@ impl Log {
     /// Two subscribers are made and one is read. While one alone is alive in the process,
     /// `tracing` asks only the thread that first reaches a line whether anybody reads it and
     /// keeps that answer, so another case's thread, which has none, would silence it here.
-    fn subscribe(&self) -> (tracing::subscriber::DefaultGuard, tracing::Dispatch) {
+    pub(super) fn subscribe(&self) -> (tracing::subscriber::DefaultGuard, tracing::Dispatch) {
         let everything = || {
             let log = self.clone();
             let subscriber = tracing_subscriber::fmt()
