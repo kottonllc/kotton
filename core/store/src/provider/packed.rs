@@ -4018,17 +4018,19 @@ async fn commit_on_base<S: SealedObjectAccess + ?Sized>(
 }
 
 /// What a commit that takes a name only where nothing is
-/// ([`ObjectSink::commit_new`]) is held to: the lock every put holds, and the
-/// claim on the path, which a put or a delete landing there takes away.
+/// ([`ObjectSink::commit_new`]) is held to: the locks every delete and every
+/// put hold, taken in that order after the commit lock, and the claim on the
+/// path, which a put or a delete landing there takes away.
 #[derive(Clone, Copy)]
 struct OnlyNew<'a> {
+    tombstone_lock: &'a tokio::sync::Mutex<()>,
     loose_lock: &'a tokio::sync::RwLock<()>,
     claim: &'a StreamClaim,
 }
 
 /// [`commit_on_base`], and with `only_new`, `AlreadyExists` and nothing
-/// committed once anything has landed on its path. No put lands between that
-/// check and the superblock's write.
+/// committed once anything has landed on its path. No put and no delete lands
+/// between that check and the superblock's write.
 async fn commit_where_free<S: SealedObjectAccess + ?Sized>(
     store: &S,
     k_pack: &[u8; 32],
@@ -4038,9 +4040,9 @@ async fn commit_where_free<S: SealedObjectAccess + ?Sized>(
     only_new: Option<OnlyNew<'_>>,
 ) -> ObjectStorageResult<Result<String, Superseded>> {
     let _one_commit = commit_lock.lock().await;
-    let _no_put_lands = match only_new {
+    let _nothing_lands = match only_new {
         Some(only_new) => {
-            let held = only_new.loose_lock.write().await;
+            let held = (only_new.tombstone_lock.lock().await, only_new.loose_lock.write().await);
             if !only_new.claim.decides() {
                 return Err(ObjectStorageError::AlreadyExists(only_new.claim.path.clone()));
             }
@@ -4322,7 +4324,11 @@ impl<S: LooseObjectSource + 'static> PackStreamSink<S> {
                 &mut deleted,
                 &mut made_from,
                 intact,
-                self.only_new.then_some(OnlyNew { loose_lock: &self.loose_lock, claim: &claim }),
+                self.only_new.then_some(OnlyNew {
+                    tombstone_lock: &self.tombstone_lock,
+                    loose_lock: &self.loose_lock,
+                    claim: &claim,
+                }),
             )
             .await?
             {
@@ -5435,10 +5441,11 @@ impl<S: LooseObjectSource + 'static> PackedObjectStorage<S> {
     /// Write `data` at `key` only where nothing is. See
     /// [`SealedObjectAccess::put_new`].
     ///
-    /// A put, made while no commit and no other put lands.
+    /// A put, made while no commit, no delete and no other put lands.
     pub async fn put_new(&self, key: &Path, data: &[u8]) -> ObjectStorageResult<()> {
         let path = Self::canon(key);
         let _no_commit_lands = self.commit_lock.lock().await;
+        let _no_delete_lands = self.tombstone_lock.lock().await;
         let _no_put_lands = self.loose_lock.write().await;
         // The cache is written after a commit lets the lock go, so it may be
         // one behind the shelf.

@@ -368,7 +368,7 @@ impl kotton_app::daemon::apps::PersonalTree for DaemonPersonalTree {
         if is_the_record_of_what_is_kept(path) {
             return Err(THE_RECORD_IS_KOTTONS.to_string());
         }
-        let Some(sink) = self.store.begin_file_write(path).await.map_err(|e| format!("{e:#}"))? else {
+        let Some(sink) = self.store.begin_new_file_write(path).await.map_err(|e| format!("{e:#}"))? else {
             return Ok(None);
         };
         let hand_over = is_a_hand_over(path).then(|| (self.hand_overs.clone(), self.user_id.clone()));
@@ -1494,6 +1494,17 @@ mod tests {
         for why in [read, listed] {
             assert!(why.contains("cannot bound what a read or a page"), "{why}");
         }
+
+        // Nor does it take a file only where nothing is, whole or streamed, at a free name or not.
+        for path in ["/phone/new", "/phone/film"] {
+            let whole = tree.write_new(path, b"new").await.unwrap_err();
+            let streamed = tree.begin_write(path).await.err().expect("it is refused");
+            for why in [whole, streamed] {
+                assert!(why.contains("is not on this device's own store"), "{why}");
+            }
+        }
+        assert_eq!(tree.kind("/phone/new").await, Ok(None));
+
         tree.write("/here", b"kept").await.unwrap();
         assert_eq!(tree.read("/here", 0, 4).await.unwrap(), b"kept", "this device's own store answers");
     }

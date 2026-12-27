@@ -228,10 +228,11 @@ was left out by its name alone. This holds the clause *never weaken capability c
 
 **A file comes in beside what is there, and is whole or is not there.** Where a file or a folder has
 the name, it stays as it was and the file that comes in is `name (2)`, or the next number that is
-free. After 100 numbers that are taken, the file is left out. A name that is taken is never replaced,
-in any instant: the store writes the file only where nothing is, in one step that no other write on
-this device comes between, and a conflict held at the name has it too. A write made on another device
-at the same name is a conflict as any two are, and the one not shown is kept. A file of
+free. After 100 numbers that are taken, the file is left out. The store writes the file only where
+nothing is, and no put, delete or commit on this device can land between the look and the write; a
+conflict held at the name has it too. A write made on another device at the same name is a conflict as
+any two are, and the one not shown is kept. An import into a folder that is not on this device's own
+store leaves the files out. A file of
 16 MiB or less is one write. One over that is streamed, and nothing is at its name until every byte
 is there; it may be 8 GiB, or 256 MiB in a store that takes a file only whole. What was picked stays
 where it is on the computer.

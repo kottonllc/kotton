@@ -894,8 +894,8 @@ pub trait SealedObjectAccess: ObjectStorage {
 
     /// Write `data` at `key` only where nothing is: `AlreadyExists`, and
     /// nothing written, where a file is shown there or a conflict is held
-    /// there. No other write of this store's lands between the look and the
-    /// write.
+    /// there. No put, delete or commit on this device can land between the look
+    /// and the write.
     ///
     /// The default looks and then puts, so there one may.
     async fn put_new(&self, key: &Path, data: &[u8]) -> ObjectStorageResult<()> {
