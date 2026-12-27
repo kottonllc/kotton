@@ -329,6 +329,94 @@ async fn a_device_joins_with_a_relay_and_is_reached_over_it() {
     assert_eq!(reached.direct, None, "E reached N directly, not over the relay");
 }
 
+/// The files probe as `just test` builds it: its manifest, asking `/Notebook`, and its program.
+fn the_files_probe() -> (String, Vec<u8>) {
+    let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/files-probe/manifest.toml");
+    let wasm = std::fs::read(env!("FILES_PROBE_WASM")).expect("the files probe is built, as `just test` builds it");
+    (std::fs::read_to_string(manifest).expect("the probe's manifest"), wasm)
+}
+
+/// Launch the probe `app` with `args`, and answer what it said of each file it was told to read.
+async fn read_by(client: &mut kotton::KottonClient, app: &str, args: &[(&str, &str)]) -> std::io::Result<Vec<serde_json::Value>> {
+    let args = args.iter().map(|(key, value)| (key.to_string(), value.to_string())).collect();
+    let launched = client.app_launch(app, args).await?;
+    let patch = launched.patches.first().expect("the probe commits its report as it launches");
+    let report: serde_json::Value = serde_json::from_slice(&patch[1..]).expect("JSON after its format byte");
+    Ok(report["reads"].as_array().expect("what it read").clone())
+}
+
+/// **A device a person added is theirs for apps as the first one is.** On the joined device, in
+/// the real runner: an app that ships is given what it asks at its first opening, by one grant
+/// recorded there, and reads their files; an app they approve at the terminal records what was
+/// approved; a file they pick is handed to the app they open it with; and a grant taken back
+/// is refused at the next opening. The grants are signed by their device key there: the device
+/// holds no identity key, before or after.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_app_on_a_joined_device_holds_what_its_person_grants_there() {
+    use crate::common::cli::{said, Cli};
+    const SHIPS: &str = "sh.kotton.test-files-probe";
+    const APPROVED: &str = "com.example.approved-probe";
+    init_crypto();
+    let first = crate::common::TestEnv::spawn().await;
+    let joined = crate::common::TestEnv::spawn_with_real_runner().await;
+    let (manifest, wasm) = the_files_probe();
+    let apps = tempfile::tempdir().unwrap();
+    let ships = joined.desk.with_file_name("apps").join(SHIPS);
+    let approved = apps.path().join("approved");
+    for (dir, id) in [(&ships, SHIPS), (&approved, APPROVED)] {
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::write(dir.join("manifest.toml"), manifest.replace(SHIPS, id)).unwrap();
+        std::fs::write(dir.join("app.wasm"), &wasm).unwrap();
+    }
+
+    let mut client_e = connect_when_ready(&first.endpoint, "client_e").await;
+    let client_n = connect_when_ready(&joined.endpoint, "client_n").await;
+    client_e.create_user("alice", crate::common::TEST_PASSPHRASE).await.expect("create_user");
+    let (_client_e, mut client_n, _) = enroll_streamed(client_e, client_n, "alice", "device-n", Posture::Full).await;
+    let identity_key = |env: &crate::common::TestEnv| {
+        let label = kotton_common::crypto::kdf_labels::identity_signing_key("alice");
+        env.runtime.secrets().get_secret(&label).expect("custody answers")
+    };
+    assert!(identity_key(&first).is_some(), "the premise: the first device holds it, under this label");
+    assert_eq!(identity_key(&joined), None, "the join handed the identity key");
+
+    for (path, bytes) in [("/Notebook/today.txt", b"a note"), ("/Diary/secret.txt", b"a page")] {
+        client_n.write_file("alice", path, bytes).await.expect("she keeps a file");
+    }
+    let bytes_of = |read: &serde_json::Value| read["bytes"].clone();
+
+    // The app that ships, opened.
+    let read = read_by(&mut client_n, SHIPS, &[("read", "today.txt")]).await.expect("it opens");
+    assert_eq!(bytes_of(&read[0]), serde_json::json!(b"a note"), "{read:?}");
+    let held = client_n.app_grants(SHIPS).await.expect("what it holds");
+    let [given] = held.envelopes.as_slice() else { panic!("one opening is one grant: {:?}", held.envelopes) };
+
+    // Taken back.
+    client_n.grant_revoke("alice", &given.id).await.expect("she takes it back");
+    let after = read_by(&mut client_n, SHIPS, &[("read", "today.txt")]).await;
+    assert!(after.as_ref().map_or(true, |read| read.iter().all(|r| r.get("bytes").is_none())), "{after:?}");
+
+    // An app she approves at the terminal there.
+    let cli = Cli::for_env(&joined);
+    cli.seed_session("alice", client_n.session_token.as_deref().expect("the join binds a session"));
+    let dir = approved.to_str().unwrap();
+    let approve = cli.run(&["app", "--user", "alice", "sideload", dir, "--approve"]);
+    assert!(approve.status.success(), "{}", said(&approve));
+    let held = client_n.app_grants(APPROVED).await.expect("what it holds");
+    assert_eq!((held.envelopes.len(), held.approved.as_ref().map(Vec::len)), (1, Some(1)), "{held:?}");
+
+    // A file she picks, which its manifest asks nothing of.
+    let picked = [("path", "/Diary/secret.txt"), ("read", "today.txt"), ("read", "secret.txt")];
+    let read = read_by(&mut client_n, APPROVED, &picked).await.expect("it opens on the file");
+    let has = |read: &[serde_json::Value], bytes: &[u8]| read.iter().any(|r| r["bytes"] == serde_json::json!(bytes));
+    assert!(has(&read, b"a note"), "what she approved: {read:?}");
+    assert!(has(&read, b"a page"), "the file she picked: {read:?}");
+    let held = client_n.app_grants(APPROVED).await.expect("what it holds");
+    assert_eq!(held.envelopes.len(), 2, "the approval and the file, while it is open: {held:?}");
+
+    assert_eq!(identity_key(&joined), None, "a grant brought the identity key");
+}
+
 /// A device that completes the join is issued a **working session** — it
 /// authenticated by completing the ceremony, so it needs no separate login (it
 /// holds no mnemonic anyway). Verifies the runtime pivot's session-on-join: after

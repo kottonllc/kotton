@@ -90,7 +90,7 @@ pub mod surface;
 pub mod sys_ipc;
 
 // Convenience re-exports for the most commonly used schema types
-pub use grant::{GrantEnvelope, GrantLifetime, MembershipGrant};
+pub use grant::{APP_GRANT_TAG, GrantEnvelope, GrantLifetime, MembershipGrant};
 pub use ipc::{SyncDirection, UserRequest, UserResponse};
 pub use ipc::remote_request::RemoteRequest;
 pub use ipc::request::{ConnTrustOrigin, REMOTE_ELIGIBLE};

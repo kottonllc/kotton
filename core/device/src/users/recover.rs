@@ -1448,6 +1448,22 @@ pub(super) mod tests {
 
         let after = rt.device_public_key("alice").expect("the recovery's key reads");
         assert_ne!(*after.as_bytes(), before, "the premise: the recovery made another key");
+        let log = kotton_identity::kel_store::load_chain(rt.base_dir(), "alice").unwrap();
+        let did = kotton_wire::did::Did::parse(&log[0].aid.to_string()).unwrap();
+        let grant = kotton_wire::GrantEnvelope {
+            id: "a grant".into(),
+            issuer_did: did.clone(),
+            subject_did: did,
+            node_did: None,
+            grants: vec![],
+            issued_at: 0,
+            expires_at: None,
+            app_id: Some("com.example.notes".into()),
+            issuer_signature: String::new(),
+            log_event: None,
+        };
+        let grant = rt.sign_app_grant_for("alice", grant).expect("the recovered device signs a grant to an app");
+        assert!(kotton_crypto::app_grant::verify(&grant, &after), "and signs it by the recovery's key");
         assert_eq!(rt.reachability.standing_keys(), vec![*after.as_bytes()], "one standing is left, under the key the recovery made");
         assert_eq!(kotton_sys::SecretsStore::get_secret(&*platform, "kotton:device_key:alice").unwrap(), None, "beneath custody");
     }

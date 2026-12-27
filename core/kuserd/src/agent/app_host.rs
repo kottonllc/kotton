@@ -17,6 +17,7 @@ use crate::surface_proxy::SurfaceProxy;
 use kotton_app::daemon::apps::{AppHost, MAX_FILE_PATH};
 use kotton_diag::service::EventBus;
 use kotton_wire::runner::{RootsUnread, RunnerRoot};
+use kotton_wire::GrantEnvelope;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -29,9 +30,9 @@ pub struct DaemonAppHost<'a> {
     pub runner: &'a Path,
     /// See [`DeviceDaemon::shipped_apps`](super::DeviceDaemon) for where it comes from.
     pub shipped_apps: &'a Path,
-    /// The machine's keychain. Used at launch only to re-mint a grant envelope
-    /// that predates the signed `app_id` binding.
-    pub secrets: &'a dyn kotton_sys::secret::SecretsStore,
+    /// What signs a person's grants to apps, under the device key it reads and never answers,
+    /// and says that key's public half.
+    pub runtime: &'a kotton_device::DeviceRuntime,
     /// Whose stores are loaded in this process, and with them their keys.
     ///
     /// **This is where "the keys stay resident after the first unlock" lives.**
@@ -102,8 +103,14 @@ impl AppHost for DaemonAppHost<'_> {
         self.shipped_apps
     }
 
-    fn secrets(&self) -> &dyn kotton_sys::secret::SecretsStore {
-        self.secrets
+    fn sign_app_grant(&self, user_id: &str, envelope: GrantEnvelope) -> std::io::Result<GrantEnvelope> {
+        self.runtime
+            .sign_app_grant_for(user_id, envelope)
+            .map_err(|e| std::io::Error::other(format!("{e:#}")))
+    }
+
+    fn device_public_key(&self, user_id: &str) -> Option<[u8; 32]> {
+        self.runtime.device_public_key(user_id).map(|key| *key.as_bytes())
     }
 
     /// This person's roots, read out of their own store.
@@ -591,20 +598,19 @@ fn runner_roots(
 
 /// Build a host for one dispatch arm.
 pub fn app_host<'a>(
-    events: &'a Arc<EventBus>,
+    runtime: &'a kotton_device::DeviceRuntime,
     surface: &'a Arc<SurfaceProxy>,
     runner: &'a Path,
     shipped_apps: &'a Path,
-    secrets: &'a dyn kotton_sys::secret::SecretsStore,
     users: &'a crate::residency::UserRegistry,
     hand_overs: kotton_sync::engine::HandOverSignal,
 ) -> DaemonAppHost<'a> {
     DaemonAppHost {
-        events,
+        events: runtime.event_bus(),
         surface,
         runner,
         shipped_apps,
-        secrets,
+        runtime,
         users,
         hand_overs,
     }

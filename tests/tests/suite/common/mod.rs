@@ -1140,29 +1140,15 @@ impl kotton_app::daemon::apps::OccupantHost for NullOccupant {
     }
 }
 
-/// A secrets store that holds nothing.
-///
-/// `AppHost::secrets` exists for one job at launch — re-minting a grant envelope
-/// that predates the signed `app_id` binding (`DEC-0052`) — and a store with no
-/// identity key makes that a no-op, which is what a null host should do.
-pub struct NullSecrets;
-
-impl kotton_sys::secret::SecretsStore for NullSecrets {
-    fn get_secret(&self, _key: &str) -> kotton_sys::secret::SecretsResult<Option<String>> {
-        Ok(None)
-    }
-    fn set_secret(&self, _key: &str, _value: &str) -> kotton_sys::secret::SecretsResult<()> {
-        Ok(())
-    }
-    fn delete_secret(&self, _key: &str) -> kotton_sys::secret::SecretsResult<()> {
-        Ok(())
-    }
-}
-
 #[async_trait::async_trait]
 impl kotton_app::daemon::apps::AppHost for NullAppHost {
-    fn secrets(&self) -> &dyn kotton_sys::secret::SecretsStore {
-        &NullSecrets
+    /// Nobody's key is behind this host, so it signs nothing.
+    fn sign_app_grant(&self, _: &str, _: kotton_wire::GrantEnvelope) -> std::io::Result<kotton_wire::GrantEnvelope> {
+        Err(std::io::Error::other("no key reads here"))
+    }
+
+    fn device_public_key(&self, _: &str) -> Option<[u8; 32]> {
+        None
     }
 
     /// No store behind this host, so no roots — which is a fact about this

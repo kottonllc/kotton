@@ -49,6 +49,7 @@ fn signed_envelope(signing_key: &SigningKey, issuer_did: &str, subject_did: &str
         expires_at: None,
         app_id: Some("sh.kotton.notes-app".to_string()),
         issuer_signature: String::new(), // filled in below
+        log_event: None,
     };
 
     // Produce canonical JSON (same ordering as GrantEnvelope::canonical_json).

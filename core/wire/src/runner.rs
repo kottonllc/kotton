@@ -58,7 +58,7 @@ pub struct RunnerInput {
     /// (`TASK-the-approval-is-signed-but-not-enforced`).
     ///
     /// Distinct from `envelopes`, which is the signed attestation and only
-    /// exists where an identity key was available to sign one. This is the
+    /// exists where the person's device key signed one. This is the
     /// decision, which exists either way — bundled apps have it and have no
     /// envelope.
     ///
@@ -81,6 +81,15 @@ pub struct RunnerInput {
     /// them, and sends neither, is not built.
     #[serde(default)]
     pub kel_keys: Vec<(String, [u8; 32])>,
+    /// The person's identifier and the public half of their device key on this device, where it
+    /// reads now: the key that signs their grants to apps here
+    /// ([`GrantEnvelope::app_grant_message`]), believed for grants they issued to themselves
+    /// and for nothing else.
+    ///
+    /// It stops in the runner's host side, as `kel_keys` does: no interface an app imports
+    /// answers it.
+    #[serde(default)]
+    pub own_device_key: Option<(String, [u8; 32])>,
     /// Whether this instance was started for a person, so that the daemon has files
     /// of theirs to answer its `files` calls from. It does not say which person: the
     /// daemon keeps that beside the instance. `false` for the shell shown before

@@ -155,6 +155,7 @@ async fn start(input: RunnerInput, ports: Ports) -> Result<(WasmSandbox, RunnerO
         revoked_ids,
         trusted_issuers,
         kel_keys,
+        own_device_key,
         for_a_person: _,
         occupant: _,
         roots: _,
@@ -170,6 +171,7 @@ async fn start(input: RunnerInput, ports: Ports) -> Result<(WasmSandbox, RunnerO
         revoked_ids: revoked_ids.into_iter().collect(),
         trusted_issuers: trusted_issuers.into_iter().collect(),
         kel_keys: kel_keys.into_iter().collect(),
+        own_device_key,
     };
     let sandbox = WasmSandbox::load(&manifest, grants, ports, &component)
         .await
