@@ -1684,6 +1684,12 @@ impl<S: LooseObjectSource + 'static> PackedObjectStorage<S> {
     /// otherwise refuses, having read and swept nothing: compaction is never
     /// urgent, and a pass that waited would hold back every write that came
     /// after it, a stream's among them, until the writes before it finished.
+    ///
+    /// **Reconciles first where the shelf holds a segment its base was not
+    /// made from** ([`Self::unread_segments`]), so what it counts as live
+    /// includes what every log entry here names. The cost of knowing is that
+    /// each pass of a store that logs reads and opens every index pack on its
+    /// shelf once, and no content pack; a reconcile works from that same read.
     async fn run_compaction_pass(&self) -> ObjectStorageResult<CompactSummary> {
         let Ok(_alone) = self.sweep_lock.try_write() else {
             return Err(ObjectStorageError::BackendError(
@@ -1692,12 +1698,25 @@ impl<S: LooseObjectSource + 'static> PackedObjectStorage<S> {
                     .into(),
             ));
         };
-        let Some(committed) = load_committed(&*self.inner, &self.k_pack, &self.known).await? else {
+        let Some(mut committed) = load_committed(&*self.inner, &self.k_pack, &self.known).await? else {
             // Nothing committed means no manifest, so no pack can be *proven*
             // dead. A store that has only ever written loose objects compacts
             // to a no-op rather than sweeping packs it cannot account for.
             return Ok(CompactSummary::default());
         };
+        // A sync pass cut off between landing another device's superblock and
+        // its reconcile leaves this store on a state that does not name what
+        // this device wrote. That is read in before anything is deleted for
+        // not being named, and a reconcile that fails ends the pass here. It
+        // takes the commit lock and never the sweep lock, which is held.
+        if let Some(scan) = self.unread_segments(&committed.manifest).await? {
+            let base = (committed.base_generation(), committed.reading(), committed.manifest);
+            self.reconcile_scanned(base, scan, now_secs().unwrap_or(0)).await?;
+            let Some(reconciled) = load_committed(&*self.inner, &self.k_pack, &self.known).await? else {
+                return Ok(CompactSummary::default());
+            };
+            committed = reconciled;
+        }
         // Compaction deletes what the manifest it reads does not name. A
         // present generation whose manifest was refused names packs no
         // readable manifest may name, so while one is present, wherever it
@@ -2432,6 +2451,38 @@ impl<S: LooseObjectSource + 'static> PackedObjectStorage<S> {
         Ok(ScannedLog { segments, chunk_names, manifests })
     }
 
+    /// The scan of the shelf, where it holds a history segment `base` was not
+    /// made from: neither in its log nor subsumed by a snapshot there.
+    ///
+    /// Refused where there is one and a segment `base` names could not be
+    /// read: a reconcile would leave that one out of the log, and compaction
+    /// would then delete by a state that lacks what it says.
+    async fn unread_segments(&self, base: &Manifest) -> ObjectStorageResult<Option<ScannedLog>> {
+        let Some(log) = &self.log else {
+            return Ok(None);
+        };
+        let scan = self.scan_log_and_manifests(&log.k_log).await?;
+        let by_name: BTreeMap<&SegmentName, &Segment> = scan.segments.iter().map(|(_, name, s)| (name, s)).collect();
+        let mut covered: BTreeSet<&SegmentName> = BTreeSet::new();
+        let mut next: Vec<&SegmentName> = base.log.iter().filter_map(|r| scan.chunk_names.get(&r.digest)).collect();
+        while let Some(name) = next.pop() {
+            if covered.insert(name) {
+                next.extend(by_name.get(name).filter(|s| s.snapshot).into_iter().flat_map(|s| &s.parents));
+            }
+        }
+        if by_name.keys().all(|name| covered.contains(name)) {
+            return Ok(None);
+        }
+        if let Some(r) = base.log.iter().find(|r| !scan.chunk_names.contains_key(&r.digest)) {
+            return Err(ObjectStorageError::BackendError(format!(
+                "compaction not run: the log has segments to reconcile, and one it names in pack {} \
+                 could not be read; nothing was swept",
+                r.pack_id
+            )));
+        }
+        Ok(Some(scan))
+    }
+
     /// Reconcile from the log. See [`ObjectStorage::reconcile`].
     ///
     /// The state this store builds on can be another device's, whose manifests
@@ -2446,10 +2497,20 @@ impl<S: LooseObjectSource + 'static> PackedObjectStorage<S> {
         // joined the fleet has no history of its own and everything to adopt
         // from the packs a peer shipped it. Starting from an empty base is what
         // makes bootstrap and steady-state the same code path.
-        let (base_gen, reading, base) = self.base().await?;
+        let base = self.base().await?;
+        let scan = self.scan_log_and_manifests(&log.k_log).await?;
+        self.reconcile_scanned(base, scan, now).await.map(Some)
+    }
 
-        let ScannedLog { segments, chunk_names, mut manifests } =
-            self.scan_log_and_manifests(&log.k_log).await?;
+    /// [`Self::run_reconcile`] on `base`, from a `scan` of the shelf made
+    /// after `base` was read.
+    async fn reconcile_scanned(
+        &self,
+        (base_gen, reading, base): (u64, ShelfReading, Manifest),
+        scan: ScannedLog,
+        now: u64,
+    ) -> ObjectStorageResult<ReconcileSummary> {
+        let ScannedLog { segments, chunk_names, mut manifests } = scan;
         // What this store already has is known by name, not by the chunk its
         // manifest places it in: a copy sealed again is not a segment to adopt.
         let known: BTreeSet<&SegmentName> =
@@ -2460,7 +2521,7 @@ impl<S: LooseObjectSource + 'static> PackedObjectStorage<S> {
             .count();
         let as_it_was = ReconcileSummary { generation: (base_gen > 0).then_some(base_gen), ..Default::default() };
         if segments.is_empty() {
-            return Ok(Some(as_it_was));
+            return Ok(as_it_was);
         }
 
         // The union is the merge. Nothing is discarded and nothing loses, which
@@ -2619,7 +2680,7 @@ impl<S: LooseObjectSource + 'static> PackedObjectStorage<S> {
             }
         }
         if !changed {
-            return Ok(Some(as_it_was));
+            return Ok(as_it_was);
         }
         manifest.generation = generation;
 
@@ -2644,13 +2705,13 @@ impl<S: LooseObjectSource + 'static> PackedObjectStorage<S> {
         }
         cache_state(&self.manifest_cache, Some((generation, Arc::new(manifest))));
 
-        Ok(Some(ReconcileSummary {
+        Ok(ReconcileSummary {
             segments_adopted: adopted,
             paths_changed,
             paths_pending_content: pending,
             conflicts: state.conflicts.len(),
             generation: Some(generation),
-        }))
+        })
     }
 
     // ── the record log seam ─────────────────────────────────────────────────
@@ -9708,6 +9769,59 @@ mod tests {
                 assert!(s.deleted().await.unwrap().is_empty());
             }
             assert_eq!(b.retained_conflicts().await.unwrap().contains_key(TRIP), !put_back_is_newer);
+        }
+    }
+
+    /// A compaction with segments to reconcile and one its base names
+    /// unreadable is refused with the shelf as it was, and once that one reads
+    /// again takes the others in.
+    #[tokio::test]
+    async fn a_compaction_that_cannot_read_its_own_log_neither_reconciles_nor_removes() {
+        let (a, b) = (device("did:kel:zA"), device("did:kel:zB"));
+        // Two commits, so the older segment is not in the pack of the manifest.
+        write_packed(&a, TRIP, b"a's").await;
+        write_packed(&a, "files/more.md", b"more").await;
+        write_packed(&b, "files/b.md", b"b's").await;
+        ship_packs(&b, &a).await;
+
+        let (generation, manifest) = a.manifest().await.unwrap().unwrap();
+        let holder = manifest.log[0].pack_id.clone();
+        let whole = a.inner.get_sealed(holder.as_path()).await.unwrap();
+        a.inner.put_sealed(holder.as_path(), &vec![0u8; whole.len()]).await.unwrap();
+        let before = pack_ids(&a).await;
+        let refused = a.compact().await.unwrap_err().to_string();
+        assert!(refused.contains("could not be read"), "{refused}");
+        assert_eq!(pack_ids(&a).await, before);
+
+        a.inner.put_sealed(holder.as_path(), &whole).await.unwrap();
+        assert_eq!(a.manifest().await.unwrap().unwrap().0, generation, "a refused compaction committed");
+        a.compact().await.unwrap();
+        holds(&a, TRIP, Some(b"a's"), "its own").await;
+        holds(&a, "files/b.md", Some(b"b's"), "the other device's").await;
+    }
+
+    /// A device that holds another's packs and has not reconciled them, and
+    /// commits and compacts first, still has the edit they carry.
+    #[tokio::test]
+    async fn an_edit_on_the_drive_outlives_a_compaction_before_the_reconcile() {
+        let (a, b) = (device("did:kel:zA"), device("did:kel:zB"));
+        let drive = MemoryObjectStorage::new();
+        write_packed(&a, TRIP, b"old").await;
+        through(&drive, &a, &b).await;
+        write_packed(&b, TRIP, b"edited").await;
+        through(&drive, &b, &device("did:kel:zC")).await;
+
+        ship_packs(&b, &a).await;
+        for n in 0..3 {
+            write_packed(&a, &format!("files/{n}.md"), b"else").await;
+            a.compact().await.unwrap();
+        }
+        for _ in 0..2 {
+            through(&drive, &a, &b).await;
+            through(&drive, &b, &a).await;
+        }
+        for s in [&a, &b] {
+            holds(s, TRIP, Some(b"edited"), "after both reconciled").await;
         }
     }
 

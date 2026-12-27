@@ -832,6 +832,128 @@ mod keep_tests {
         assert!(on(&a).await.is_empty() && on(&b).await.is_empty());
     }
 
+    /// The drive, over a link that drops at the last superblock it lists, with
+    /// `writes` made on the device as the first is served.
+    struct DropsAtTheLastSuperblock {
+        drive: Arc<dyn SyncableStore>,
+        writes: Option<(Arc<UserStore>, &'static [u8])>,
+        served: std::sync::atomic::AtomicBool,
+    }
+
+    #[async_trait::async_trait]
+    impl kotton_sys::store::ObjectStorage for DropsAtTheLastSuperblock {
+        async fn get(&self, key: &Path) -> ObjectStorageResult<bytes::Bytes> {
+            self.drive.get(key).await
+        }
+        async fn put(&self, key: &Path, data: &[u8]) -> ObjectStorageResult<()> {
+            self.drive.put(key, data).await
+        }
+        async fn delete(&self, key: &Path) -> ObjectStorageResult<()> {
+            self.drive.delete(key).await
+        }
+        async fn list(&self, prefix: &Path) -> ObjectStorageResult<Vec<ObjectMetadata>> {
+            self.drive.list(prefix).await
+        }
+        async fn metadata(&self, key: &Path) -> ObjectStorageResult<ObjectMetadata> {
+            self.drive.metadata(key).await
+        }
+        fn backend_name(&self) -> &str {
+            self.drive.backend_name()
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl kotton_sys::store::SealedObjectAccess for DropsAtTheLastSuperblock {
+        async fn get_sealed(&self, key: &Path) -> ObjectStorageResult<bytes::Bytes> {
+            let superblocks = Path::new(crate::provider::superblock::SUPERBLOCK_PREFIX);
+            if key.starts_with(superblocks) {
+                let listed = self.drive.list_sealed(superblocks).await?;
+                if listed.iter().map(|m| Path::new(&m.key)).max() == Some(key) {
+                    return Err(ObjectStorageError::BackendError("the link dropped".into()));
+                }
+                let first = !self.served.swap(true, std::sync::atomic::Ordering::SeqCst);
+                if let Some((rt, content)) = self.writes.as_ref().filter(|_| first) {
+                    rt.replace_file("/n.md", content).await.unwrap();
+                }
+            }
+            self.drive.get_sealed(key).await
+        }
+        async fn put_sealed(&self, key: &Path, blob: &[u8]) -> ObjectStorageResult<()> {
+            self.drive.put_sealed(key, blob).await
+        }
+        async fn list_sealed(&self, prefix: &Path) -> ObjectStorageResult<Vec<ObjectMetadata>> {
+            self.drive.list_sealed(prefix).await
+        }
+    }
+
+    /// Compaction removes no write this device made that its state does not
+    /// name yet. A pass is cut off once another device's superblock has
+    /// landed and before it reconciles, so this device builds on that state.
+    /// An edit it has that the drive does not, made before a pass that only
+    /// pulls or while a pass of both ways ran, is still there after the
+    /// maintenance that follows, and reaches the other device.
+    #[tokio::test]
+    async fn an_edit_not_yet_reconciled_outlives_the_maintenance_after_a_cut_off_pass() {
+        for direction in [Some(SyncDirection::Pull), None] {
+            let (dir_a, dir_b, dir_drive) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+            let (a, b) = (device(&dir_a, "did:key:zA"), Arc::new(device(&dir_b, "did:key:zB")));
+            let the_drive = drive(&dir_drive);
+            reach(&a, &the_drive, &dir_drive);
+            reach(&b, &the_drive, &dir_drive);
+            async fn pass(rt: &UserStore, direction: Option<SyncDirection>) {
+                pack_mount(&*rt.get_remote("local").unwrap(), "local").await.unwrap();
+                rt.sync_mount("local", "drive", direction, Outbound::PacksOnly).await.unwrap();
+            }
+            a.write_file("/n.md", b"old").await.unwrap();
+            pass(&a, None).await;
+            pass(&b, None).await;
+            for n in 0..6 {
+                a.write_file(&format!("/a{n}.md"), b"a's").await.unwrap();
+                pass(&a, None).await;
+            }
+
+            let edited: &[u8] = b"edited";
+            let while_it_runs = direction.is_none();
+            if !while_it_runs {
+                b.replace_file("/n.md", edited).await.unwrap();
+            }
+            let link = DropsAtTheLastSuperblock {
+                drive: Arc::clone(&the_drive),
+                writes: while_it_runs.then(|| (Arc::clone(&b), edited)),
+                served: false.into(),
+            };
+            let config = RemoteConfig {
+                backend: RemoteBackend::Local { path: dir_b.path().join("unused") },
+                cache_dir: None,
+                key_format: KeyFormat::Blinded,
+            };
+            b.add_remote("dropping".into(), Arc::new(link), config).unwrap();
+            let cut = b.sync_mount("local", "dropping", direction.clone(), Outbound::PacksOnly).await;
+            assert!(cut.unwrap_err().to_string().contains("the link dropped"));
+
+            // The maintenance of an idle device, with the window it uses.
+            let local = b.get_remote("local").unwrap();
+            for n in 0..2 {
+                b.write_file(&format!("/b{n}.md"), b"b's").await.unwrap();
+                local.pack_loose().await.unwrap();
+                local.snapshot(24 * 60 * 60, &[]).await.unwrap();
+                local.compact().await.unwrap();
+            }
+
+            for _ in 0..2 {
+                pass(&b, None).await;
+                pass(&a, None).await;
+            }
+            for (rt, name) in [(&a, "the other device"), (&*b, "the device it was made on")] {
+                let read = rt.read_file("/n.md").await.unwrap();
+                assert_eq!(read, edited, "the edit is gone on {name}, the pass told {direction:?}");
+                for file in ["/a5.md", "/b0.md", "/b1.md"] {
+                    rt.read_file(file).await.unwrap();
+                }
+            }
+        }
+    }
+
     /// A person's store whose reconcile fails, and which is otherwise the store.
     struct ReconcilesNothing(Arc<dyn SyncableStore>);
 
