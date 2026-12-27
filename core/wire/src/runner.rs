@@ -431,6 +431,9 @@ pub enum RunnerTransferAsk {
     /// Save copies of these files, absolute in the person's tree, into a folder of the computer's
     /// that the person picks. The daemon holds each path to the grant, and a cap on how many.
     SavingOut { paths: Vec<String> },
+    /// Copy files of the computer's that the person picks into this folder, absolute in the
+    /// person's tree. The daemon holds it to the grant.
+    BringingIn { folder: String },
 }
 
 /// Which way a transfer goes.
@@ -455,8 +458,8 @@ pub enum LeftOutReason {
     NotReached,
 }
 
-/// A file that was not copied, by its path in the person's tree, as the runner asked for it. The
-/// sandbox host tells the app its own name for it.
+/// A file that was not copied: by its path in the person's tree, as the runner asked for it, or by
+/// its name alone where it was to come in. The sandbox host tells the app its own name for it.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RunnerLeftOut {
     pub path: String,

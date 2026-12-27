@@ -294,6 +294,7 @@ async fn an_app_built_before_a_files_call_was_added_loads() {
         "list-deleted",
         "put-back",
         "delete-now",
+        "import-into",
         "export-copy",
         "transfer-status",
     ];
@@ -643,12 +644,48 @@ async fn copies_are_asked_for_in_answer_to_the_person_and_one_ask_at_a_time() {
     let names = vec!["ok.txt".to_string(), "../secrets/key.pem".to_string()];
     state.export_copy(lent(&dir), names).await.unwrap();
     state.export_copy(lent(&dir), ok()).await.unwrap_err();
-    let RunnerTransferAsk::SavingOut { paths } = state.copies.take_the_ask().expect("it was asked");
-    assert_eq!(paths, ["/notes/ok.txt", "/notes/secrets/key.pem"]);
+    let paths = ["/notes/ok.txt", "/notes/secrets/key.pem"].map(String::from).to_vec();
+    assert_eq!(state.copies.take_the_ask(), Some(RunnerTransferAsk::SavingOut { paths }));
     assert!(state.copies.take_the_ask().is_none(), "one ask went twice");
     assert_eq!(std::mem::take(&mut *tree.told.lock().unwrap()), [false; 3], "an ask is not the app being told");
     state.transfer_status().await.expect("one is over");
     assert_eq!(*tree.told.lock().unwrap(), [true]);
+}
+
+/// **An app asks for files to be brought in through a handle that writes, in answer to a click or a
+/// key and at no other time**, one ask in a call whichever way it goes, and the folder resolves
+/// beneath the handle.
+#[tokio::test]
+async fn files_are_brought_into_a_folder_beneath_a_handle_that_writes() {
+    let tree = notes_and_secrets();
+    let mut state = over(&tree, "", approved(both("/notes")));
+    let dir = the_one(&mut state).await;
+    let refused = state.import_into(lent(&dir), "".into()).await.unwrap_err();
+    assert!(refused.starts_with("permission denied: "), "{refused}");
+    state.copies.may_be_asked_for = true;
+    let running = RunnerTransferState::Running { files: 1 };
+    *tree.transfer.lock().unwrap() = Some(RunnerTransfer { direction: Direction::BringingIn, state: running });
+    state.import_into(lent(&dir), "".into()).await.unwrap_err();
+    assert!(state.copies.take_the_ask().is_none(), "a refused ask was queued");
+    *tree.transfer.lock().unwrap() = None;
+
+    for (folder, beneath) in [("", "/notes"), ("trip", "/notes/trip"), ("../secrets", "/notes/secrets"), ("..\\secrets", "/notes/secrets")] {
+        state.import_into(lent(&dir), folder.into()).await.unwrap();
+        state.import_into(lent(&dir), folder.into()).await.unwrap_err();
+        state.export_copy(lent(&dir), vec!["ok.txt".into()]).await.unwrap_err();
+        assert_eq!(state.copies.take_the_ask(), Some(RunnerTransferAsk::BringingIn { folder: beneath.into() }));
+    }
+
+    for (granted, kind) in [("/notes", CapabilityKind::Read), ("/notes/ok.txt", CapabilityKind::Write)] {
+        let mut state = over(&tree, "", approved(vec![CapabilityGrant::vfs(kind, granted)]));
+        let dir = the_one(&mut state).await;
+        state.copies.may_be_asked_for = true;
+        for folder in ["", "ok.txt"] {
+            let refused = state.import_into(lent(&dir), folder.into()).await.unwrap_err();
+            assert!(refused.starts_with("permission denied: "), "{refused}");
+        }
+        assert!(state.copies.take_the_ask().is_none());
+    }
 }
 
 /// A file left out is told by the name the app asked for it by, and one it did not ask for by the
@@ -677,6 +714,14 @@ async fn a_file_left_out_is_named_as_the_app_named_it() {
     };
     let named: Vec<_> = told.left_out.iter().map(|file| (file.name.as_str(), file.why)).collect();
     assert_eq!(named, [("./trip/a.txt", LeftOutReason::NotReached), ("b.txt", LeftOutReason::NotReached)]);
+
+    // One that was to come in has its own name, whatever an earlier ask called that path.
+    state.import_into(lent(&dir), "trip".into()).await.unwrap();
+    state.copies.take_the_ask().unwrap();
+    let Some(TransferState::Over(told)) = state.transfer_status().await.map(|transfer| transfer.state) else {
+        panic!("it is over")
+    };
+    assert_eq!(told.left_out[0].name, "a.txt");
 }
 
 /// **A name resolves beneath the handle it was asked through and nowhere else.** A name

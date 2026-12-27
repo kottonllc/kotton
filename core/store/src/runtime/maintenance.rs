@@ -12,11 +12,10 @@ use kotton_sys::store::{CompactSummary, PackSummary, ScanRecovery, SyncableStore
 ///
 /// Returns `None` for a store with no pack layer.
 ///
-/// Explicitly triggered only, and deliberately **not** part of any automatic
-/// path yet: until pack-level sync lands, two devices packing the same synced
-/// mount independently produce manifests that object-level sync cannot merge.
-/// Nothing is destroyed, but packed names can stop resolving on the other
-/// device.
+/// Run on a person's own store with nobody asking: by the sync engine, in its
+/// maintenance pass, for a hand-over and before a push to a peer; and while an
+/// app brings files in from the computer, before the first of them and then as
+/// they come, so that their folder stays within what a listing opens.
 pub async fn pack_mount(store: &dyn SyncableStore, name: &str) -> Result<Option<PackSummary>> {
     let summary = store
         .pack_loose()

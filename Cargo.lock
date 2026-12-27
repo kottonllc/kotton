@@ -2616,6 +2616,7 @@ dependencies = [
  "kotton-proc",
  "kotton-schemas",
  "kotton-wire",
+ "rustix",
  "serde",
  "serde_json",
  "sqlx",

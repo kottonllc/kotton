@@ -16,6 +16,7 @@
 use crate::surface_proxy::SurfaceProxy;
 use kotton_app::daemon::apps::{AppHost, MAX_FILE_PATH};
 use kotton_app::daemon::transfers::{NotShown, Picked};
+use kotton_schemas::is_the_record_of_what_is_kept;
 use kotton_diag::service::EventBus;
 use kotton_wire::runner::{RootsUnread, RunnerRoot};
 use kotton_wire::GrantEnvelope;
@@ -286,15 +287,34 @@ fn is_a_hand_over(path: &str) -> bool {
         .is_some_and(|name| !name.is_empty())
 }
 
-/// Whether `path` is where `keep` records what is kept ([`kotton_schemas::KEPT_DIR`]), or is
-/// beneath it. To an app nothing is there.
-fn is_the_record_of_what_is_kept(path: &str) -> bool {
-    let kept = kotton_schemas::to_object_key(kotton_schemas::KEPT_DIR);
-    kotton_schemas::to_object_key(path).split('/').next() == Some(kept.as_str())
+/// What a write to the record of what is kept is answered. To an app nothing is there.
+const THE_RECORD_IS_KOTTONS: &str = "this is where Kotton records what is kept, and no app writes there";
+
+/// A file of the person's being written a piece at a time.
+struct StreamedWrite {
+    sink: Box<dyn kotton_sys::store::ObjectSink>,
+    /// Whom to signal for once it is there, where it lands in Inbox.
+    hand_over: Option<(kotton_sync::engine::HandOverSignal, String)>,
 }
 
-/// What a write there is answered.
-const THE_RECORD_IS_KOTTONS: &str = "this is where Kotton records what is kept, and no app writes there";
+#[async_trait::async_trait]
+impl kotton_app::daemon::apps::FileSink for StreamedWrite {
+    async fn push(&mut self, bytes: &[u8]) -> Result<(), String> {
+        self.sink.push(bytes).await.map_err(|e| e.to_string())
+    }
+
+    async fn commit(&mut self) -> Result<bool, String> {
+        match self.sink.commit_new().await {
+            Ok(()) => {}
+            Err(kotton_sys::store::ObjectStorageError::AlreadyExists(_)) => return Ok(false),
+            Err(e) => return Err(e.to_string()),
+        }
+        if let Some((hand_overs, user_id)) = &self.hand_over {
+            hand_overs.landed(user_id);
+        }
+        Ok(true)
+    }
+}
 
 #[async_trait::async_trait]
 impl kotton_app::daemon::apps::PersonalTree for DaemonPersonalTree {
@@ -328,6 +348,41 @@ impl kotton_app::daemon::apps::PersonalTree for DaemonPersonalTree {
             self.hand_overs.landed(&self.user_id);
         }
         Ok(())
+    }
+
+    /// [`Self::write`] only where nothing is, with the same refusal and the same signal.
+    async fn write_new(&self, path: &str, data: &[u8]) -> Result<bool, String> {
+        if is_the_record_of_what_is_kept(path) {
+            return Err(THE_RECORD_IS_KOTTONS.to_string());
+        }
+        let written = self.store.write_new_file(path, data).await.map_err(|e| format!("{e:#}"))?;
+        if written && is_a_hand_over(path) {
+            self.hand_overs.landed(&self.user_id);
+        }
+        Ok(written)
+    }
+
+    /// [`Self::write_new`] a piece at a time, with the same refusal, and the same signal once the file
+    /// is there.
+    async fn begin_write(&self, path: &str) -> Result<Option<Box<dyn kotton_app::daemon::apps::FileSink>>, String> {
+        if is_the_record_of_what_is_kept(path) {
+            return Err(THE_RECORD_IS_KOTTONS.to_string());
+        }
+        let Some(sink) = self.store.begin_new_file_write(path).await.map_err(|e| format!("{e:#}"))? else {
+            return Ok(None);
+        };
+        let hand_over = is_a_hand_over(path).then(|| (self.hand_overs.clone(), self.user_id.clone()));
+        Ok(Some(Box::new(StreamedWrite { sink, hand_over })))
+    }
+
+    /// A packing pass over this device's own store, which is the one that keeps files loose. A pass
+    /// runs beside a write, a delete and another pass, so this waits on no mount's lock, as a delete
+    /// that packs first does not.
+    async fn pack(&self) -> Result<(), String> {
+        let Some(local) = self.store.get_remote(kotton_common::LOCAL_MOUNT) else {
+            return Ok(());
+        };
+        kotton_store::runtime::pack_mount(&*local, kotton_common::LOCAL_MOUNT).await.map(drop).map_err(|e| format!("{e:#}"))
     }
 
     /// [`Self::write`] that keeps what it replaces, and the same signal.
@@ -1331,6 +1386,58 @@ mod tests {
         assert_eq!(tree.list("/many", None, 1).await.unwrap()[0].name, "0");
     }
 
+    /// **A file written a piece at a time is held to what one written whole is**: refused where
+    /// Kotton keeps its record, and a hand-over where it lands in Inbox, once it is there and not
+    /// before. A pass packs what was written whole, and a transfer packs at half of what a listing
+    /// opens.
+    #[tokio::test]
+    async fn a_streamed_write_holds_what_a_whole_one_does() {
+        use kotton_app::daemon::apps::{PersonalTree as _, BYTES_BETWEEN_PACKS, FILES_BETWEEN_PACKS};
+        let within = kotton_store::provider::packed::LOOSE_IN_A_PAGE;
+        assert_eq!((FILES_BETWEEN_PACKS * 2, BYTES_BETWEEN_PACKS * 2), (within.count, within.bytes));
+        let temp = tempfile::tempdir().unwrap();
+        let store = UserStore::create(
+            "alice",
+            "did:key:z6MkAliceDevice",
+            temp.path().join("users").join("alice"),
+            UserKeys::new(Some([7u8; 32])),
+            &kotton_store::LocalShelves(kotton_fs::OsFilesystem),
+        )
+        .unwrap();
+        let (_engine_dir, engine, tree) = a_tree_with_its_engine(store).await;
+        for path in ["/.kept/phone", "/notes/../.kept/phone"] {
+            assert_eq!(tree.begin_write(path).await.err().as_deref(), Some(super::THE_RECORD_IS_KOTTONS));
+        }
+
+        for (path, hands_over) in [("/film", false), ("/Inbox/film", true)] {
+            drop(tree.begin_write(path).await.unwrap().expect("it streams"));
+            let mut sink = tree.begin_write(path).await.unwrap().expect("it streams");
+            sink.push(b"twelve ").await.unwrap();
+            sink.push(b"bytes").await.unwrap();
+            assert_eq!(tree.kind(path).await, Ok(None), "it is there before it is whole");
+            assert!(!engine.hand_over_waiting("alice"));
+            assert_eq!(sink.commit().await, Ok(true));
+            assert_eq!(tree.read(path, 0, 99).await.unwrap(), b"twelve bytes");
+            assert_eq!(engine.hand_over_waiting("alice"), hands_over);
+
+            // What is there is not written over, whichever way it is asked for.
+            assert_eq!(tree.write_new(path, b"another").await, Ok(false));
+            let mut sink = tree.begin_write(path).await.unwrap().expect("it streams");
+            sink.push(b"another").await.unwrap();
+            assert_eq!(sink.commit().await, Ok(false));
+            assert_eq!(tree.read(path, 0, 99).await.unwrap(), b"twelve bytes");
+        }
+        assert_eq!(tree.write_new("/.kept/phone", b"").await, Err(super::THE_RECORD_IS_KOTTONS.to_string()));
+        assert_eq!(tree.write_new("/new", b"bytes").await, Ok(true));
+        assert_eq!(tree.read("/new", 0, 99).await.unwrap(), b"bytes");
+
+        tree.write("/whole", b"loose").await.unwrap();
+        assert_eq!(tree.store.opened_whole("/whole").await.unwrap(), Some(5));
+        tree.pack().await.unwrap();
+        assert_eq!(tree.store.opened_whole("/whole").await.unwrap(), None, "it is packed");
+        assert_eq!(tree.read("/whole", 0, 99).await.unwrap(), b"loose");
+    }
+
     /// **A file not yet packed is read up to the size the store may open for one read, and past
     /// it is refused by name.** Packed, it is read, because only what the range touches is opened.
     #[tokio::test]
@@ -1387,6 +1494,17 @@ mod tests {
         for why in [read, listed] {
             assert!(why.contains("cannot bound what a read or a page"), "{why}");
         }
+
+        // Nor does it take a file only where nothing is, whole or streamed, at a free name or not.
+        for path in ["/phone/new", "/phone/film"] {
+            let whole = tree.write_new(path, b"new").await.unwrap_err();
+            let streamed = tree.begin_write(path).await.err().expect("it is refused");
+            for why in [whole, streamed] {
+                assert!(why.contains("is not on this device's own store"), "{why}");
+            }
+        }
+        assert_eq!(tree.kind("/phone/new").await, Ok(None));
+
         tree.write("/here", b"kept").await.unwrap();
         assert_eq!(tree.read("/here", 0, 4).await.unwrap(), b"kept", "this device's own store answers");
     }

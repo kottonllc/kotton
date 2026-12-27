@@ -59,10 +59,10 @@ use std::sync::{Arc, RwLock};
 
 use kotton_schemas::{ModelKind, ModelManifest};
 use kotton_record::{registry::SchemaRegistry, record_cmds::Record, SqliteRecordStore};
-use kotton_wire::ipc::{InstalledModel, UserResponse, MAX_STREAMED_FILE_BYTES};
+use kotton_wire::ipc::{InstalledModel, UserResponse, MAX_BUFFERED_FILE_BYTES, MAX_STREAMED_FILE_BYTES};
 use serde_json::{json, Value};
 
-use super::files::{accept_chunk, ChunkOutcome, FileHost, SealedReassembly, MAX_BUFFERED_FILE_BYTES};
+use super::files::{accept_chunk, ChunkOutcome, FileHost, SealedReassembly};
 
 /// The NSID a manifest record is written under.
 const MODEL_NSID: &str = kotton_common::namespace::NSID_MODEL;

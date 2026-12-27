@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! Copies of a person's files, saved out to their computer because an app asked and they picked
-//! where.
+//! Copies of files, between a person's own and their computer, because an app asked and they picked
+//! which or where.
 //!
-//! The app names files under a handle it holds. The person picks a folder in the computer's own
-//! dialog, and that pick is the authority to write there: beneath it, over nothing, for this one
-//! transfer. Where it is stays in this process. No frame to a runner carries it, no line of the
-//! log does, and nothing keeps it ([`transfers_db`] records the app and the direction alone).
+//! The app names files to save out, or a folder to bring files into ([`bringing_in`]), under a handle
+//! it holds. The person picks in the computer's own dialog, and that pick is the authority: to write
+//! beneath the folder, over nothing, or to read the files, for this one transfer. Where on the
+//! computer it is stays in this process. No frame to a runner carries it, no line of the log does,
+//! and nothing keeps it ([`transfers_db`] records the app and the direction alone).
 //!
 //! An ask comes with the answer to an input ([`accept`]), and the bytes move in a task of their
 //! own ([`Transfer::run`]), which holds the table of running apps only while it tells the app.
@@ -13,7 +14,7 @@
 use super::apps::{tell, AppHost, OccupantHost, PersonalReach, PersonalTree, MAX_FILE_LISTING, MAX_FILE_READ};
 use super::db::transfers_db;
 use super::started::{LiveInstances, Started};
-use kotton_schemas::CapabilityKind;
+use kotton_schemas::{is_the_record_of_what_is_kept, CapabilityKind};
 use kotton_wire::runner::{
     LeftOutReason, RunnerLeftOut, RunnerPathKind, RunnerTransfer, RunnerTransferAsk, RunnerTransferOutcome, RunnerTransferState,
     TransferDirection, LEFT_OUT_NAMED,
@@ -25,7 +26,10 @@ use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tempfile::TempPath;
-use tokio::sync::watch;
+use tokio::sync::{watch, MutexGuard};
+
+mod bringing_in;
+use bringing_in::Landing;
 
 /// What the person picked in the computer's dialog.
 #[derive(Default)]
@@ -81,13 +85,9 @@ impl Standing {
     }
 }
 
-fn saving_out(state: RunnerTransferState) -> RunnerTransfer {
-    RunnerTransfer { direction: TransferDirection::SavingOut, state }
-}
-
 impl Started {
-    fn stands(&self, state: RunnerTransferState) {
-        *self.transfer.lock().unwrap() = Standing { now: Some(saving_out(state)), recorded: None };
+    fn stands(&self, direction: TransferDirection, state: RunnerTransferState) {
+        *self.transfer.lock().unwrap() = Standing { now: Some(RunnerTransfer { direction, state }), recorded: None };
     }
 
     fn was_cut_short(&self, direction: TransferDirection, db: Arc<SqlitePool>) {
@@ -124,14 +124,22 @@ impl Started {
 /// An ask that was taken: a transfer to run, or a refusal to tell the app of.
 pub struct Transfer {
     started: Arc<Started>,
-    export: Option<Export>,
+    asked: Option<Asked>,
 }
 
-struct Export {
+/// What a transfer moves.
+enum Moves {
+    /// Copies of these files, saved out.
+    Out(Vec<String>),
+    /// The files picked, brought in.
+    In(Landing),
+}
+
+struct Asked {
     /// The window the input was on, which the dialog is over.
     surface: SurfaceHandle,
     person: String,
-    paths: Vec<String>,
+    moves: Moves,
     db: Arc<SqlitePool>,
     /// Changes when the app's last window closes.
     closed: watch::Receiver<()>,
@@ -151,7 +159,6 @@ pub(crate) fn accept(
     may_ask: bool,
     ask: RunnerTransferAsk,
 ) -> io::Result<Option<Transfer>> {
-    let RunnerTransferAsk::SavingOut { paths } = ask;
     let Some(reach) = reach else {
         return Err(io::Error::other(
             "an instance launched for nobody asked for a transfer; its runner holds no file port, so it \
@@ -163,31 +170,54 @@ pub(crate) fn accept(
         return Ok(None);
     }
     let person = reach.person();
-    let readable = |path: &String| path.len() <= reach.longest_path() && reach.allows(&CapabilityKind::Read, &in_the_tree(path));
-    let refused = if !may_ask {
-        Some("An app may ask to save copies only when you click or press a key in its window.")
-    } else if paths.is_empty() || paths.len() > MAX_FILE_LISTING {
-        Some("An app may ask to save between 1 and 1024 files at a time.")
-    } else if !paths.iter().all(readable) {
-        Some("This app has not been given every file it asked to save.")
-    } else if host.personal_tree(person).is_none() {
-        Some("Your files are not open on this device.")
-    } else {
-        None
+    let granted = |kind, path: &str| path.len() <= reach.longest_path() && reach.allows(&kind, &in_the_tree(path));
+    let direction = match ask {
+        RunnerTransferAsk::SavingOut { .. } => TransferDirection::SavingOut,
+        RunnerTransferAsk::BringingIn { .. } => TransferDirection::BringingIn,
     };
-    let export = match (refused, db) {
+    let refused = match &ask {
+        RunnerTransferAsk::SavingOut { .. } if !may_ask => {
+            Some("An app may ask to save copies only when you click or press a key in its window.")
+        }
+        RunnerTransferAsk::SavingOut { paths } if paths.is_empty() || paths.len() > MAX_FILE_LISTING => {
+            Some("An app may ask to save between 1 and 1024 files at a time.")
+        }
+        RunnerTransferAsk::SavingOut { paths } if !paths.iter().all(|path| granted(CapabilityKind::Read, path)) => {
+            Some("This app has not been given every file it asked to save.")
+        }
+        RunnerTransferAsk::BringingIn { .. } if !may_ask => {
+            Some("An app may ask to bring files in only when you click or press a key in its window.")
+        }
+        RunnerTransferAsk::BringingIn { folder } if !granted(CapabilityKind::Write, folder) => {
+            Some("This app may not add files to the folder it asked to bring them into.")
+        }
+        RunnerTransferAsk::BringingIn { folder } if is_the_record_of_what_is_kept(folder) => {
+            Some("Kotton keeps its own record in this folder, and no file is brought into it.")
+        }
+        _ if host.personal_tree(person).is_none() => Some("Your files are not open on this device."),
+        _ => None,
+    };
+    let asked = match (refused, db) {
         (None, Some(db)) => {
-            started.stands(RunnerTransferState::Choosing);
-            Some(Export { surface, person: person.to_owned(), paths, db: Arc::clone(db), closed: started.closed.subscribe() })
+            started.stands(direction, RunnerTransferState::Choosing);
+            let moves = match ask {
+                RunnerTransferAsk::SavingOut { paths } => Moves::Out(paths),
+                RunnerTransferAsk::BringingIn { folder } => Moves::In(Landing {
+                    folder: in_the_tree(&folder),
+                    longest_path: reach.longest_path(),
+                    limits: Default::default(),
+                }),
+            };
+            Some(Asked { surface, person: person.to_owned(), moves, db: Arc::clone(db), closed: started.closed.subscribe() })
         }
         (refused, _) => {
             let words = refused.unwrap_or("Your files are not open on this device.");
             tracing::warn!(app_id = %started.app_id(), "a transfer was refused: {words}");
-            started.stands(over_unpicked(Some(words)));
+            started.stands(direction, over_unpicked(Some(words)));
             None
         }
     };
-    Ok(Some(Transfer { started: Arc::clone(started), export }))
+    Ok(Some(Transfer { started: Arc::clone(started), asked }))
 }
 
 fn over_unpicked(refused: Option<&str>) -> RunnerTransferState {
@@ -205,56 +235,88 @@ impl Transfer {
     // Read by the one case that stands a shell in for a runner, which is built on unix alone.
     #[cfg(all(test, unix))]
     pub(crate) fn raises_a_dialog(&self) -> bool {
-        self.export.is_some()
+        self.asked.is_some()
     }
 
-    /// Ask the person where, copy what they picked a place for, and tell the app: once when the
+    /// Ask the person which or where, copy what they picked, and tell the app: once when the
     /// pick is answered and once when the transfer is over, which for a pick of nothing is one
     /// moment and one frame.
     ///
     /// It ends with the app's last window, its runner, a lock, and a grant of the app taken back:
     /// the file in flight leaves nothing, and what is recorded is left for the app's next start.
     pub async fn run(self, host: &dyn AppHost, live: &LiveInstances, occupant: Option<&dyn OccupantHost>) {
-        let Self { started, export } = self;
+        let Self { started, asked } = self;
         let tell = || async {
             if let Err(e) = tell(host, live, &started, occupant).await {
                 tracing::warn!(app_id = %started.app_id(), error = %e, "an app was not told its transfer changed");
             }
         };
-        let Some(mut export) = export else { return tell().await };
+        let Some(mut asked) = asked else { return tell().await };
+        let direction = match asked.moves {
+            Moves::Out(_) => TransferDirection::SavingOut,
+            Moves::In(_) => TransferDirection::BringingIn,
+        };
 
-        // From this process's own record of the ask, every path of which was held to the grant.
-        let paths: Vec<String> = export.paths.iter().map(|path| in_the_tree(path)).collect();
-        let (surface, saving) = (export.surface, Some(CopiesAsked::of(&paths)));
+        let (pick, saving) = match &asked.moves {
+            // From this process's own record of the ask, every path of which was held to the grant.
+            Moves::Out(paths) => {
+                let paths: Vec<String> = paths.iter().map(|path| in_the_tree(path)).collect();
+                (ComputerPick::SaveInto, Some(CopiesAsked::of(&paths)))
+            }
+            Moves::In(into) => {
+                let folder = into.folder.clone();
+                match asked.with_the_tree(host, &started, |tree| async move { tree.kind(&folder).await }).await {
+                    None => return started.stands(direction, over_unpicked(None)),
+                    Some(Some(Ok(Some(RunnerPathKind::File)))) => {
+                        started.stands(direction, over_unpicked(Some("Files are brought into a folder, and this is a file.")));
+                        return tell().await;
+                    }
+                    Some(_) => (ComputerPick::Files, None),
+                }
+            }
+        };
+        let surface = asked.surface;
         let picked = tokio::select! {
             biased;
-            () = export.ended(&started) => return started.stands(over_unpicked(None)),
-            picked = host.surface_pick(surface, ComputerPick::SaveInto, saving) => picked,
+            () = asked.ended(&started) => return started.stands(direction, over_unpicked(None)),
+            picked = host.surface_pick(surface, pick, saving) => picked,
         };
         let state = match picked {
             Err(why) => over_unpicked(Some(why.words())),
             Ok(Picked { paths, dropped: 0 }) if paths.is_empty() => over_unpicked(None),
             Ok(Picked { paths, dropped }) => {
-                started.stands(RunnerTransferState::Running { files: export.paths.len() as u32 });
-                if let Err(e) = transfers_db::begin(&export.db, started.app_id(), TransferDirection::SavingOut).await {
+                let files = match &asked.moves {
+                    Moves::Out(files) => files.len(),
+                    Moves::In(_) => paths.len(),
+                };
+                started.stands(direction, RunnerTransferState::Running { files: files as u32 });
+                if let Err(e) = transfers_db::begin(&asked.db, started.app_id(), direction).await {
                     tracing::warn!(app_id = %started.app_id(), error = %e, "a transfer was not recorded as under way");
                 }
-                let into = match &paths[..] {
-                    [one] if dropped == 0 && one.is_absolute() => Some(one.as_path()),
-                    _ => None,
+                let copying = async {
+                    match &asked.moves {
+                        Moves::Out(files) => {
+                            let into = match &paths[..] {
+                                [one] if dropped == 0 && one.is_absolute() => Some(one.as_path()),
+                                _ => None,
+                            };
+                            asked.save_all(host, &started, files, into).await
+                        }
+                        Moves::In(into) => asked.bring_all(host, &started, into, &paths, dropped).await,
+                    }
                 };
                 // Beside the copying, so that an app slow to answer holds up no file.
-                let ((), copied) = tokio::join!(tell(), export.copy_all(host, &started, into));
+                let ((), copied) = tokio::join!(tell(), copying);
                 let Some(outcome) = copied else {
-                    return started.was_cut_short(TransferDirection::SavingOut, export.db);
+                    return started.was_cut_short(direction, asked.db);
                 };
-                if let Err(e) = transfers_db::forget(export.db.as_ref(), started.app_id()).await {
+                if let Err(e) = transfers_db::forget(asked.db.as_ref(), started.app_id()).await {
                     tracing::warn!(app_id = %started.app_id(), error = %e, "a transfer that is over is still recorded as under way");
                 }
                 RunnerTransferState::Over { outcome }
             }
         };
-        started.stands(state);
+        started.stands(direction, state);
         tell().await;
     }
 }
@@ -266,7 +328,48 @@ enum Copied {
     LeftOut(LeftOutReason),
 }
 
-impl Export {
+impl Copied {
+    /// One that is there whole, under its own name or `beside` what had it.
+    fn whole(beside: bool) -> Self {
+        if beside { Self::Beside } else { Self::AsNamed }
+    }
+}
+
+/// The count of a transfer, as its files are done.
+struct Tally {
+    outcome: RunnerTransferOutcome,
+    /// Where it was going would take no more.
+    stopped: bool,
+}
+
+impl Default for Tally {
+    fn default() -> Self {
+        Self { outcome: RunnerTransferOutcome { picked: true, ..Default::default() }, stopped: false }
+    }
+}
+
+impl Tally {
+    /// Count the file the app is told of as `name`.
+    fn add(&mut self, name: &str, copied: Copied) {
+        let outcome = &mut self.outcome;
+        match copied {
+            Copied::AsNamed => outcome.copied += 1,
+            Copied::Beside => {
+                outcome.copied += 1;
+                outcome.kept_both += 1;
+            }
+            Copied::LeftOut(why) => {
+                self.stopped |= why == LeftOutReason::NotWritten;
+                outcome.left_out_count += 1;
+                if outcome.left_out.len() < LEFT_OUT_NAMED {
+                    outcome.left_out.push(RunnerLeftOut { path: name.to_owned(), why });
+                }
+            }
+        }
+    }
+}
+
+impl Asked {
     /// Wait until what asked has ended.
     async fn ended(&mut self, started: &Started) {
         tokio::select! {
@@ -280,51 +383,59 @@ impl Export {
         started.is_over() || started.is_gone() || self.closed.has_changed().unwrap_or(true)
     }
 
-    /// Copy every file into the folder `into`, or into none where what was picked is no folder
-    /// that can be named. `None` where what asked ended first.
-    async fn copy_all(&self, host: &dyn AppHost, started: &Started, into: Option<&Path>) -> Option<RunnerTransferOutcome> {
-        let mut outcome = RunnerTransferOutcome { picked: true, ..Default::default() };
-        let mut stopped = false;
-        for path in &self.paths {
-            let copied = if stopped { Copied::LeftOut(LeftOutReason::NotReached) } else { self.copy(host, started, path, into).await? };
-            match copied {
-                Copied::AsNamed => outcome.copied += 1,
-                Copied::Beside => {
-                    outcome.copied += 1;
-                    outcome.kept_both += 1;
-                }
-                Copied::LeftOut(why) => {
-                    stopped |= why == LeftOutReason::NotWritten;
-                    outcome.left_out_count += 1;
-                    if outcome.left_out.len() < LEFT_OUT_NAMED {
-                        outcome.left_out.push(RunnerLeftOut { path: path.clone(), why });
-                    }
-                }
-            }
-        }
-        Some(outcome)
+    fn tree(&self, host: &dyn AppHost) -> Option<Arc<dyn PersonalTree>> {
+        host.personal_tree(&self.person)
     }
 
-    /// Do one thing with the person's files, counted as a call of the app's is
-    /// ([`Started::answering`]). `None` once what asked has ended.
+    /// Hold while one thing is done with the person's files, which is counted as a call of the app's
+    /// is ([`Started::answering`]). `None` once what asked has ended.
+    async fn answering<'a>(&self, started: &'a Started) -> Option<MutexGuard<'a, ()>> {
+        let answering = started.answering().await.ok()?;
+        (!self.has_ended(started)).then_some(answering)
+    }
+
+    /// Do one thing with the person's files ([`Self::answering`]). `None` once what asked has ended,
+    /// and `None` within where their files are not open.
+    async fn with_the_tree<T, F: std::future::Future<Output = T>>(
+        &self,
+        host: &dyn AppHost,
+        started: &Started,
+        work: impl FnOnce(Arc<dyn PersonalTree>) -> F,
+    ) -> Option<Option<T>> {
+        let _answering = self.answering(started).await?;
+        match self.tree(host) {
+            Some(tree) => Some(Some(work(tree).await)),
+            None => Some(None),
+        }
+    }
+
+    /// Copy every file into the folder `into`, or into none where what was picked is no folder
+    /// that can be named. `None` where what asked ended first.
+    async fn save_all(&self, host: &dyn AppHost, started: &Started, files: &[String], into: Option<&Path>) -> Option<RunnerTransferOutcome> {
+        let mut tally = Tally::default();
+        for path in files {
+            let copied = match tally.stopped {
+                true => Copied::LeftOut(LeftOutReason::NotReached),
+                false => self.save(host, started, path, into).await?,
+            };
+            tally.add(path, copied);
+        }
+        Some(tally.outcome)
+    }
+
+    /// Ask one thing of the person's files ([`Self::with_the_tree`]), which not being open is an error.
     async fn reading<T, F: std::future::Future<Output = Result<T, String>>>(
         &self,
         host: &dyn AppHost,
         started: &Started,
         read: impl FnOnce(Arc<dyn PersonalTree>) -> F,
     ) -> Option<Result<T, String>> {
-        let _answering = started.answering().await.ok()?;
-        if self.has_ended(started) {
-            return None;
-        }
-        match host.personal_tree(&self.person) {
-            Some(tree) => Some(read(tree).await),
-            None => Some(Err("this person's files are not open on this device".into())),
-        }
+        let read = self.with_the_tree(host, started, read).await?;
+        Some(read.unwrap_or_else(|| Err("this person's files are not open on this device".into())))
     }
 
     /// Copy one file: written under a name of its own, and given its name once it is whole.
-    async fn copy(&self, host: &dyn AppHost, started: &Started, path: &str, into: Option<&Path>) -> Option<Copied> {
+    async fn save(&self, host: &dyn AppHost, started: &Started, path: &str, into: Option<&Path>) -> Option<Copied> {
         use LeftOutReason::{NameNotUsable, NotAFile, NotReadable, NotWritten};
         let left_out = |why| Some(Copied::LeftOut(why));
         let path = in_the_tree(path);
@@ -385,8 +496,7 @@ impl Export {
         let into = into.to_owned();
         let named = tokio::task::spawn_blocking(move || part.become_whole(&into, &name));
         match named.await.unwrap_or_else(|e| Err(io::Error::other(e))) {
-            Ok(false) => Some(Copied::AsNamed),
-            Ok(true) => Some(Copied::Beside),
+            Ok(beside) => Some(Copied::whole(beside)),
             Err(e) => left_out(why_not(&e)),
         }
     }
@@ -489,6 +599,7 @@ fn usable(name: &str, windows: bool) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::daemon::apps::FileSink;
 
     #[test]
     fn a_taken_name_gets_the_next_number_before_its_extension() {
@@ -558,52 +669,131 @@ mod tests {
 
     // ── A transfer, over a tree in memory and a dialog that answers from a script ────────────────
 
-    const APP: &str = "sh.kotton.files";
+    pub(super) const APP: &str = "sh.kotton.files";
+
+    fn saving_out(state: RunnerTransferState) -> RunnerTransfer {
+        RunnerTransfer { direction: TransferDirection::SavingOut, state }
+    }
 
     /// The person's files, and a dialog: `picks` is what it answers, or `None` where it is never
     /// answered. A read of `waits_at` says it began, and waits to be let go.
     #[derive(Default)]
-    struct Desk {
-        files: Arc<Tree>,
-        picks: Option<Result<Vec<PathBuf>, NotShown>>,
-        raised: std::sync::Mutex<Vec<(SurfaceHandle, ComputerPick, Option<CopiesAsked>)>>,
-        locked: bool,
+    pub(super) struct Desk {
+        pub(super) files: Arc<Tree>,
+        pub(super) picks: Option<Result<Vec<PathBuf>, NotShown>>,
+        /// How many more were picked that have no name that can be written.
+        pub(super) dropped: u32,
+        pub(super) raised: std::sync::Mutex<Vec<(SurfaceHandle, ComputerPick, Option<CopiesAsked>)>>,
+        pub(super) locked: bool,
     }
 
     #[derive(Default)]
-    struct Tree {
-        files: std::collections::HashMap<String, Vec<u8>>,
-        waits_at: Option<String>,
+    pub(super) struct Tree {
+        pub(super) files: std::sync::Mutex<std::collections::HashMap<String, Vec<u8>>>,
+        /// Whether it takes a file a piece at a time.
+        pub(super) streams: bool,
+        /// The path no write of is taken.
+        pub(super) refuses: Option<String>,
+        /// The files written whole since the last pack, the most there were, and the packs.
+        pub(super) loose: std::sync::Mutex<(usize, usize, usize)>,
+        pub(super) waits_at: Option<String>,
+        /// A path another writes at once it has been said that nothing is there.
+        pub(super) lands_at: Option<String>,
         /// A file that is written between one ask for its stamp and the next.
-        written: Option<String>,
-        stamps: std::sync::atomic::AtomicU64,
-        began: tokio::sync::Notify,
-        go: tokio::sync::Notify,
+        pub(super) written: Option<String>,
+        pub(super) stamps: std::sync::atomic::AtomicU64,
+        pub(super) began: tokio::sync::Notify,
+        pub(super) go: tokio::sync::Notify,
+    }
+
+    impl Tree {
+        pub(super) fn takes(&self, path: &str, data: &[u8]) -> Result<(), String> {
+            if self.refuses.as_deref() == Some(path) {
+                return Err("there is no room".into());
+            }
+            self.files.lock().unwrap().insert(path.to_owned(), data.to_vec());
+            Ok(())
+        }
+
+        fn takes_new(&self, path: &str, data: &[u8]) -> Result<bool, String> {
+            let taken = self.files.lock().unwrap().contains_key(path);
+            if !taken {
+                self.takes(path, data)?;
+            }
+            Ok(!taken)
+        }
+
+        pub(super) fn paths(&self) -> Vec<String> {
+            let mut paths: Vec<_> = self.files.lock().unwrap().keys().cloned().collect();
+            paths.sort();
+            paths
+        }
+    }
+
+    /// A file written a piece at a time into a [`Tree`], which waits at the second.
+    struct Pieces(Arc<Tree>, String, Vec<u8>);
+
+    #[async_trait::async_trait]
+    impl FileSink for Pieces {
+        async fn push(&mut self, bytes: &[u8]) -> Result<(), String> {
+            if !self.2.is_empty() && self.0.waits_at.as_deref() == Some(&self.1) {
+                self.0.began.notify_one();
+                self.0.go.notified().await;
+            }
+            self.2.extend_from_slice(bytes);
+            Ok(())
+        }
+        async fn commit(&mut self) -> Result<bool, String> {
+            self.0.takes_new(&self.1, &self.2)
+        }
     }
 
     #[async_trait::async_trait]
-    impl PersonalTree for Tree {
+    impl PersonalTree for Arc<Tree> {
         async fn read(&self, path: &str, offset: u64, length: u32) -> Result<Vec<u8>, String> {
             if self.waits_at.as_deref() == Some(path) && offset > 0 {
                 self.began.notify_one();
                 self.go.notified().await;
             }
-            let file = self.files.get(path).filter(|_| !path.ends_with("torn")).ok_or("it does not read")?;
+            let files = self.files.lock().unwrap();
+            let file = files.get(path).filter(|_| !path.ends_with("torn")).ok_or("it does not read")?;
             Ok(file.iter().skip(offset as usize).take(length as usize).copied().collect())
         }
         async fn kind(&self, path: &str) -> Result<Option<RunnerPathKind>, String> {
             let beneath = format!("{path}/");
-            Ok(match self.files.contains_key(path) {
+            let mut files = self.files.lock().unwrap();
+            let kind = match files.contains_key(path) {
                 true => Some(RunnerPathKind::File),
-                false => self.files.keys().any(|file| file.starts_with(&beneath)).then_some(RunnerPathKind::Dir),
-            })
+                false => files.keys().any(|file| file.starts_with(&beneath)).then_some(RunnerPathKind::Dir),
+            };
+            if kind.is_none() && self.lands_at.as_deref() == Some(path) {
+                files.insert(path.to_owned(), b"another's".to_vec());
+            }
+            Ok(kind)
         }
         async fn stamp(&self, path: &str) -> Result<Option<(u64, Option<u64>)>, String> {
             let asks = self.stamps.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             Ok(Some((1, Some(if self.written.as_deref() == Some(path) { asks } else { 0 }))))
         }
         async fn write(&self, _: &str, _: &[u8]) -> Result<(), String> {
-            unreachable!("it is read")
+            unreachable!("nothing is written over")
+        }
+        async fn write_new(&self, path: &str, data: &[u8]) -> Result<bool, String> {
+            let written = self.takes_new(path, data)?;
+            if written {
+                let mut loose = self.loose.lock().unwrap();
+                loose.0 += 1;
+                loose.1 = loose.1.max(loose.0);
+            }
+            Ok(written)
+        }
+        async fn begin_write(&self, path: &str) -> Result<Option<Box<dyn FileSink>>, String> {
+            Ok(self.streams.then(|| Box::new(Pieces(Arc::clone(self), path.to_owned(), Vec::new())) as _))
+        }
+        async fn pack(&self) -> Result<(), String> {
+            let mut loose = self.loose.lock().unwrap();
+            (loose.0, loose.2) = (0, loose.2 + 1);
+            Ok(())
         }
         async fn replace(&self, _: &str, _: &[u8]) -> Result<(), String> {
             unreachable!("it is read")
@@ -634,12 +824,12 @@ mod tests {
     #[async_trait::async_trait]
     impl AppHost for Desk {
         fn personal_tree(&self, _: &str) -> Option<Arc<dyn PersonalTree>> {
-            (!self.locked).then(|| Arc::clone(&self.files) as _)
+            (!self.locked).then(|| Arc::new(Arc::clone(&self.files)) as _)
         }
         async fn surface_pick(&self, handle: SurfaceHandle, pick: ComputerPick, saving: Option<CopiesAsked>) -> Result<Picked, NotShown> {
             self.raised.lock().unwrap().push((handle, pick, saving));
             match &self.picks {
-                Some(answer) => answer.clone().map(|paths| Picked { paths, dropped: 0 }),
+                Some(answer) => answer.clone().map(|paths| Picked { paths, dropped: self.dropped }),
                 None => std::future::pending().await,
             }
         }
@@ -677,16 +867,16 @@ mod tests {
     }
 
     /// A start of an app that ana lets read `/notes`, with one window, and her database.
-    struct Open {
-        live: Arc<LiveInstances>,
-        started: Arc<Started>,
-        window: SurfaceHandle,
-        reach: PersonalReach,
-        db: Arc<SqlitePool>,
+    pub(super) struct Open {
+        pub(super) live: Arc<LiveInstances>,
+        pub(super) started: Arc<Started>,
+        pub(super) window: SurfaceHandle,
+        pub(super) reach: PersonalReach,
+        pub(super) db: Arc<SqlitePool>,
     }
 
     impl Open {
-        async fn on(desk: &Desk) -> Self {
+        pub(super) async fn on(desk: &Desk) -> Self {
             let live = Arc::new(LiveInstances::default());
             let started = live.start(desk, APP, Some("ana"), 0).unwrap();
             let window = SurfaceHandle::mint();
@@ -701,11 +891,14 @@ mod tests {
         }
 
         fn ask(&self, desk: &Desk, may_ask: bool, paths: &[&str]) -> Option<Transfer> {
-            let ask = RunnerTransferAsk::SavingOut { paths: paths.iter().map(|path| path.to_string()).collect() };
+            self.asks(desk, may_ask, RunnerTransferAsk::SavingOut { paths: paths.iter().map(|path| path.to_string()).collect() })
+        }
+
+        pub(super) fn asks(&self, desk: &Desk, may_ask: bool, ask: RunnerTransferAsk) -> Option<Transfer> {
             accept(desk, &self.started, Some(&self.reach), Some(&self.db), self.window, may_ask, ask).unwrap()
         }
 
-        async fn outcome(&self) -> RunnerTransferOutcome {
+        pub(super) async fn outcome(&self) -> RunnerTransferOutcome {
             match self.started.transfer_status(true).await.expect("one was asked for").state {
                 RunnerTransferState::Over { outcome } => outcome,
                 other => panic!("it is not over: {other:?}"),
@@ -713,8 +906,9 @@ mod tests {
         }
     }
 
-    fn holding(files: &[(&str, &[u8])]) -> Tree {
-        Tree { files: files.iter().map(|(path, bytes)| (path.to_string(), bytes.to_vec())).collect(), ..Default::default() }
+    pub(super) fn holding(files: &[(&str, &[u8])]) -> Tree {
+        let files = files.iter().map(|(path, bytes)| (path.to_string(), bytes.to_vec())).collect();
+        Tree { files: std::sync::Mutex::new(files), ..Default::default() }
     }
 
     fn names_in(folder: &Path) -> Vec<String> {
@@ -815,7 +1009,24 @@ mod tests {
 
     /// Everything logged while it is held, at every level.
     #[derive(Clone, Default)]
-    struct Logged(Arc<std::sync::Mutex<Vec<u8>>>);
+    pub(super) struct Logged(Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl Logged {
+        /// What this thread logs from here on, for as long as the guard is held.
+        pub(super) fn here() -> (Self, tracing::subscriber::DefaultGuard) {
+            let logged = Self::default();
+            let writer = logged.clone();
+            let logs = tracing_subscriber::fmt()
+                .with_max_level(tracing_subscriber::filter::LevelFilter::TRACE)
+                .with_writer(move || writer.clone())
+                .finish();
+            (logged, tracing::subscriber::set_default(logs))
+        }
+
+        pub(super) fn said(&self) -> String {
+            String::from_utf8(self.0.lock().unwrap().clone()).unwrap()
+        }
+    }
 
     impl io::Write for Logged {
         fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
@@ -832,13 +1043,7 @@ mod tests {
     #[tokio::test]
     async fn where_the_person_picked_is_logged_nowhere_and_told_to_no_app() {
         const MARKER: &str = "a-place-of-theirs-7f3a";
-        let logged = Logged::default();
-        let writer = logged.clone();
-        let logs = tracing_subscriber::fmt()
-            .with_max_level(tracing_subscriber::filter::LevelFilter::TRACE)
-            .with_writer(move || writer.clone())
-            .finish();
-        let _logging = tracing::subscriber::set_default(logs);
+        let (logged, _logging) = Logged::here();
 
         let computer = tempfile::tempdir().unwrap();
         let there = computer.path().join(MARKER);
@@ -853,7 +1058,7 @@ mod tests {
             assert!(told.contains("\"picked\":true") && !told.contains(MARKER), "{told}");
         }
         assert_eq!(names_in(&there), ["a"]);
-        let logged = String::from_utf8(logged.0.lock().unwrap().clone()).unwrap();
+        let logged = logged.said();
         assert!(logged.contains("a transfer was not recorded as under way"), "nothing was logged: {logged}");
         assert!(!logged.contains(MARKER), "{logged}");
     }

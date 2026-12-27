@@ -186,10 +186,12 @@ names files under a directory the app was granted, for reading at least. The dae
 compositor open the computer's own dialog over the app's window, and the folder the person picks
 there is the authority to write: beneath it, for that one transfer. The app is told how many files
 were copied and which were left out and why, by its own names for them, and never where they went.
-The dialog says what is saved: `PickRaise` carries how many files were asked for and the names of the
-first three, without their folders and each cut to 64 characters. They are from the daemon's own record of the ask,
+The person is told how many files are saved and the names of the first three, in the order the app
+named them: `PickRaise` carries both, the names without their folders and each cut to 64 characters.
+`kuid` draws them on a card of its own beside the dialog, which is not given them.
+So an app that asks for more than three chooses which are named. They are from the daemon's own record of the ask,
 every path of which it held to the grant, and a character that would hide or turn the text is
-replaced. So nothing of a person's is written in the clear without their being told what.
+replaced. So nothing of a person's is written in the clear without their being told how much.
 The path goes from the compositor to the daemon and no further: no frame to a runner has it, no
 line of the log does, and the daemon keeps no record of it. This holds the clause *never weaken
 capability confinement*.
@@ -212,6 +214,41 @@ takes no more, the transfer stops at that file. On Windows a character no name t
 becomes `_`. A copy is an ordinary file of the computer's: it is not sealed, and does not follow a
 later change to the file. What a daemon killed in the middle can leave is one `name.kotton-part`,
 which nothing comes back for.
+
+## What an app brings in
+
+**An app asks that files be brought in from the computer, and the person picks which.**
+`import-into` names a folder under a directory the app was granted, for writing at least. The daemon
+holds the folder to its own record of the grant and has the compositor open the computer's own
+dialog, and the files the person picks there are what it reads: those files, for that one transfer.
+An ask is served as one to save copies is: in answer to the same three inputs, one at a time, and
+refused with no dialog otherwise. The path of what was picked goes from the compositor to the daemon
+and no further. What reaches the tree is a file's bytes and its name, and the app is told of one that
+was left out by its name alone. This holds the clause *never weaken capability confinement*.
+
+**A file comes in beside what is there, and is whole or is not there.** Where a file or a folder has
+the name, it stays as it was and the file that comes in is `name (2)`, or the next number that is
+free. After 100 numbers that are taken, the file is left out. The store writes the file only where
+nothing is, and no put, delete or commit on this device can land between the look and the write; a
+conflict held at the name has it too. A write made on another device at the same name is a conflict as
+any two are, and the one not shown is kept. An import into a folder that is not on this device's own
+store leaves the files out. A file of
+16 MiB or less is one write. One over that is streamed, and nothing is at its name until every byte
+is there; it may be 8 GiB, or 256 MiB in a store that takes a file only whole. What was picked stays
+where it is on the computer.
+
+**What cannot come in is left out and said, and the rest are brought in.** A link is left out and
+what it names is not read, and so is a folder and whatever else is no ordinary file. So is a file
+that is too large, one that does not read or that was written while it was read, and one whose name
+the tree cannot hold: a name with a `\` in it, one longer than an app could pass, or `.kept` at the
+root, which is Kotton's. A file whose name is not Unicode is counted and not named. Where the store
+refuses a file, the transfer stops there.
+
+**The folder is listed all the while.** A listing opens each file beneath the folder that is not
+packed yet, and refuses past a number of them. So the daemon packs before the first file and then
+each time it has written half of what a listing may open: 2048 files, or 256 MiB.
+
+## How a transfer stands
 
 **How a transfer stands is asked, and what is sent says only to ask.** `transfer-status` answers
 from the daemon's memory: the dialog is open, so many files are being copied, or it is over and
@@ -388,10 +425,15 @@ grants, where it was. Its first opening is then behind it, whatever was installe
   written elsewhere or on an answer nobody waits for, and that where they went is in nothing the app
   draws and no file of the daemon's. The daemon's own tests hold each refusal, each reason a file is
   left out, and that no line of the log says where. The rename on Windows and macOS has not been run.
-- Not built: the dialog itself, which is `kotton-compositor`'s to land, so no window opens one yet; a
-  way to bring files in from the computer, for which the contract has no call, though its words for a
-  transfer have that direction; saving a folder; a count while copying; and a way to stop but closing
-  the window.
+- An app brings files a person picks into a folder of theirs, by the same daemon, runner and test. The
+  integration suite holds that they arrive byte for byte, one of 17 MiB among them; that a taken name
+  stays as it was; that a link is not followed; that a folder of thousands is listed while 500 more
+  come in; that closing the window leaves whole files; and that where they were is in nothing the app
+  draws and no file of the daemon's. The daemon's own tests hold the rest: each refusal, each reason a
+  file is left out, and that no line of the log says where. On Windows a picked link is refused by
+  other calls, which have not been run.
+- Not built: bringing in or saving a folder; replacing a file by one that comes in; a count while
+  copying; and a way to stop but closing the window.
 - An app that is open for a person is raised when it is asked for again, and restored if it was
   minimised; the one that runs goes on, and nothing is started. A file named for an app that is
   already open is not handed to it: its window is raised and the call says that the file was not

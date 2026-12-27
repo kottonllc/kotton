@@ -377,6 +377,33 @@ impl UserStore {
         replaced.with_context(|| format!("Failed to replace file '{path}'"))
     }
 
+    /// Write `data` at `path` only where nothing is, in one step. `false`, with
+    /// nothing written, where something is. Refused on a mount that is not this
+    /// device's own store, which has no such step.
+    pub async fn write_new_file(&self, path: &str, data: &[u8]) -> Result<bool> {
+        use kotton_sys::store::ObjectStorageError::AlreadyExists;
+        let local = self.taking_new(path)?;
+        match local.put_new(std::path::Path::new(&person_key(path)), data).await {
+            Ok(()) => Ok(true),
+            Err(AlreadyExists(_)) => Ok(false),
+            Err(e) => Err(e).with_context(|| format!("Failed to write file '{path}'")),
+        }
+    }
+
+    /// [`Self::begin_file_write`] for a file that is committed only where
+    /// nothing is (`ObjectSink::commit_new`), refused where
+    /// [`Self::write_new_file`] is.
+    pub async fn begin_new_file_write(&self, path: &str) -> Result<Option<Box<dyn kotton_sys::store::ObjectSink>>> {
+        self.taking_new(path)?;
+        self.begin_file_write(path).await
+    }
+
+    /// This device's own store, where `path` is on it.
+    fn taking_new(&self, path: &str) -> Result<std::sync::Arc<dyn kotton_sys::store::SyncableStore>> {
+        self.keeping(&self.person_door(path))
+            .ok_or_else(|| anyhow!("'{path}' is not on this device's own store, and a new file is written only there"))
+    }
+
     /// The files deleted from the person's tree and still kept, newest first,
     /// each by its path in the tree (without the leading `/`).
     pub async fn deleted_files(&self) -> Result<Vec<DeletedFile>> {
