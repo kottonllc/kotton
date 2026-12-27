@@ -3608,9 +3608,16 @@ async fn commit_new_state<S: SealedObjectAccess + ?Sized>(
                     Some(made_from) => made_from.clone(),
                     None => MadeFrom::held(base_manifest, path),
                 };
+                // The contents it was made from again: nothing changed, and an
+                // entry that named its own contents would supersede the write
+                // of them that is there.
+                let digest = entry.content_id();
+                if parent.as_ref() == Some(&digest) {
+                    continue;
+                }
                 segment.entries.push(HistoryEntry::ObjectWrite {
                     path: path.clone(),
-                    digest: entry.content_id(),
+                    digest,
                     size: entry.size,
                     written_from,
                     parent,
@@ -3625,11 +3632,15 @@ async fn commit_new_state<S: SealedObjectAccess + ?Sized>(
                 });
             }
 
-            let framed = segment.to_chunk(&log.k_log)?;
-            let digest = chunk_digest(&framed);
-            let r = index.push(framed, &digest).await?;
-            new_manifest.log.push(r.clone());
-            Some(r)
+            if segment.entries.is_empty() {
+                None
+            } else {
+                let framed = segment.to_chunk(&log.k_log)?;
+                let digest = chunk_digest(&framed);
+                let r = index.push(framed, &digest).await?;
+                new_manifest.log.push(r.clone());
+                Some(r)
+            }
         }
     };
 
@@ -10468,6 +10479,55 @@ mod tests {
             b.get(Path::new("doc.md")).await.unwrap(),
             "devices disagreed on the winner"
         );
+    }
+
+    /// A save that leaves a file's contents as they were changes nothing: no
+    /// entry is logged for it, whichever way the bytes came in, and the
+    /// contents are shown or kept as a conflict on both devices beside a write
+    /// of the path the other device made apart.
+    #[tokio::test]
+    async fn contents_saved_twice_are_held_beside_a_write_made_apart() {
+        let path = Path::new(TRIP);
+        for streamed in [false, true] {
+            for other_first in [false, true] {
+                let when = format!("streamed {streamed}, the other write first {other_first}");
+                let a = device("did:kel:zA");
+                let b = device("did:kel:zB");
+                if other_first {
+                    write_at(&b, TRIP, b"bravo", 1_000).await;
+                }
+                a.put(path, b"alpha").await.unwrap();
+                a.pack_loose().await.unwrap();
+                let logged = a.manifest().await.unwrap().unwrap().1.log.clone();
+                if streamed {
+                    let mut sink = a.begin_stream(path).await.unwrap().unwrap();
+                    sink.push(b"alpha").await.unwrap();
+                    sink.commit().await.unwrap();
+                } else {
+                    a.put(path, b"alpha").await.unwrap();
+                    a.pack_loose().await.unwrap();
+                }
+                holds(&a, TRIP, Some(b"alpha"), &when).await;
+                if !other_first {
+                    b.put(path, b"bravo").await.unwrap();
+                    b.pack_loose().await.unwrap();
+                }
+
+                ship_packs(&a, &b).await;
+                ship_packs(&b, &a).await;
+                for (s, which) in [(&a, "the device that saved twice"), (&b, "the other device")] {
+                    s.reconcile().await.unwrap().unwrap();
+                    let mut held = vec![s.get(path).await.unwrap()];
+                    for id in s.retained_conflicts().await.unwrap().remove(TRIP).unwrap_or_default() {
+                        held.push(s.read_retained(path, &id).await.unwrap());
+                    }
+                    held.sort();
+                    assert_eq!(held, [&b"alpha"[..], b"bravo"], "{when}: held on {which}");
+                }
+                let log = &a.manifest().await.unwrap().unwrap().1.log;
+                assert_eq!(log.len(), logged.len() + 1, "{when}: more than the other device's write was logged");
+            }
+        }
     }
 
     /// The retained loser's **bytes** survive, including across compaction.
