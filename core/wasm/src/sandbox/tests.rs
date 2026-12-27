@@ -360,6 +360,8 @@ struct Tree {
     /// The ids and names of what was deleted, newest first.
     deleted: Mutex<Vec<(String, String)>>,
     transfer: Mutex<Option<RunnerTransfer>>,
+    /// Whether the app was to be told, at each ask how its transfer stands.
+    told: Mutex<Vec<bool>>,
 }
 
 impl Tree {
@@ -439,7 +441,8 @@ impl FilePort for Tree {
         let more = from + entries.len() < deleted.len();
         Ok(DeletedPage { entries, more })
     }
-    async fn transfer_status(&self) -> Result<Option<RunnerTransfer>, String> {
+    async fn transfer_status(&self, told: bool) -> Result<Option<RunnerTransfer>, String> {
+        self.told.lock().unwrap().push(told);
         Ok(self.transfer.lock().unwrap().clone())
     }
     async fn put_back(&self, asks: Vec<RunnerPutBackAsk>) -> Result<Vec<String>, String> {
@@ -643,6 +646,9 @@ async fn copies_are_asked_for_in_answer_to_the_person_and_one_ask_at_a_time() {
     let RunnerTransferAsk::SavingOut { paths } = state.copies.take_the_ask().expect("it was asked");
     assert_eq!(paths, ["/notes/ok.txt", "/notes/secrets/key.pem"]);
     assert!(state.copies.take_the_ask().is_none(), "one ask went twice");
+    assert_eq!(std::mem::take(&mut *tree.told.lock().unwrap()), [false; 3], "an ask is not the app being told");
+    state.transfer_status().await.expect("one is over");
+    assert_eq!(*tree.told.lock().unwrap(), [true]);
 }
 
 /// A file left out is told by the name the app asked for it by, and one it did not ask for by the

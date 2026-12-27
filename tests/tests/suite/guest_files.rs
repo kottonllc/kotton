@@ -557,11 +557,17 @@ impl Saving {
 
     /// Press a key, and answer what the app then says and the id of the dialog it raises.
     async fn asks(&mut self) -> (Value, u64) {
+        let (pressed, raised) = self.raises().await;
+        (pressed, raised["id"].as_u64().expect("a pick has an id"))
+    }
+
+    /// [`Self::asks`], with the whole of what the window was sent.
+    async fn raises(&mut self) -> (Value, Value) {
         press(&self.window, self.surface).await;
         let pressed = self.reported().await;
         let raised = self.window.next("PickRaise").await;
         assert_eq!((&raised["handle"], &raised["pick"]), (&json!(self.surface), &json!("SaveInto")), "{raised}");
-        (pressed, raised["id"].as_u64().expect("a pick has an id"))
+        (pressed, raised)
     }
 }
 
@@ -585,7 +591,7 @@ fn holds(folder: &Path, marker: &str) -> bool {
 /// **A person saves copies of their files out to a folder they pick**, through the real runner,
 /// byte for byte. A name taken there stays as it was, and the copy is beside it as `(2)`. Nothing is
 /// written beside the folder, the files are still the person's, and the app is told what came of it
-/// and not where. Asked at its launch, which is no act of the person's, or twice in one call, the
+/// and not where. The window is told what is saved, by how many and the first names. Asked at its launch, which is no act of the person's, or twice in one call, the
 /// app is refused.
 ///
 /// Where they picked is in no patch of the app's and no file of the daemon's. That no log line has
@@ -601,7 +607,9 @@ async fn copies_are_saved_out_whole_to_the_folder_a_person_picks_and_nowhere_els
     assert_eq!(launched["transfer"], Value::Null);
     std::fs::write(saving.picked().join(NOTE), "theirs already").unwrap();
 
-    let (pressed, id) = saving.asks().await;
+    let (pressed, raised) = saving.raises().await;
+    let id = raised["id"].as_u64().expect("a pick has an id");
+    assert_eq!((&raised["count"], &raised["names"]), (&json!(4), &json!([NOTE, "lake.txt", "2026"])), "{raised}");
     assert_eq!(pressed["asked"][0], Value::Null, "{pressed}");
     assert!(pressed["asked"][1].is_string(), "two asks in one call were taken: {pressed}");
     // One nobody waits on, and one after the pick is answered, move nothing.
@@ -651,6 +659,38 @@ async fn a_dialog_closed_or_not_shown_copies_nothing() {
         assert_eq!(said, [over]);
     }
     assert!(names_in(&saving.picked()).is_empty());
+}
+
+/// **An ask that answers nothing the person did is refused, and the window is asked for no dialog**:
+/// one made at a message, and one at each input that is not a click, a pointer release or a key. The
+/// same ask at a key is served after.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_ask_that_answers_no_act_of_the_persons_raises_no_dialog() {
+    use kotton_wire::ipc::types::{InputEventPayload as Input, PasteOrigin, PointerAction};
+    let mut saving = Saving::of(&[NOTE]).await;
+    saving.reported().await;
+    let refused = |report: &Value| {
+        let words = report["asked"][0].as_str().unwrap_or_else(|| panic!("it was taken: {report}"));
+        assert!(words.starts_with("permission denied: "), "{report}");
+        assert_eq!(report["transfer"], Value::Null, "{report}");
+    };
+    saving.env.client.app_message(&saving.app_id, "ask".into()).await.expect("it is delivered");
+    refused(&saving.reported().await);
+    let pointer = |action| Input::Pointer { x: 0.0, y: 0.0, button_pressed: true, action };
+    for event in [
+        pointer(PointerAction::Down),
+        pointer(PointerAction::Move),
+        Input::Dom { element_id: 1, event_type: "input".into(), x: 0.0, y: 0.0, value: Some("a".into()) },
+        Input::Paste { text: "a".into(), origin: PasteOrigin::HostClipboard },
+        Input::Resize { width: 640, height: 480 },
+        Input::CloseRequest,
+    ] {
+        saving.window.say(CompositorEvent::SurfaceInputEvent { handle: saving.surface, event }).await;
+        refused(&saving.reported().await);
+    }
+    assert!(!saving.window.every_frame().iter().any(|frame| frame.contains("PickRaise")), "a dialog was raised");
+    let (pressed, _) = saving.asks().await;
+    assert_eq!(pressed["asked"], json!([null]));
 }
 
 /// **A second ask while the dialog is open is refused to the app, raises no dialog, and holds up

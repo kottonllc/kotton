@@ -418,8 +418,9 @@ pub enum RunnerFileVerb {
     /// over. Capped as [`Self::PutBack`] is.
     DeleteNow { ids: Vec<String> },
     /// How this instance's transfer stands. It names no path and is answered from memory, by
-    /// [`RunnerHostReply::FileTransfer`].
-    TransferStatus,
+    /// [`RunnerHostReply::FileTransfer`]. `told` is whether the app is told the answer: a transfer
+    /// that was cut short is recorded until it has been.
+    TransferStatus { told: bool },
 }
 
 /// A transfer an app asked for while it answered an input, carried by

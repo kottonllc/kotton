@@ -29,8 +29,9 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 uuid = { version = "1.6", features = ["v4"] }
 # A copy saved out is an unfinished file until it is whole: removed if it never is, and renamed over
-# nothing when it is, on every operating system.
-tempfile = "3.8"
+# nothing when it is, in one step on every operating system since 3.18; `TempPath::try_from_path` is
+# there since 3.27.
+tempfile = "3.27"
 sqlx = { version = "0.8", features = ["runtime-tokio", "sqlite", "migrate"] }
 tokio = { workspace = true }
 tracing = { workspace = true }

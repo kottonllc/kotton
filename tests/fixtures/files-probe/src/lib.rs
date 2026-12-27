@@ -23,7 +23,8 @@
 //! Each argument named `export` names files to save copies of, with a `|` between them. Every one is
 //! asked for at the launch, and again at each input event, of the first directory and before the
 //! rest of the report. `asked` is what each ask answered, `null` where it was taken, and `transfer`
-//! is what `transfer-status` answers. A message is reported by itself, as `told`, with `transfer`.
+//! is what `transfer-status` answers. The message `ask` has it report as an input event does. Any
+//! other is reported by itself, as `told`, with `transfer`.
 
 wit_bindgen::generate!({
     path: "../../../core/wasm/wit/kotton-app.wit",
@@ -241,6 +242,7 @@ impl Guest for FilesProbe {
 
     fn on_message(msg: String) -> Result<(), String> {
         LAUNCHED.with_borrow(|launched| match launched {
+            Some(launched) if msg == "ask" => report(&launched.surface, &launched.args, &launched.directories, &[]),
             Some(launched) => commit(&launched.surface, &format!(r#"{{"told":{msg},"transfer":{}}}"#, transfer())),
             None => Ok(()),
         })

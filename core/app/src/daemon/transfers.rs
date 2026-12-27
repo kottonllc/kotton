@@ -18,7 +18,7 @@ use kotton_wire::runner::{
     LeftOutReason, RunnerLeftOut, RunnerPathKind, RunnerTransfer, RunnerTransferAsk, RunnerTransferOutcome, RunnerTransferState,
     TransferDirection, LEFT_OUT_NAMED,
 };
-use kotton_wire::{ComputerPick, SurfaceHandle};
+use kotton_wire::{ComputerPick, CopiesAsked, SurfaceHandle};
 use sqlx::SqlitePool;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Write as _};
@@ -36,8 +36,27 @@ pub struct Picked {
     pub dropped: u32,
 }
 
-/// The words for a person whose computer showed no dialog.
-const NO_DIALOG: &str = "This computer has no file picker Kotton can open.";
+/// Why the computer's dialog was not shown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NotShown {
+    /// The compositor is there, no other dialog is open, and it could show none.
+    NoPicker,
+    /// Another dialog is open, and one is at a time.
+    AnotherOpen,
+    /// No compositor is there to show one, or it went with the dialog up.
+    NoWindow,
+}
+
+impl NotShown {
+    /// The words for the person.
+    fn words(self) -> &'static str {
+        match self {
+            Self::NoPicker => "This computer has no file picker Kotton can open.",
+            Self::AnotherOpen => "Another file dialog is open.",
+            Self::NoWindow => "Kotton's window is not here to show the dialog.",
+        }
+    }
+}
 
 /// The end of the name a copy has until it is whole.
 const PART: &str = ".kotton-part";
@@ -77,12 +96,12 @@ impl Started {
         *self.transfer.lock().unwrap() = Standing { now, recorded: Some(db) };
     }
 
-    /// How its transfer stands, for the app that asks. What was recorded of one cut short is
-    /// removed: the app has been told.
-    pub(crate) async fn transfer_status(&self) -> Option<RunnerTransfer> {
+    /// How its transfer stands. Where the app is `told`, what was recorded of one cut short is
+    /// removed.
+    pub(crate) async fn transfer_status(&self, told: bool) -> Option<RunnerTransfer> {
         let (now, recorded) = {
             let mut standing = self.transfer.lock().unwrap();
-            (standing.now.clone(), standing.recorded.take())
+            (standing.now.clone(), if told { standing.recorded.take() } else { None })
         };
         if let Some(db) = recorded {
             if let Err(e) = transfers_db::forget(db.as_ref(), self.app_id()).await {
@@ -182,6 +201,12 @@ fn in_the_tree(path: &str) -> String {
 }
 
 impl Transfer {
+    /// Whether it asks the person where. One that was refused has only the app to tell.
+    #[cfg(test)]
+    pub(crate) fn raises_a_dialog(&self) -> bool {
+        self.export.is_some()
+    }
+
     /// Ask the person where, copy what they picked a place for, and tell the app: once when the
     /// pick is answered and once when the transfer is over, which for a pick of nothing is one
     /// moment and one frame.
@@ -197,16 +222,18 @@ impl Transfer {
         };
         let Some(mut export) = export else { return tell().await };
 
-        let surface = export.surface;
+        // From this process's own record of the ask, every path of which was held to the grant.
+        let paths: Vec<String> = export.paths.iter().map(|path| in_the_tree(path)).collect();
+        let (surface, saving) = (export.surface, Some(CopiesAsked::of(&paths)));
         let picked = tokio::select! {
             biased;
             () = export.ended(&started) => return started.stands(over_unpicked(None)),
-            picked = host.surface_pick(surface, ComputerPick::SaveInto) => picked,
+            picked = host.surface_pick(surface, ComputerPick::SaveInto, saving) => picked,
         };
         let state = match picked {
-            None => over_unpicked(Some(NO_DIALOG)),
-            Some(Picked { paths, dropped: 0 }) if paths.is_empty() => over_unpicked(None),
-            Some(Picked { paths, dropped }) => {
+            Err(why) => over_unpicked(Some(why.words())),
+            Ok(Picked { paths, dropped: 0 }) if paths.is_empty() => over_unpicked(None),
+            Ok(Picked { paths, dropped }) => {
                 started.stands(RunnerTransferState::Running { files: export.paths.len() as u32 });
                 if let Err(e) = transfers_db::begin(&export.db, started.app_id(), TransferDirection::SavingOut).await {
                     tracing::warn!(app_id = %started.app_id(), error = %e, "a transfer was not recorded as under way");
@@ -311,6 +338,14 @@ impl Export {
             return left_out(NameNotUsable);
         };
 
+        // A file read in more than one range is one content only if it was not written meanwhile.
+        let of = path.clone();
+        let stamp = || {
+            let of = of.clone();
+            self.reading(host, started, |tree| async move { tree.stamp(&of).await })
+        };
+        let Ok(before) = stamp().await? else { return left_out(NotReadable) };
+
         let mut part: Option<Part> = None;
         let mut offset = 0;
         loop {
@@ -338,6 +373,9 @@ impl Export {
             if last {
                 break;
             }
+        }
+        if offset >= MAX_FILE_READ as u64 && stamp().await? != Ok(before) {
+            return left_out(NotReadable);
         }
         if self.has_ended(started) {
             return None;
@@ -418,11 +456,17 @@ fn part_name(name: &str, number: u32) -> String {
     format!("{}{end}", &name[..keep])
 }
 
+/// The length of `name` as the computer counts it against [`NAME_MAX`]: bytes on Linux, and UTF-16
+/// units elsewhere.
+fn length(name: &str) -> usize {
+    if cfg!(target_os = "linux") { name.len() } else { name.encode_utf16().count() }
+}
+
 /// `name` as one name in a folder of the computer's, or `None` where it cannot be one. On
 /// `windows` a character no name there may hold is `_`, and so is a dot or a space at the end,
 /// and a name the system keeps for a device has one before it.
 fn usable(name: &str, windows: bool) -> Option<String> {
-    if !kotton_schemas::is_one_name(name) || name.contains('\0') {
+    if !kotton_schemas::is_one_name(name) || name.contains('\0') || length(name) > NAME_MAX {
         return None;
     }
     if !windows {
@@ -520,8 +564,8 @@ mod tests {
     #[derive(Default)]
     struct Desk {
         files: Arc<Tree>,
-        picks: Option<Option<Vec<PathBuf>>>,
-        raised: std::sync::Mutex<Vec<(SurfaceHandle, ComputerPick)>>,
+        picks: Option<Result<Vec<PathBuf>, NotShown>>,
+        raised: std::sync::Mutex<Vec<(SurfaceHandle, ComputerPick, Option<CopiesAsked>)>>,
         locked: bool,
     }
 
@@ -529,6 +573,9 @@ mod tests {
     struct Tree {
         files: std::collections::HashMap<String, Vec<u8>>,
         waits_at: Option<String>,
+        /// A file that is written between one ask for its stamp and the next.
+        written: Option<String>,
+        stamps: std::sync::atomic::AtomicU64,
         began: tokio::sync::Notify,
         go: tokio::sync::Notify,
     }
@@ -549,6 +596,10 @@ mod tests {
                 true => Some(RunnerPathKind::File),
                 false => self.files.keys().any(|file| file.starts_with(&beneath)).then_some(RunnerPathKind::Dir),
             })
+        }
+        async fn stamp(&self, path: &str) -> Result<Option<(u64, Option<u64>)>, String> {
+            let asks = self.stamps.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Ok(Some((1, Some(if self.written.as_deref() == Some(path) { asks } else { 0 }))))
         }
         async fn write(&self, _: &str, _: &[u8]) -> Result<(), String> {
             unreachable!("it is read")
@@ -584,8 +635,8 @@ mod tests {
         fn personal_tree(&self, _: &str) -> Option<Arc<dyn PersonalTree>> {
             (!self.locked).then(|| Arc::clone(&self.files) as _)
         }
-        async fn surface_pick(&self, handle: SurfaceHandle, pick: ComputerPick) -> Option<Picked> {
-            self.raised.lock().unwrap().push((handle, pick));
+        async fn surface_pick(&self, handle: SurfaceHandle, pick: ComputerPick, saving: Option<CopiesAsked>) -> Result<Picked, NotShown> {
+            self.raised.lock().unwrap().push((handle, pick, saving));
             match &self.picks {
                 Some(answer) => answer.clone().map(|paths| Picked { paths, dropped: 0 }),
                 None => std::future::pending().await,
@@ -654,7 +705,7 @@ mod tests {
         }
 
         async fn outcome(&self) -> RunnerTransferOutcome {
-            match self.started.transfer_status().await.expect("one was asked for").state {
+            match self.started.transfer_status(true).await.expect("one was asked for").state {
                 RunnerTransferState::Over { outcome } => outcome,
                 other => panic!("it is not over: {other:?}"),
             }
@@ -675,7 +726,7 @@ mod tests {
     /// input, for no file or too many, and with the person's files closed.
     #[tokio::test]
     async fn an_ask_that_is_refused_raises_no_dialog_and_says_why() {
-        let desk = Desk { picks: Some(None), ..Default::default() };
+        let desk = Desk { picks: Some(Err(NotShown::NoPicker)), ..Default::default() };
         let locked = Desk { locked: true, ..Default::default() };
         let open = Open::on(&desk).await;
         let many = vec!["/notes/a"; MAX_FILE_LISTING + 1];
@@ -708,8 +759,9 @@ mod tests {
         for paths in [&["/notes/a"], &["/diary/a"]] {
             assert!(open.ask(&desk, true, paths).is_none());
         }
-        assert_eq!(*desk.raised.lock().unwrap(), [(open.window, ComputerPick::SaveInto)]);
-        assert_eq!(open.started.transfer_status().await, Some(saving_out(RunnerTransferState::Choosing)));
+        let named = CopiesAsked { count: 1, names: vec!["a".into()] };
+        assert_eq!(*desk.raised.lock().unwrap(), [(open.window, ComputerPick::SaveInto, Some(named))]);
+        assert_eq!(open.started.transfer_status(true).await, Some(saving_out(RunnerTransferState::Choosing)));
     }
 
     /// Each file is there whole or is not there, and one that is not is counted and named by why.
@@ -717,17 +769,22 @@ mod tests {
     async fn what_cannot_be_copied_is_left_out_and_the_rest_are_copied() {
         let into = tempfile::tempdir().unwrap();
         let big = vec![7; MAX_FILE_READ + 3];
-        let files = holding(&[
+        // Its end has a read of it fail, which would be said in place of its name.
+        let too_long = format!("/notes/{}torn", "a".repeat(NAME_MAX));
+        let mut files = holding(&[
             ("/notes/a.txt", b"a"),
             ("/notes/empty", b""),
             ("/notes/big", &big),
             ("/notes/exact", &big[..MAX_FILE_READ]),
             ("/notes/torn", b"t"),
             ("/notes/trip/a.txt", b"another"),
+            ("/notes/edited", &big),
+            (&too_long, b"it is not read"),
         ]);
-        let desk = Desk { files: Arc::new(files), picks: Some(Some(vec![into.path().into()])), ..Default::default() };
+        files.written = Some("/notes/edited".into());
+        let desk = Desk { files: Arc::new(files), picks: Some(Ok(vec![into.path().into()])), ..Default::default() };
         let open = Open::on(&desk).await;
-        let asked = ["/notes/a.txt", "/notes/trip", "/notes/none", "/notes/torn", "/notes/empty", "/notes/big", "/notes/exact", "/notes/trip/a.txt"];
+        let asked = ["/notes/a.txt", "/notes/trip", "/notes/none", "/notes/torn", "/notes/empty", "/notes/big", "/notes/exact", "/notes/edited", &too_long, "/notes/trip/a.txt"];
         open.ask(&desk, true, &asked).unwrap().run(&desk, &open.live, None).await;
 
         let left = |path: &str, why| RunnerLeftOut { path: path.into(), why };
@@ -742,8 +799,10 @@ mod tests {
                     left("/notes/trip", LeftOutReason::NotAFile),
                     left("/notes/none", LeftOutReason::NotReadable),
                     left("/notes/torn", LeftOutReason::NotReadable),
+                    left("/notes/edited", LeftOutReason::NotReadable),
+                    left(&too_long, LeftOutReason::NameNotUsable),
                 ],
-                left_out_count: 3,
+                left_out_count: 5,
                 ..Default::default()
             }
         );
@@ -785,11 +844,11 @@ mod tests {
         std::fs::create_dir(&there).unwrap();
         for picked in [there.clone(), there.join("gone")] {
             let files = Arc::new(holding(&[("/notes/a", b"a")]));
-            let desk = Desk { files, picks: Some(Some(vec![picked])), ..Default::default() };
+            let desk = Desk { files, picks: Some(Ok(vec![picked])), ..Default::default() };
             let open = Open::on(&desk).await;
             open.db.close().await;
             open.ask(&desk, true, &["/notes/a"]).unwrap().run(&desk, &open.live, None).await;
-            let told = serde_json::to_string(&open.started.transfer_status().await).unwrap();
+            let told = serde_json::to_string(&open.started.transfer_status(true).await).unwrap();
             assert!(told.contains("\"picked\":true") && !told.contains(MARKER), "{told}");
         }
         assert_eq!(names_in(&there), ["a"]);
@@ -804,7 +863,7 @@ mod tests {
     async fn a_place_that_takes_no_file_stops_the_transfer() {
         let folder = tempfile::tempdir().unwrap();
         for picked in [vec![folder.path().join("gone")], vec!["not/absolute".into()], vec![folder.path().into(); 2]] {
-            let desk = Desk { files: Arc::new(holding(&[("/notes/a", b"a")])), picks: Some(Some(picked)), ..Default::default() };
+            let desk = Desk { files: Arc::new(holding(&[("/notes/a", b"a")])), picks: Some(Ok(picked)), ..Default::default() };
             let open = Open::on(&desk).await;
             open.ask(&desk, true, &["/notes/a"; 70]).unwrap().run(&desk, &open.live, None).await;
             let outcome = open.outcome().await;
@@ -813,6 +872,45 @@ mod tests {
             assert_eq!(outcome.left_out[0].why, LeftOutReason::NotWritten);
             assert!(outcome.left_out[1..].iter().all(|file| file.why == LeftOutReason::NotReached));
             assert!(names_in(folder.path()).is_empty());
+        }
+    }
+
+    /// A folder that goes in the middle stops the transfer there, and what was copied is counted.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_folder_that_takes_no_more_stops_the_transfer_after_what_was_copied() {
+        let into = tempfile::tempdir().unwrap();
+        // Read in two ranges, the second of which waits.
+        let big = vec![7; MAX_FILE_READ + 1];
+        let mut files = holding(&[("/notes/a", b"a"), ("/notes/big", &big)]);
+        files.waits_at = Some("/notes/big".into());
+        let desk = Desk { files: Arc::new(files), picks: Some(Ok(vec![into.path().into()])), ..Default::default() };
+        let open = Open::on(&desk).await;
+        let transfer = open.ask(&desk, true, &["/notes/a", "/notes/big", "/notes/a"]).unwrap();
+        tokio::join!(transfer.run(&desk, &open.live, None), async {
+            desk.files.began.notified().await;
+            std::fs::remove_dir_all(into.path()).unwrap();
+            desk.files.go.notify_one();
+        });
+        let outcome = open.outcome().await;
+        let left: Vec<_> = outcome.left_out.iter().map(|file| (file.path.as_str(), file.why)).collect();
+        assert_eq!((outcome.picked, outcome.copied), (true, 1));
+        assert_eq!(left, [("/notes/big", LeftOutReason::NotWritten), ("/notes/a", LeftOutReason::NotReached)]);
+    }
+
+    /// Each reason no dialog was shown has its own words, and copies nothing.
+    #[tokio::test]
+    async fn a_dialog_that_was_not_shown_is_said_for_what_it_was() {
+        for (why, says) in [
+            (NotShown::NoPicker, "no file picker"),
+            (NotShown::AnotherOpen, "Another file dialog"),
+            (NotShown::NoWindow, "window is not here"),
+        ] {
+            let desk = Desk { picks: Some(Err(why)), ..Default::default() };
+            let open = Open::on(&desk).await;
+            open.ask(&desk, true, &["/notes/a"]).unwrap().run(&desk, &open.live, None).await;
+            let outcome = open.outcome().await;
+            assert!(!outcome.picked && outcome.refused.is_some_and(|words| words.contains(says)), "{why:?}");
         }
     }
 
@@ -826,14 +924,14 @@ mod tests {
             let big = vec![7; MAX_FILE_READ * 2];
             let mut files = holding(&[("/notes/a", b"a"), ("/notes/big", &big)]);
             files.waits_at = Some("/notes/big".into());
-            let desk = Desk { files: Arc::new(files), picks: Some(Some(vec![into.path().into()])), ..Default::default() };
+            let desk = Desk { files: Arc::new(files), picks: Some(Ok(vec![into.path().into()])), ..Default::default() };
             let open = Open::on(&desk).await;
             let transfer = open.ask(&desk, true, &["/notes/a", "/notes/big", "/notes/a"]).unwrap();
             let ends = async {
                 desk.files.began.notified().await;
                 assert_eq!(names_in(into.path()), ["a", "big.kotton-part"]);
                 let running = Some(saving_out(RunnerTransferState::Running { files: 3 }));
-                assert_eq!(open.started.transfer_status().await, running);
+                assert_eq!(open.started.transfer_status(true).await, running);
                 match way {
                     "the window closed" => drop(open.live.forget(open.window).await.expect("it was the last")),
                     _ => open.started.end(&desk).await,
@@ -845,13 +943,16 @@ mod tests {
 
             let next = Started::new(APP, Some("ana"));
             next.recall_transfer(&open.db).await;
-            let RunnerTransferState::Over { outcome } = next.transfer_status().await.expect("it is told").state else {
+            assert!(next.transfer_status(false).await.is_some_and(|transfer| transfer.is_over()));
+            let recorded = transfers_db::recorded(&open.db, APP).await.unwrap();
+            assert_eq!(recorded, Some(TransferDirection::SavingOut), "{way}: forgotten, and the app was not told");
+            let RunnerTransferState::Over { outcome } = next.transfer_status(true).await.expect("it is told").state else {
                 panic!("{way}: it is not over")
             };
             assert_eq!(outcome, RunnerTransferOutcome { picked: true, cut_short: true, ..Default::default() });
             let after = Started::new(APP, Some("ana"));
             after.recall_transfer(&open.db).await;
-            assert_eq!(after.transfer_status().await, None, "{way}: it is told twice");
+            assert_eq!(after.transfer_status(true).await, None, "{way}: it is told twice");
         }
     }
 

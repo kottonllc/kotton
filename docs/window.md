@@ -186,6 +186,10 @@ names files under a directory the app was granted, for reading at least. The dae
 compositor open the computer's own dialog over the app's window, and the folder the person picks
 there is the authority to write: beneath it, for that one transfer. The app is told how many files
 were copied and which were left out and why, by its own names for them, and never where they went.
+The dialog says what is saved: `PickRaise` carries how many files were asked for and the names of the
+first three, without their folders and each cut to 64 characters. They are from the daemon's own record of the ask,
+every path of which it held to the grant, and a character that would hide or turn the text is
+replaced. So nothing of a person's is written in the clear without their being told what.
 The path goes from the compositor to the daemon and no further: no frame to a runner has it, no
 line of the log does, and the daemon keeps no record of it. This holds the clause *never weaken
 capability confinement*.
@@ -194,12 +198,16 @@ capability confinement*.
 answer to an input, and only a click, a pointer release or a key is one it may go with. The
 sandbox host refuses any other, and so does the daemon, which knows what input it sent. The daemon
 holds each path to its own record of the grant, and an app has one transfer at a time. An ask that
-is refused opens no dialog.
+is refused opens no dialog. One dialog is open at a time on the computer. Where none is shown the app is told
+which it was: another one is open, the compositor is not there, or the computer has none.
 
 **A copy is written over nothing, and is whole or is not there.** It is written as
 `name.kotton-part` and takes its name by a rename once every byte is written. Where the name is
 taken it is `name (2)`, or the next number that is free. A folder is left out, and so is a file that
-does not read or whose name the computer cannot hold, and the rest are copied. Where the folder
+does not read or whose name the computer cannot hold, and the rest are copied. So is one that was
+written while it was copied, which is told by its size and the second it was last written: an edit
+that keeps the size, in the same second as the write before it, is not seen. Only a file of 4 MiB or
+more is read in more than one piece, and so could be a mix. Where the folder
 takes no more, the transfer stops at that file. On Windows a character no name there may hold
 becomes `_`. A copy is an ordinary file of the computer's: it is not sealed, and does not follow a
 later change to the file. What a daemon killed in the middle can leave is one `name.kotton-part`,
@@ -375,7 +383,8 @@ grants, where it was. Its first opening is then behind it, whatever was installe
   them yet: the app kits do not carry them.
 - An app saves copies of a person's files out to a folder they pick, through a real daemon and the
   real runner, with a test playing the compositor. The integration suite holds that the copies are
-  the files byte for byte, that a taken name stays as it was with the copy beside it, that nothing is
+  the files byte for byte, that a taken name stays as it was with the copy beside it, that the window is sent the count and the
+  names, that an ask at a message or at any other input raises no dialog, that nothing is
   written elsewhere or on an answer nobody waits for, and that where they went is in nothing the app
   draws and no file of the daemon's. The daemon's own tests hold each refusal, each reason a file is
   left out, and that no line of the log says where. The rename on Windows and macOS has not been run.

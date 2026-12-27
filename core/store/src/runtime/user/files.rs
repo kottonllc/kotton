@@ -537,6 +537,15 @@ impl UserStore {
         Ok((made || !children.is_empty()).then_some(PathKind::Dir))
     }
 
+    /// The size of the file at `path` and the second it was last written, where the store records
+    /// it. Packing the file changes neither.
+    pub async fn file_stamp(&self, path: &str) -> Result<(u64, Option<u64>)> {
+        let door = self.person_door(path);
+        let key = door.fs().key(path);
+        let meta = door.storage().metadata(std::path::Path::new(&key)).await;
+        meta.map(|meta| (meta.size, meta.modified)).map_err(|e| anyhow!("Failed to look up '{path}': {e}"))
+    }
+
     /// Make an empty folder at `path` in this person's tree.
     ///
     /// **A folder is an object here, not a side effect of a file.** It is kept
@@ -1048,6 +1057,32 @@ mod tests {
             !store.list_files("/").await.unwrap().iter().any(|k| k.contains("photos")),
             "the local store holds none of the mount's files"
         );
+    }
+
+    /// A file's stamp is its own size and time, the same once it is packed, and another once it is
+    /// written over.
+    #[tokio::test]
+    async fn a_files_stamp_changes_with_a_write_and_not_with_packing() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = UserStore::create(
+            "alice",
+            "did:key:z6Mk...",
+            temp.path().to_path_buf(),
+            unlocked_keys(),
+            &crate::LocalShelves(kotton_fs::OsFilesystem),
+        )
+        .unwrap();
+        store.write_file("/notes/a.md", b"alpha").await.unwrap();
+        let loose = store.file_stamp("/notes/a.md").await.unwrap();
+        assert!(loose.0 == 5 && loose.1.is_some(), "{loose:?}");
+        // Into the next second, so that a time taken at the packing would be another.
+        tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+        store.local_mount().unwrap().pack_loose().await.unwrap().expect("it packs");
+        assert_eq!(store.opened_whole("/notes/a.md").await.unwrap(), None, "it is not packed");
+        assert_eq!(store.file_stamp("/notes/a.md").await.unwrap(), loose);
+        store.write_file("/notes/a.md", b"bravo").await.unwrap();
+        assert_ne!(store.file_stamp("/notes/a.md").await.unwrap(), loose);
+        store.file_stamp("/notes/none.md").await.unwrap_err();
     }
 
     /// **A directory listing is one level deep, loose or packed.** The store

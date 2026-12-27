@@ -9,7 +9,7 @@
 use super::db::{app_registry_db as ardb, handler_registry_db as hrdb, role_db};
 use super::runner_child::{Lifetime, RunnerChild, RunnerStdin, RunnerStdout};
 use super::started::{LiveInstances, OpenApps, Started};
-use super::transfers::{self, Picked, Transfer};
+use super::transfers::{self, NotShown, Picked, Transfer};
 use chrono::Utc;
 use hex;
 use kotton_diag::service::{Event, EventBus, EventCategory, EventLevel, EventScope};
@@ -25,7 +25,7 @@ use kotton_wire::runner::{
 };
 use kotton_wire::{GrantEnvelope, GrantLifetime};
 use kotton_wire::{RunnerInput, RunnerMessage, RunnerOp, RunnerOutput};
-use kotton_wire::{ComputerPick, SurfaceHandle, SurfaceRole, MAX_SURFACES_PER_INSTANCE};
+use kotton_wire::{ComputerPick, CopiesAsked, SurfaceHandle, SurfaceRole, MAX_SURFACES_PER_INSTANCE};
 use sqlx::SqlitePool;
 use std::future::Future;
 use std::io;
@@ -147,14 +147,15 @@ pub trait AppHost: Send + Sync {
     async fn surface_restore(&self, handle: SurfaceHandle);
 
     /// Show the person the computer's own dialog over the window `handle` is, and wait for what
-    /// they pick, as long as they take. `None` where no dialog was shown, which is every host
+    /// they pick, as long as they take. An error where no dialog was shown, which is every host
     /// with no compositor. Dropping the future moves nothing: an answer nobody waits for is
     /// dropped.
     ///
-    /// What is picked is of the computer, and goes to no app.
-    async fn surface_pick(&self, handle: SurfaceHandle, pick: ComputerPick) -> Option<Picked> {
-        let _ = (handle, pick);
-        None
+    /// `saving` is what the dialog says a [`ComputerPick::SaveInto`] is of. What is picked is of the
+    /// computer, and goes to no app.
+    async fn surface_pick(&self, handle: SurfaceHandle, pick: ComputerPick, saving: Option<CopiesAsked>) -> Result<Picked, NotShown> {
+        let _ = (handle, pick, saving);
+        Err(NotShown::NoWindow)
     }
 
     /// The binary that runs an app — the sandbox, as a process.
@@ -255,6 +256,12 @@ pub trait PersonalTree: Send + Sync {
     async fn list(&self, path: &str, after: Option<&str>, limit: usize) -> Result<Vec<RunnerDirEntry>, String>;
     /// Whether `path` names a file, a directory, or nothing.
     async fn kind(&self, path: &str) -> Result<Option<RunnerPathKind>, String>;
+    /// The size of the file at `path` and the second it was written, which a write to it changes
+    /// and nothing else does. `None` where the host cannot say.
+    async fn stamp(&self, path: &str) -> Result<Option<(u64, Option<u64>)>, String> {
+        let _ = path;
+        Ok(None)
+    }
     /// Every file deleted from the tree and still kept, newest first.
     async fn deleted(&self) -> Result<Vec<RunnerDeletedEntry>, String>;
     /// Put deleted files back, each at its place, or under its other name, one name, in the
@@ -583,7 +590,7 @@ pub(crate) async fn service_files_call(
         RunnerFileVerb::Kind { path } => (path, &[CapabilityKind::Read, CapabilityKind::Write]),
         // What was deleted is in no folder, so a grant on one does not reach it.
         RunnerFileVerb::ListDeleted { .. } => ("/", &[CapabilityKind::Read]),
-        RunnerFileVerb::TransferStatus => {
+        RunnerFileVerb::TransferStatus { .. } => {
             return Err(io::Error::other("a transfer's status is answered from the start it is of, and this is not that"))
         }
         RunnerFileVerb::PutBack { .. } | RunnerFileVerb::DeleteNow { .. } => {
@@ -703,7 +710,7 @@ pub(crate) async fn service_files_call(
             Err(message) => RunnerHostReply::FileFailed { message },
         },
         RunnerFileVerb::DeleteNow { ids } => done(tree.delete_now(&ids).await),
-        RunnerFileVerb::TransferStatus => unreachable!("answered above"),
+        RunnerFileVerb::TransferStatus { .. } => unreachable!("answered above"),
     })
 }
 
@@ -4068,8 +4075,8 @@ async fn drain_until_result(
                 reply
             }
             // From memory, and holding nothing a transfer that is reading holds.
-            RunnerHostCall::Files { verb: RunnerFileVerb::TransferStatus } if instance.personal.is_some() => {
-                RunnerHostReply::FileTransfer { transfer: started.transfer_status().await }
+            RunnerHostCall::Files { verb: RunnerFileVerb::TransferStatus { told } } if instance.personal.is_some() => {
+                RunnerHostReply::FileTransfer { transfer: started.transfer_status(told).await }
             }
             // The person's files: whose they are and what the grant covers are
             // the instance's, so they are answered here for the reason the
@@ -6726,6 +6733,55 @@ desc    = "The folder this editor reads and saves files in."
     #[cfg(unix)]
     fn names_the_frame_cap(why: &str) {
         assert!(why.starts_with("over the limit: ") && why.contains(&MAX_RUNNER_STDIN.to_string()), "{why}");
+    }
+
+    /// **Whether an app may ask for a transfer is read off the input this process sent**, and not
+    /// off what the runner answers: one that hands back an ask to every input is served at a click,
+    /// a pointer release and a key, and at every other is refused with no dialog asked for.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_runner_that_asks_for_a_transfer_at_every_input_is_served_at_the_persons_own() {
+        use kotton_wire::ipc::types::{InputEventPayload as Input, PasteOrigin, PointerAction};
+        use kotton_wire::runner::{RunnerTransfer, RunnerTransferAsk, RunnerTransferState as State};
+        let ask = RunnerTransferAsk::SavingOut { paths: vec!["/notes/a".to_owned()] };
+        let answer = RunnerOutput::InputHandled { patches: vec![], launches: vec![], raises: vec![], transfer: Some(ask) };
+        let answer = serde_json::to_string(&answer).unwrap();
+        let db = Arc::new(SqlitePool::connect("sqlite::memory:").await.unwrap());
+        let tmp = tempfile::tempdir().unwrap();
+        let host = a_host_with(Some(Arc::new(TooMuch(0))));
+
+        let pointer = |action| Input::Pointer { x: 0.0, y: 0.0, button_pressed: true, action };
+        let dom = |kind: &str| Input::Dom { element_id: 1, event_type: kind.to_owned(), x: 0.0, y: 0.0, value: None };
+        for (event, served) in [
+            (Input::Key { key: "a".into(), pressed: true, shift: false, ctrl: false, alt: false }, true),
+            (pointer(PointerAction::Up), true),
+            (dom("click"), true),
+            (pointer(PointerAction::Down), false),
+            (pointer(PointerAction::Move), false),
+            (dom("input"), false),
+            (Input::Paste { text: "a".into(), origin: PasteOrigin::HostClipboard }, false),
+            (Input::Resize { width: 1, height: 1 }, false),
+            (Input::CloseRequest, false),
+        ] {
+            let what = format!("{event:?}");
+            let mut instance = launched_for_ana(an_instance_running(&format!("read -r op; echo '{answer}'; exec sleep 600")));
+            instance.personal = Some(PersonalReach::granting("ana", vec![CapabilityGrant::vfs(CapabilityKind::Read, "/notes")]));
+            let started = Arc::clone(&instance.started);
+            let live = Arc::new(LiveInstances::default());
+            live.lock().await.insert(EDITOR.to_owned(), instance);
+            let window = SurfaceHandle::mint();
+            let sent =
+                app_input_event(&host, Some(&db), tmp.path(), live, EDITOR.to_owned(), window, event, Some("ana".to_owned()), None);
+            let (_, transfer) = sent.await.unwrap();
+            assert!(transfer.is_some_and(|transfer| transfer.raises_a_dialog() == served), "{what}");
+            match started.transfer_status(true).await {
+                Some(RunnerTransfer { state: State::Choosing, .. }) => assert!(served, "{what}"),
+                Some(RunnerTransfer { state: State::Over { outcome }, .. }) => {
+                    assert!(!served && outcome.refused.is_some_and(|words| words.contains("only when you click or press a key")), "{what}");
+                }
+                other => panic!("{what}: {other:?}"),
+            }
+        }
     }
 
     /// **An op over the cap is not sent, and leaves the instance as it was**: the call fails

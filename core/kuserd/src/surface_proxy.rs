@@ -91,8 +91,8 @@
 
 use kotton_ipc::{frame_within, read_frame_within};
 use kotton_wire::kuid_ipc::MAX_KUID_FRAME_LEN;
-use kotton_app::daemon::transfers::Picked;
-use kotton_wire::{CompositorEvent, ComputerPick, FromCompositor, KuidRequest, KuidResponse, PromptAnswer};
+use kotton_app::daemon::transfers::{NotShown, Picked};
+use kotton_wire::{CompositorEvent, ComputerPick, CopiesAsked, FromCompositor, KuidRequest, KuidResponse, PromptAnswer};
 use kotton_wire::SurfaceHandle;
 use std::collections::{HashMap, VecDeque};
 use std::io;
@@ -179,8 +179,9 @@ struct Waiting {
     /// *inside* one of those events. An answer queued behind the event that is waiting
     /// for it would never be read.
     prompts: HashMap<u64, oneshot::Sender<Option<PromptAnswer>>>,
-    /// The computer's dialogs that are open, by id, answered as the prompts are.
-    picks: HashMap<u64, oneshot::Sender<Option<Picked>>>,
+    /// The computer's dialogs that are open, by id, answered as the prompts are. One whose asker
+    /// went is here until it is answered: it is open on the glass until then.
+    picks: HashMap<u64, oneshot::Sender<Result<Picked, NotShown>>>,
 }
 
 type Shared = Arc<std::sync::Mutex<Waiting>>;
@@ -763,24 +764,35 @@ impl SurfaceProxy {
     }
 
     /// Show the computer's own dialog over the window `handle` is, and wait for what the person
-    /// picks, as long as they take. `None` where none was shown: the window is not open, no
-    /// compositor is attached, the one attached could not show it, or it went away.
+    /// picks, as long as they take. An error where none was shown, or where the compositor went
+    /// with it up.
+    ///
+    /// The compositor says that it showed none and not why. That another is open is this
+    /// daemon's to know, which asked for it.
     ///
     /// The slot is this call's. An answer that finds none moves nothing.
-    pub async fn pick(&self, handle: SurfaceHandle, pick: ComputerPick) -> Option<Picked> {
-        self.owner(handle)?;
+    pub async fn pick(&self, handle: SurfaceHandle, pick: ComputerPick, saving: Option<CopiesAsked>) -> Result<Picked, NotShown> {
+        self.owner(handle).ok_or(NotShown::NoWindow)?;
         let id = self.next_prompt.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
         let (tx, rx) = oneshot::channel();
-        {
+        let not_shown = {
             let mut guard = self.conn.lock().await;
-            let waiting = Arc::clone(&guard.writer.as_ref()?.waiting);
-            waiting.lock().unwrap().picks.insert(id, tx);
-            if !matches!(guard.write_one(&KuidRequest::PickRaise { id, handle, pick }).await, Wrote::Done) {
+            let waiting = Arc::clone(&guard.writer.as_ref().ok_or(NotShown::NoWindow)?.waiting);
+            let not_shown = {
+                let mut waiting = waiting.lock().unwrap();
+                let not_shown = if waiting.picks.is_empty() { NotShown::NoPicker } else { NotShown::AnotherOpen };
+                waiting.picks.insert(id, tx);
+                not_shown
+            };
+            let wrote = guard.write_one(&KuidRequest::PickRaise { id, handle, pick, saving }).await;
+            if !matches!(wrote, Wrote::Done) {
                 waiting.lock().unwrap().picks.remove(&id);
-                return None;
+                return Err(if matches!(wrote, Wrote::Gone) { NotShown::NoWindow } else { not_shown });
             }
-        }
-        rx.await.ok().flatten()
+            not_shown
+        };
+        // The reader dropped the slot: the compositor went with the dialog up.
+        rx.await.unwrap_or(Err(NotShown::NoWindow)).map_err(|why| if why == NotShown::NoWindow { why } else { not_shown })
     }
 
     /// Send one request, or hold it until a compositor attaches.
@@ -1076,7 +1088,7 @@ async fn read_from_compositor(
                 match waiting.lock().unwrap().picks.remove(&id) {
                     Some(slot) => {
                         let paths = paths.into_iter().map(Into::into).collect();
-                        let _ = slot.send(shown.then_some(Picked { paths, dropped }));
+                        let _ = slot.send(if shown { Ok(Picked { paths, dropped }) } else { Err(NotShown::NoPicker) });
                     }
                     None => tracing::debug!(id, "SurfaceProxy: an answer to a dialog nobody is waiting on"),
                 }
@@ -1781,7 +1793,7 @@ mod tests {
         let (_, window) = handle();
         let spec = kotton_wire::SurfaceSpec { role: SurfaceRole::Window, edge: None, title: "Files".into(), width: 1, height: 1 };
         proxy.open(window, "sh.kotton.files", spec).await.unwrap();
-        assert!(proxy.pick(window, ComputerPick::SaveInto).await.is_none(), "there is no desk");
+        assert!(proxy.pick(window, ComputerPick::SaveInto, None).await.is_err_and(|why| why == NotShown::NoWindow));
         assert_eq!(proxy.conn.lock().await.backlog.len(), 1, "a dialog was held beside the open");
 
         let (mut kuid_read, daemon_write) = tokio::io::duplex(64 * 1024);
@@ -1799,10 +1811,12 @@ mod tests {
                 write_frame(&mut kuid_write, &FromCompositor::Response(KuidResponse::SurfaceOk)).await.unwrap();
                 let Some(id) = frame["PickRaise"]["id"].as_u64() else { continue };
                 assert_eq!(frame["PickRaise"]["pick"], "SaveInto");
-                // The second dialog could not be shown, and the third is never answered.
+                assert_eq!((&frame["PickRaise"]["count"], &frame["PickRaise"]["names"]), (&1.into(), &vec!["a.txt"].into()));
+                // The second dialog could not be shown, the third is never answered, and the fourth
+                // is asked for beside it.
                 for answer in match asked {
                     1 => vec![picked(id + 100, true, "/not/asked"), picked(id, true, "/picked"), picked(id, true, "/again")],
-                    2 => vec![picked(id, false, "/not/shown")],
+                    2 | 4 => vec![picked(id, false, "/not/shown")],
                     _ => vec![],
                 } {
                     write_frame(&mut kuid_write, &FromCompositor::Event(answer)).await.unwrap();
@@ -1811,14 +1825,17 @@ mod tests {
         });
         proxy.attach(daemon_write, daemon_read).await;
         let within = std::time::Duration::from_secs(5);
-        let pick = || tokio::time::timeout(within, proxy.pick(window, ComputerPick::SaveInto));
+        let saving = || Some(CopiesAsked::of(&["/notes/a.txt".to_owned()]));
+        let pick = || tokio::time::timeout(within, proxy.pick(window, ComputerPick::SaveInto, saving()));
 
-        assert!(proxy.pick(SurfaceHandle::mint(), ComputerPick::SaveInto).await.is_none(), "nobody holds that window");
+        assert!(proxy.pick(SurfaceHandle::mint(), ComputerPick::SaveInto, None).await.is_err(), "nobody holds that window");
         let picked = pick().await.unwrap().expect("a dialog was shown");
         assert_eq!((picked.paths, picked.dropped), (vec![std::path::PathBuf::from("/picked")], 0));
-        assert!(pick().await.unwrap().is_none(), "no dialog was shown");
-        tokio::join!(async { assert!(pick().await.unwrap().is_none(), "the desk went") }, async {
+        let refused = |answered: Result<Picked, NotShown>| answered.err();
+        assert_eq!(refused(pick().await.unwrap()), Some(NotShown::NoPicker));
+        tokio::join!(async { assert_eq!(refused(pick().await.unwrap()), Some(NotShown::NoWindow), "the desk went") }, async {
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            assert_eq!(refused(pick().await.unwrap()), Some(NotShown::AnotherOpen));
             kuid.abort();
         });
         assert!(drained.try_recv().is_err(), "a path went to the drain");

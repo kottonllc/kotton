@@ -15,7 +15,7 @@
 
 use crate::surface_proxy::SurfaceProxy;
 use kotton_app::daemon::apps::{AppHost, MAX_FILE_PATH};
-use kotton_app::daemon::transfers::Picked;
+use kotton_app::daemon::transfers::{NotShown, Picked};
 use kotton_diag::service::EventBus;
 use kotton_wire::runner::{RootsUnread, RunnerRoot};
 use kotton_wire::GrantEnvelope;
@@ -96,8 +96,13 @@ impl AppHost for DaemonAppHost<'_> {
         let _ = self.surface.restore(handle).await;
     }
 
-    async fn surface_pick(&self, handle: kotton_wire::SurfaceHandle, pick: kotton_wire::ComputerPick) -> Option<Picked> {
-        self.surface.pick(handle, pick).await
+    async fn surface_pick(
+        &self,
+        handle: kotton_wire::SurfaceHandle,
+        pick: kotton_wire::ComputerPick,
+        saving: Option<kotton_wire::CopiesAsked>,
+    ) -> Result<Picked, NotShown> {
+        self.surface.pick(handle, pick, saving).await
     }
 
     fn runner(&self) -> &Path {
@@ -403,6 +408,13 @@ impl kotton_app::daemon::apps::PersonalTree for DaemonPersonalTree {
             Some(PathKind::Dir) => Some(RunnerPathKind::Dir),
             None => None,
         })
+    }
+
+    async fn stamp(&self, path: &str) -> Result<Option<(u64, Option<u64>)>, String> {
+        if is_the_record_of_what_is_kept(path) {
+            return Err("not found".to_string());
+        }
+        self.store.file_stamp(path).await.map(Some).map_err(|e| format!("{e:#}"))
     }
 
     /// Without what was deleted from the record of what is kept, which to an app is not there.

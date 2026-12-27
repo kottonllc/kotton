@@ -259,7 +259,7 @@ impl Host for AppState {
 
     async fn transfer_status(&mut self) -> Option<Transfer> {
         let port = self.ports.files.as_ref()?;
-        let transfer = match port.transfer_status().await {
+        let transfer = match port.transfer_status(true).await {
             Ok(transfer) => transfer?,
             Err(words) => {
                 tracing::warn!(%words, "a transfer's status was not answered");
@@ -567,9 +567,10 @@ impl HostDirectory for AppState {
             let bytes = path.len();
             asked.push(Copy { path, name }, bytes)?;
         }
-        // The daemon starts none beside one that runs. It is asked here so that the app is told.
+        // The daemon starts none beside one that runs. It is asked here so that the app is told, and
+        // of one that was cut short this tells it nothing.
         let port = Arc::clone(&handle.port);
-        match port.transfer_status().await {
+        match port.transfer_status(false).await {
             Ok(Some(transfer)) if !transfer.is_over() => {
                 return Err("a transfer of this app's is not over".into());
             }
