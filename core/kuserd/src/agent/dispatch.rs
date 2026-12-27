@@ -1215,11 +1215,10 @@ async fn answer_request(
     // What app lifecycle asks of this daemon, borrowed for one call.
     let host = || {
         app_host(
-            runtime.event_bus(),
+            runtime,
             surface_proxy,
             &ctx.runner,
             &ctx.shipped_apps,
-            runtime.secrets(),
             users,
             sync_engine.hand_over_signal(),
         )
@@ -2545,7 +2544,6 @@ async fn answer_request(
                 manifest_toml,
                 wasm_bytes,
                 Some(runtime.event_bus()),
-                runtime.secrets(),
                 approved,
             )
             .await
@@ -2571,7 +2569,6 @@ async fn answer_request(
                 app_id,
                 approved,
                 bindings,
-                runtime.secrets(),
             )
             .await
         }

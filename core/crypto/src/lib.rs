@@ -7,6 +7,7 @@
 
 pub mod key_health;
 pub mod provider;
+pub mod app_grant;
 pub mod delivery_ack;
 pub mod reach_note;
 pub mod schema_signature;

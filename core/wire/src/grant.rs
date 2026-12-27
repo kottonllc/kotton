@@ -18,6 +18,14 @@
 //!
 //! Use [`GrantEnvelope::canonical_json`] to produce the canonical form.
 //!
+//! ## Signed by a device
+//!
+//! A grant to an app is signed by the person's device key on the device it is made on, over
+//! [`GrantEnvelope::app_grant_message`]: the tag [`APP_GRANT_TAG`], one zero byte, the digest of
+//! the latest event of the person's key log the signer holds, and then the canonical form. The
+//! digest travels beside the signature, in [`GrantEnvelope::log_event`]. An envelope that names
+//! no event is signed over the canonical form alone, under its issuer's own key.
+//!
 //! ## Node scope
 //!
 //! `node_did` scopes the envelope to a specific node. At OSS launch only a single
@@ -29,6 +37,9 @@ use crate::did::Did;
 use kotton_schemas::CapabilityGrant;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+
+/// The tag a device's signature of a grant to an app is made under (RFC 0010's registry).
+pub const APP_GRANT_TAG: &[u8; 19] = b"kotton-app-grant-v1";
 
 /// How long a grant is meant to last, chosen at the moment it is issued.
 ///
@@ -207,18 +218,39 @@ pub struct GrantEnvelope {
     pub app_id: Option<String>,
 
     /// Base64url-encoded Ed25519 signature by `issuer_did` over the canonical
-    /// JSON form of this envelope (all fields except `issuer_signature`, keys
-    /// sorted alphabetically).
+    /// JSON form of this envelope (all fields except `issuer_signature` and `log_event`, keys
+    /// sorted alphabetically), or by the issuer's device key over
+    /// [`Self::app_grant_message`] where `log_event` names an event.
     ///
     /// An empty string means the envelope has not yet been signed (construction
     /// in progress). The daemon rejects any unsigned envelope presented to it.
     pub issuer_signature: String,
+
+    /// The digest, in lowercase hex, of the event of the issuer's key log the signature was
+    /// made at, where the issuer's device key signed. `None` where the issuer's own key signed.
+    ///
+    /// Not in the canonical form: it stands before that form in what a device signs, so
+    /// another digest, or none, is another message.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts-types", ts(type = "string | null"))]
+    pub log_event: Option<String>,
 }
 
 impl GrantEnvelope {
+    /// What a device signs of a grant to an app: [`APP_GRANT_TAG`], one zero byte, the 32 bytes
+    /// of `event`, and the canonical form.
+    ///
+    /// # Errors
+    ///
+    /// Where [`Self::canonical_json`] has one.
+    pub fn app_grant_message(&self, event: &[u8; 32]) -> serde_json::Result<Vec<u8>> {
+        let canonical = self.canonical_json()?;
+        Ok([APP_GRANT_TAG.as_slice(), &[0], event, canonical.as_bytes()].concat())
+    }
+
     /// Produce the canonical JSON string used as the signing input.
     ///
-    /// All fields except `issuer_signature` are included. Object keys are sorted
+    /// All fields except `issuer_signature` and `log_event` are included. Object keys are sorted
     /// alphabetically. No whitespace outside string values.
     ///
     /// # Errors
@@ -287,6 +319,7 @@ mod tests {
             expires_at: Some(1_700_086_400),
             app_id: Some("sh.kotton.notes".into()),
             issuer_signature: String::new(),
+            log_event: None,
         }
     }
 

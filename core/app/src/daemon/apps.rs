@@ -9,16 +9,11 @@
 use super::db::{app_registry_db as ardb, handler_registry_db as hrdb, role_db};
 use super::runner_child::{Lifetime, RunnerChild, RunnerStdin, RunnerStdout};
 use super::started::{LiveInstances, OpenApps, Started};
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use base64::Engine as _;
 use chrono::Utc;
-use ed25519_dalek::Signer as _;
 use hex;
-use kotton_common::crypto::kdf_labels;
 use kotton_diag::service::{Event, EventBus, EventCategory, EventLevel, EventScope};
 use kotton_grant::daemon::db::grant_db;
 use kotton_schemas::{AppKind, AppManifest, ApprovedCapabilities, CapabilityGrant, CapabilityKind, CapabilityTarget};
-use kotton_sys::secret::SecretsStore;
 use kotton_wire::did::Did;
 use kotton_wire::ipc::{unasked, UserResponse};
 use kotton_wire::note::quoted_cut;
@@ -44,8 +39,8 @@ use uuid::Uuid;
 
 /// The whole of what app lifecycle asks of the node it runs on.
 ///
-/// Enumerated rather than assumed: an event bus, the compositor's verbs, the keychain, the
-/// runner, and what one person's store answers.
+/// Enumerated rather than assumed: an event bus, the compositor's verbs, a signature of a
+/// person's grant, the runner, and what one person's store answers.
 ///
 /// **The compositor is named by its verbs, not by its client.** These handlers
 /// used to take `&Arc<SurfaceProxy>` — `kuserd`'s IPC client for the `kuid`
@@ -58,14 +53,16 @@ pub trait AppHost: Send + Sync {
     /// Where app lifecycle events are published.
     fn events(&self) -> &Arc<EventBus>;
 
-    /// The keychain, for the one thing a launch needs a key for: re-minting a
-    /// grant envelope that predates the signed `app_id` binding (`DEC-0052`).
+    /// `envelope`, a grant `user_id` makes to an app here, signed under their device key on this
+    /// device ([`kotton_crypto::app_grant`]). The host reads the key and signs: this domain asks
+    /// for a signature and is handed no key, and no store it could read one from.
     ///
-    /// On the host trait rather than threaded through `app_launch` and the three
-    /// frames that reach it. Every service this file needs from the machine
-    /// arrives this way; a parameter passed through five frames to be used at the
-    /// bottom is the same dependency, written where it is harder to find.
-    fn secrets(&self) -> &dyn SecretsStore;
+    /// An error where their key does not read now: they are not unlocked here.
+    fn sign_app_grant(&self, user_id: &str, envelope: GrantEnvelope) -> io::Result<GrantEnvelope>;
+
+    /// The public half of the key [`Self::sign_app_grant`] signs under, where it reads now. It
+    /// goes to the runner's host side, which checks grants by it, and to no app.
+    fn device_public_key(&self, user_id: &str) -> Option<[u8; 32]>;
 
     /// Open a surface the daemon has just minted. Best-effort: a node with no
     /// compositor is a headless node, not a broken one.
@@ -1649,7 +1646,7 @@ pub async fn app_shipped_preview(
 /// Give the app that ships with Kotton as `app_id` what the person approved of what its manifest
 /// asks: one signed envelope for its id, in place of any before it. Nothing is installed.
 ///
-/// The envelope is the whole of the record, so where the person's key is not at hand to sign it
+/// The envelope is the whole of the record, so where the person's device key does not read to sign it
 /// this is refused and what the app held stands.
 #[allow(clippy::too_many_arguments)]
 pub async fn app_shipped_approve(
@@ -1661,13 +1658,12 @@ pub async fn app_shipped_approve(
     app_id: String,
     approved: Vec<CapabilityGrant>,
     bindings: Vec<(String, String)>,
-    secrets: &dyn SecretsStore,
 ) -> io::Result<UserResponse> {
     let _installing = INSTALLING.lock().await;
     let dir = shipped_to_give(user_db, shipped_apps, &app_id).await?;
     let (manifest_toml, manifest) = shipped_manifest(&dir, &app_id).await?;
     let approved = approval_of(&manifest_toml, approved, &bindings)?;
-    let given = give_shipped(user_db, base, user_id, &manifest, &approved, secrets, GivenBy::Approval);
+    let given = give_shipped(open.host, user_db, base, user_id, &manifest, &approved, GivenBy::Approval);
     open.taking_back(&app_id, given).await?;
     Ok(UserResponse::AppInstalled {
         app_id,
@@ -1684,18 +1680,18 @@ pub async fn app_shipped_approve(
 /// what the manifest asks, and refused with nothing recorded where the person's key is not at
 /// hand. The caller holds [`INSTALLING`].
 async fn give_shipped(
+    host: &dyn AppHost,
     user_db: &Arc<SqlitePool>,
     base: &Path,
     user_id: &str,
     manifest: &AppManifest,
     approved: &ApprovedCapabilities,
-    secrets: &dyn SecretsStore,
     given_by: GivenBy,
 ) -> io::Result<()> {
     let app_id = manifest.app_id();
     refuse_a_wider_approval(manifest, approved, given_by)?;
     let grants = approved.grants().to_vec();
-    let envelope = build_signed_envelope(base, user_id, app_id, grants, secrets, GrantLifetime::UntilRevoked)
+    let envelope = build_signed_envelope(host, base, user_id, app_id, grants, GrantLifetime::UntilRevoked)
         .ok_or_else(|| io::Error::other(format!("{app_id} was given nothing: your key is not here to sign the grant")))?;
     ardb::give_shipped(user_db, app_id, &envelope).await?;
     tracing::info!(%app_id, "an app that ships with Kotton was given grants");
@@ -1707,18 +1703,18 @@ async fn give_shipped(
 /// approval, this gives nothing: what they took back stays taken back. Called only for an opening
 /// the person asks for ([`AskedBy::is_the_person`]).
 async fn give_at_first_opening(
+    host: &dyn AppHost,
     user_db: &Arc<SqlitePool>,
     base: &Path,
     user_id: &str,
     manifest: &AppManifest,
-    secrets: &dyn SecretsStore,
 ) -> io::Result<()> {
     let _installing = INSTALLING.lock().await;
     if ardb::shipped_was_given(user_db, manifest.app_id()).await? {
         return Ok(());
     }
     let asked = ApprovedCapabilities::approved_by_user(manifest.capabilities.iter().cloned().collect());
-    give_shipped(user_db, base, user_id, manifest, &asked, secrets, GivenBy::Opening).await
+    give_shipped(host, user_db, base, user_id, manifest, &asked, GivenBy::Opening).await
 }
 
 /// Held by a giving to an app that ships, an install, the registering of a bundle and an
@@ -1735,12 +1731,13 @@ static INSTALLING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 ///    warn if absent
 /// 4. Refuse an id that ships with Kotton; if the id is installed, refuse unless the installed app and this one are signed by the
 ///    same publisher
-/// 5. Remove the grants and the approval recorded for the id, then write
+/// 5. Build a `GrantEnvelope` over **`approved`** — never over what the manifest
+///    declared — and have the person's device key sign it, refusing the install where
+///    it does not read; an install for no one is signed by no one
+/// 6. Remove the grants and the approval recorded for the id, then write
 ///    `{base}/apps/{app_id}/app.wasm` and `manifest.toml` beside it
-/// 6. Insert row in `app_registry`, with the approval
-/// 7. Register each `handler_for` NSID in `handler_registry`
-/// 8. Build + sign a `GrantEnvelope` over **`approved`** — never over what the
-///    manifest declared
+/// 7. Insert row in `app_registry`, with the approval
+/// 8. Register each `handler_for` NSID in `handler_registry`
 /// 9. Persist the envelope in `app_grant_envelopes`
 ///
 /// `user_db` is the installing user's agent database (RFC-0063 stage 3b):
@@ -1749,7 +1746,7 @@ static INSTALLING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 /// # Consent
 ///
 /// `approved` is what gets signed, and it is a parameter rather than something
-/// read off the manifest. Until 2026-08-30 step 8 read `manifest.capabilities`
+/// read off the manifest. Until 2026-08-30 the signing read `manifest.capabilities`
 /// directly, so the user's identity key signed whatever the app asked for with
 /// no approval step — security-audit finding **H2**, and after H1 that included
 /// `media.camera`. See [`IDEA-install-consent-gate`] for why the fix is
@@ -1770,7 +1767,6 @@ pub async fn app_install(
     manifest_toml: String,
     wasm_bytes: Vec<u8>,
     event_bus: Option<&Arc<EventBus>>,
-    secrets: &dyn SecretsStore,
     approved: ApprovedCapabilities,
 ) -> io::Result<UserResponse> {
     let manifest = AppManifest::from_toml(&manifest_toml)
@@ -1828,6 +1824,27 @@ pub async fn app_install(
         }
     }
 
+    // Signed before anything is written, so an install whose grant nothing signs installs
+    // nothing. Over the *approved* capabilities and not `manifest.capabilities`: the manifest
+    // says what the app wants, and only `approved` says what anyone agreed to.
+    // Self-issued: the user granting capabilities to an app on their own device,
+    // the case `GrantEnvelope::expires_at` documents `None` for; revocation is
+    // the control, enforced on every access. When the consent prompt lets a
+    // person choose *once* or *while open*, that choice replaces this default and
+    // flows through `set_lifetime` below (TASK-a-grant-cannot-be-once-or-while-open).
+    // An install for no one, a system's, has no one to sign for it.
+    let install_lifetime = GrantLifetime::UntilRevoked;
+    let envelope = match user_id {
+        "" => None,
+        _ => {
+            let grants = approved.grants().to_vec();
+            let signed = build_signed_envelope(open.host, base, user_id, &app_id, grants, install_lifetime);
+            Some(signed.ok_or_else(|| {
+                io::Error::other(format!("{app_id} was not installed: your key is not here to sign the grant"))
+            })?)
+        }
+    };
+
     // An app reaches what a person approved for it. The grants and the approval recorded under
     // this id go before anything is written, so an update that stops before its own approval is
     // recorded leaves an app that reaches nothing.
@@ -1862,7 +1879,7 @@ pub async fn app_install(
 
     // The decision itself, structured, for the sandbox to read back at launch.
     // Separate from the signed envelope on purpose: the envelope is the
-    // *attestation* and only exists when an identity key was available, while
+    // *attestation* and only exists where a person's device signed it, while
     // this is the *decision*, which exists either way. Bundled apps have the
     // second and not the first, and conflating them is what left the runtime
     // reading `manifest.toml` (TASK-the-approval-is-signed-but-not-enforced).
@@ -1899,25 +1916,7 @@ pub async fn app_install(
         hrdb::upsert_handler(user_db, &app_id, &nsid.to_string(), is_default).await?;
     }
 
-    // Build and sign a GrantEnvelope over the *approved* capabilities. Note what
-    // is not here: `manifest.capabilities`. The manifest says what the app wants;
-    // only `approved` says what anyone agreed to, and only that is signed.
-    // Best-effort: if custody holds no identity key (the person is not
-    // unlocked), skip gracefully.
-    // Self-issued: the user granting capabilities to an app on their own device,
-    // the case `GrantEnvelope::expires_at` documents `None` for; revocation is
-    // the control, enforced on every access. When the consent prompt lets a
-    // person choose *once* or *while open*, that choice replaces this default and
-    // flows through `set_lifetime` below (TASK-a-grant-cannot-be-once-or-while-open).
-    let install_lifetime = GrantLifetime::UntilRevoked;
-    if let Some(envelope) = build_signed_envelope(
-        base,
-        user_id,
-        &app_id,
-        approved.grants().to_vec(),
-        secrets,
-        install_lifetime,
-    ) {
+    if let Some(envelope) = envelope {
         if let Err(e) = grant_db::store_envelope(user_db.as_ref(), &app_id, &envelope).await {
             tracing::warn!(%app_id, "failed to store grant envelope: {e}");
         }
@@ -1931,8 +1930,6 @@ pub async fn app_install(
         {
             tracing::warn!(%app_id, "failed to record grant lifetime: {e}");
         }
-    } else {
-        tracing::debug!(%app_id, %user_id, "identity key not available; skipping GrantEnvelope");
     }
 
     tracing::info!(%app_id, %version, "app installed");
@@ -1989,9 +1986,8 @@ pub async fn app_verify(
 }
 
 /// The user's root DID: the `did:kel` AID from the local KEL (RFC-0038 8c). Every
-/// identity `create_user` mints has an inception; `None` if the KEL is absent. The
-/// KEL's seq-0 key-state is the identity key, so the AID resolves (via
-/// `KelResolver`) to exactly the key that signs the envelope.
+/// identity `create_user` mints has an inception, and a join takes the log it is of;
+/// `None` if the KEL is absent.
 fn user_root_did(base: &Path, user_id: &str) -> Option<Did> {
     kotton_identity::kel_store::load_chain(base, user_id)
         .ok()
@@ -2109,10 +2105,18 @@ fn own_kel_keys(base: &Path, user_id: Option<&str>) -> Vec<(String, [u8; 32])> {
     }
 }
 
-/// Build and sign a self-issued `GrantEnvelope` for `app_id`.
+/// The person's identifier and their device key here, for the runner to check their grants to
+/// apps by ([`RunnerInput::own_device_key`]). `None` for nobody, and where their key does not
+/// read now or no log names them.
+fn own_device_key(host: &dyn AppHost, base: &Path, user_id: Option<&str>) -> Option<(String, [u8; 32])> {
+    let uid = user_id?;
+    Some((user_root_did(base, uid)?.to_string(), host.device_public_key(uid)?))
+}
+
+/// Build a self-issued `GrantEnvelope` for `app_id`, and have the host sign it.
 ///
-/// Reads the user's identity signing key from custody, resolves the DID
-/// (`user_root_did`), and produces a signed envelope with the given `lifetime`.
+/// Resolves the DID (`user_root_did`), and has the person's device key on this device sign the
+/// envelope with the given `lifetime` ([`AppHost::sign_app_grant`]).
 ///
 /// The lifetime is a parameter rather than a literal because an install
 /// envelope is signed once and **never re-issued**. A TTL on a grant nothing
@@ -2126,22 +2130,15 @@ fn own_kel_keys(base: &Path, user_id: Option<&str>) -> Vec<(String, [u8; 32])> {
 /// it is why the lifetime being a parameter earns its keep rather than merely
 /// being tidy.
 ///
-/// Returns `None` if custody holds no identity key: the person is not unlocked.
+/// Returns `None` if nothing signs it: the person is not unlocked here.
 pub fn build_signed_envelope(
+    host: &dyn AppHost,
     base: &Path,
     user_id: &str,
     app_id: &str,
     grants: Vec<CapabilityGrant>,
-    secrets: &dyn SecretsStore,
     lifetime: GrantLifetime,
 ) -> Option<GrantEnvelope> {
-    // Retrieve the identity signing key scalar from custody.
-    let hex_key = secrets
-        .get_secret(&kdf_labels::identity_signing_key(user_id))
-        .ok()??;
-    let key_bytes: [u8; 32] = hex::decode(&hex_key).ok()?.try_into().ok()?;
-    let signing_key = ed25519_dalek::SigningKey::from_bytes(&key_bytes);
-
     // The user's root DID is their did:kel AID.
     let user_did = user_root_did(base, user_id)?;
 
@@ -2159,7 +2156,7 @@ pub fn build_signed_envelope(
 
     let expires_at = lifetime.expires_at(now_secs);
 
-    let mut envelope = GrantEnvelope {
+    let envelope = GrantEnvelope {
         id: Uuid::new_v4().to_string(),
         issuer_did: user_did,
         subject_did,
@@ -2170,14 +2167,11 @@ pub fn build_signed_envelope(
         // The parameter this function used to take and discard as `_app_id`.
         app_id: Some(app_id.to_string()),
         issuer_signature: String::new(),
+        log_event: None,
     };
-
-    // Sign over the canonical JSON (issuer_signature excluded from digest).
-    let canonical = envelope.canonical_json().ok()?;
-    let sig = signing_key.sign(canonical.as_bytes());
-    envelope.issuer_signature = URL_SAFE_NO_PAD.encode(sig.to_bytes());
-
-    Some(envelope)
+    host.sign_app_grant(user_id, envelope)
+        .inspect_err(|e| tracing::warn!(%app_id, "a grant was not signed: {e}"))
+        .ok()
 }
 
 // ── The powerbox: the file the person picked ─────────────────────────────────
@@ -2248,12 +2242,12 @@ pub const NOTICE_ARG: &str = "notice";
 /// Returns the VFS path that was handed over, for the log; `None` when nothing
 /// was minted.
 async fn hand_over_picked_file(
+    host: &dyn AppHost,
     user_db: &Arc<SqlitePool>,
     base: &Path,
     user_id: &str,
     app_id: &str,
     launch_args: &mut Vec<(String, String)>,
-    secrets: &dyn SecretsStore,
     // The person's own tree, which is where their files are: the sealed store,
     // as the host answers it. `None` hands nothing over.
     tree: Option<&dyn PersonalTree>,
@@ -2315,11 +2309,11 @@ async fn hand_over_picked_file(
         CapabilityGrant::vfs(CapabilityKind::Write, vfs_path.clone()),
     ];
     let Some(envelope) = build_signed_envelope(
+        host,
         base,
         user_id,
         app_id,
         grants,
-        secrets,
         GrantLifetime::WhileOpen,
     ) else {
         tracing::warn!(%app_id, "apps.launch: could not sign the hand-off grant; nothing handed over");
@@ -2357,12 +2351,12 @@ async fn hand_over_picked_file(
 /// after one launch. Best-effort: a failure here leaves the app with no usable
 /// envelope, which denies rather than grants.
 async fn rebind_legacy_envelopes(
+    host: &dyn AppHost,
     user_db: &Arc<SqlitePool>,
     base: &Path,
     user_id: &str,
     app_id: &str,
     approved: &[CapabilityGrant],
-    secrets: &dyn SecretsStore,
 ) {
     let stored = match grant_db::get_envelopes_for_app(user_db, app_id).await {
         Ok(v) => v,
@@ -2390,11 +2384,11 @@ async fn rebind_legacy_envelopes(
         return;
     }
     if let Some(envelope) = build_signed_envelope(
+        host,
         base,
         user_id,
         app_id,
         approved.to_vec(),
-        secrets,
         GrantLifetime::UntilRevoked,
     ) {
         if let Err(e) = grant_db::store_envelope(user_db.as_ref(), app_id, &envelope).await {
@@ -2733,7 +2727,7 @@ async fn prepare_launch(
     // another app asks for gives nothing and is not recorded as the first: the app opens with what
     // it holds. An installed app is given nothing here: what it holds is what its person approved.
     if let (Some(_), Some(uid), true) = (&body.ships_in, user_id.as_deref(), asked_by.is_the_person()) {
-        give_at_first_opening(user_db, base, uid, &manifest, host.secrets()).await?;
+        give_at_first_opening(host, user_db, base, uid, &manifest).await?;
     }
 
     // What the user approved at install. Not `manifest.capabilities` — that is
@@ -2756,7 +2750,7 @@ async fn prepare_launch(
     // consent. An app with no recorded approval gets nothing, which is the safe
     // direction and the same one `approved_for` already takes.
     if let Some(uid) = user_id.as_deref() {
-        rebind_legacy_envelopes(user_db, base, uid, &app_id, &approved, host.secrets()).await;
+        rebind_legacy_envelopes(host, user_db, base, uid, &app_id, &approved).await;
     }
 
     // **The file the person picked**, if this launch carries one. Before the
@@ -2772,12 +2766,12 @@ async fn prepare_launch(
     if let Some(uid) = user_id.as_deref() {
         let tree = host.personal_tree(uid);
         hand_over_picked_file(
+            host,
             user_db,
             base,
             uid,
             &app_id,
             &mut launch_args,
-            host.secrets(),
             tree.as_deref(),
         )
         .await;
@@ -2841,6 +2835,7 @@ async fn prepare_launch(
         revoked_ids: revoked_ids.into_iter().collect(),
         trusted_issuers: trusted_issuers.into_iter().collect(),
         kel_keys: own_kel_keys(base, user_id.as_deref()),
+        own_device_key: own_device_key(host, base, user_id.as_deref()),
         for_a_person: user_id.is_some(),
         // `kotton:app/roots`, and the calls that say who the person is, are in the desk's
         // world and in no other ([`launch_desk`]).
@@ -2928,6 +2923,7 @@ async fn prepare_desk(
         revoked_ids: vec![],
         trusted_issuers: vec![],
         kel_keys: vec![],
+        own_device_key: None,
         for_a_person: true,
         // `Some`, always: the interface is the world's promise, and a store that cannot
         // list the roots says why in it.
@@ -3362,6 +3358,7 @@ pub async fn app_message(
                 revoked_ids: revoked_ids.clone().into_iter().collect(),
                 trusted_issuers: trusted_issuers.clone().into_iter().collect(),
                 kel_keys: own_kel_keys(base, user_id.as_deref()),
+                own_device_key: own_device_key(host, base, user_id.as_deref()),
                 for_a_person: user_id.is_some(),
                 roots: None,
                 occupant: false,
@@ -3478,6 +3475,7 @@ pub async fn app_message(
         revoked_ids: revoked_ids.into_iter().collect(),
         trusted_issuers: trusted_issuers.into_iter().collect(),
         kel_keys: own_kel_keys(base, user_id.as_deref()),
+        own_device_key: own_device_key(host, base, user_id.as_deref()),
         for_a_person: user_id.is_some(),
         roots: None,
         occupant: false,
@@ -4583,7 +4581,10 @@ mod host_call_tests {
         fn events(&self) -> &Arc<EventBus> {
             unreachable!("not exercised by these tests")
         }
-        fn secrets(&self) -> &dyn SecretsStore {
+        fn sign_app_grant(&self, _: &str, _: GrantEnvelope) -> io::Result<GrantEnvelope> {
+            unreachable!("not exercised by these tests")
+        }
+        fn device_public_key(&self, _: &str) -> Option<[u8; 32]> {
             unreachable!("not exercised by these tests")
         }
         fn runner(&self) -> &Path {
@@ -5094,7 +5095,10 @@ mod host_call_tests {
         fn events(&self) -> &Arc<EventBus> {
             unreachable!("not exercised by these tests")
         }
-        fn secrets(&self) -> &dyn SecretsStore {
+        fn sign_app_grant(&self, _: &str, _: GrantEnvelope) -> io::Result<GrantEnvelope> {
+            unreachable!("not exercised by these tests")
+        }
+        fn device_public_key(&self, _: &str) -> Option<[u8; 32]> {
             unreachable!("not exercised by these tests")
         }
         fn runner(&self) -> &Path {
@@ -5483,7 +5487,6 @@ mod host_call_tests {
 #[cfg(test)]
 mod desk_tests {
     use super::*;
-    use kotton_sys::secret::SecretsResult;
 
     /// The desk's own id, which an installed app may also declare.
     const DESKS_ID: &str = "sh.kotton.shell";
@@ -5511,25 +5514,11 @@ mod desk_tests {
 
     // ── The launch itself ────────────────────────────────────────────────────
 
-    struct NoSecrets;
-
-    impl SecretsStore for NoSecrets {
-        fn get_secret(&self, _k: &str) -> SecretsResult<Option<String>> {
-            Ok(None)
-        }
-        fn set_secret(&self, _k: &str, _v: &str) -> SecretsResult<()> {
-            Ok(())
-        }
-        fn delete_secret(&self, _k: &str) -> SecretsResult<()> {
-            Ok(())
-        }
-    }
-
     /// A host that answers the four questions `app_launch` asks before it spawns, and
     /// hands it a runner that writes down what it was told.
     ///
-    /// `secrets` and `tree` are the two answers a hand-off needs: a key to sign the
-    /// grant with, and the person's tree to say what a path names. A launch with
+    /// `device` and `tree` are the two answers a hand-off needs: the person's device key, to
+    /// sign the grant with, and the person's tree to say what a path names. A launch with
     /// neither hands nothing over.
     ///
     /// `keys_loaded` is whether the person's store holds their keys; `false`
@@ -5539,7 +5528,7 @@ mod desk_tests {
     /// `surfaces` is every surface it was asked to open, close or bring forward, in order.
     struct LaunchHost {
         events: Arc<EventBus>,
-        secrets: Box<dyn SecretsStore>,
+        device: Option<ed25519_dalek::SigningKey>,
         runner: PathBuf,
         shipped_apps: PathBuf,
         tree: Option<Arc<dyn PersonalTree>>,
@@ -5570,8 +5559,12 @@ mod desk_tests {
         fn events(&self) -> &Arc<EventBus> {
             &self.events
         }
-        fn secrets(&self) -> &dyn SecretsStore {
-            self.secrets.as_ref()
+        fn sign_app_grant(&self, _: &str, envelope: GrantEnvelope) -> io::Result<GrantEnvelope> {
+            let device = self.device.as_ref().ok_or_else(|| io::Error::other("no key reads"))?;
+            Ok(kotton_crypto::app_grant::sign(envelope, &[9; 32], device)?)
+        }
+        fn device_public_key(&self, _: &str) -> Option<[u8; 32]> {
+            Some(self.device.as_ref()?.verifying_key().to_bytes())
         }
         fn runner(&self) -> &Path {
             &self.runner
@@ -5645,7 +5638,7 @@ mod desk_tests {
     fn a_host(base: &Path, keys_loaded: bool) -> LaunchHost {
         LaunchHost {
             events: Arc::new(EventBus::with_default_capacity()),
-            secrets: Box::new(OneKey),
+            device: a_device(),
             runner: base.join("no-runner-is-spawned"),
             shipped_apps: base.join("beside/apps"),
             tree: None,
@@ -5829,8 +5822,8 @@ mod desk_tests {
     /// **No app is told who the person is.** Launched for a person with their keys loaded and
     /// an identifier on this device, an app is handed no name and no identifier: no key, and
     /// no argument that holds one. Nothing else its runner is sent holds the person's id
-    /// either, `kel_keys` and `envelopes` excepted, which the runner's process still holds:
-    /// it verifies grants with the one and the grants are the other.
+    /// either, `kel_keys`, `own_device_key` and `envelopes` excepted, which the runner's process
+    /// still holds: it verifies grants with the first two and the grants are the third.
     #[tokio::test]
     async fn no_app_is_handed_the_persons_name_or_identifier() {
         let (tmp, db) = two_apps_installed().await;
@@ -5847,6 +5840,7 @@ mod desk_tests {
             // Excepted: the runner verifies the app's grants with the person's public keys, and
             // both name their identifier.
             sent.kel_keys.clear();
+            sent.own_device_key = None;
             sent.envelopes.clear();
             let sent = serde_json::to_string(&sent).unwrap();
             for word in [OWNER, did.as_str()] {
@@ -5875,27 +5869,10 @@ mod desk_tests {
     /// The person.
     const OWNER: &str = "owner";
 
-    /// A keychain holding one identity signing key, so a grant can be signed.
-    ///
-    /// [`NoSecrets`] answers `None`, which makes `build_signed_envelope` return
-    /// `None` and the mint decline — the right behaviour, and useless for
-    /// testing that the mint happens.
-    struct OneKey;
-
-    impl SecretsStore for OneKey {
-        fn get_secret(&self, k: &str) -> SecretsResult<Option<String>> {
-            if k == kdf_labels::identity_signing_key(OWNER) {
-                Ok(Some(hex::encode([7u8; 32])))
-            } else {
-                Ok(None)
-            }
-        }
-        fn set_secret(&self, _k: &str, _v: &str) -> SecretsResult<()> {
-            Ok(())
-        }
-        fn delete_secret(&self, _k: &str) -> SecretsResult<()> {
-            Ok(())
-        }
+    /// The person's device key, so a grant can be signed. A host with none signs nothing, and
+    /// the mint declines: the right behaviour, and useless for testing that the mint happens.
+    fn a_device() -> Option<ed25519_dalek::SigningKey> {
+        Some(ed25519_dalek::SigningKey::from_bytes(&[7; 32]))
     }
 
     /// A base directory with this person's VFS in it, holding `at` and a
@@ -6003,7 +5980,7 @@ mod desk_tests {
         let db = grant_tables().await;
         let mut args = vec![("path".to_owned(), "/photos/trip-notes.md".to_owned())];
         assert!(
-            hand_over_picked_file(&db, tmp.path(), OWNER, EDITOR, &mut args, &OneKey, None)
+            hand_over_picked_file(&a_host(tmp.path(), true), &db, tmp.path(), OWNER, EDITOR, &mut args, None)
                 .await
                 .is_none()
         );
@@ -6094,7 +6071,7 @@ desc    = "The folder this editor reads and saves files in."
             ("theme".to_owned(), "light".to_owned()),
         ];
 
-        let handed = hand_over_picked_file(&db, tmp.path(), OWNER, EDITOR, &mut args, &OneKey, Some(&SeededTree(tmp.path().to_path_buf())))
+        let handed = hand_over_picked_file(&a_host(tmp.path(), true), &db, tmp.path(), OWNER, EDITOR, &mut args, Some(&SeededTree(tmp.path().to_path_buf())))
             .await
             .expect("the person picked a file of theirs, so it is handed over");
         assert_eq!(handed, "/photos/trip-notes.md");
@@ -6202,7 +6179,7 @@ desc    = "The folder this editor reads and saves files in."
         ] {
             let mut args = vec![("path".to_owned(), asked.to_owned())];
             let handed =
-                hand_over_picked_file(&db, tmp.path(), OWNER, EDITOR, &mut args, &OneKey, Some(&SeededTree(tmp.path().to_path_buf()))).await;
+                hand_over_picked_file(&a_host(tmp.path(), true), &db, tmp.path(), OWNER, EDITOR, &mut args, Some(&SeededTree(tmp.path().to_path_buf()))).await;
             assert!(handed.is_none(), "`{asked}` was handed over");
             assert!(
                 args.is_empty(),
@@ -6232,7 +6209,7 @@ desc    = "The folder this editor reads and saves files in."
         let mut args = vec![("theme".to_owned(), "light".to_owned())];
 
         assert!(
-            hand_over_picked_file(&db, tmp.path(), OWNER, EDITOR, &mut args, &OneKey, Some(&SeededTree(tmp.path().to_path_buf())))
+            hand_over_picked_file(&a_host(tmp.path(), true), &db, tmp.path(), OWNER, EDITOR, &mut args, Some(&SeededTree(tmp.path().to_path_buf())))
                 .await
                 .is_none()
         );
@@ -6254,7 +6231,7 @@ desc    = "The folder this editor reads and saves files in."
     ) -> PreparedLaunch {
         let host = LaunchHost {
             events,
-            secrets: Box::new(OneKey),
+            device: a_device(),
             runner: tmp.join("no-runner-is-spawned"),
             shipped_apps: tmp.join("beside/apps"),
             tree: Some(Arc::new(SeededTree(tmp.to_path_buf()))),
@@ -6365,7 +6342,7 @@ desc    = "The folder this editor reads and saves files in."
             pair("path", "/photos/receipts.md"),
             pair("theme", "light"),
         ];
-        let handed = hand_over_picked_file(&db, tmp.path(), OWNER, EDITOR, &mut args, &OneKey, Some(&SeededTree(tmp.path().to_path_buf())))
+        let handed = hand_over_picked_file(&a_host(tmp.path(), true), &db, tmp.path(), OWNER, EDITOR, &mut args, Some(&SeededTree(tmp.path().to_path_buf())))
             .await;
         assert!(handed.is_none(), "{handed:?} was handed over");
         assert_eq!(args, vec![pair("theme", "light")], "a `path` stayed with no grant behind it");
@@ -6485,7 +6462,7 @@ desc    = "The folder this editor reads and saves files in."
         );
         let host = LaunchHost {
             events: Arc::new(EventBus::with_default_capacity()),
-            secrets: Box::new(NoSecrets),
+            device: None,
             runner: tmp.path().join("no-runner-is-spawned"),
             shipped_apps: tmp.path().join("beside/apps"),
             tree: None,
@@ -6995,12 +6972,12 @@ desc    = "The folder this editor reads and saves files in."
             match way {
                 "an approval" => {
                     the_ledger_ships(tmp.path());
-                    give_at(tmp.path(), &db, "/notes", &OneKey).await.expect("given");
+                    give_at(tmp.path(), &db, "/notes", a_device()).await.expect("given");
                 }
                 "a bundle" => {
                     bundle(&db, tmp.path(), "1.0.0", false).await.expect("registered");
                     let grants = vec![CapabilityGrant::vfs(CapabilityKind::Read, "/notes")];
-                    let held = build_signed_envelope(tmp.path(), OWNER, LEDGER, grants, &OneKey, GrantLifetime::UntilRevoked);
+                    let held = build_signed_envelope(&a_host(tmp.path(), true), tmp.path(), OWNER, LEDGER, grants, GrantLifetime::UntilRevoked);
                     grant_db::store_envelope(db.as_ref(), LEDGER, &held.unwrap()).await.unwrap();
                 }
                 _ => {
@@ -7027,12 +7004,12 @@ desc    = "The folder this editor reads and saves files in."
                 "an update" => {
                     let approved = ApprovedCapabilities::approved_by_user(vec![]);
                     let (beside, two) = (tmp.path().join("beside/apps"), ledger("2.0.0", b"two", Some(1)));
-                    let update = app_install(&open, &db, tmp.path(), &beside, OWNER, two, b"two".to_vec(), None, &OneKey, approved);
+                    let update = app_install(&open, &db, tmp.path(), &beside, OWNER, two, b"two".to_vec(), None, approved);
                     update.await.expect("updated");
                 }
                 "an approval" => {
                     let (beside, at) = (tmp.path().join("beside/apps"), vec![("home".to_owned(), "/journal".to_owned())]);
-                    let approve = app_shipped_approve(&open, &db, tmp.path(), &beside, OWNER, LEDGER.into(), vec![], at, &OneKey);
+                    let approve = app_shipped_approve(&open, &db, tmp.path(), &beside, OWNER, LEDGER.into(), vec![], at);
                     approve.await.expect("approved");
                 }
                 "a bundle" => drop(register(&open, &db, LEDGER, tmp.path(), "2.0.0", false).await.expect("registered")),
@@ -7136,7 +7113,7 @@ desc    = "The folder this editor reads and saves files in."
     fn a_host_with(tree: Option<Arc<dyn PersonalTree>>) -> LaunchHost {
         LaunchHost {
             events: Arc::new(EventBus::with_default_capacity()),
-            secrets: Box::new(NoSecrets),
+            device: None,
             runner: PathBuf::from("no-runner-is-spawned"),
             shipped_apps: PathBuf::from("no-app-ships"),
             tree,
@@ -7212,7 +7189,7 @@ desc    = "The folder this editor reads and saves files in."
         let shapes = AppManifest::from_toml(&manifest).unwrap().vfs_shapes();
         let approved = ApprovedCapabilities::from_bindings(&shapes, &[("home".into(), at.into())], vec![]).unwrap();
         let open = nothing_open(base);
-        app_install(&open.of(OWNER), db, base, &base.join("beside/apps"), OWNER, manifest, code.to_vec(), None, &OneKey, approved).await
+        app_install(&open.of(OWNER), db, base, &base.join("beside/apps"), OWNER, manifest, code.to_vec(), None, approved).await
     }
 
     /// Uninstall the ledger, with nothing open.
@@ -7257,12 +7234,37 @@ desc    = "The folder this editor reads and saves files in."
             revoked_ids: vec![],
             trusted_issuers: vec![],
             kel_keys: vec![],
+            own_device_key: None,
             for_a_person: true,
             occupant: false,
             roots: None,
             op: RunnerOp::Message { msg: String::new() },
         };
         PersonalReach::of(LEDGER, Some(OWNER), &run).unwrap()
+    }
+
+    /// **An install for a person whose key does not read is refused, and writes nothing**: over no
+    /// app, and over one installed, whose files, row and grant stand.
+    #[tokio::test]
+    async fn an_install_nothing_signs_is_refused_and_writes_nothing() {
+        let (tmp, db) = a_person_and_their_database().await;
+        let no_key = Open { host: LaunchHost { device: None, ..a_host(tmp.path(), true) }, live: Arc::default() };
+        let none = no_key.of(OWNER);
+        for installed in [false, true] {
+            if installed {
+                install_at(tmp.path(), &db, ledger("1.0.0", b"one", Some(1)), b"one", "/notes").await.expect("her key reads");
+            }
+            let before = (files(tmp.path()), recorded(&db).await);
+            assert_eq!((before.1 .0.len(), before.1 .1.len()), (installed.into(), installed.into()));
+            let manifest = ledger("2.0.0", b"two", Some(1));
+            let asked = AppManifest::from_toml(&manifest).unwrap().capabilities.iter().cloned().collect();
+            let approved = ApprovedCapabilities::approved_by_user(asked);
+            let beside = tmp.path().join("beside/apps");
+            let refused = app_install(&none, &db, tmp.path(), &beside, OWNER, manifest, b"two".to_vec(), None, approved);
+            let why = refused.await.expect_err("nothing signs the grant").to_string();
+            assert!(why.contains("was not installed: your key is not here"), "{why}");
+            assert_eq!((files(tmp.path()), recorded(&db).await), before, "a refused install wrote something");
+        }
     }
 
     /// Install the ledger signed by `first`, then hold that one signed by `second` is refused
@@ -7444,7 +7446,7 @@ desc    = "The folder this editor reads and saves files in."
             bundle(&db, tmp.path(), "1.0.0", dev).await.expect("registered");
             let grants = vec![CapabilityGrant::vfs(CapabilityKind::Read, "/notes")];
             let envelope =
-                build_signed_envelope(tmp.path(), OWNER, LEDGER, grants, &OneKey, GrantLifetime::UntilRevoked).unwrap();
+                build_signed_envelope(&a_host(tmp.path(), true), tmp.path(), OWNER, LEDGER, grants, GrantLifetime::UntilRevoked).unwrap();
             grant_db::store_envelope(db.as_ref(), LEDGER, &envelope).await.unwrap();
             bundle(&db, tmp.path(), "2.0.0", dev).await.expect("registered again");
             let (rows, grants) = recorded(&db).await;
@@ -7508,7 +7510,7 @@ desc    = "The folder this editor reads and saves files in."
         ardb::insert_app(&db, EDITOR, "Editor", "1", "[]", "/x", "t", "", "[]", None).await.unwrap();
         for app_id in [LEDGER, EDITOR] {
             let grants = vec![CapabilityGrant::vfs(CapabilityKind::Read, "/notes")];
-            let envelope = build_signed_envelope(tmp.path(), OWNER, app_id, grants, &OneKey, GrantLifetime::Uses(2)).unwrap();
+            let envelope = build_signed_envelope(&a_host(tmp.path(), true), tmp.path(), OWNER, app_id, grants, GrantLifetime::Uses(2)).unwrap();
             ardb::give_shipped(&db, app_id, &envelope).await.unwrap();
             grant_db::set_lifetime(&db, app_id, &envelope.id, GrantLifetime::Uses(2)).await.unwrap();
             kotton_grant::daemon::db::schema_grants_db::set_grant(&db, app_id, "com.example.entry", true, true, true).await.unwrap();
@@ -7546,9 +7548,10 @@ desc    = "The folder this editor reads and saves files in."
     }
 
     /// Give the ledger that ships what the person approves: to read `at`.
-    async fn give_at(base: &Path, db: &Arc<SqlitePool>, at: &str, secrets: &dyn SecretsStore) -> io::Result<UserResponse> {
+    async fn give_at(base: &Path, db: &Arc<SqlitePool>, at: &str, device: Option<ed25519_dalek::SigningKey>) -> io::Result<UserResponse> {
         let bindings = vec![("home".to_owned(), at.to_owned())];
-        app_shipped_approve(&nothing_open(base).of(OWNER), db, base, &base.join("beside/apps"), OWNER, LEDGER.into(), vec![], bindings, secrets).await
+        let open = Open { host: LaunchHost { device, ..a_host(base, true) }, live: Arc::default() };
+        app_shipped_approve(&open.of(OWNER), db, base, &base.join("beside/apps"), OWNER, LEDGER.into(), vec![], bindings).await
     }
 
     /// **An app that ships opens with no install, and its first opening gives it exactly what its
@@ -7584,7 +7587,7 @@ desc    = "The folder this editor reads and saves files in."
         assert_eq!(recorded(&db).await, given, "a second opening recorded something");
 
         for at in ["/journal", "/diary"] {
-            give_at(tmp.path(), &db, at, &OneKey).await.expect("it is given");
+            give_at(tmp.path(), &db, at, a_device()).await.expect("it is given");
             let (sent, _) = sent_on_launch(tmp.path(), &db, LEDGER, Some(OWNER), true).await;
             assert_eq!((said(sent.approved), sent.envelopes.len()), (reads(at), 1));
             assert_eq!(held().await, Some(reads(at)));
@@ -7604,7 +7607,7 @@ desc    = "The folder this editor reads and saves files in."
     async fn a_first_opening_gives_nothing_back_that_was_given_and_revoked_before_it() {
         let (tmp, db) = a_person_and_their_database().await;
         the_ledger_ships(tmp.path());
-        give_at(tmp.path(), &db, "/journal", &OneKey).await.expect("it is given");
+        give_at(tmp.path(), &db, "/journal", a_device()).await.expect("it is given");
         let envelope = grant_db::get_envelopes_for_app(&db, LEDGER).await.unwrap().remove(0);
         grant_db::revoke_envelope(&db, &envelope.id).await.unwrap();
         let (sent, _) = sent_on_launch(tmp.path(), &db, LEDGER, Some(OWNER), true).await;
@@ -7680,7 +7683,8 @@ desc    = "The folder this editor reads and saves files in."
         let count = "CREATE TABLE stored (id TEXT); CREATE TRIGGER counted AFTER INSERT ON app_grant_envelopes \
                      BEGIN INSERT INTO stored VALUES (NEW.app_id); END";
         sqlx::raw_sql(count).execute(db.as_ref()).await.unwrap();
-        let give = || give_at_first_opening(&db, tmp.path(), OWNER, &manifest, &OneKey);
+        let host = a_host(tmp.path(), true);
+        let give = || give_at_first_opening(&host, &db, tmp.path(), OWNER, &manifest);
         let (one, other) = tokio::join!(give(), give());
         one.and(other).expect("neither opening is refused");
         let stored: Vec<String> = sqlx::query_scalar("SELECT id FROM stored").fetch_all(db.as_ref()).await.unwrap();
@@ -7693,7 +7697,7 @@ desc    = "The folder this editor reads and saves files in."
     async fn a_grant_kept_for_an_app_that_is_not_installed_is_recorded_as_given() {
         let (tmp, db) = a_person_and_their_database().await;
         install_at(tmp.path(), &db, ledger("1.0.0", b"one", None), b"one", "/notes").await.expect("installed");
-        let envelope = build_signed_envelope(tmp.path(), OWNER, EDITOR, vec![], &OneKey, GrantLifetime::UntilRevoked).unwrap();
+        let envelope = build_signed_envelope(&a_host(tmp.path(), true), tmp.path(), OWNER, EDITOR, vec![], GrantLifetime::UntilRevoked).unwrap();
         grant_db::store_envelope(db.as_ref(), EDITOR, &envelope).await.unwrap();
         let migration = include_str!("../../../kuserd/migrations_user/0015_shipped_apps_given.sql");
         sqlx::raw_sql(migration).execute(db.as_ref()).await.unwrap();
@@ -7716,7 +7720,7 @@ desc    = "The folder this editor reads and saves files in."
         let kept = format!("{app}\"schema.read\" = [\"{kept}\"]\n");
         let good = std::fs::read_to_string(&manifest).unwrap();
 
-        let no_key = || LaunchHost { secrets: Box::new(NoSecrets), ..a_host(tmp.path(), true) };
+        let no_key = || LaunchHost { device: None, ..a_host(tmp.path(), true) };
         let any = || a_host(tmp.path(), true);
         for (toml, host, stuck, why) in [
             (&twice, any(), false, "opening refused: the manifest of"),
@@ -7754,7 +7758,7 @@ desc    = "The folder this editor reads and saves files in."
         std::fs::remove_dir_all(tmp.path().join("beside")).unwrap();
         let nothing = ApprovedCapabilities::approved_by_user(vec![]);
         let (beside, manifest) = (tmp.path().join("beside/apps"), ledger("1.0.0", b"one", None));
-        app_install(&none, &db, tmp.path(), &beside, OWNER, manifest, b"one".to_vec(), None, &OneKey, nothing).await.expect("installed");
+        app_install(&none, &db, tmp.path(), &beside, OWNER, manifest, b"one".to_vec(), None, nothing).await.expect("installed");
         let before = recorded(&db).await;
         let (sent, _) = sent_on_launch(tmp.path(), &db, LEDGER, Some(OWNER), true).await;
         assert!(sent.approved.is_empty() && sent.envelopes.iter().all(|e| e.grants.is_empty()), "{sent:?}");
@@ -7772,13 +7776,13 @@ desc    = "The folder this editor reads and saves files in."
         a_chain_for_the_person(tmp.path());
         let dir = the_ledger_ships(tmp.path());
         let shipped_apps = tmp.path().join("beside/apps");
-        give_at(tmp.path(), &db, "/notes", &OneKey).await.expect("it is given");
+        give_at(tmp.path(), &db, "/notes", a_device()).await.expect("it is given");
         let before = recorded(&db).await;
 
         let wider = vec![CapabilityGrant::action(CapabilityTarget::AppLaunch)];
-        let refused = app_shipped_approve(&none, &db, tmp.path(), &shipped_apps, OWNER, LEDGER.into(), wider, vec![], &OneKey);
+        let refused = app_shipped_approve(&none, &db, tmp.path(), &shipped_apps, OWNER, LEDGER.into(), wider, vec![]);
         assert!(refused.await.unwrap_err().to_string().contains("never declared"));
-        let unsigned = give_at(tmp.path(), &db, "/journal", &NoSecrets).await.unwrap_err();
+        let unsigned = give_at(tmp.path(), &db, "/journal", None).await.unwrap_err();
         assert!(unsigned.to_string().contains("your key is not here"), "{unsigned}");
         assert_eq!(recorded(&db).await, before, "a refused approval changed what it holds");
 
@@ -7828,7 +7832,7 @@ desc    = "The folder this editor reads and saves files in."
 
         let (host, live) = (a_host(tmp.path(), true), Arc::new(LiveInstances::default()));
         let (desk, app) = (Started::new(DESK, Some(OWNER)), Started::new(EDITOR, Some(OWNER)));
-        let mut refusals = vec![give_at(tmp.path(), &db, "/journal", &OneKey).await.unwrap_err()];
+        let mut refusals = vec![give_at(tmp.path(), &db, "/journal", a_device()).await.unwrap_err()];
         for asked_by in [AskedBy::Terminal, AskedBy::App(&app), AskedBy::Desk(&desk)] {
             refusals.push(ask_for(LEDGER, &host, (tmp.path(), &db), &live, vec![], OWNER, asked_by).await.unwrap_err());
         }
@@ -8125,6 +8129,7 @@ mod unconfinable_runner_tests {
             revoked_ids: vec![],
             trusted_issuers: vec![],
             kel_keys: vec![],
+            own_device_key: None,
             for_a_person: false,
             occupant: false,
             roots: None,
@@ -8242,6 +8247,7 @@ mod files_call_tests {
             revoked_ids: vec![],
             trusted_issuers: vec![],
             kel_keys: vec![],
+            own_device_key: None,
             for_a_person: true,
             occupant: false,
             roots: None,
@@ -8260,6 +8266,7 @@ mod files_call_tests {
             expires_at: None,
             app_id: app.map(str::to_string),
             issuer_signature: String::new(),
+            log_event: None,
         }
     }
 

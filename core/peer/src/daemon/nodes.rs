@@ -395,6 +395,7 @@ pub async fn pair_node_ephemeral(
         // app binding does not apply.
         app_id: None,
         issuer_signature: hex::encode(&issuer_signature),
+        log_event: None,
     };
 
     let grant_json = serde_json::to_string(&grant).map_err(json_err)?;

@@ -52,6 +52,7 @@ fn loads_an_app_and_answers(on_the_image: impl FnOnce(&Path) -> Profile) {
         revoked_ids: vec![],
         trusted_issuers: vec![],
         kel_keys: vec![],
+        own_device_key: None,
         for_a_person: false,
         occupant: false,
         roots: None,

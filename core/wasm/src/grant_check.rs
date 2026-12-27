@@ -13,7 +13,8 @@
 //! 2. it has not expired;
 //! 3. it is not revoked;
 //! 4. it was issued to this app, by the `app_id` inside what was signed;
-//! 5. its issuer's key signed it;
+//! 5. its issuer's key signed it, or, for a grant the person issued to themselves, their device
+//!    key on this device did, under the tag of an app's grant;
 //! 6. it is not scoped to one device: the runner is not told which device it is on, so it
 //!    cannot say that a scoped envelope is for this one;
 //! 7. its issuer is its subject, or an issuer the person trusts.
@@ -69,6 +70,10 @@ pub struct Grants {
     /// The current key of each `did:kel` issuer, which the daemon read from its log. An
     /// issuer that is not here has signed nothing this can check.
     pub kel_keys: HashMap<String, [u8; 32]>,
+    /// The person's identifier and their device key here, which signs their grants to apps on
+    /// this device. Believed for an envelope they issued to themselves, over an app grant's
+    /// tagged message, and for nothing else.
+    pub own_device_key: Option<(String, [u8; 32])>,
 }
 
 impl Grants {
@@ -148,9 +153,15 @@ impl Grants {
         Ok(())
     }
 
-    /// Whether the issuer's key signed the envelope. Anything that does not decode is no
-    /// signature.
+    /// Whether the envelope is signed: by a device over an app grant's tagged message where it
+    /// names an event of the log, and by the issuer's key over its canonical form where it
+    /// names none. Anything that does not decode is no signature.
     fn signature_holds(&self, envelope: &GrantEnvelope) -> bool {
+        if envelope.log_event.is_some() {
+            return self
+                .device_key_for(envelope)
+                .is_some_and(|key| kotton_crypto::app_grant::verify(envelope, &key));
+        }
         let Some(key) = self.issuer_key(envelope) else {
             return false;
         };
@@ -166,6 +177,15 @@ impl Grants {
         };
         key.verify(signed.as_bytes(), &Signature::from_bytes(&signature))
             .is_ok()
+    }
+
+    /// The device key that may have signed `envelope`: the person's here, for a grant they
+    /// issued to themselves.
+    fn device_key_for(&self, envelope: &GrantEnvelope) -> Option<VerifyingKey> {
+        let (person, key) = self.own_device_key.as_ref()?;
+        let theirs = envelope.issuer_did.to_string() == *person
+            && envelope.subject_did == envelope.issuer_did;
+        theirs.then(|| VerifyingKey::from_bytes(key).ok()).flatten()
     }
 
     /// The issuer's key: the one a `did:key` names, or the one the daemon resolved for a
@@ -227,6 +247,7 @@ pub(crate) mod tests {
             expires_at: None,
             app_id: Some(app.into()),
             issuer_signature: String::new(),
+            log_event: None,
         };
         sign(&mut envelope, key);
         envelope
@@ -425,6 +446,62 @@ pub(crate) mod tests {
         )];
         assert_eq!(asked(&grants), Err(GrantDenied::NoMatchingGrant));
         assert_eq!(asked(&Grants::default()), Err(GrantDenied::NoMatchingGrant));
+    }
+
+    /// The person's device key here signs their grants to apps, and no other key does: not
+    /// another person's on this device, nor one of theirs from another device, nor their
+    /// identity's. It signs only a grant they issued to themselves, and only over the tagged
+    /// message.
+    #[test]
+    fn a_grant_is_believed_under_the_persons_device_key_here_and_no_other() {
+        let person = Did::parse("did:kel:zPerson").unwrap();
+        let other = Did::parse("did:kel:zOther").unwrap();
+        let (here, identity) = (key(5), key(6));
+        let made = |issuer: &Did, subject: &Did, device: &SigningKey| {
+            let unsigned = changed(device, |e| {
+                e.issuer_did = issuer.clone();
+                e.subject_did = subject.clone();
+            });
+            kotton_crypto::app_grant::sign(unsigned, &[1; 32], device).unwrap()
+        };
+        let under = |envelope: GrantEnvelope, device: Option<&SigningKey>| {
+            asked(&Grants {
+                own_device_key: device.map(|k| (person.to_string(), *verifying_key(k).as_bytes())),
+                kel_keys: [(person.to_string(), *verifying_key(&identity).as_bytes())].into(),
+                trusted_issuers: [person.to_string(), other.to_string()].into(),
+                ..holding(vec![envelope])
+            })
+        };
+        let bad = Err(GrantDenied::BadSignature { envelope_id: e() });
+
+        let own = made(&person, &person, &here);
+        assert_eq!(under(own.clone(), Some(&here)), Ok(()));
+        assert_eq!(under(own.clone(), None), bad, "no device key was handed over");
+        assert_eq!(under(own.clone(), Some(&key(7))), bad, "the device key here is another now");
+        assert_eq!(under(made(&person, &person, &key(7)), Some(&here)), bad, "a device key not held here");
+        assert_eq!(under(made(&person, &person, &identity), Some(&here)), bad, "the identity's key");
+        assert_eq!(under(made(&other, &other, &key(7)), Some(&here)), bad, "another person's");
+        assert_eq!(under(made(&other, &other, &here), Some(&here)), bad, "for another person");
+        assert_eq!(under(made(&person, &other, &here), Some(&here)), bad, "to another person");
+
+        let mut untagged = own.clone();
+        sign(&mut untagged, &here);
+        assert_eq!(under(untagged.clone(), Some(&here)), bad, "over the canonical form alone");
+        untagged.log_event = None;
+        assert_eq!(under(untagged, Some(&here)), bad, "and naming no event");
+        let other_event = GrantEnvelope { log_event: Some(hex_of(2)), ..own };
+        assert_eq!(under(other_event, Some(&here)), bad);
+
+        let before = changed(&identity, |e| {
+            e.issuer_did = person.clone();
+            e.subject_did = person.clone();
+        });
+        assert_eq!(under(before, Some(&here)), Ok(()), "one their identity's key signed stands");
+    }
+
+    /// The digest of 32 bytes of `byte`, as an envelope names it.
+    fn hex_of(byte: u8) -> String {
+        format!("{byte:02x}").repeat(32)
     }
 
     /// A `did:kel` issuer is checked under the key its log says is current. After a

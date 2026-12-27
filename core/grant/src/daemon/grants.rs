@@ -164,6 +164,7 @@ mod signature_tests {
             expires_at: Some(1_790_000_100),
             app_id: None,
             issuer_signature: String::new(),
+            log_event: None,
         }
     }
 

@@ -580,6 +580,7 @@ mod tests {
             revoked_ids: vec![],
             trusted_issuers: vec![],
             kel_keys: vec![],
+            own_device_key: None,
             for_a_person: false,
             occupant: true,
             roots: None,

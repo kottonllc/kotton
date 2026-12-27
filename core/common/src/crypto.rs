@@ -328,8 +328,8 @@ pub mod kdf_labels {
     /// scalar is stored.
     ///
     /// The value is a lowercase-hex 32-byte scalar.  Written alongside `seed32`
-    /// at account creation/login; deleted at logout.  Used by the daemon to sign
-    /// `GrantEnvelope`s at app-install time without needing the mnemonic.
+    /// at account creation/login; deleted at logout.  A device that joined holds none.
+    /// It signs no grant to an app: the person's device key does.
     pub fn identity_signing_key(user_id: &str) -> String {
         format!("kotton:identity_key:{user_id}")
     }

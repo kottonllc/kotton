@@ -240,6 +240,27 @@ impl DeviceRuntime {
         Some(kotton_crypto::delivery_ack::sign(message_id, from_did, to_did, key.signing_key()))
     }
 
+    /// `envelope`, a grant `user_id` makes to an app on this device, signed under their device
+    /// key here ([`kotton_crypto::app_grant`]), at the latest event of their key log this device
+    /// holds. The key is read and dropped here, and no caller holds it.
+    ///
+    /// It signs a grant to an app and nothing else: one `user_id` issues to themselves, by the
+    /// identifier their log gives them, that names the app. Refused otherwise, and where their
+    /// key does not read now or no log of theirs is held.
+    pub fn sign_app_grant_for(
+        &self,
+        user_id: &str,
+        envelope: kotton_wire::GrantEnvelope,
+    ) -> anyhow::Result<kotton_wire::GrantEnvelope> {
+        let log = kotton_identity::kel_store::load_chain(self.base_dir(), user_id)?;
+        let latest = log.last().ok_or_else(|| anyhow::anyhow!("no key log names this person here"))?;
+        let own = envelope.issuer_did.to_string() == latest.aid.to_string() && envelope.subject_did == envelope.issuer_did;
+        anyhow::ensure!(own && envelope.app_id.is_some(), "not a grant this person makes to an app");
+        let key = self.live_key_of(user_id).ok_or_else(|| anyhow::anyhow!("their device key does not read now"))?;
+        let event = kotton_crypto::kel_verify::digest(latest);
+        Ok(kotton_crypto::app_grant::sign(envelope, &event, key.signing_key())?)
+    }
+
     /// Give the node's own standing, under this machine's key, the handler that serves a
     /// connection admitted under it, wherever it was admitted: the peer listener, a reservation,
     /// a link a carrier hands in and an introduction. Nothing at a node told it holds people
@@ -601,6 +622,50 @@ mod tests {
         assert!(rt.reachability.people().is_empty());
         assert!(!rt.person_leaves("alice"), "nobody stood to leave");
         assert!(!rt.person_leaves("bob"));
+    }
+
+    /// **A person's device signs what they grant an app, and nothing else**, at the latest event
+    /// of their log: not an envelope in another person's name, to another, or that names no
+    /// app; and not once they are locked.
+    #[tokio::test]
+    async fn a_persons_device_signs_their_grants_to_apps_and_nothing_else() {
+        let temp = tempfile::tempdir().unwrap();
+        let rt = runtime(&temp).await;
+        let mut unsigned = Vec::new();
+        for person in ["alice", "bob"] {
+            rt.create_user(person, PASSPHRASE).await.unwrap();
+            let log = kotton_identity::kel_store::load_chain(rt.base_dir(), person).unwrap();
+            let did = kotton_wire::did::Did::parse(&log[0].aid.to_string()).unwrap();
+            unsigned.push(kotton_wire::GrantEnvelope {
+                id: "a grant".into(),
+                issuer_did: did.clone(),
+                subject_did: did,
+                node_did: None,
+                grants: vec![],
+                issued_at: 0,
+                expires_at: None,
+                app_id: Some("com.example.notes".into()),
+                issuer_signature: String::new(),
+                log_event: None,
+            });
+        }
+        let [alices, bobs] = <[_; 2]>::try_from(unsigned).unwrap();
+
+        crate::users::commands::add_recovery_phrase(rt.base_dir(), rt.secrets(), "alice").await.unwrap();
+        let log = kotton_identity::kel_store::load_chain(rt.base_dir(), "alice").unwrap();
+        assert_eq!(log.len(), 2, "the premise: her log has gone on from its inception");
+        let signed = rt.sign_app_grant_for("alice", alices.clone()).unwrap();
+        assert_eq!(signed.log_event, Some(hex::encode(kotton_crypto::kel_verify::digest(&log[1]))));
+        assert!(kotton_crypto::app_grant::verify(&signed, &rt.device_public_key("alice").unwrap()));
+        assert!(!kotton_crypto::app_grant::verify(&signed, &rt.device_public_key("bob").unwrap()));
+
+        let to_bob = kotton_wire::GrantEnvelope { subject_did: bobs.subject_did.clone(), ..alices.clone() };
+        let to_no_app = kotton_wire::GrantEnvelope { app_id: None, ..alices.clone() };
+        for refused in [bobs, to_bob, to_no_app] {
+            assert!(rt.sign_app_grant_for("alice", refused).is_err());
+        }
+        assert!(rt.custody().lock_identity("alice"));
+        assert!(rt.sign_app_grant_for("alice", alices).is_err(), "a locked person's key signed");
     }
 
     /// **A locked person does not stand.** A person with a sealed copy who stood, left and is
