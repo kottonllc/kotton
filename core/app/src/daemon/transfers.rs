@@ -232,7 +232,8 @@ fn in_the_tree(path: &str) -> String {
 
 impl Transfer {
     /// Whether it asks the person where. One that was refused has only the app to tell.
-    #[cfg(test)]
+    // Read by the one case that stands a shell in for a runner, which is built on unix alone.
+    #[cfg(all(test, unix))]
     pub(crate) fn raises_a_dialog(&self) -> bool {
         self.asked.is_some()
     }
