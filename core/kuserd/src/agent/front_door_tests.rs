@@ -207,6 +207,34 @@ async fn ana_in(daemon: &DeviceDaemon, window: &mut Window) -> String {
     daemon.users().ids().remove(0)
 }
 
+/// **An identity made at the window starts with two folders, and one that is deleted stays
+/// deleted** when a daemon started again on the device lets the person in.
+#[tokio::test]
+async fn an_identity_made_at_the_window_has_two_folders_once() {
+    async fn at_the_root(daemon: &DeviceDaemon, ana: &str) -> Vec<(String, bool)> {
+        let store = daemon.users().get(ana).expect("she is resident");
+        let mut listed: Vec<_> =
+            store.list_children("/").await.unwrap().into_iter().map(|child| (child.name, child.is_dir)).collect();
+        listed.sort();
+        listed
+    }
+    let folder = |name: &str| (name.to_owned(), true);
+    let dir = tempfile::tempdir().unwrap();
+    let secrets = Arc::new(kotton_secret::MemorySecrets::new());
+    let (daemon, mut window) = Window::on_with(dir.path(), Arc::clone(&secrets)).await;
+    let ana = ana_in(&daemon, &mut window).await;
+    assert_eq!(at_the_root(&daemon, &ana).await, [folder("Documents"), folder("Photos")]);
+    daemon.users().get(&ana).unwrap().delete_dir("Documents").await.expect("she deletes it");
+    drop((daemon, window));
+
+    let (daemon, mut window) = Window::on_with(dir.path(), secrets).await;
+    let (id, asked) = window.asked().await;
+    assert_eq!(asked, unlock_ana(serde_json::Value::Null));
+    window.answer(id, PromptAnswer::Typed(SecretText::new(PASSPHRASE))).await;
+    assert_eq!(window.asked().await.1, "NoDesk");
+    assert_eq!(at_the_root(&daemon, &ana).await, [folder("Photos")]);
+}
+
 fn unlock_ana(refused: serde_json::Value) -> serde_json::Value {
     serde_json::json!({ "Unlock": { "name": "Ana", "refused": refused } })
 }

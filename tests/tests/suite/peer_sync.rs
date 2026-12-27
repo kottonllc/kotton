@@ -97,7 +97,7 @@ async fn remote_add_kotton_unknown_peer_returns_error() {
 /// no new segment.
 #[derive(Debug, Default, PartialEq, Eq)]
 struct Pushed {
-    /// The person's files, as the loose objects that hold them.
+    /// The person's files and folders, as the loose objects that hold them.
     files: usize,
     /// Index packs: the history log's segments, here the one carrying the claim.
     index_packs: BTreeSet<String>,
@@ -149,12 +149,16 @@ async fn claims(env: &mut TestEnv) -> Vec<serde_json::Value> {
         .expect("query whole-keeper claims")
 }
 
-/// A first pass pushed `files` files, and beside them exactly the history log
+/// The folders a new identity starts with, `Documents` and `Photos`: an object
+/// each, as any folder is, so a first pass pushes them beside the person's files.
+const FIRST_FOLDERS: usize = 2;
+
+/// A first pass pushed `files` files and the [`FIRST_FOLDERS`], and beside them exactly the history log
 /// segment that carries this device's claim: one index pack, one superblock, no
 /// content pack; and alice's store holds that one claim.
 async fn assert_first_pass(env: &mut TestEnv, result: &kotton_wire::remote::SyncResult, files: usize) {
     let p = pushed(result);
-    assert_eq!(p.files, files, "the files pushed: {result:?}");
+    assert_eq!(p.files, files + FIRST_FOLDERS, "the files pushed, and the two folders: {result:?}");
     assert_eq!(p.index_packs.len(), 1, "one index pack, the segment carrying the claim: {result:?}");
     assert_eq!(p.superblocks.len(), 1, "one superblock, the generation that committed it: {result:?}");
     assert_eq!(p.content_packs, 0, "no content pack: nothing packed the files: {result:?}");
@@ -290,7 +294,7 @@ async fn sync_pushes_files_in_subdirectories() {
 /// and the superblock are pushed again: a push does not compare content (it
 /// overwrites remote with local). The `skipped` count is 1, that pack.
 ///
-/// What is pushed is the file and, from the first pass on, the history log
+/// What is pushed is the file, the two folders and, from the first pass on, the history log
 /// segment carrying this device's whole-keeper claim (one index pack, one
 /// superblock; [`assert_first_pass`]). The claim is written once, so the second
 /// pass writes no new segment: it pushes no index pack, and the one superblock
@@ -415,7 +419,7 @@ async fn sync_lww_local_newer_wins() {
 /// filesystem second, then write to backup.  LWW picks backup (remote) because
 /// `remote_ts > local_ts`, and the backing store is updated on both sides.
 ///
-/// No file is pushed. The pass does push the history log segment carrying this
+/// No file is pushed. The pass does push the two folders and the history log segment carrying this
 /// device's whole-keeper claim (one index pack, one superblock;
 /// [`assert_first_pass`]), which the backup does not hold: one index pack,
 /// carrying one row to a remote where no file moves. Its fixed 1 MiB is
@@ -467,7 +471,7 @@ async fn sync_lww_remote_newer_wins() {
         "remote (backup) should have been pulled to local (pulled={})",
         result.pulled
     );
-    // Remote is newer: no file is pushed, only the claim's segment.
+    // Remote is newer: no file is pushed, only the folders and the claim's segment.
     assert_first_pass(&mut env, &result, 0).await;
 
     // Verify local now holds the remote version.
