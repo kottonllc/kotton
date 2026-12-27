@@ -998,6 +998,211 @@ mod keep_tests {
         }
     }
 
+    /// Two devices and the drive between them, with one path written on each
+    /// before either saw the other's write.
+    struct WrittenApart {
+        a: UserStore,
+        b: UserStore,
+        _dirs: [tempfile::TempDir; 3],
+    }
+
+    impl WrittenApart {
+        async fn new() -> Self {
+            Self::after(false).await
+        }
+
+        /// The same, at a path a file was deleted from and put back at before
+        /// where `put_back`.
+        async fn after(put_back: bool) -> Self {
+            let dirs = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
+            let (a, b) = (device(&dirs[0], "did:key:zA"), device(&dirs[1], "did:key:zB"));
+            let the_drive = drive(&dirs[2]);
+            reach(&a, &the_drive, &dirs[2]);
+            reach(&b, &the_drive, &dirs[2]);
+            let both = Self { a, b, _dirs: dirs };
+            both.a.write_file("/n.md", b"base").await.unwrap();
+            if put_back {
+                both.a.delete_file("/n.md").await.unwrap();
+                let id = both.a.deleted_files().await.unwrap().remove(0).id;
+                assert!(both.a.put_back(&[(id, None)]).await.unwrap().is_empty());
+            }
+            both.pass().await;
+            both.a.write_file("/n.md", b"alpha").await.unwrap();
+            pack_mount(&*both.a.get_remote("local").unwrap(), "local").await.unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+            both.b.write_file("/n.md", b"bravo").await.unwrap();
+            both.pass().await;
+            both
+        }
+
+        /// Two passes of each device with the drive, in turn.
+        async fn pass(&self) {
+            for rt in [&self.a, &self.b, &self.a, &self.b] {
+                pack_mount(&*rt.get_remote("local").unwrap(), "local").await.unwrap();
+                rt.sync_mount("local", "drive", None, Outbound::PacksOnly).await.unwrap();
+            }
+        }
+
+        /// A write on each device and the maintenance of an idle one, once
+        /// everything written before is past the window a snapshot keeps.
+        async fn tidy(&self, n: usize) {
+            tokio::time::sleep(std::time::Duration::from_millis(2100)).await;
+            for (rt, name) in [(&self.a, "a"), (&self.b, "b")] {
+                let local = rt.get_remote("local").unwrap();
+                rt.write_file(&format!("/{name}{n}.md"), b"more").await.unwrap();
+                local.pack_loose().await.unwrap();
+                let snapshot = local.snapshot(1, &[]).await.unwrap().unwrap();
+                assert!(snapshot.segments_subsumed > 0, "nothing was past the window");
+                local.compact().await.unwrap();
+            }
+        }
+
+        /// What each device shows at the path and what it holds beside it.
+        async fn seen(&self) -> [(String, Vec<String>); 2] {
+            [Self::on(&self.a).await, Self::on(&self.b).await]
+        }
+
+        async fn on(rt: &UserStore) -> (String, Vec<String>) {
+            let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
+            let mut held = Vec::new();
+            for (path, ids) in rt.file_conflicts().await.unwrap() {
+                let key = format!("files/{path}");
+                for id in ids {
+                    let local = rt.get_remote("local").unwrap();
+                    let kept = text(&local.read_retained(Path::new(&key), &id).await.unwrap());
+                    held.push(if path == "n.md" { kept } else { format!("{path}: {kept}") });
+                }
+            }
+            let shown = rt.read_file("/n.md").await;
+            (shown.map_or("nothing".into(), |bytes| text(&bytes)), held)
+        }
+
+        async fn resolve(rt: &UserStore, keep: Option<&str>) {
+            let (_, ids) = rt.file_conflicts().await.unwrap().remove(0);
+            let id = keep.map(|_| ids[0].as_str());
+            rt.resolve_file_conflict("/n.md", id).await.unwrap();
+        }
+
+        /// What differs from `want` on both devices, now and after each of
+        /// two rounds of passes and maintenance.
+        async fn differs(&self, want: (&str, &[&str])) -> Vec<String> {
+            let mut out = Vec::new();
+            for step in ["at first", "tidied", "passed", "tidied again", "passed again"] {
+                match step {
+                    "tidied" => self.tidy(1).await,
+                    "tidied again" => self.tidy(2).await,
+                    "at first" => {}
+                    _ => self.pass().await,
+                }
+                for ((shown, held), name) in self.seen().await.into_iter().zip(["A", "B"]) {
+                    if shown != want.0 || held != want.1 {
+                        out.push(format!("{step}, on {name}: shows {shown}, holds {held:?}"));
+                    }
+                }
+            }
+            out
+        }
+    }
+
+    /// **What lost a write made apart is held until a person settles it**, on
+    /// both devices, through snapshots of a log past its window, compactions
+    /// and the passes after them, and can be kept on either.
+    #[tokio::test]
+    async fn a_conflict_is_held_through_a_snapshot() {
+        let both = WrittenApart::new().await;
+        let differs = both.differs(("bravo", &["alpha"])).await;
+        assert!(differs.is_empty(), "{differs:#?}");
+        for rt in [&both.a, &both.b] {
+            WrittenApart::resolve(rt, Some("alpha")).await;
+            assert_eq!(WrittenApart::on(rt).await, ("alpha".into(), vec![]));
+        }
+    }
+
+    /// **It is held on a drive that never had what the snapshots folded away**:
+    /// both devices move to an empty one, which gets only what they still have.
+    #[tokio::test]
+    async fn a_conflict_is_held_on_moving_to_another_drive() {
+        let both = WrittenApart::new().await;
+        for n in [1, 2, 3] {
+            both.tidy(n).await;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let empty = drive(&dir);
+        for rt in [&both.a, &both.b] {
+            rt.remove_remote("drive").unwrap();
+            reach(rt, &empty, &dir);
+        }
+        both.pass().await;
+        let differs = both.differs(("bravo", &["alpha"])).await;
+        assert!(differs.is_empty(), "{differs:#?}");
+    }
+
+    /// **A conflict settled on one device is settled on the other**, by the
+    /// version that was held being kept, and does not come back.
+    #[tokio::test]
+    async fn a_conflict_settled_for_what_was_held_is_settled_on_both() {
+        let both = WrittenApart::new().await;
+        WrittenApart::resolve(&both.a, Some("alpha")).await;
+        both.pass().await;
+        let differs = both.differs(("alpha", &[])).await;
+        assert!(differs.is_empty(), "{differs:#?}");
+    }
+
+    /// The same, by the version shown being kept.
+    #[tokio::test]
+    async fn a_conflict_settled_for_what_is_shown_is_settled_on_both() {
+        let both = WrittenApart::new().await;
+        WrittenApart::resolve(&both.a, None).await;
+        both.pass().await;
+        let differs = both.differs(("bravo", &[])).await;
+        assert!(differs.is_empty(), "{differs:#?}");
+    }
+
+    /// **A choice made while away holds.** The log is folded past it, by the
+    /// window or by a purge of another file, and what was folded reclaimed,
+    /// before the device that made it reaches the drive: what was released is
+    /// listed on neither device, whichever contents were chosen.
+    #[tokio::test]
+    async fn a_choice_folded_into_a_snapshot_before_it_travels_holds() {
+        for purges in [false, true] {
+            for (keep, chosen) in [(None, "bravo"), (Some("alpha"), "alpha")] {
+                let both = WrittenApart::new().await;
+                WrittenApart::resolve(&both.a, keep).await;
+                for n in 10..13 {
+                    if purges {
+                        both.a.write_file("/other.md", b"other").await.unwrap();
+                        both.a.purge_file("/other.md").await.unwrap();
+                        both.a.get_remote("local").unwrap().compact().await.unwrap();
+                    } else {
+                        both.tidy(n).await;
+                    }
+                }
+                both.pass().await;
+                let differs = both.differs((chosen, &[])).await;
+                assert!(differs.is_empty(), "by a purge {purges}, chosen {chosen}: {differs:#?}");
+            }
+        }
+    }
+
+    /// **A choice does not outlive the file.** A conflict is settled on one
+    /// device, and the file deleted on the other once it has seen that: the
+    /// file stays deleted on both and nothing is held, whichever contents
+    /// were chosen, and at a path that was deleted and put back before.
+    #[tokio::test]
+    async fn a_file_deleted_after_its_conflict_was_settled_stays_deleted() {
+        for put_back in [false, true] {
+            for keep in [None, Some("alpha")] {
+                let both = WrittenApart::after(put_back).await;
+                WrittenApart::resolve(&both.a, keep).await;
+                both.pass().await;
+                both.b.delete_file("/n.md").await.unwrap();
+                both.pass().await;
+                let differs = both.differs(("nothing", &[])).await;
+                assert!(differs.is_empty(), "put back {put_back}, keeping {keep:?}: {differs:#?}");
+            }
+        }
+    }
+
     /// A person's store whose reconcile fails, and which is otherwise the store.
     struct ReconcilesNothing(Arc<dyn SyncableStore>);
 
