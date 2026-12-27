@@ -309,10 +309,26 @@ impl kotton_app::daemon::apps::FileSink for StreamedWrite {
             Err(kotton_sys::store::ObjectStorageError::AlreadyExists(_)) => return Ok(false),
             Err(e) => return Err(e.to_string()),
         }
+        self.landed();
+        Ok(true)
+    }
+
+    async fn commit_over(&mut self, expect: &str, keep_replaced: bool) -> Result<Option<String>, String> {
+        let written = match self.sink.commit_over(expect, keep_replaced).await {
+            Ok(written) => written,
+            Err(kotton_sys::store::ObjectStorageError::NotTheContent(_)) => return Ok(None),
+            Err(e) => return Err(e.to_string()),
+        };
+        self.landed();
+        Ok(Some(written))
+    }
+}
+
+impl StreamedWrite {
+    fn landed(&self) {
         if let Some((hand_overs, user_id)) = &self.hand_over {
             hand_overs.landed(user_id);
         }
-        Ok(true)
     }
 }
 
@@ -373,6 +389,13 @@ impl kotton_app::daemon::apps::PersonalTree for DaemonPersonalTree {
         };
         let hand_over = is_a_hand_over(path).then(|| (self.hand_overs.clone(), self.user_id.clone()));
         Ok(Some(Box::new(StreamedWrite { sink, hand_over })))
+    }
+
+    async fn content_id(&self, path: &str) -> Result<Option<String>, String> {
+        if is_the_record_of_what_is_kept(path) {
+            return Ok(None);
+        }
+        self.store.content_id(path).await.map_err(|e| format!("{e:#}"))
     }
 
     /// A packing pass over this device's own store, which is the one that keeps files loose. A pass
@@ -1393,6 +1416,7 @@ mod tests {
     #[tokio::test]
     async fn a_streamed_write_holds_what_a_whole_one_does() {
         use kotton_app::daemon::apps::{PersonalTree as _, BYTES_BETWEEN_PACKS, FILES_BETWEEN_PACKS};
+        use kotton_wire::runner::RunnerPutBackAsk;
         let within = kotton_store::provider::packed::LOOSE_IN_A_PAGE;
         assert_eq!((FILES_BETWEEN_PACKS * 2, BYTES_BETWEEN_PACKS * 2), (within.count, within.bytes));
         let temp = tempfile::tempdir().unwrap();
@@ -1427,6 +1451,30 @@ mod tests {
             assert_eq!(sink.commit().await, Ok(false));
             assert_eq!(tree.read(path, 0, 99).await.unwrap(), b"twelve bytes");
         }
+        // Over the content expected it is written, and what it replaced is kept where that is asked.
+        let first = tree.content_id("/film").await.unwrap().expect("a file is there");
+        let over = |bytes: &'static [u8], expect: String, keep: bool| {
+            let tree = &tree;
+            async move {
+                let mut sink = tree.begin_write("/film").await.unwrap().expect("it streams");
+                sink.push(bytes).await.unwrap();
+                sink.commit_over(&expect, keep).await.unwrap()
+            }
+        };
+        let second = over(b"saved once", first.clone(), true).await.expect("it is what was expected");
+        assert_eq!(tree.content_id("/film").await, Ok(Some(second.clone())));
+        let third = over(b"saved twice", second, false).await.expect("it is what was expected");
+        assert_eq!(over(b"saved late", first, true).await, None);
+        assert_eq!(tree.read("/film", 0, 99).await.unwrap(), b"saved twice");
+        let kept = tree.deleted().await.unwrap();
+        assert_eq!(kept.len(), 1, "{kept:?}");
+        tree.delete("/film").await.unwrap();
+        assert_eq!(over(b"saved after a delete", third, true).await, None);
+        assert_eq!(tree.content_id("/film").await, Ok(None));
+        assert_eq!(tree.put_back(&[RunnerPutBackAsk { id: kept[0].id.clone(), other_name: None }]).await, Ok(vec![]));
+        assert_eq!(tree.read("/film", 0, 99).await.unwrap(), b"twelve bytes");
+        assert_eq!(tree.content_id("/.kept/phone").await, Ok(None));
+
         assert_eq!(tree.write_new("/.kept/phone", b"").await, Err(super::THE_RECORD_IS_KOTTONS.to_string()));
         assert_eq!(tree.write_new("/new", b"bytes").await, Ok(true));
         assert_eq!(tree.read("/new", 0, 99).await.unwrap(), b"bytes");
@@ -1495,11 +1543,13 @@ mod tests {
             assert!(why.contains("cannot bound what a read or a page"), "{why}");
         }
 
-        // Nor does it take a file only where nothing is, whole or streamed, at a free name or not.
+        // Nor does it take a file only where nothing is, or only over one content, whole or
+        // streamed, at a free name or not.
         for path in ["/phone/new", "/phone/film"] {
             let whole = tree.write_new(path, b"new").await.unwrap_err();
             let streamed = tree.begin_write(path).await.err().expect("it is refused");
-            for why in [whole, streamed] {
+            let named = tree.content_id(path).await.unwrap_err();
+            for why in [whole, streamed, named] {
                 assert!(why.contains("is not on this device's own store"), "{why}");
             }
         }

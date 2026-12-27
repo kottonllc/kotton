@@ -382,7 +382,7 @@ impl UserStore {
     /// device's own store, which has no such step.
     pub async fn write_new_file(&self, path: &str, data: &[u8]) -> Result<bool> {
         use kotton_sys::store::ObjectStorageError::AlreadyExists;
-        let local = self.taking_new(path)?;
+        let local = self.on_its_own_store(path)?;
         match local.put_new(std::path::Path::new(&person_key(path)), data).await {
             Ok(()) => Ok(true),
             Err(AlreadyExists(_)) => Ok(false),
@@ -391,17 +391,31 @@ impl UserStore {
     }
 
     /// [`Self::begin_file_write`] for a file that is committed only where
-    /// nothing is (`ObjectSink::commit_new`), refused where
+    /// nothing is (`ObjectSink::commit_new`), or only over the content its
+    /// writer expects there (`ObjectSink::commit_over`), which it names by
+    /// [`Self::content_id`]. What it replaces and keeps is kept as
+    /// [`Self::replace_file`] keeps one. Refused where
     /// [`Self::write_new_file`] is.
     pub async fn begin_new_file_write(&self, path: &str) -> Result<Option<Box<dyn kotton_sys::store::ObjectSink>>> {
-        self.taking_new(path)?;
-        self.begin_file_write(path).await
+        self.on_its_own_store(path)?;
+        let sink = self.begin_file_write(path).await?;
+        let (tell, user_id) = (self.removal_owed.get().cloned(), self.user_id().to_owned());
+        Ok(sink.map(|sink| Box::new(TellsWhatIsOwed { sink, tell, user_id }) as _))
+    }
+
+    /// The content id of the file at `path`, or `None` where no file is
+    /// (`SealedObjectAccess::content_id`). Refused where
+    /// [`Self::write_new_file`] is.
+    pub async fn content_id(&self, path: &str) -> Result<Option<String>> {
+        let id = self.on_its_own_store(path)?.content_id(std::path::Path::new(&person_key(path))).await;
+        id.with_context(|| format!("Failed to look up '{path}'"))
     }
 
     /// This device's own store, where `path` is on it.
-    fn taking_new(&self, path: &str) -> Result<std::sync::Arc<dyn kotton_sys::store::SyncableStore>> {
-        self.keeping(&self.person_door(path))
-            .ok_or_else(|| anyhow!("'{path}' is not on this device's own store, and a new file is written only there"))
+    fn on_its_own_store(&self, path: &str) -> Result<std::sync::Arc<dyn kotton_sys::store::SyncableStore>> {
+        self.keeping(&self.person_door(path)).ok_or_else(|| {
+            anyhow!("'{path}' is not on this device's own store, and a write that looks at what is there first is made only there")
+        })
     }
 
     /// The files deleted from the person's tree and still kept, newest first,
@@ -786,6 +800,36 @@ impl UserStore {
     }
 }
 
+/// A person's file being written as a stream, which says that removal may be
+/// owed once it has replaced one ([`UserStore::removal_owed`]).
+struct TellsWhatIsOwed {
+    sink: Box<dyn kotton_sys::store::ObjectSink>,
+    tell: Option<super::RemovalOwed>,
+    user_id: String,
+}
+
+#[async_trait::async_trait]
+impl kotton_sys::store::ObjectSink for TellsWhatIsOwed {
+    async fn push(&mut self, bytes: &[u8]) -> kotton_sys::store::ObjectStorageResult<()> {
+        self.sink.push(bytes).await
+    }
+
+    async fn commit(&mut self) -> kotton_sys::store::ObjectStorageResult<()> {
+        self.sink.commit().await
+    }
+
+    async fn commit_new(&mut self) -> kotton_sys::store::ObjectStorageResult<()> {
+        self.sink.commit_new().await
+    }
+
+    async fn commit_over(&mut self, expect: &str, keep_replaced: bool) -> kotton_sys::store::ObjectStorageResult<String> {
+        let written = self.sink.commit_over(expect, keep_replaced).await;
+        if let Some(tell) = &self.tell {
+            tell(&self.user_id);
+        }
+        written
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -1777,5 +1821,20 @@ mod tests {
         assert!(store.put_back(&[beside]).await.unwrap().is_empty());
         assert_eq!(store.read_file("/trip/a.md").await.unwrap(), b"imported");
         assert_eq!(store.read_file("/trip/a 2.md").await.unwrap(), b"/trip/a.md");
+
+        // So is what a streamed write over the content expected replaced, and removal is told of.
+        let told = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let tell = Arc::clone(&told);
+        store.on_removal_owed(Arc::new(move |_| {
+            tell.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }));
+        let imported = store.content_id("/trip/a.md").await.unwrap().expect("a file is there");
+        let mut sink = store.begin_new_file_write("/trip/a.md").await.unwrap().expect("it streams");
+        sink.push(b"saved").await.unwrap();
+        let saved = sink.commit_over(&imported, true).await.unwrap();
+        assert_eq!(store.content_id("/trip/a.md").await.unwrap(), Some(saved));
+        assert_eq!(store.read_file("/trip/a.md").await.unwrap(), b"saved");
+        assert_eq!(paths(&store.deleted_files().await.unwrap()), ["trip/a.md"]);
+        assert_eq!(told.load(std::sync::atomic::Ordering::Relaxed), 1);
     }
 }
