@@ -7243,6 +7243,30 @@ desc    = "The folder this editor reads and saves files in."
         PersonalReach::of(LEDGER, Some(OWNER), &run).unwrap()
     }
 
+    /// **An install for a person whose key does not read is refused, and writes nothing**: over no
+    /// app, and over one installed, whose files, row and grant stand.
+    #[tokio::test]
+    async fn an_install_nothing_signs_is_refused_and_writes_nothing() {
+        let (tmp, db) = a_person_and_their_database().await;
+        let no_key = Open { host: LaunchHost { device: None, ..a_host(tmp.path(), true) }, live: Arc::default() };
+        let none = no_key.of(OWNER);
+        for installed in [false, true] {
+            if installed {
+                install_at(tmp.path(), &db, ledger("1.0.0", b"one", Some(1)), b"one", "/notes").await.expect("her key reads");
+            }
+            let before = (files(tmp.path()), recorded(&db).await);
+            assert_eq!((before.1 .0.len(), before.1 .1.len()), (installed.into(), installed.into()));
+            let manifest = ledger("2.0.0", b"two", Some(1));
+            let asked = AppManifest::from_toml(&manifest).unwrap().capabilities.iter().cloned().collect();
+            let approved = ApprovedCapabilities::approved_by_user(asked);
+            let beside = tmp.path().join("beside/apps");
+            let refused = app_install(&none, &db, tmp.path(), &beside, OWNER, manifest, b"two".to_vec(), None, approved);
+            let why = refused.await.expect_err("nothing signs the grant").to_string();
+            assert!(why.contains("was not installed: your key is not here"), "{why}");
+            assert_eq!((files(tmp.path()), recorded(&db).await), before, "a refused install wrote something");
+        }
+    }
+
     /// Install the ledger signed by `first`, then hold that one signed by `second` is refused
     /// over it, and that nothing on disk or in the database changed.
     async fn refused_over(first: Option<u8>, second: Option<u8>) {

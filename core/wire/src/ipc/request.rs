@@ -1660,9 +1660,10 @@ pub enum UserRequest {
     AppInstall {
         /// The user_id on whose behalf the app is being installed.
         ///
-        /// The daemon uses this to look up the user's identity signing key and
-        /// create a self-signed `GrantEnvelope` over `approved` — **not** over
-        /// what the manifest declared.
+        /// The person's device key on this device signs a self-issued
+        /// `GrantEnvelope` over `approved` — **not** over what the manifest
+        /// declared — and the install is refused where that key does not read.
+        /// Empty for an install for no one, which nobody signs.
         user_id: String,
         /// TOML-encoded app manifest (see [`kotton_wasm::AppManifest`]).
         manifest_toml: String,
@@ -1671,8 +1672,8 @@ pub enum UserRequest {
         /// The capabilities a human approved, having been shown them.
         ///
         /// **Required, and required for a reason.** Until 2026-08-30 this field
-        /// did not exist and the daemon signed `manifest.capabilities` with the
-        /// user's identity key, unattended — security-audit finding H2. A prompt
+        /// did not exist and the daemon signed `manifest.capabilities` for the
+        /// user, unattended — security-audit finding H2. A prompt
         /// in one client would not have fixed it: the daemon signed whatever any
         /// caller handed it, so a script, another client, or the AI terminal
         /// calling `AppInstall` directly bypassed the courtesy entirely.

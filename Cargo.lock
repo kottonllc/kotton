@@ -2615,7 +2615,6 @@ dependencies = [
  "kotton-identity",
  "kotton-proc",
  "kotton-schemas",
- "kotton-sys",
  "kotton-wire",
  "serde",
  "serde_json",

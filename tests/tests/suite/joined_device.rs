@@ -330,14 +330,14 @@ async fn a_device_joins_with_a_relay_and_is_reached_over_it() {
 }
 
 /// The files probe as `just test` builds it: its manifest, asking `/Notebook`, and its program.
-fn the_files_probe() -> (String, Vec<u8>) {
+pub(crate) fn the_files_probe() -> (String, Vec<u8>) {
     let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/files-probe/manifest.toml");
     let wasm = std::fs::read(env!("FILES_PROBE_WASM")).expect("the files probe is built, as `just test` builds it");
     (std::fs::read_to_string(manifest).expect("the probe's manifest"), wasm)
 }
 
 /// Launch the probe `app` with `args`, and answer what it said of each file it was told to read.
-async fn read_by(client: &mut kotton::KottonClient, app: &str, args: &[(&str, &str)]) -> std::io::Result<Vec<serde_json::Value>> {
+pub(crate) async fn read_by(client: &mut kotton::KottonClient, app: &str, args: &[(&str, &str)]) -> std::io::Result<Vec<serde_json::Value>> {
     let args = args.iter().map(|(key, value)| (key.to_string(), value.to_string())).collect();
     let launched = client.app_launch(app, args).await?;
     let patch = launched.patches.first().expect("the probe commits its report as it launches");
@@ -393,8 +393,11 @@ async fn an_app_on_a_joined_device_holds_what_its_person_grants_there() {
 
     // Taken back.
     client_n.grant_revoke("alice", &given.id).await.expect("she takes it back");
-    let after = read_by(&mut client_n, SHIPS, &[("read", "today.txt")]).await;
-    assert!(after.as_ref().map_or(true, |read| read.iter().all(|r| r.get("bytes").is_none())), "{after:?}");
+    let refused = read_by(&mut client_n, SHIPS, &[("read", "today.txt")]).await.expect_err("it opened with its grant taken back");
+    assert!(refused.to_string().contains("kotton:app/files"), "it is refused its files, and not for another reason: {refused}");
+    let held = client_n.app_grants(SHIPS).await.expect("what it holds");
+    let [taken] = held.envelopes.as_slice() else { panic!("the refused opening gave it a grant: {:?}", held.envelopes) };
+    assert!(taken.id == given.id && taken.revoked, "{taken:?}");
 
     // An app she approves at the terminal there.
     let cli = Cli::for_env(&joined);
