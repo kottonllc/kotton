@@ -4,7 +4,7 @@
 //! What the person picked is read here and nowhere else, and what lands in the tree is each file's
 //! bytes and its name. A file is there whole under a name nothing had, or is not there.
 
-use super::{numbered, Asked, Copied, Tally, NUMBERS};
+use super::{numbered, Asked, Copied, Tally};
 use crate::daemon::apps::{AppHost, PersonalTree, BYTES_BETWEEN_PACKS, FILES_BETWEEN_PACKS, MAX_FILE_READ};
 use crate::daemon::started::Started;
 use kotton_schemas::{is_one_name, is_the_record_of_what_is_kept};
@@ -14,6 +14,10 @@ use std::fs::{File, OpenOptions};
 use std::io::{self, Read as _, Seek as _};
 use std::path::Path;
 use std::time::SystemTime;
+
+/// How many numbers are tried for a name that is taken. Each asks the store, in a call that the app's
+/// own wait behind.
+const NUMBERS: u32 = 100;
 
 /// Where files are brought to.
 pub(super) struct Landing {
@@ -321,11 +325,14 @@ fn open_itself(path: &Path) -> io::Result<File> {
 #[cfg(test)]
 mod tests {
     use super::super::tests::{holding, Desk, Logged, Open, Tree, APP};
-    use super::super::{transfers_db, Moves, NotShown, Transfer};
+    #[cfg(unix)]
+    use super::super::transfers_db;
+    use super::super::{Moves, NotShown, Transfer};
     use super::*;
     use crate::daemon::apps::PersonalReach;
     use kotton_schemas::{CapabilityGrant, CapabilityKind};
     use kotton_wire::runner::{RunnerTransferAsk, RunnerTransferState, TransferDirection, LEFT_OUT_NAMED};
+    #[cfg(unix)]
     use kotton_wire::ComputerPick;
     use std::path::PathBuf;
     use std::sync::Arc;
@@ -451,6 +458,22 @@ mod tests {
         open.asks(&desk, true, into(&deep)).unwrap().run(&desk, &open.live, None).await;
         assert_eq!(left(&open.outcome().await), [("cc", LeftOutReason::NameNotUsable)]);
         assert_eq!(desk.files.paths(), [format!("{deep}/b")]);
+    }
+
+    /// A name is looked for under so many numbers and no more, and then the file is left out.
+    #[tokio::test]
+    async fn a_name_taken_under_every_number_tried_is_left_out() {
+        for (taken, comes_in) in [(NUMBERS - 1, true), (NUMBERS, false)] {
+            let (_there, picks) = computer(&[("a", b"theirs")]);
+            let there: Vec<_> = (1..=taken).map(|number| format!("/notes/{}", numbered("a", number))).collect();
+            let there: Vec<_> = there.iter().map(|path| (path.as_str(), &b"mine"[..])).collect();
+            let desk = picking(holding(&there), picks);
+            let open = may_write(&desk, "/notes").await;
+            open.asks(&desk, true, into("/notes")).unwrap().run(&desk, &open.live, None).await;
+            let left_out = [("a", LeftOutReason::NameNotUsable)];
+            assert_eq!(left(&open.outcome().await), left_out[usize::from(comes_in)..]);
+            assert_eq!(desk.files.paths().len(), NUMBERS as usize);
+        }
     }
 
     /// A store that takes a file only whole is given one up to what may be held in memory.
@@ -579,7 +602,8 @@ mod tests {
 
     /// **An ask that is refused raises no dialog and says why**: at no act of the person's, outside
     /// the grant or with it for reading alone, into Kotton's own record, into a file, beside another
-    /// transfer, and with the person's files closed. One pick of nothing brings nothing in.
+    /// transfer, and with the person's files closed. One pick of nothing brings nothing in, and nor
+    /// does a dialog that could not be shown, which the app is told in words for the person.
     #[tokio::test]
     async fn an_ask_that_is_refused_raises_no_dialog() {
         let files = || Arc::new(holding(&[("/notes/a", b"a")]));
@@ -605,6 +629,13 @@ mod tests {
         let open = Open::on(&desk).await;
         open.asks(&desk, true, into("/notes")).unwrap().run(&desk, &open.live, None).await;
         assert!(desk.raised.lock().unwrap().is_empty() && open.outcome().await.refused.is_some());
+
+        let open = may_write(&desk, "/notes").await;
+        open.asks(&desk, true, into("/notes")).unwrap().run(&desk, &open.live, None).await;
+        assert_eq!(desk.raised.lock().unwrap().len(), 1);
+        let refused = Some(NotShown::NoPicker.words().to_string());
+        assert_eq!(open.outcome().await, RunnerTransferOutcome { refused, ..Default::default() });
+        assert_eq!(desk.files.paths(), ["/notes/a"]);
 
         let desk = picking(Tree::default(), vec![]);
         let open = may_write(&desk, "/notes").await;

@@ -188,6 +188,7 @@ there is the authority to write: beneath it, for that one transfer. The app is t
 were copied and which were left out and why, by its own names for them, and never where they went.
 The person is told how many files are saved and the names of the first three, in the order the app
 named them: `PickRaise` carries both, the names without their folders and each cut to 64 characters.
+`kuid` draws them on a card of its own beside the dialog, which is not given them.
 So an app that asks for more than three chooses which are named. They are from the daemon's own record of the ask,
 every path of which it held to the grant, and a character that would hide or turn the text is
 replaced. So nothing of a person's is written in the clear without their being told how much.
@@ -227,8 +228,9 @@ was left out by its name alone. This holds the clause *never weaken capability c
 
 **A file comes in beside what is there, and is whole or is not there.** Where a file or a folder has
 the name, it stays as it was and the file that comes in is `name (2)`, or the next number that is
-free. The name is looked for in the step that writes it, which no write of the app's own comes
-between; a write by something else at that moment, another app or a sync, is not held off. A file of
+free. After 100 numbers that are taken, the file is left out. The name is looked for in the step that
+writes it, which no write of the app's own comes between. A write by something else in that instant,
+another app or a sync, is not held off: what it put there is replaced, and is not kept. A file of
 16 MiB or less is one write. One over that is streamed, and nothing is at its name until every byte
 is there; it may be 8 GiB, or 256 MiB in a store that takes a file only whole. What was picked stays
 where it is on the computer.
@@ -428,9 +430,9 @@ grants, where it was. Its first opening is then behind it, whatever was installe
   draws and no file of the daemon's. The daemon's own tests hold the rest: each refusal, each reason a
   file is left out, and that no line of the log says where. On Windows a picked link is refused by
   other calls, which have not been run.
-- Not built: the dialog itself, which is `kotton-compositor`'s to land, so no window opens one yet;
-  bringing in or saving a folder; replacing a file by one that comes in; a count while copying; and a
-  way to stop but closing the window.
+- Not built: a write that takes a name only where nothing is, which would hold off what else writes
+  there as a file comes in; bringing in or saving a folder; replacing a file by one that comes in; a
+  count while copying; and a way to stop but closing the window.
 - An app that is open for a person is raised when it is asked for again, and restored if it was
   minimised; the one that runs goes on, and nothing is started. A file named for an app that is
   already open is not handed to it: its window is raised and the call says that the file was not

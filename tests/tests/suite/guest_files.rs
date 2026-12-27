@@ -842,6 +842,16 @@ async fn a_folder_is_listed_all_the_while_many_files_come_into_it() {
         press(&bringing.window, bringing.surface).await;
     };
     assert_eq!((&over["copied"], &over["left-out-count"]), (&json!(MANY), &json!(0)), "{over}");
+    press(&bringing.window, bringing.surface).await;
+    let after = loop {
+        let report = bringing.reported().await;
+        if report.get("told").is_none() {
+            break report;
+        }
+    };
+    // The folder's own, and as many of the new as the probe asks for at once.
+    let first: Vec<_> = std::iter::once("2026".to_string()).chain((0..99).map(|n| format!("new {n:03}"))).collect();
+    assert_eq!(after["lists"][0]["entries"], json!(first), "it is not listed once they are in");
     assert!(listed > 1, "it was not asked for while they came in");
 }
 
