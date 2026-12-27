@@ -613,7 +613,7 @@ fn holds(folder: &Path, marker: &str) -> bool {
 /// **A person saves copies of their files out to a folder they pick**, through the real runner,
 /// byte for byte. A name taken there stays as it was, and the copy is beside it as `(2)`. Nothing is
 /// written beside the folder, the files are still the person's, and the app is told what came of it
-/// and not where. The window is told what is saved, by how many and the first names. Asked at its launch, which is no act of the person's, or twice in one call, the
+/// and not where. The window is told what is saved, by how many and every name. Asked at its launch, which is no act of the person's, or twice in one call, the
 /// app is refused.
 ///
 /// Where they picked is in no patch of the app's and no file of the daemon's. That no log line has
@@ -631,7 +631,7 @@ async fn copies_are_saved_out_whole_to_the_folder_a_person_picks_and_nowhere_els
 
     let (pressed, raised) = saving.raises().await;
     let id = raised["id"].as_u64().expect("a pick has an id");
-    assert_eq!((&raised["count"], &raised["names"]), (&json!(4), &json!([NOTE, "lake.txt", "2026"])), "{raised}");
+    assert_eq!((&raised["count"], &raised["names"]), (&json!(4), &json!([NOTE, "lake.txt", "2026", "none.txt"])), "{raised}");
     assert_eq!(pressed["asked"][0], Value::Null, "{pressed}");
     assert!(pressed["asked"][1].is_string(), "two asks in one call were taken: {pressed}");
     // One nobody waits on, and one after the pick is answered, move nothing.
