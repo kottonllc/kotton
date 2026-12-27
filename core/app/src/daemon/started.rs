@@ -290,7 +290,8 @@ impl LiveInstances {
     /// End every start of `app_id` for `person`, one that is still starting among them, as
     /// [`Self::end_what_is_over`] ends what it ends, and refuse each that read what it holds
     /// before this ([`Self::start`]). Nothing any of them asked of the person's files is still
-    /// being done when this returns, and each file the app opened outside has ended ([`Opens::end`]).
+    /// being done when this returns, and each file the app opened outside has ended, its last save brought
+    /// back first ([`Opens::take_back`]).
     async fn end_the_app(self: &Arc<Self>, host: &dyn AppHost, app_id: &str, person: Option<&str>) {
         let ended = {
             let mut started = self.started.lock().unwrap();
@@ -301,7 +302,7 @@ impl LiveInstances {
             drop(one.answering.lock().await);
             tracing::info!(%app_id, "a grant of it was taken back, so it ends");
         }
-        self.outside.end(|whose, app| Some(whose) == person && app == app_id).await;
+        self.outside.take_back(|whose, app| Some(whose) == person && app == app_id).await;
     }
 
     /// End each of `ended`, and answer them.

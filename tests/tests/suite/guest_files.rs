@@ -873,8 +873,41 @@ async fn a_file_that_was_not_opened_outside_leaves_no_copy_and_may_be_asked_for_
     asking.holds(&name, b"the last save").await;
 }
 
+/// `name` as the first beside it is named.
+fn beside(name: &str) -> String {
+    let (stem, end) = name.rsplit_once('.').expect("it has an extension");
+    format!("{stem} (2).{end}")
+}
+
+/// **An edit of a file that changed in Kotton while it was open outside is kept beside it**, and so is
+/// each later save, the last one among them. The app is told the name and why.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_edit_outside_of_a_file_changed_meanwhile_is_kept_beside_it() {
+    let name = format!("{GRANTED}/{NOTE}");
+    let mut asking = asking_outside(&name).await;
+    asking.reported().await;
+    let (_, copy) = asking.opens_outside(&name, OutsideAnswer::Started).await;
+    asking.outside(|file| file["state"] == "OutsideState::Open").await;
+    asking.env.client.write_file(USER, &format!("/{name}"), b"from the phone").await.expect("the person's own write");
+    std::fs::write(&copy, "from the program").unwrap();
+    let told = asking.outside(|file| file["saves"] == 1).await;
+    assert_eq!(told["beside"], beside(NOTE), "{told}");
+    assert!(told["trouble"].as_str().is_some_and(|words| words.contains("kept beside it")), "{told}");
+    asking.holds(&beside(&name), b"from the program").await;
+    std::fs::write(&copy, "a second save").unwrap();
+    asking.outside(|file| file["saves"] == 2).await;
+    asking.holds(&beside(&name), b"a second save").await;
+    std::fs::write(&copy, "the last save").unwrap();
+    press(&asking.window, asking.surface).await;
+    asking.outside(|file| file["state"] == "OutsideState::Closed").await;
+    is_gone(&copy).await;
+    asking.holds(&beside(&name), b"the last save").await;
+    asking.holds(&name, b"from the phone").await;
+}
+
 /// **A grant taken back, an uninstall and a lock each end what the app has open outside**, and its copy
-/// is gone: when the first two answer, and at once after the third.
+/// is gone: when the first two answer, and at once after the third. The first two bring the last save
+/// back, beside a file that was changed in Kotton meanwhile.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn what_takes_the_app_or_the_person_away_removes_the_copy() {
     for ends in ["revoke", "uninstall", "lock"] {
@@ -884,6 +917,10 @@ async fn what_takes_the_app_or_the_person_away_removes_the_copy() {
         let (_, copy) = asking.opens_outside(&name, OutsideAnswer::Started).await;
         asking.outside(|file| file["state"] == "OutsideState::Open").await;
         let app_id = asking.app_id.clone();
+        if ends == "uninstall" {
+            asking.env.client.write_file(USER, &format!("/{name}"), b"from the phone").await.expect("the person's own write");
+        }
+        std::fs::write(&copy, "the last save").unwrap();
         match ends {
             "revoke" => {
                 let held = asking.env.client.app_grants(&app_id).await.expect("what it holds");
@@ -898,6 +935,14 @@ async fn what_takes_the_app_or_the_person_away_removes_the_copy() {
             }
         }
         assert!(!copy.exists(), "{ends}: it answered with the copy there");
+        match ends {
+            "revoke" => asking.holds(&name, b"the last save").await,
+            "uninstall" => {
+                asking.holds(&name, b"from the phone").await;
+                asking.holds(&beside(&name), b"the last save").await;
+            }
+            _ => {}
+        }
     }
 }
 

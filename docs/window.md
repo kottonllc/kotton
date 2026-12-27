@@ -323,21 +323,26 @@ own door, as any app's write is, so it is sealed and synced as one. A program th
 another file and renaming it over the copy is brought back the same. The first save keeps the
 file as it was before in Trash, and the later ones of that open keep nothing more.
 
-**A file that changed in Kotton meanwhile is not written over.** A save is taken only over the
-content the open last knew. Where the file holds something else, what was saved stays in the copy, and
-`outside-status` says so in words. The same is said of a save that could not be read or written.
+**A file that changed in Kotton meanwhile is not written over, and the edit is kept beside it.** A save
+goes only over the content the open last knew. Where the file holds something else, or is gone, the save
+is put in the same folder under the next name that nothing has, `letter (2).pdf`, as a file that is
+brought in is. `outside-status` answers that name and says why in words. The open goes on with that
+file: later saves go over it, and beside it again where it was changed too. A save that could not be
+read or written stays in the copy, and is said in words.
 
 **The person says when they are done.** No computer Kotton runs on says that a program closed a file.
 `close-outside` says it for them: the last save is brought back and the copy is removed. An open is
 the app's and outlives its window, so its next start may close it. A last save that cannot come back
 leaves the file open with the reason, and a close after that removes the copy.
 
-**What else ends an open brings nothing back.** A grant of the app taken back ends all that it has open, and
-so do an uninstall, a lock and the daemon's own quit. The copy is removed, and what was saved in the
-last two seconds or so is not in the file. The program may still be running, and what it saves after that
-reaches nothing of Kotton's. A copy the computer will not remove because a program holds it is said as
-one that could not be removed, and is tried again until it goes. At its start, before it serves
-anyone, a daemon removes every copy an earlier one left, and reads none of them.
+**What else ends an open.** A grant of the app taken back ends all that it has open, and so does an
+uninstall. The last save is the person's own, so it is brought back first, and the copy is removed
+before either answers. A lock and the daemon's own quit bring nothing back: the copy is removed, and
+what was saved in the last two seconds or so is not in the file. The program may still be running, and
+what it saves after an end reaches nothing of Kotton's. A copy the computer will not remove because a
+program holds it is said as one that could not be removed, and is tried again until it goes. At its
+start, before it serves anyone, a daemon removes every copy an earlier one left, and reads none of
+them.
 
 ## Before unlock
 
@@ -512,17 +517,17 @@ grants, where it was. Its first opening is then behind it, whatever was installe
 - A file is opened outside, and its saves come back, through a real daemon and the real runner, with a
   test playing the compositor and the program. The integration suite holds that the copy is the file
   byte for byte before the card is answered; that saves in place and by a rename come back; that the
-  version from before is in Trash once after three saves; that a close, a grant taken back, an uninstall and
-  a lock each remove the copy, and so does an answer that nothing was started; that an ask at a message or
-  a launch is refused with no card; and that where the copy was is in nothing the app is told and no
-  file of the daemon's. The daemon's own tests hold each refusal and the two caps, that a file changed
-  meanwhile is not written over, that a copy that is held is tried again, that a start removes what
-  was left without reading it, and that no line of the log says where. On Windows the folder has the
+  version from before is in Trash once after three saves; that where the file changed meanwhile, each save
+  is kept beside it and it stays as it was; that a close, a grant taken back, an uninstall and a lock each
+  remove the copy, the first three with the last save brought back, and so does an answer that nothing was
+  started; that an ask at a message or a launch is refused with no card; and that where the copy was is in
+  nothing the app is told and no file of the daemon's. The daemon's own tests hold each refusal and the two
+  caps, that a file removed meanwhile is not put back, that a copy that is held is tried again, that a start
+  removes what was left without reading it, and that no line of the log says where. On Windows the folder has the
   access its parent gives it and no narrower one, and the copy, the removal and the save have not been run
   there. No test has started a real program.
 - Not built for a file open outside: choosing which program opens it; a last bring-back at a lock;
-  saving an edit under another name where the file had changed; taking away the card of an ask that ended
-  while it was up; and opening a file from a mounted drive.
+  taking away the card of an ask that ended while it was up; and opening a file from a mounted drive.
 - Not built: bringing in or saving a folder; replacing a file by one that comes in; a count while
   copying; and a way to stop but closing the window.
 - An app that is open for a person is raised when it is asked for again, and restored if it was

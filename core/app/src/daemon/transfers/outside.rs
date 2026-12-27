@@ -11,10 +11,13 @@
 //!    copy is removed.
 //! 3. The copy is looked at by its name, so that a program that writes a new file and gives it that
 //!    name is seen as one that writes into the file is. A save that has settled is streamed back over the
-//!    content the open last knew, and over no other. The first keeps what it replaces.
-//! 4. The open ends when the app says that the person is done, and then the last save is brought back
-//!    first; or at a lock, at a quit and when a grant of the app is taken back, and then nothing is
-//!    ([`Opens::end`]). The copy is removed either way, and tried again where a program holds it.
+//!    content the open last knew, and over no other. The first keeps what it replaces. Where the file
+//!    has other content, the save is put beside it under a name nothing has, and the later ones go over
+//!    that file as they went over the first.
+//! 4. The open ends when the app says that the person is done or a grant of the app is taken back, and
+//!    then the last save is brought back first ([`Opens::take_back`]); or at a lock and at a quit, and
+//!    then nothing is ([`Opens::end`]). The copy is removed either way, and tried again where a program
+//!    holds it.
 //!
 //! An open does not end with the app's window. It is kept with every other of the daemon's
 //! ([`Opens`]), by whose it is, which app asked, the mount and the path.
@@ -23,8 +26,8 @@
 //! neither is in a frame to a runner, a line of the log, a `{:?}` or the store.
 
 use super::bringing_in::{reading, Source};
-use super::{in_the_tree, tell_or_say, usable, AppHost, LiveInstances, OccupantHost, PersonalReach, Started};
-use crate::daemon::apps::{FileSink, MAX_FILE_READ};
+use super::{in_the_tree, numbered, tell_or_say, usable, AppHost, LiveInstances, OccupantHost, PersonalReach, Started, NUMBERS};
+use crate::daemon::apps::{FileSink, PersonalTree, MAX_FILE_READ};
 use folder::{Folder, Run, Stamp};
 use kotton_common::LOCAL_MOUNT;
 use kotton_schemas::CapabilityKind;
@@ -51,10 +54,13 @@ const NOT_WRITTEN: &str = "Kotton could not write a copy of this file on the com
 const STOPPED: &str = "Kotton stopped opening this file.";
 const NOT_BROUGHT_BACK: &str = "A save of this file could not be brought back. Save it again, or save a copy somewhere else.";
 const TOO_LARGE_TO_BRING_BACK: &str = "A save of this file is too large to bring back. Save a copy somewhere else.";
-const CHANGED_HERE: &str = "This file was changed or removed in Kotton while it was open in another program, so what you saved there was not \
-                            brought back. Save a copy somewhere else.";
+const KEPT_BESIDE: &str = "This file was changed or removed in Kotton while it was open in another program, so what you save there is kept \
+                           beside it, as a file of its own.";
 const NOT_REMOVED: &str = "Kotton could not remove the copy of this file on this computer: a program is using it. Close it there. Kotton \
                            keeps trying.";
+
+/// How often the last save is read where the copy is written while it is.
+const LAST_TRIES: usize = 5;
 
 /// How often a copy is looked at, and how long each wait is.
 #[derive(Clone, Copy)]
@@ -87,7 +93,9 @@ struct Place {
 enum End {
     /// The person is done: the last save is brought back first.
     Done,
-    /// Their keys closed, the app's grant went, or the daemon ends: nothing more is brought back.
+    /// A grant of the app was taken back: the last save is the person's, and is brought back first.
+    TakenBack,
+    /// Their keys closed, or the daemon ends: nothing more is brought back.
     Over,
 }
 
@@ -134,9 +142,18 @@ impl Opened {
         *self.end.borrow() == Some(End::Over)
     }
 
-    async fn until_over(&self) {
+    fn is_taken_back(&self) -> bool {
+        *self.end.borrow() == Some(End::TakenBack)
+    }
+
+    /// Whether what is not open yet is not to be opened.
+    fn is_stopped(&self) -> bool {
+        self.is_over() || self.is_taken_back()
+    }
+
+    async fn until_stopped(&self) {
         // The sender is `self`'s, so the wait ends by the value alone.
-        let _ = self.end.subscribe().wait_for(|end| *end == Some(End::Over)).await;
+        let _ = self.end.subscribe().wait_for(|end| matches!(end, Some(End::Over | End::TakenBack))).await;
     }
 
     async fn until_it_ends(&self) -> End {
@@ -201,8 +218,8 @@ impl Opens {
     /// Begin the task of `opened`, unless it was ended before.
     fn begin(&self, opened: &Opened) -> bool {
         let _open = self.open.lock().unwrap();
-        opened.begun.store(!opened.is_over(), Ordering::Relaxed);
-        !opened.is_over()
+        opened.begun.store(!opened.is_stopped(), Ordering::Relaxed);
+        !opened.is_stopped()
     }
 
     /// `opened` is over, and nobody waits for it from here on.
@@ -224,21 +241,31 @@ impl Opens {
         true
     }
 
-    /// End every open of `person`'s, or of theirs that `app_id` asked for, that `which` names. The copy
-    /// of each is removed when this returns, or a program holds it and its removal is tried again.
+    /// End every open whose person and app `which` names, with nothing more brought back. The copy of
+    /// each is removed when this returns, or a program holds it and its removal is tried again.
     pub(crate) async fn end(&self, which: impl Fn(&str, &str) -> bool) {
+        self.end_as(End::Over, which).await;
+    }
+
+    /// [`Self::end`], with the last save of each brought back first. That save is the person's own and
+    /// goes where the ones before it went, whatever the app may do from here on.
+    pub(crate) async fn take_back(&self, which: impl Fn(&str, &str) -> bool) {
+        self.end_as(End::TakenBack, which).await;
+    }
+
+    async fn end_as(&self, end: End, which: impl Fn(&str, &str) -> bool) {
         let ending: Vec<_> = {
             let open = self.open.lock().unwrap();
             open.0.iter().flatten().filter(|one| which(&one.place.person, &one.place.app_id)).cloned().collect()
         };
-        self.end_each(ending).await;
+        self.end_each(end, ending).await;
     }
 
-    async fn end_each(&self, ending: Vec<Arc<Opened>>) {
+    async fn end_each(&self, end: End, ending: Vec<Arc<Opened>>) {
         for one in &ending {
             // With the lock [`Self::begin`] takes, so that each has begun, or never does.
             let _open = self.open.lock().unwrap();
-            one.end.send_replace(Some(End::Over));
+            one.end.send_if_modified(|now| *now != Some(End::Over) && now.replace(end) != Some(end));
         }
         for one in ending.iter().filter(|one| one.begun.load(Ordering::Relaxed)) {
             let _ = one.left.subscribe().wait_for(|left| *left).await;
@@ -248,7 +275,7 @@ impl Opens {
     /// [`Self::end`] all of them, and take no more.
     pub(crate) async fn end_all(&self) {
         let ending = self.open.lock().unwrap().0.take();
-        self.end_each(ending.unwrap_or_default()).await;
+        self.end_each(End::Over, ending.unwrap_or_default()).await;
         if let Some(run) = self.run.lock().unwrap().take() {
             run.end();
         }
@@ -413,8 +440,11 @@ struct Opening {
 
 /// What this open last knew of the file, and of the copy.
 struct Known {
-    /// The id of the content in the store. It goes nowhere but back to the store.
-    content: String,
+    /// Where in the tree saves go: the file, or the one beside it that the last save made.
+    at: String,
+    /// The id of the content there. It goes nowhere but back to the store. `None` where it is not known
+    /// to be this open's, and then no save goes over it.
+    content: Option<String>,
     /// Of the bytes both had.
     hash: blake3::Hash,
     /// The copy, as it was when it was last read.
@@ -514,7 +544,7 @@ impl Opening {
         };
         let answer = tokio::select! {
             biased;
-            () = self.opened().until_over() => None,
+            () = self.opened().until_stopped() => None,
             answer = host.surface_open_outside(self.surface, &self.opened().place.path, copy) => Some(answer),
         };
         let why_not = match answer {
@@ -571,7 +601,7 @@ impl Opening {
         let mut hasher = blake3::Hasher::new();
         let mut offset = 0;
         loop {
-            if self.opened().is_over() {
+            if self.opened().is_stopped() {
                 return Err(STOPPED);
             }
             let tree = host.personal_tree(&place.person).ok_or(NOT_READ)?;
@@ -591,7 +621,7 @@ impl Opening {
                 return match tree.content_id(&place.path).await {
                     Ok(Some(now)) if now == content => {
                         drop(copy);
-                        Ok(Known { content, hash: hasher.finalize(), read: folder.stamp().await, unsaved: false })
+                        Ok(Known { at: place.path.clone(), content: Some(content), hash: hasher.finalize(), read: folder.stamp().await, unsaved: false })
                     }
                     _ => Err(NOT_READ),
                 };
@@ -599,8 +629,8 @@ impl Opening {
         }
     }
 
-    /// Bring each save back until the open ends, and answer what the app is to be told of a save that
-    /// did not come back.
+    /// Bring each save back until the open ends, and answer what the app is to be told of where they
+    /// went, or of one that did not come back.
     ///
     /// Where the person is done and the last save cannot come back, the app is told why and the file stays
     /// open, so that the edit is not removed before anybody has heard of it. Where the app has been told
@@ -615,14 +645,10 @@ impl Opening {
                 end = self.opened().until_it_ends() => Some(end),
                 () = tokio::time::sleep(pace.look) => None,
             };
-            let done = match ends {
-                Some(End::Over) => return trouble,
-                Some(End::Done) => true,
-                None => false,
-            };
-            if done {
-                self.wait_for_a_save_under_way(folder).await;
-            } else {
+            if ends == Some(End::Over) {
+                return trouble;
+            }
+            if ends.is_none() {
                 let now = folder.stamp().await.filter(|now| Some(*now) != known.read);
                 let settled = now.zip(seen).is_some_and(|(now, (was, since))| now == was && since.elapsed() >= pace.settled);
                 if !settled {
@@ -632,9 +658,13 @@ impl Opening {
                 seen = None;
             }
             let (was_told, before) = (known.unsaved, self.opened().stands());
-            let not_back = match self.bring_back(host, folder, &mut known).await {
+            let brought = match ends {
+                None => self.bring_back(host, folder, &mut known).await,
+                Some(_) => self.bring_the_last_back(host, folder, &mut known).await,
+            };
+            let not_back = match brought {
                 Ok(()) => None,
-                Err(NotBack::NotNow) if !done => continue,
+                Err(NotBack::NotNow) if ends.is_none() => continue,
                 Err(NotBack::NotNow) => Some(NOT_BROUGHT_BACK),
                 Err(NotBack::For(why)) => Some(why),
             };
@@ -642,18 +672,31 @@ impl Opening {
                 return trouble;
             }
             known.unsaved = not_back.is_some();
-            if done && (not_back.is_none() || was_told) {
-                return not_back;
+            trouble = not_back.or((known.at != self.opened().place.path).then_some(KEPT_BESIDE));
+            if ends == Some(End::TakenBack) || ends == Some(End::Done) && (not_back.is_none() || was_told) {
+                return trouble;
             }
-            trouble = not_back;
             self.opened().becomes(RunnerOutsideState::Open, trouble);
             if self.opened().stands() != before {
                 changed.send_replace(());
             }
-            if done {
+            if ends.is_some() {
                 self.opened().end.send_if_modified(|end| *end == Some(End::Done) && end.take().is_some());
             }
         }
+    }
+
+    /// [`Self::bring_back`] once no save is under way, and again where one began meanwhile.
+    async fn bring_the_last_back(&self, host: &dyn AppHost, folder: &Folder, known: &mut Known) -> Result<(), NotBack> {
+        for _ in 1..LAST_TRIES {
+            self.wait_for_a_save_under_way(folder).await;
+            match self.bring_back(host, folder, known).await {
+                Err(NotBack::NotNow) if !self.opened().is_over() => {}
+                brought => return brought,
+            }
+        }
+        self.wait_for_a_save_under_way(folder).await;
+        self.bring_back(host, folder, known).await
     }
 
     /// Wait until the copy is there and is the same from one look to the next, for as long as a save
@@ -672,11 +715,10 @@ impl Opening {
         }
     }
 
-    /// Write what the copy has now over the content this open last knew, and over no other. Nothing is
-    /// written where the copy has the bytes it had, or is not there.
+    /// Write what the copy has now over the content this open last knew, and over no other: where other
+    /// content is there, or none, it is put beside the file. Nothing is written where the copy has the
+    /// bytes it had, or is not there.
     async fn bring_back(&self, host: &dyn AppHost, folder: &Folder, known: &mut Known) -> Result<(), NotBack> {
-        let failed = |_| NotBack::For(NOT_BROUGHT_BACK);
-        let place = &self.opened().place;
         let Some(stamp) = folder.stamp().await else { return Ok(()) };
         let copy = folder.copy();
         let source = reading(move || Source::open(&copy)).await.map_err(|_| NotBack::NotNow)?;
@@ -684,36 +726,96 @@ impl Opening {
             known.read = Some(stamp);
             return Err(NotBack::For(TOO_LARGE_TO_BRING_BACK));
         }
-        let (mut source, hash) = read_through(self.opened(), source, None).await?;
+        let (source, hash) = read_through(self.opened(), source, None).await?;
+        let brought = if hash == known.hash { Ok(()) } else { self.put(host, source, hash, known).await };
         // Whatever comes of it, these bytes are tried again only when the copy changes or the person is
-        // done.
-        known.read = Some(stamp);
-        if hash == known.hash {
-            return Ok(());
+        // done. Written meanwhile, it is read again once it has settled.
+        if !matches!(brought, Err(NotBack::NotNow)) {
+            known.read = Some(stamp);
         }
-        let tree = host.personal_tree(&place.person).ok_or(NotBack::For(NOT_BROUGHT_BACK))?;
+        brought
+    }
+
+    /// Put the save `source` reads, whose hash is `hash`, over the content last known or beside it.
+    async fn put(&self, host: &dyn AppHost, mut source: Source, hash: blake3::Hash, known: &mut Known) -> Result<(), NotBack> {
+        let place = &self.opened().place;
+        let failed = |_| NotBack::For(NOT_BROUGHT_BACK);
+        let tree = &*host.personal_tree(&place.person).ok_or(NotBack::For(NOT_BROUGHT_BACK))?;
         // Asked first, so that a save that will be refused is not written into the store to find it out.
-        if tree.content_id(&place.path).await.map_err(failed)?.as_ref() != Some(&known.content) {
-            return Err(NotBack::For(CHANGED_HERE));
+        let there = match tree.content_id(&known.at).await {
+            // Nothing asks again after this, so a file that cannot be asked of is not written over.
+            Err(_) if self.opened().is_taken_back() => None,
+            there => there.map_err(failed)?,
+        };
+        if let Some(expect) = there.filter(|there| known.content.as_ref() == Some(there)) {
+            let (back, mut sink) = self.write_at(tree, &known.at, source, hash).await?;
+            source = back;
+            // What the file was when it was opened is kept, and no version this open made.
+            let keep = known.at == place.path && !self.opened().stands().kept_before;
+            let written = match sink.commit_over(&expect, keep).await {
+                Err(_) if self.opened().is_taken_back() => None,
+                written => written.map_err(failed)?,
+            };
+            if let Some(content) = written {
+                let mut stands = self.opened().stands.lock().unwrap();
+                stands.saves += 1;
+                stands.kept_before |= keep && content != expect;
+                (known.content, known.hash) = (Some(content), hash);
+                return Ok(());
+            }
         }
-        let mut sink = tree.begin_write(&place.path).await.map_err(failed)?.ok_or(NotBack::For(NOT_BROUGHT_BACK))?;
+        let (folder, name) = place.path.rsplit_once('/').ok_or(NotBack::For(NOT_BROUGHT_BACK))?;
+        for number in 2..=NUMBERS {
+            let name = numbered(name, number);
+            let at = format!("{folder}/{name}");
+            if tree.kind(&at).await.map_err(failed)?.is_some() {
+                continue;
+            }
+            let (back, mut sink) = self.write_at(tree, &at, source, hash).await?;
+            source = back;
+            // Another may have taken the name since.
+            if sink.commit().await.map_err(failed)? {
+                (known.content, known.hash) = (self.id_of(tree, &at, hash).await, hash);
+                known.at = at;
+                let mut stands = self.opened().stands.lock().unwrap();
+                stands.saves += 1;
+                stands.beside = Some(name);
+                return Ok(());
+            }
+        }
+        Err(NotBack::For(NOT_BROUGHT_BACK))
+    }
+
+    /// Write what `source` reads, whose hash is `hash`, for `path`, to be put there by the sink's commit.
+    async fn write_at(
+        &self,
+        tree: &dyn PersonalTree,
+        path: &str,
+        mut source: Source,
+        hash: blake3::Hash,
+    ) -> Result<(Source, Box<dyn FileSink>), NotBack> {
+        let sink = tree.begin_write(path).await.map_err(|_| NotBack::For(NOT_BROUGHT_BACK))?;
+        let mut sink = sink.ok_or(NotBack::For(NOT_BROUGHT_BACK))?;
         source.again().map_err(|_| NotBack::NotNow)?;
-        let written = read_through(self.opened(), source, Some(&mut *sink)).await;
-        if !matches!(&written, Ok((_, again)) if *again == hash) {
-            // Written meanwhile, so it is read again once it has settled.
-            known.read = None;
-            return Err(written.err().unwrap_or(NotBack::NotNow));
+        let (source, again) = read_through(self.opened(), source, Some(&mut *sink)).await?;
+        if again == hash && !self.opened().is_over() { Ok((source, sink)) } else { Err(NotBack::NotNow) }
+    }
+
+    /// The id of the content at `path`, where it is the bytes whose hash is `hash`: a file put there may
+    /// have been written over before its id is asked for.
+    async fn id_of(&self, tree: &dyn PersonalTree, path: &str, hash: blake3::Hash) -> Option<String> {
+        let id = tree.content_id(path).await.ok()??;
+        let (mut hasher, mut offset) = (blake3::Hasher::new(), 0);
+        while !self.opened().is_over() {
+            let piece = tree.read(path, offset, MAX_FILE_READ as u32).await.ok()?;
+            hasher.update(&piece);
+            offset += piece.len() as u64;
+            if piece.len() < MAX_FILE_READ {
+                let is_it = hasher.finalize() == hash && tree.content_id(path).await.ok()?.as_ref() == Some(&id);
+                return is_it.then_some(id);
+            }
         }
-        if self.opened().is_over() {
-            return Err(NotBack::NotNow);
-        }
-        let keep = !self.opened().stands().kept_before;
-        let content = sink.commit_over(&known.content, keep).await.map_err(failed)?.ok_or(NotBack::For(CHANGED_HERE))?;
-        let mut stands = self.opened().stands.lock().unwrap();
-        stands.saves += 1;
-        stands.kept_before |= content != known.content;
-        (known.content, known.hash) = (content, hash);
-        Ok(())
+        None
     }
 }
 
@@ -1039,31 +1141,105 @@ mod tests {
         }
     }
 
-    /// **A file changed in Kotton while it is open is not written over**, nor one removed there put back.
-    /// The app is told, and an edit that cannot come back is not let go of before the app has been told.
+    /// **A file changed or removed in Kotton while it is open is not written over, and the edit is kept
+    /// beside it**, under the next name nothing has. No later save is lost: each goes over that file, and
+    /// where that one was changed too, beside it again. The app is told the name and why.
     #[tokio::test]
-    async fn a_file_changed_in_kotton_meanwhile_is_not_written_over() {
-        for told_first in [true, false] {
+    async fn an_edit_of_a_file_changed_in_kotton_meanwhile_is_kept_beside_it() {
+        const SECOND: &str = "/notes/letter (2).pdf";
+        const THIRD: &str = "/notes/letter (3).pdf";
+        for removed in [false, true] {
             let writing = Writing::where_they_say(Some(OutsideAnswer::Started)).await;
             let (running, card) = writing.opened(LETTER).await;
-            writing.desk.files.files.lock().unwrap().insert(LETTER.into(), b"from the phone".to_vec());
+            let here = |path: &str, bytes: &[u8]| drop(writing.desk.files.files.lock().unwrap().insert(path.into(), bytes.to_vec()));
+            if removed {
+                writing.desk.files.files.lock().unwrap().remove(LETTER);
+            } else {
+                here(LETTER, b"from the phone");
+            }
             std::fs::write(&card.copy, "from the program").unwrap();
-            if told_first {
-                writing.stands(|file| file.trouble.as_deref() == Some(CHANGED_HERE)).await;
-            }
+            let told = writing.saves(1).await;
+            assert_eq!((told.state, told.beside.as_deref(), told.kept_before), (RunnerOutsideState::Open, Some("letter (2).pdf"), false));
+            assert_eq!(writing.holds(SECOND), b"from the program");
+            assert_eq!(writing.stands(|file| file.trouble.is_some()).await.trouble.as_deref(), Some(KEPT_BESIDE));
+
+            std::fs::write(&card.copy, "a second save").unwrap();
+            writing.saves(2).await;
+            assert_eq!(writing.holds(SECOND), b"a second save");
+
+            here(SECOND, b"from the phone too");
+            std::fs::write(&card.copy, "a third save").unwrap();
             assert!(writing.open.started.done_outside(LETTER));
-            if !told_first {
-                let told = writing.stands(|file| file.trouble.as_deref() == Some(CHANGED_HERE)).await;
-                assert_eq!(told.state, RunnerOutsideState::Open);
-                a_while().await;
-                assert!(card.copy.exists(), "the edit was let go of unsaid");
-                assert!(writing.open.started.done_outside(LETTER));
-            }
             running.await.unwrap();
             let told = writing.stands(|file| file.state == RunnerOutsideState::Closed).await;
-            assert_eq!((told.saves, told.trouble.as_deref()), (0, Some(CHANGED_HERE)));
-            assert_eq!(writing.holds(LETTER), b"from the phone");
+            assert_eq!((told.saves, told.beside.as_deref(), told.trouble.as_deref()), (3, Some("letter (3).pdf"), Some(KEPT_BESIDE)));
+            assert_eq!((writing.holds(SECOND), writing.holds(THIRD)), (b"from the phone too".to_vec(), b"a third save".to_vec()));
+            let left = writing.desk.files.files.lock().unwrap().get(LETTER).cloned();
+            assert_eq!(left, (!removed).then(|| b"from the phone".to_vec()));
             assert_eq!((writing.kept().len(), writing.copies()), (0, 0));
+        }
+    }
+
+    /// A name another takes as the edit is put there is left to it, and the next is tried.
+    #[tokio::test]
+    async fn an_edit_kept_beside_takes_no_name_another_took_first() {
+        let mut writing = Writing::where_they_say(Some(OutsideAnswer::Started)).await;
+        let mut tree = holding(&[(LETTER, b"dear"), ("/notes/letter (2).pdf", b"mine")]);
+        (tree.streams, tree.lands_at) = (true, Some("/notes/letter (3).pdf".into()));
+        writing.desk = Arc::new(Desk { files: Arc::new(tree), opens: Some(OutsideAnswer::Started), ..Default::default() });
+        let (_running, card) = writing.opened(LETTER).await;
+        writing.desk.files.files.lock().unwrap().insert(LETTER.into(), b"from the phone".to_vec());
+        std::fs::write(&card.copy, "from the program").unwrap();
+        assert_eq!(writing.saves(1).await.beside.as_deref(), Some("letter (4).pdf"));
+        let names = ["/notes/letter (2).pdf", "/notes/letter (3).pdf", "/notes/letter (4).pdf"];
+        assert_eq!(names.map(|name| writing.holds(name)), [&b"mine"[..], b"another's", b"from the program"].map(<[u8]>::to_vec));
+        writing.opens.end_all().await;
+    }
+
+    /// An edit that can go nowhere is not let go of before the app has been told: the file stays open, and
+    /// a second word that the person is done closes it.
+    #[tokio::test]
+    async fn an_edit_that_is_not_taken_is_not_let_go_of_unsaid() {
+        let mut writing = Writing::where_they_say(Some(OutsideAnswer::Started)).await;
+        let mut tree = holding(&[(LETTER, b"dear")]);
+        (tree.streams, tree.refuses) = (true, Some(LETTER.into()));
+        writing.desk = Arc::new(Desk { files: Arc::new(tree), opens: Some(OutsideAnswer::Started), ..Default::default() });
+        let (running, card) = writing.opened(LETTER).await;
+        std::fs::write(&card.copy, "dear ana").unwrap();
+        assert!(writing.open.started.done_outside(LETTER));
+        let told = writing.stands(|file| file.trouble.as_deref() == Some(NOT_BROUGHT_BACK)).await;
+        assert_eq!(told.state, RunnerOutsideState::Open);
+        a_while().await;
+        assert!(card.copy.exists(), "the edit was let go of unsaid");
+        assert!(writing.open.started.done_outside(LETTER));
+        running.await.unwrap();
+        assert_eq!((writing.saves(0).await.state, writing.copies()), (RunnerOutsideState::Closed, 0));
+    }
+
+    /// **A grant taken back lets go of no edit**: the last save goes over the file, or beside it where the
+    /// file changed or does not take it, before the copy is removed.
+    #[tokio::test]
+    async fn a_grant_taken_back_brings_the_last_save_back_first() {
+        for (changed, refuses) in [(false, false), (true, false), (false, true)] {
+            let mut writing = Writing::where_they_say(Some(OutsideAnswer::Started)).await;
+            let mut tree = holding(&[(LETTER, b"dear")]);
+            (tree.streams, tree.refuses) = (true, refuses.then(|| LETTER.into()));
+            writing.desk = Arc::new(Desk { files: Arc::new(tree), opens: Some(OutsideAnswer::Started), ..Default::default() });
+            let (running, card) = writing.opened(LETTER).await;
+            if changed {
+                writing.desk.files.files.lock().unwrap().insert(LETTER.into(), b"from the phone".to_vec());
+            }
+            std::fs::write(&card.copy, "a last save").unwrap();
+            let open = OpenApps { host: &*writing.desk, live: &writing.open.live, person: Some("ana") };
+            open.taking_back(APP, async { Ok(()) }).await.unwrap();
+            assert_eq!(writing.copies(), 0);
+            if changed || refuses {
+                assert_eq!(writing.holds("/notes/letter (2).pdf"), b"a last save");
+                assert_eq!(writing.holds(LETTER), if changed { &b"from the phone"[..] } else { b"dear" });
+            } else {
+                assert_eq!((writing.holds(LETTER), writing.kept().len()), (b"a last save".to_vec(), 1));
+            }
+            running.await.unwrap();
         }
     }
 
@@ -1079,17 +1255,18 @@ mod tests {
         std::fs::write(&card.copy, "dear ana").unwrap();
         let told = writing.stands(|file| file.trouble.is_some()).await;
         assert_eq!((told.state, told.trouble.as_deref()), (RunnerOutsideState::Open, Some(NOT_BROUGHT_BACK)));
-        assert_eq!((told.saves, writing.holds(LETTER)), (0, b"dear".to_vec()));
+        assert_eq!((told.saves, writing.holds(LETTER), told.beside), (0, b"dear".to_vec(), None));
         std::fs::write(&card.copy, "dear").unwrap();
         writing.stands(|file| file.trouble.is_none()).await;
         writing.opens.end_all().await;
     }
 
     /// **A lock, a quit and a grant taken back each end an open and remove its copy before they answer**,
-    /// with nothing more brought back: one whose card is up and one whose app has closed among them. The
-    /// open of another app, or of another person's, goes on.
+    /// one whose card is up and one whose app has closed among them. A lock and a quit bring nothing more
+    /// back, and nothing comes back of a file that was not opened. The open of another app, or of another
+    /// person's, goes on.
     #[tokio::test]
-    async fn what_ends_an_open_removes_its_copy_and_brings_nothing_back() {
+    async fn what_ends_an_open_removes_its_copy() {
         #[derive(Debug, Clone, Copy, PartialEq)]
         enum Ends {
             Lock,
@@ -1137,6 +1314,8 @@ mod tests {
                 second.await.unwrap();
                 assert_eq!(writing.holds(LETTER), b"dear", "{what}");
             } else {
+                let last: &[u8] = if answer.is_some() { b"a last save" } else { b"dear" };
+                assert_eq!(writing.holds(LETTER), last, "{what}");
                 writing.opens.end_all().await;
             }
         }
