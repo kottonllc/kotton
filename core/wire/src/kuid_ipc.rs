@@ -255,9 +255,9 @@ pub enum KuidRequest {
     /// time, and a raise while another is open is answered `shown: false`.
     ///
     /// `saving` is there for [`ComputerPick::SaveInto`] and for no other, as `count` and `names`
-    /// beside the other fields. The dialog's title carries the count alone; the names are on a card
-    /// the compositor draws beside it. A copy saved out is in the clear, so the person is told of
-    /// what before they pick.
+    /// beside the other fields. The person is shown every name, on a card the compositor draws before
+    /// the dialog opens; the dialog's title carries the count alone. A copy saved out is in the clear,
+    /// so the person is told of what before they pick.
     PickRaise {
         id: u64,
         handle: SurfaceHandle,
@@ -267,19 +267,18 @@ pub enum KuidRequest {
     },
 }
 
-/// What a person is asked to save copies of, for the compositor to say on its card: *3 files: a.pdf,
-/// b.txt, c.png*.
+/// What a person is asked to save copies of, for the compositor to say on its card: how many files,
+/// and the name of every one.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CopiesAsked {
-    /// How many files.
+    /// How many files, which is how many `names` there are.
     pub count: u32,
-    /// The names of the first [`Self::NAMED`] of them, without their folders.
+    /// The name of each, without its folder, in the order the app named them. As many as one ask may
+    /// name, which the daemon holds to 1024, cross in one frame ([`MAX_KUID_FRAME_LEN`]).
     pub names: Vec<String>,
 }
 
 impl CopiesAsked {
-    /// The most names given.
-    pub const NAMED: usize = 3;
     /// The most characters of a name. One that is longer is cut, and ends in `…`.
     pub const NAME_CHARS: usize = 64;
 
@@ -296,7 +295,7 @@ impl CopiesAsked {
             }
             shown.into_iter().collect()
         };
-        Self { count: paths.len() as u32, names: paths.iter().take(Self::NAMED).map(named).collect() }
+        Self { count: paths.len() as u32, names: paths.iter().map(named).collect() }
     }
 }
 
@@ -805,7 +804,33 @@ mod tests {
         }
     }
 
-    /// A dialog says how many files and the first three names, each without its folder, within
+    /// The person is told of every file, however many: each by its name, in the order asked for.
+    #[test]
+    fn a_dialog_is_told_the_name_of_every_file() {
+        for count in [3, 40, 1024] {
+            // Not in the order of their names, and two in every three share one.
+            let names: Vec<String> = (0..count).rev().map(|n| format!("{}.txt", n - n % 3)).collect();
+            let paths: Vec<String> = names.iter().enumerate().map(|(n, name)| format!("/folder {n}/{name}")).collect();
+            let asked = CopiesAsked::of(&paths);
+            assert_eq!((asked.count as usize, asked.names), (count, names));
+        }
+    }
+
+    /// The most files one ask may name, each with the longest name in the most bytes, are one frame
+    /// with room to spare.
+    #[test]
+    fn every_name_of_the_largest_ask_fits_one_frame() {
+        for widest in ["\u{1f4c4}", "\"", "\\", "\u{1}"] {
+            let saving = CopiesAsked::of(&vec![format!("/{}", widest.repeat(4096 / widest.len())); 1024]);
+            assert!(saving.names.iter().all(|name| name.chars().count() == CopiesAsked::NAME_CHARS));
+            let handle = crate::surface::SurfaceHandle::from_uuid(uuid::Uuid::nil());
+            let raise = KuidRequest::PickRaise { id: u64::MAX, handle, pick: ComputerPick::SaveInto, saving: Some(saving) };
+            let frame = serde_json::to_vec(&raise).unwrap().len();
+            assert!(frame < MAX_KUID_FRAME_LEN / 64, "{widest:?}: {frame} bytes");
+        }
+    }
+
+    /// A dialog says how many files and their names, each without its folder, within
     /// its length, and with nothing in it that hides or turns the text.
     #[test]
     fn a_dialog_is_told_the_first_names_and_how_many() {
@@ -816,7 +841,7 @@ mod tests {
         let paths = ["/a/one.txt", "/b/gpj.\u{202e}exe\n", &format!("/c/{}", "é".repeat(65)), "/d/four"];
         let asked = CopiesAsked::of(&paths.map(str::to_owned));
         assert_eq!(asked.count, 4);
-        assert_eq!(asked.names, ["one.txt", "gpj.\u{fffd}exe\u{fffd}", &format!("{}…", "é".repeat(63))]);
+        assert_eq!(asked.names, ["one.txt", "gpj.\u{fffd}exe\u{fffd}", &format!("{}…", "é".repeat(63)), "four"]);
         let whole = "é".repeat(CopiesAsked::NAME_CHARS);
         assert_eq!(CopiesAsked::of(&[format!("/{whole}")]).names, [whole]);
     }
