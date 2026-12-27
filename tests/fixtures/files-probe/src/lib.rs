@@ -26,12 +26,13 @@ wit_bindgen::generate!({
 
 use std::cell::RefCell;
 
-use kotton::app::files::{preopens, Directory};
+use kotton::app::files::{preopens, Directory, PutBackAsk};
 
 /// The arguments that change something, and `deleted`, which lists what was. `put-back` and
 /// `delete-now` name a deleted file by where it was, and the id is looked up; one that is not
 /// listed is asked for by the name itself. Several are named with a `|` between them, in one
-/// call. `put-back` takes another name after a `>`.
+/// call. In `put-back` each may have another name after a `>`, and what it left is under `left`,
+/// by the names it was asked for.
 const ACTS: [&str; 6] = ["replace", "delete", "delete-dir", "deleted", "put-back", "delete-now"];
 
 /// What the probe was launched with, kept for as long as it runs. An app is told of no event on a
@@ -107,8 +108,21 @@ fn act(directory: &Directory, act: &str, name: &str) -> String {
         "delete-dir" => directory.delete_dir(name),
         "delete-now" => directory.delete_now(&ids_of(directory, name)),
         "put-back" => {
-            let (name, other) = name.split_once('>').map_or((name, None), |(name, other)| (name, Some(other)));
-            directory.put_back(&ids_of(directory, name), other)
+            let named = |ask: &str| match ask.split_once('>') {
+                Some((name, other)) => (name.to_string(), Some(other.to_string())),
+                None => (ask.to_string(), None),
+            };
+            let (names, others): (Vec<String>, Vec<_>) = name.split('|').map(named).unzip();
+            let ids = ids_of(directory, &names.join("|"));
+            let asks = ids.iter().cloned().zip(others).map(|(id, other_name)| PutBackAsk { id, other_name });
+            match directory.put_back(&asks.collect::<Vec<_>>()) {
+                Ok(left) => {
+                    let left: Vec<&String> =
+                        ids.iter().zip(&names).filter(|(id, _)| left.contains(id)).map(|(_, name)| name).collect();
+                    return format!(r#"{{"act":{act:?},"name":{name:?},"left":{left:?}}}"#);
+                }
+                Err(error) => Err(error),
+            }
         }
         _ => match directory.list_deleted(None, ENTRIES) {
             Ok(files) => {

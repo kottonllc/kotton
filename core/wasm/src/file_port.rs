@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use kotton_wire::runner::{
     RunnerDeletedEntry, RunnerDirEntry, RunnerFileVerb, RunnerHostCall, RunnerHostReply,
-    RunnerPathKind,
+    RunnerPathKind, RunnerPutBackAsk,
 };
 use tokio::io::{AsyncRead, AsyncWrite};
 
@@ -54,12 +54,10 @@ pub trait FilePort: Send + Sync {
     /// At most `limit` of the files deleted and still kept, those after the id `after`.
     /// `Err("not found")` when that one is no longer kept.
     async fn list_deleted(&self, after: Option<String>, limit: u32) -> Result<DeletedPage, String>;
-    /// Put deleted files back, all or none; or one, under `other_name` in its folder.
-    /// `Err("already exists: ...")` names a place that is taken, and `Err("not found: ...")` an
-    /// id that is no longer kept.
-    async fn put_back(&self, ids: Vec<String>, other_name: Option<String>) -> Result<(), String>;
-    /// Let go of deleted files for good, all or none. `Err("not found: ...")` names an id that
-    /// is no longer kept.
+    /// Put deleted files back, each at its place or under another name in its folder, and
+    /// answer the ids of those left: the place is taken, or the file is no longer kept.
+    async fn put_back(&self, asks: Vec<RunnerPutBackAsk>) -> Result<Vec<String>, String>;
+    /// Let go of deleted files for good. An id no longer kept is passed over.
     async fn delete_now(&self, ids: Vec<String>) -> Result<(), String>;
 }
 
@@ -168,9 +166,11 @@ where
         }
     }
 
-    async fn put_back(&self, ids: Vec<String>, other_name: Option<String>) -> Result<(), String> {
-        self.done("files.put-back", RunnerFileVerb::PutBack { ids, other_name })
-            .await
+    async fn put_back(&self, asks: Vec<RunnerPutBackAsk>) -> Result<Vec<String>, String> {
+        match self.ask(RunnerFileVerb::PutBack { asks }).await? {
+            RunnerHostReply::FilesLeft { ids } => Ok(ids),
+            other => Err(unrelated_reply("files.put-back", &other)),
+        }
     }
 
     async fn delete_now(&self, ids: Vec<String>) -> Result<(), String> {

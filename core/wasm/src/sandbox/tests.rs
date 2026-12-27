@@ -13,7 +13,7 @@ use kotton_schemas::{CallDirection, CapabilityGrant, MediaDevice, MessageDirecti
 use kotton_wire::runner::{
     RootsUnread, RunnerAdmittedBrowser, RunnerDeletedEntry, RunnerDirEntry, RunnerHostReply,
     RunnerIdentity,
-    RunnerKeeping, RunnerOperatedRelay, RunnerPairedDevice, RunnerPathKind, RunnerRelay,
+    RunnerKeeping, RunnerOperatedRelay, RunnerPairedDevice, RunnerPathKind, RunnerPutBackAsk, RunnerRelay,
     RunnerResidency, RunnerRoot, RunnerRootMember, RunnerRootTarget, RunnerThisDevice, RunnerVault,
 };
 use kotton_wire::{PanelEdge, SurfaceRole, WindowView};
@@ -21,7 +21,7 @@ use wasmtime::component::Resource;
 
 use super::files::DirHandle;
 use super::kotton::app::apps::Host as _;
-use super::kotton::app::files::{Host as _, HostDirectory};
+use super::kotton::app::files::{Host as _, HostDirectory, PutBackAsk};
 use super::kotton::app::roots::{Host as _, HostRoot, Keeping, Residency};
 use super::kotton::app::surface::{Host as _, HostSurface, Size};
 use super::*;
@@ -434,35 +434,34 @@ impl FilePort for Tree {
         let more = from + entries.len() < deleted.len();
         Ok(DeletedPage { entries, more })
     }
-    async fn put_back(&self, ids: Vec<String>, other_name: Option<String>) -> Result<(), String> {
+    async fn put_back(&self, asks: Vec<RunnerPutBackAsk>) -> Result<Vec<String>, String> {
+        self.asked.lock().unwrap().push("put-back".into());
         let mut deleted = self.deleted.lock().unwrap();
         let mut files = self.files.lock().unwrap();
-        let mut places = Vec::new();
-        for id in &ids {
-            let found = deleted.iter().find(|d| d.0 == *id);
-            let was = &found.ok_or(format!("not found: {id}"))?.1;
-            let place = match (&other_name, was.rsplit_once('/')) {
-                (Some(name), Some((folder, _))) => format!("{folder}/{name}"),
-                (Some(name), None) => name.clone(),
-                (None, _) => was.clone(),
+        let mut left = Vec::new();
+        for RunnerPutBackAsk { id, other_name } in asks {
+            let Some(at) = deleted.iter().position(|d| d.0 == id) else {
+                left.push(id);
+                continue;
             };
-            self.asked.lock().unwrap().push(format!("put-back {place}"));
-            if files.contains_key(&format!("/{place}")) {
-                return Err(format!("already exists: {place}"));
+            let was = &deleted[at].1;
+            let place = match (other_name, was.rsplit_once('/')) {
+                (Some(name), Some((folder, _))) => format!("/{folder}/{name}"),
+                (Some(name), None) => format!("/{name}"),
+                (None, _) => format!("/{was}"),
+            };
+            if files.contains_key(&place) {
+                left.push(id);
+                continue;
             }
-            places.push(place);
+            files.insert(place, b"was".to_vec());
+            deleted.remove(at);
         }
-        files.extend(places.into_iter().map(|place| (format!("/{place}"), b"was".to_vec())));
-        deleted.retain(|d| !ids.contains(&d.0));
-        Ok(())
+        Ok(left)
     }
     async fn delete_now(&self, ids: Vec<String>) -> Result<(), String> {
         self.asked.lock().unwrap().push(format!("delete-now {}", ids.join(" ")));
-        let mut deleted = self.deleted.lock().unwrap();
-        if let Some(id) = ids.iter().find(|id| deleted.iter().all(|d| d.0 != **id)) {
-            return Err(format!("not found: {id}"));
-        }
-        deleted.retain(|d| !ids.contains(&d.0));
+        self.deleted.lock().unwrap().retain(|d| !ids.contains(&d.0));
         Ok(())
     }
     async fn delete(&self, path: String) -> Result<(), String> {
@@ -943,6 +942,10 @@ async fn a_folder_is_deleted_and_the_root_of_a_handle_is_not() {
     assert_eq!(again, Err("not found".into()));
 }
 
+fn back(id: &str, other_name: Option<&str>) -> PutBackAsk {
+    PutBackAsk { id: id.into(), other_name: other_name.map(Into::into) }
+}
+
 /// **What was deleted is answered to a handle on the whole tree, and to no other.** Every other is refused in the same words whether or not anything was deleted, and
 /// whatever it asks, and the daemon is not asked.
 #[tokio::test]
@@ -967,12 +970,12 @@ async fn only_a_handle_on_the_whole_tree_reaches_what_was_deleted() {
                 whys.push(listed.err().unwrap());
             }
             for id in ["del-1", "del-2"] {
-                for other in [None, Some("b.md".into()), Some("../b.md".into())] {
-                    whys.push(state.put_back(on(), vec![id.into()], other).await.unwrap_err());
+                for other in [None, Some("b.md"), Some("../b.md")] {
+                    whys.push(state.put_back(on(), vec![back(id, other)]).await.unwrap_err());
                 }
                 whys.push(state.delete_now(on(), vec![id.into()]).await.unwrap_err());
             }
-            whys.push(state.put_back(on(), vec![], None).await.unwrap_err());
+            whys.push(state.put_back(on(), vec![]).await.unwrap_err());
             let many = vec![String::new(); LISTING_MAX as usize + 1];
             whys.push(state.delete_now(on(), many).await.unwrap_err());
             assert!(tree.asked.lock().unwrap().is_empty(), "{grants:?}");
@@ -996,9 +999,9 @@ async fn a_handle_that_reads_the_whole_tree_lists_what_was_deleted_and_no_more()
     let listed = state.list_deleted(lent(&dir), None, 9).await.unwrap();
     assert_eq!(listed[0].name, "a.md");
     tree.asked.lock().unwrap().clear();
-    let back = state.put_back(lent(&dir), vec!["1".into()], None).await;
+    let back = state.put_back(lent(&dir), vec![back("1", None)]).await;
     let gone = state.delete_now(lent(&dir), vec!["1".into()]).await;
-    for refusal in [back, gone] {
+    for refusal in [back.map(|_| ()), gone] {
         assert!(refusal.unwrap_err().starts_with("permission denied"));
     }
     assert!(tree.asked.lock().unwrap().is_empty());
@@ -1053,7 +1056,8 @@ async fn what_was_deleted_is_listed_a_page_at_a_time() {
 }
 
 /// **A deleted file is put back at its place, or beside what is now there under another name,
-/// and never over it.** The other name is one name, so it does not leave the folder.
+/// and never over it.** One that cannot be is left and answered, and the rest go back. The other
+/// name is one name, so it does not leave the folder.
 #[tokio::test]
 async fn a_deleted_file_is_put_back_at_its_place_or_beside_what_is_there() {
     let tree = Tree::holding(&[("/trip/a.md", "written since")]);
@@ -1062,50 +1066,45 @@ async fn a_deleted_file_is_put_back_at_its_place_or_beside_what_is_there() {
     let mut state = over(&tree, "", approved(both("/")));
     let dir = the_one(&mut state).await;
     let on = || lent(&dir);
-    let with_two = || vec!["2".to_string(), "3".into()];
 
-    let one = |id: &str| vec![id.to_string()];
-    let taken = Err("already exists: trip/a.md".to_string());
-    assert_eq!(state.put_back(on(), one("1"), None).await, taken);
-    let with_a_free_one = vec!["2".into(), "1".into()];
-    assert_eq!(state.put_back(on(), with_a_free_one, None).await, taken);
-    let one_unknown = || vec!["2".to_string(), "9".into()];
-    let unknown = |id: &str| Err(format!("not found: {id}"));
-    assert_eq!(state.put_back(on(), one_unknown(), None).await, unknown("9"));
-    assert_eq!(state.delete_now(on(), one_unknown()).await, unknown("9"));
-    assert_eq!(tree.deleted.lock().unwrap().len(), 3);
-    assert_eq!(tree.paths(), ["/trip/a.md"]);
+    // One name that is refused, or more asks than the cap, and nothing is asked of the daemon.
     tree.asked.lock().unwrap().clear();
     for name in ["", ".", "..", "/a", "a/", "../a.md", "x/a.md", "..\\a.md", "x\\a.md"] {
-        let why = state.put_back(on(), one("1"), Some(name.into())).await;
+        let why = state.put_back(on(), vec![back("2", None), back("1", Some(name))]).await;
         assert_eq!(why, Err("'other-name' is not one name in a folder".into()), "{name}");
     }
-    let long = Some("a".repeat(PATH_MAX + 1));
-    let why = state.put_back(on(), one("1"), long).await;
+    let long = "a".repeat(PATH_MAX + 1);
+    let why = state.put_back(on(), vec![back("1", Some(&long))]).await;
     assert_eq!(why, Err(limits::over_path()));
-    for ids in [vec![], with_two()] {
-        let why = state.put_back(on(), ids, Some("b".into())).await;
-        assert_eq!(why, Err("'other-name' is for one file".into()));
-    }
-    let many = || vec!["1".to_string(); LISTING_MAX as usize + 1];
-    let why = state.put_back(on(), many(), None).await;
+    let many = LISTING_MAX as usize + 1;
+    let why = state.put_back(on(), (0..many).map(|_| back("1", None)).collect()).await;
     assert_eq!(why, Err(limits::over_ids()));
-    let why = state.delete_now(on(), many()).await;
+    let why = state.delete_now(on(), vec!["1".to_string(); many]).await;
     assert_eq!(why, Err(limits::over_ids()));
     assert!(tree.asked.lock().unwrap().is_empty());
 
-    state.put_back(on(), one("1"), Some("a 2.md".into())).await.unwrap();
-    state.put_back(on(), with_two(), None).await.unwrap();
-    state.put_back(on(), vec![], None).await.unwrap();
-    state.delete_now(on(), vec![]).await.unwrap();
+    let asks = vec![back("9", None), back("1", None), back("2", None), back("3", Some("b.md"))];
+    assert_eq!(state.put_back(on(), asks).await, Ok(vec!["9".into(), "1".into(), "3".into()]));
+    assert_eq!(tree.paths(), ["/b.md", "/trip/a.md"]);
+    let asks = vec![back("1", Some("a 2.md")), back("3", None)];
+    assert_eq!(state.put_back(on(), asks).await, Ok(vec![]));
+    assert_eq!(state.put_back(on(), vec![]).await, Ok(vec![]));
     assert_eq!(tree.paths(), ["/b.md", "/c.md", "/trip/a 2.md", "/trip/a.md"]);
     assert_eq!(tree.files.lock().unwrap()["/trip/a.md"], b"written since");
-    assert_eq!(state.put_back(on(), one("2"), None).await, unknown("2"));
+}
 
-    *tree.deleted.lock().unwrap() = ["4", "5"].map(|id| (id.into(), id.into())).into();
-    state.delete_now(on(), vec!["4".into(), "5".into()]).await.unwrap();
-    assert!(tree.deleted.lock().unwrap().is_empty());
-    assert_eq!(state.delete_now(on(), one("4")).await, unknown("4"));
+/// **A file is deleted for good by its id, and one no longer kept is passed over.**
+#[tokio::test]
+async fn deleting_for_good_twice_is_not_an_error() {
+    let tree = Tree::holding(&[]);
+    *tree.deleted.lock().unwrap() = ["4", "5", "6"].map(|id| (id.into(), id.into())).into();
+    let mut state = over(&tree, "", approved(both("/")));
+    let dir = the_one(&mut state).await;
+    state.delete_now(lent(&dir), vec![]).await.unwrap();
+    for _ in 0..2 {
+        state.delete_now(lent(&dir), vec!["4".into(), "9".into(), "5".into()]).await.unwrap();
+        assert_eq!(*tree.deleted.lock().unwrap(), [("6".into(), "6".into())]);
+    }
 }
 
 /// A range is the bytes asked for: fewer at the end of the file, and none past it.

@@ -401,14 +401,22 @@ pub enum RunnerFileVerb {
     /// two below name no path. This one is answered for a grant to read the
     /// whole tree, and they for one to read and to write it, and for no other.
     ListDeleted { after: Option<String>, limit: u32 },
-    /// Put deleted files back at their places, all or none; or one, under
-    /// another name in the folder it was deleted from. `already exists: ` and
-    /// the place when something is there, `not found: ` and the id when a file
-    /// is no longer kept. The daemon holds a cap on how many of its own.
-    PutBack { ids: Vec<String>, other_name: Option<String> },
-    /// Let go of deleted files now, for good, all or none. `not found: ` and the
-    /// id when one is no longer kept. Capped as [`Self::PutBack`] is.
+    /// Put deleted files back, each at its place or under another name in the
+    /// folder it was deleted from. Answered by [`RunnerHostReply::FilesLeft`].
+    /// The daemon holds a cap on how many of its own.
+    PutBack { asks: Vec<RunnerPutBackAsk> },
+    /// Let go of deleted files now, for good. An id no longer kept is passed
+    /// over. Capped as [`Self::PutBack`] is.
     DeleteNow { ids: Vec<String> },
+}
+
+/// One file to put back: `files.put-back-ask` on the wire.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunnerPutBackAsk {
+    /// The [`RunnerDeletedEntry::id`].
+    pub id: String,
+    /// One name in the folder it was deleted from, or `None` for its place.
+    pub other_name: Option<String>,
 }
 
 /// One file deleted and still kept: `files.deleted-entry` on the wire.
@@ -1200,6 +1208,10 @@ pub enum RunnerHostReply {
         entries: Vec<RunnerDeletedEntry>,
         more: bool,
     },
+    /// The ids of the files that were left as they were, answering
+    /// [`RunnerFileVerb::PutBack`]: the place of each is taken, or it is no
+    /// longer kept. The rest were put back.
+    FilesLeft { ids: Vec<String> },
     /// What a path names, answering [`RunnerFileVerb::Kind`]; `None` is nothing.
     FileKind { kind: Option<RunnerPathKind> },
     /// A `files` verb was refused or failed; the message is shown to the guest.
@@ -1262,7 +1274,7 @@ pub enum RunnerHostReply {
 variant_names!(RunnerHostReply {
     AuthIdentityRead, AuthDisplayNameSet,
     AuthFailed, Devices, Browsers, DeviceFailed, NetworkRelay, NetworkVaults, NetworkDevice,
-    NetworkOperatedRelays, NetworkFailed, FileContent, FileDone, FileEntries, FileDeleted, FileKind,
+    NetworkOperatedRelays, NetworkFailed, FileContent, FileDone, FileEntries, FileDeleted, FilesLeft, FileKind,
     FileFailed, SurfaceCreated, SurfaceReleased, SurfaceResized, SurfaceTitled, SurfaceFailed,
     SurfaceWindows, SurfaceRaised,
 });
@@ -1451,7 +1463,7 @@ mod frame_max_tests {
             (files(RunnerFileVerb::Write { path: path(), data: vec![7; 500] }), WRITE_FRAME_MAX),
             (files(RunnerFileVerb::Replace { path: path(), data: vec![7; 500] }), WRITE_FRAME_MAX),
             (files(RunnerFileVerb::Read { path: path(), offset: 0, length: 1 }), CALL_FRAME_MAX),
-            (files(RunnerFileVerb::PutBack { ids: vec![path()], other_name: Some(path()) }), CALL_FRAME_MAX),
+            (files(RunnerFileVerb::PutBack { asks: vec![RunnerPutBackAsk { id: path(), other_name: Some(path()) }] }), CALL_FRAME_MAX),
             (files(RunnerFileVerb::Kind { path: path() }), CALL_FRAME_MAX),
             (RunnerOutput::Launched { patches: vec![], launches: vec![], raises: vec![] }, ANSWER_FRAME_MAX),
             (RunnerOutput::MessageHandled { patches: vec![], launches: vec![], raises: vec![] }, ANSWER_FRAME_MAX),

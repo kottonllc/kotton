@@ -26,7 +26,7 @@ use std::time::Duration;
 use base64::prelude::{Engine as _, BASE64_STANDARD};
 use kotton_wire::ipc::SecretText;
 use kotton_wire::{CompositorEvent, PromptAnswer, SurfaceHandle};
-use serde_json::Value;
+use serde_json::{json, Value};
 
 use crate::common::cli::{said, Cli};
 use crate::common::window::{put_a_desk_at, Window};
@@ -175,6 +175,7 @@ async fn asked_to_do(env: &mut TestEnv, app_id: &str, acts: &[(&str, &str)]) -> 
 
 /// **An app the person gave their whole tree deletes a folder, lists what was deleted, and puts
 /// it back**, through the real runner: at its place, beside what is there now, and never over it.
+/// What cannot go back is left and named, and the rest go.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_app_given_the_whole_tree_puts_back_what_it_deleted() {
     let (mut env, app_id) = a_person_whose_probe_asks(|manifest| {
@@ -186,7 +187,8 @@ async fn an_app_given_the_whole_tree_puts_back_what_it_deleted() {
     let (note, nested, secret) =
         (format!("{GRANTED}/{NOTE}"), format!("{GRANTED}/{NESTED}"), format!("{UNGRANTED}/{SECRET}"));
     let beside = format!("{note}>today 2.txt");
-    let (both, one_unknown) = (format!("{nested}|{note}"), format!("{nested}|del-none"));
+    let one_unknown = format!("{nested}|del-none|{note}");
+    let one_taken = format!("{note}|{nested}");
     let did = asked_to_do(
         &mut env,
         &app_id,
@@ -194,27 +196,25 @@ async fn an_app_given_the_whole_tree_puts_back_what_it_deleted() {
             ("delete-dir", GRANTED),
             ("deleted", ""),
             ("put-back", &one_unknown),
-            ("delete-now", &one_unknown),
-            ("put-back", &both),
             ("replace", &note),
-            ("put-back", &note),
+            ("delete", &nested),
+            ("put-back", &one_taken),
             ("put-back", &beside),
             ("delete", &secret),
+            ("delete-now", &secret),
             ("delete-now", &secret),
             ("put-back", &secret),
             ("deleted", ""),
         ],
     )
     .await;
-    let errors: Vec<_> = did.iter().map(|act| act.get("error").and_then(Value::as_str)).collect();
-    let (taken, gone) = (format!("already exists: {note}"), format!("not found: {secret}"));
-    let (taken, gone, unknown) = (Some(&*taken), Some(&*gone), Some("not found: del-none"));
-    let expected = [None, None, unknown, unknown, None, None, taken, None, None, None, gone, None];
-    assert_eq!(errors, expected, "{did:?}");
+    assert!(did.iter().all(|act| act.get("error").is_none()), "{did:?}");
+    let left: Vec<&Value> = did.iter().filter_map(|act| act.get("left")).collect();
+    assert_eq!(left, [&json!(["del-none"]), &json!([note]), &json!([]), &json!([secret])], "{did:?}");
     let mut listed: Vec<&str> = did[1]["names"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
     listed.sort_unstable();
     assert_eq!(listed, [nested.as_str(), note.as_str()]);
-    assert_eq!(did[11]["names"], serde_json::json!([]), "{did:?}");
+    assert_eq!(did[11]["names"], json!([]), "{did:?}");
 
     for (path, bytes) in [
         (nested, NESTED_BYTES.to_vec()),

@@ -25,7 +25,7 @@ use kotton_wire::note::quoted_cut;
 use kotton_wire::runner::{
     FRAME_HEAD, RootsUnread, RunnerAdmittedBrowser, RunnerAuthError, RunnerAuthVerb, RunnerDeletedEntry, RunnerDeviceVerb,
     RunnerDirEntry, RunnerFileVerb, RunnerHostCall, RunnerHostReply, RunnerIdentity, RunnerNetworkVerb, RunnerPairedDevice,
-    RunnerPathKind, RunnerRelay, RunnerRoot, RunnerRoots, RunnerSurfaceVerb, RunnerThisDevice, RunnerVault,
+    RunnerPathKind, RunnerPutBackAsk, RunnerRelay, RunnerRoot, RunnerRoots, RunnerSurfaceVerb, RunnerThisDevice, RunnerVault,
 };
 use kotton_wire::{GrantEnvelope, GrantLifetime};
 use kotton_wire::{RunnerInput, RunnerMessage, RunnerOp, RunnerOutput};
@@ -233,16 +233,12 @@ pub trait PersonalTree: Send + Sync {
     /// Create or overwrite a file.
     async fn write(&self, path: &str, data: &[u8]) -> Result<(), String>;
     /// [`Self::write`], keeping the file it replaces as [`Self::delete`] keeps one.
-    async fn replace(&self, _path: &str, _data: &[u8]) -> Result<(), String> {
-        Err(KEEPS_NOTHING.to_string())
-    }
+    async fn replace(&self, path: &str, data: &[u8]) -> Result<(), String>;
     /// Delete a file, which is kept; `Err("not found")` when there was none.
     async fn delete(&self, path: &str) -> Result<(), String>;
     /// Delete a folder and what is in it, in one step, each file kept; `Err("not found")`
     /// when there was none.
-    async fn delete_dir(&self, _path: &str) -> Result<(), String> {
-        Err(KEEPS_NOTHING.to_string())
-    }
+    async fn delete_dir(&self, path: &str) -> Result<(), String>;
     /// Make an empty folder; `Err("already exists")` when anything is there.
     async fn create_dir(&self, path: &str) -> Result<(), String>;
     /// At most `limit` of a directory's immediate children, in the order of the bytes of
@@ -251,24 +247,14 @@ pub trait PersonalTree: Send + Sync {
     /// Whether `path` names a file, a directory, or nothing.
     async fn kind(&self, path: &str) -> Result<Option<RunnerPathKind>, String>;
     /// Every file deleted from the tree and still kept, newest first.
-    async fn deleted(&self) -> Result<Vec<RunnerDeletedEntry>, String> {
-        Err(KEEPS_NOTHING.to_string())
-    }
-    /// Put deleted files back at their places, all or none; or the one there is, as
-    /// `other_name`, one name, in the folder it was deleted from. `Err("already exists: ...")`
-    /// names a place that is taken, and `Err("not found: ...")` an id that is no longer kept.
-    async fn put_back(&self, _ids: &[String], _other_name: Option<&str>) -> Result<(), String> {
-        Err(KEEPS_NOTHING.to_string())
-    }
-    /// Let go of deleted files for good, all or none; `Err("not found: ...")` names an id that
-    /// is no longer kept.
-    async fn delete_now(&self, _ids: &[String]) -> Result<(), String> {
-        Err(KEEPS_NOTHING.to_string())
-    }
+    async fn deleted(&self) -> Result<Vec<RunnerDeletedEntry>, String>;
+    /// Put deleted files back, each at its place, or under its other name, one name, in the
+    /// folder it was deleted from. The ids of those left, whose place is taken or that are no
+    /// longer kept.
+    async fn put_back(&self, asks: &[RunnerPutBackAsk]) -> Result<Vec<String>, String>;
+    /// Let go of deleted files for good. An id that is no longer kept is passed over.
+    async fn delete_now(&self, ids: &[String]) -> Result<(), String>;
 }
-
-/// What a tree that keeps nothing it deletes answers of keeping.
-const KEEPS_NOTHING: &str = "this tree keeps nothing that is deleted";
 
 /// What the desk may ask, as the daemon's side of its channel (DEC-0045).
 ///
@@ -478,6 +464,15 @@ impl PersonalReach {
         )
     }
 
+    /// Whether `path`, as the store will resolve it, is one of the paths granted, and not one
+    /// inside it.
+    fn is_granted_itself(&self, path: &str) -> bool {
+        self.granted.grants_slice().iter().any(|grant| match &grant.target {
+            CapabilityTarget::Vfs { path: granted } => format!("/{}", kotton_schemas::to_object_key(granted)) == path,
+            _ => false,
+        })
+    }
+
     /// The most bytes a path on a frame of this instance's may be: [`MAX_FILE_PATH`], the
     /// app's, beneath the longest path it was granted. The root is not the app's to count,
     /// so a path is refused at one length whatever folder the person chose.
@@ -573,6 +568,9 @@ pub(crate) async fn service_files_call(
         }
     };
     let refused = |message: String| Ok(RunnerHostReply::FileFailed { message });
+    fn other_names(asks: &[RunnerPutBackAsk]) -> impl Iterator<Item = &String> {
+        asks.iter().filter_map(|ask| ask.other_name.as_ref())
+    }
     // The sandbox host refuses each of these to the app first. The runner is where the app's
     // code runs, so what it sent is measured here whatever it says of itself, and before
     // anything is made of it.
@@ -586,10 +584,13 @@ pub(crate) async fn service_files_call(
         RunnerFileVerb::List { after: Some(name), .. } if name.len() > MAX_FILE_PATH => {
             Some(format!("a path may be {MAX_FILE_PATH} bytes"))
         }
-        RunnerFileVerb::PutBack { ids, .. } | RunnerFileVerb::DeleteNow { ids } if ids.len() > MAX_FILE_LISTING => {
+        RunnerFileVerb::PutBack { asks: files } if files.len() > MAX_FILE_LISTING => {
             Some(format!("one call may name {MAX_FILE_LISTING} deleted files"))
         }
-        RunnerFileVerb::PutBack { other_name: Some(name), .. } if name.len() > MAX_FILE_PATH => {
+        RunnerFileVerb::DeleteNow { ids: files } if files.len() > MAX_FILE_LISTING => {
+            Some(format!("one call may name {MAX_FILE_LISTING} deleted files"))
+        }
+        RunnerFileVerb::PutBack { asks } if other_names(asks).any(|name| name.len() > MAX_FILE_PATH) => {
             Some(format!("a path may be {MAX_FILE_PATH} bytes"))
         }
         _ if path.len() > reach.longest_path() => Some(format!("a path may be {MAX_FILE_PATH} bytes")),
@@ -625,6 +626,10 @@ pub(crate) async fn service_files_call(
             "a files call named a path this instance's grant does not cover; refused"
         );
         return refused(format!("permission denied: {path} is outside this app's grant"));
+    }
+    // What was granted is the folder, for the person to delete, and not a folder in it.
+    if matches!(verb, RunnerFileVerb::DeleteDir { .. }) && reach.is_granted_itself(&path) {
+        return refused(format!("permission denied: {path} is itself what this app was granted"));
     }
     let Some(tree) = tree(&reach.user_id) else {
         return refused("this person's files are not open on this device".to_string());
@@ -667,12 +672,13 @@ pub(crate) async fn service_files_call(
             }
             listing(entries, limit as usize, |entries, more| RunnerHostReply::FileDeleted { entries, more })?
         }
-        RunnerFileVerb::PutBack { ids, other_name: Some(name) }
-            if ids.len() != 1 || !kotton_schemas::is_one_name(&name) =>
-        {
-            return refused("another name is one name in a folder, for one file".to_string())
+        RunnerFileVerb::PutBack { asks } if !other_names(&asks).all(|name| kotton_schemas::is_one_name(name)) => {
+            return refused("another name is one name in a folder".to_string())
         }
-        RunnerFileVerb::PutBack { ids, other_name } => done(tree.put_back(&ids, other_name.as_deref()).await),
+        RunnerFileVerb::PutBack { asks } => match tree.put_back(&asks).await {
+            Ok(ids) => RunnerHostReply::FilesLeft { ids },
+            Err(message) => RunnerHostReply::FileFailed { message },
+        },
         RunnerFileVerb::DeleteNow { ids } => done(tree.delete_now(&ids).await),
     })
 }
@@ -5957,6 +5963,21 @@ mod desk_tests {
         async fn list(&self, _: &str, _: Option<&str>, _: usize) -> Result<Vec<RunnerDirEntry>, String> {
             unreachable!("the hand-off only asks what a path names")
         }
+        async fn replace(&self, _: &str, _: &[u8]) -> Result<(), String> {
+            unreachable!("the hand-off only asks what a path names")
+        }
+        async fn delete_dir(&self, _: &str) -> Result<(), String> {
+            unreachable!("the hand-off only asks what a path names")
+        }
+        async fn deleted(&self) -> Result<Vec<RunnerDeletedEntry>, String> {
+            unreachable!("the hand-off only asks what a path names")
+        }
+        async fn put_back(&self, _: &[RunnerPutBackAsk]) -> Result<Vec<String>, String> {
+            unreachable!("the hand-off only asks what a path names")
+        }
+        async fn delete_now(&self, _: &[String]) -> Result<(), String> {
+            unreachable!("the hand-off only asks what a path names")
+        }
         async fn kind(&self, path: &str) -> Result<Option<RunnerPathKind>, String> {
             let at = self
                 .0
@@ -6707,6 +6728,21 @@ desc    = "The folder this editor reads and saves files in."
         async fn list(&self, _: &str, _: Option<&str>, _: usize) -> Result<Vec<RunnerDirEntry>, String> {
             unreachable!("it is read")
         }
+        async fn replace(&self, _: &str, _: &[u8]) -> Result<(), String> {
+            unreachable!("it is read")
+        }
+        async fn delete_dir(&self, _: &str) -> Result<(), String> {
+            unreachable!("it is read")
+        }
+        async fn deleted(&self) -> Result<Vec<RunnerDeletedEntry>, String> {
+            unreachable!("it is read")
+        }
+        async fn put_back(&self, _: &[RunnerPutBackAsk]) -> Result<Vec<String>, String> {
+            unreachable!("it is read")
+        }
+        async fn delete_now(&self, _: &[String]) -> Result<(), String> {
+            unreachable!("it is read")
+        }
         async fn kind(&self, _: &str) -> Result<Option<RunnerPathKind>, String> {
             unreachable!("it is read")
         }
@@ -7041,6 +7077,21 @@ desc    = "The folder this editor reads and saves files in."
             unreachable!()
         }
         async fn list(&self, _: &str, _: Option<&str>, _: usize) -> Result<Vec<RunnerDirEntry>, String> {
+            unreachable!()
+        }
+        async fn replace(&self, _: &str, _: &[u8]) -> Result<(), String> {
+            unreachable!()
+        }
+        async fn delete_dir(&self, _: &str) -> Result<(), String> {
+            unreachable!()
+        }
+        async fn deleted(&self) -> Result<Vec<RunnerDeletedEntry>, String> {
+            unreachable!()
+        }
+        async fn put_back(&self, _: &[RunnerPutBackAsk]) -> Result<Vec<String>, String> {
+            unreachable!()
+        }
+        async fn delete_now(&self, _: &[String]) -> Result<(), String> {
             unreachable!()
         }
         async fn kind(&self, _: &str) -> Result<Option<RunnerPathKind>, String> {
@@ -8110,6 +8161,7 @@ mod files_call_tests {
     use kotton_schemas::{CapabilityGrant, CapabilityKind};
     use kotton_wire::runner::{
         RunnerDeletedEntry, RunnerDirEntry, RunnerFileVerb, RunnerHostReply, RunnerInput, RunnerMessage, RunnerOp, RunnerPathKind,
+        RunnerPutBackAsk,
     };
     use kotton_wire::GrantEnvelope;
     use std::sync::{Arc, Mutex};
@@ -8170,9 +8222,10 @@ mod files_call_tests {
             self.asked.lock().unwrap().push("deleted".to_string());
             Ok(self.deleted.clone())
         }
-        async fn put_back(&self, ids: &[String], other_name: Option<&str>) -> Result<(), String> {
-            self.asked.lock().unwrap().push(format!("put-back {} {other_name:?}", ids.join(" ")));
-            Ok(())
+        async fn put_back(&self, asks: &[RunnerPutBackAsk]) -> Result<Vec<String>, String> {
+            let each = |ask: &RunnerPutBackAsk| format!(" {}>{}", ask.id, ask.other_name.as_deref().unwrap_or(""));
+            self.asked.lock().unwrap().push(format!("put-back{}", asks.iter().map(each).collect::<String>()));
+            Ok(asks.iter().skip(1).map(|ask| ask.id.clone()).collect())
         }
         async fn delete_now(&self, ids: &[String]) -> Result<(), String> {
             self.asked.lock().unwrap().push(format!("delete-now {}", ids.join(" ")));
@@ -8487,6 +8540,30 @@ mod files_call_tests {
         );
     }
 
+    /// **The folder a grant is on is not deleted by the app that holds it**, however the grant or
+    /// the call spells it, and a folder in it is.
+    #[tokio::test]
+    async fn a_granted_folder_is_not_itself_deleted() {
+        for (granted, itself, inside) in [
+            ("/documents", &["/documents", "/documents/", "/documents/trip/..", "documents"][..], "/documents/trip"),
+            ("/documents/", &["/documents"], "/documents/trip"),
+            ("/", &["/", "", "/trip/.."], "/trip"),
+        ] {
+            let spy = Arc::new(Spy::default());
+            for path in itself {
+                let verb = RunnerFileVerb::DeleteDir { path: path.to_string() };
+                let answer = ask(verb, Some(&both(granted)), &spy).await.unwrap();
+                assert!(
+                    matches!(&answer, RunnerHostReply::FileFailed { message } if message.starts_with("permission denied")),
+                    "{granted} {path:?}: {answer:?}"
+                );
+            }
+            assert!(spy.asked.lock().unwrap().is_empty(), "{granted}: the tree was asked");
+            let answer = ask(RunnerFileVerb::DeleteDir { path: inside.into() }, Some(&both(granted)), &spy).await.unwrap();
+            assert_eq!(answer, RunnerHostReply::FileDone, "{granted}");
+        }
+    }
+
     /// **Read and write are separate.** A read-only grant lists and reads, and
     /// a write or delete through it is refused before the tree hears of it.
     #[tokio::test]
@@ -8520,13 +8597,16 @@ mod files_call_tests {
         RunnerDeletedEntry { id: id.to_string(), name, size: 1, deleted: 7, expires: 9 }
     }
 
+    fn back(id: &str, other_name: Option<&str>) -> RunnerPutBackAsk {
+        RunnerPutBackAsk { id: id.to_string(), other_name: other_name.map(str::to_string) }
+    }
+
     /// The three verbs that name no path.
-    fn of_what_was_deleted() -> [RunnerFileVerb; 5] {
+    fn of_what_was_deleted() -> [RunnerFileVerb; 4] {
         [
             RunnerFileVerb::ListDeleted { after: None, limit: 9 },
             RunnerFileVerb::ListDeleted { after: Some("del-1".into()), limit: 9 },
-            RunnerFileVerb::PutBack { ids: vec!["del-1".into(), "del-2".into()], other_name: None },
-            RunnerFileVerb::PutBack { ids: vec!["del-1".into()], other_name: Some("b.md".into()) },
+            RunnerFileVerb::PutBack { asks: vec![back("del-1", None), back("del-2", Some("b.md"))] },
             RunnerFileVerb::DeleteNow { ids: vec!["del-1".into(), "del-2".into()] },
         ]
     }
@@ -8567,53 +8647,49 @@ mod files_call_tests {
         }
         let spy = kept();
         for verb in of_what_was_deleted() {
+            let puts_back = matches!(verb, RunnerFileVerb::PutBack { .. });
             let answer = ask(verb, Some(&both("/")), &spy).await.unwrap();
             assert!(!matches!(answer, RunnerHostReply::FileFailed { .. }), "{answer:?}");
+            if puts_back {
+                assert_eq!(answer, RunnerHostReply::FilesLeft { ids: vec!["del-2".into()] });
+            }
         }
         assert_eq!(
             *spy.asked.lock().unwrap(),
             [
                 "deleted",
                 "deleted",
-                "put-back del-1 del-2 None",
-                "put-back del-1 Some(\"b.md\")",
+                "put-back del-1> del-2>b.md",
                 "delete-now del-1 del-2"
             ]
         );
     }
 
-    /// **The other name a file is put back under stays in its folder**: one that is not one
-    /// name, is over the cap on a path, or is for other than one file does not reach the tree.
-    /// Nor does a call that names more files than its cap.
+    /// **The other name a file is put back under stays in its folder**: a call with one that is
+    /// not one name, or is over the cap on a path, does not reach the tree. Nor does a call that
+    /// names more files than its cap.
     #[tokio::test]
     async fn a_file_is_put_back_under_one_name_only() {
         let reach = both("/");
         let spy = Arc::new(Spy::default());
-        let back = |name: &str| RunnerFileVerb::PutBack { ids: vec!["del-1".into()], other_name: Some(name.into()) };
-        for ids in [vec![], vec!["del-1".into(), "del-2".into()]] {
-            let named = RunnerFileVerb::PutBack { ids, other_name: Some("a".into()) };
-            let answer = ask(named, Some(&reach), &spy).await.unwrap();
-            assert!(matches!(answer, RunnerHostReply::FileFailed { .. }), "{answer:?}");
-        }
+        let named = |name: &str| RunnerFileVerb::PutBack { asks: vec![back("del-1", None), back("del-2", Some(name))] };
         let most = |over: usize| vec!["del-1".to_string(); MAX_FILE_LISTING + over];
         for verb in [
-            RunnerFileVerb::PutBack { ids: most(1), other_name: None },
+            RunnerFileVerb::PutBack { asks: most(1).iter().map(|id| back(id, None)).collect() },
             RunnerFileVerb::DeleteNow { ids: most(1) },
         ] {
             names_the_cap(ask(verb, Some(&reach), &spy).await.unwrap(), MAX_FILE_LISTING);
         }
         for name in ["", ".", "..", "/a", "a/b", "../a", "..\\a", "a\\b", "a/"] {
-            let answer = ask(back(name), Some(&reach), &spy).await.unwrap();
+            let answer = ask(named(name), Some(&reach), &spy).await.unwrap();
             assert!(matches!(answer, RunnerHostReply::FileFailed { .. }), "{name}: {answer:?}");
         }
-        names_the_cap(ask(back(&"a".repeat(MAX_FILE_PATH + 1)), Some(&reach), &spy).await.unwrap(), MAX_FILE_PATH);
+        names_the_cap(ask(named(&"a".repeat(MAX_FILE_PATH + 1)), Some(&reach), &spy).await.unwrap(), MAX_FILE_PATH);
         assert!(spy.asked.lock().unwrap().is_empty());
-        for verb in [
-            RunnerFileVerb::PutBack { ids: most(0), other_name: None },
-            RunnerFileVerb::DeleteNow { ids: most(0) },
-        ] {
-            assert_eq!(ask(verb, Some(&reach), &spy).await.unwrap(), RunnerHostReply::FileDone);
-        }
+        let verb = RunnerFileVerb::PutBack { asks: most(0).iter().map(|id| back(id, None)).collect() };
+        assert!(matches!(ask(verb, Some(&reach), &spy).await.unwrap(), RunnerHostReply::FilesLeft { .. }));
+        let verb = RunnerFileVerb::DeleteNow { ids: most(0) };
+        assert_eq!(ask(verb, Some(&reach), &spy).await.unwrap(), RunnerHostReply::FileDone);
     }
 
     /// **What was deleted lists whole in pages, each no larger than its cap on the wire**, and

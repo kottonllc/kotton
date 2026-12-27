@@ -54,6 +54,16 @@ interface files {
     expires: u64,
   }
 
+  /// One deleted file to put back.
+  record put-back-ask {
+    /// The `id` that `list-deleted` gave.
+    id: string,
+    /// The name to put it back under, in the folder it was in, which is how it is
+    /// kept beside a file now at its place. One name, with no separator in it.
+    /// Without it, the file goes back where it was.
+    other-name: option<string>,
+  }
+
   /// A rooted subtree this app may address.
   ///
   /// The host mints it from a grant and there is no constructor here: the
@@ -126,23 +136,20 @@ interface files {
     /// answers `err("permission denied: ...")`, whatever was deleted.
     list-deleted: func(after: option<string>, limit: u32) -> result<list<deleted-entry>, string>;
 
-    /// Put deleted files back where they were, in one step: all of `ids`, or on an
-    /// `err` none. At most 1024 ids, and an empty list does nothing.
+    /// Put deleted files back, in one step, each where it was or under its
+    /// `other-name` in that folder. At most 1024 asks, and an empty list does
+    /// nothing.
     ///
-    /// With `other-name` there is exactly one id, and its file is put back in the
-    /// folder it was in under that name, which is how it is kept beside a file now
-    /// at its place. `other-name` is one name, with no separator in it.
-    ///
-    /// `err("already exists: ...")` names the first place that a file or a folder
-    /// is at, or that two of `ids` would take. `err("not found: ...")` names the
-    /// first id that is no longer kept.
-    put-back: func(ids: list<string>, other-name: option<string>) -> result<_, string>;
+    /// Answers the ids of the files it left deleted, in the order asked, and puts
+    /// the rest back. One is left where its place is taken, by a file or a folder
+    /// there, a file where its folder was, or an ask before it; and where it is no
+    /// longer kept. An id asked twice is asked once, as it was first. On an `err`,
+    /// which is a refusal of the call, none is put back.
+    put-back: func(asks: list<put-back-ask>) -> result<list<string>, string>;
 
     /// Delete deleted files for good, now, in one step. There is no way back. At
-    /// most 1024 ids, and an empty list does nothing.
-    ///
-    /// `err("not found: ...")` names the first id that is no longer kept, and none
-    /// is then deleted.
+    /// most 1024 ids, and an empty list does nothing. An id that is no longer kept
+    /// is passed over, so asking twice is not an error.
     delete-now: func(ids: list<string>) -> result<_, string>;
   }
 

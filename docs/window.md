@@ -147,7 +147,8 @@ was deleted is taken from the whole list of it, which is in memory.
 **What an app deletes is kept for thirty days, and the person can put it back.** `delete-file`
 takes a file out of the tree and keeps it. `delete-dir` does that to a folder and everything in
 it, in one step, and each file is kept by its own path. It needs a grant to write that covers the
-folder, and does not delete the folder a grant is on. `replace-file` writes a file and keeps the one
+folder, and does not delete a folder the app's grants name, which the sandbox host refuses and the daemon does
+too. `replace-file` writes a file and keeps the one
 that was there; `write` over a file keeps nothing. The thirty days run on each device from when it
 first held the delete. This device's own store keeps what is deleted from it. On any other mount a
 file is deleted as that mount deletes, and a folder on a paired device's mount is not deleted.
@@ -155,10 +156,10 @@ file is deleted as that mount deletes, and a folder on a paired device's mount i
 **What was deleted is listed to an app that may read the person's whole tree, and put back or let
 go of by one that may read and write it, and by no other.** `list-deleted` gives each file's id,
 where it was, its size, when it was deleted and when this device lets it go, newest first and a page
-at a time. `put-back` returns files to their places, or one under another name in the same folder,
-and `delete-now` lets go of files for good. Each takes at most 1024 ids, and does all of them in one
-step or none: where a file or a folder is at a place, or a file is no longer kept, it answers an
-error that names it and changes nothing. Any other grant is refused in the same words whatever was
+at a time. `put-back` returns each file to its place, or under another name in the same folder, and
+`delete-now` lets go of files for good. Each takes at most 1024 files and does them in one step. A
+file whose place is taken, or that is no longer kept, is left by `put-back`, which answers with the
+ids it left and puts the rest back; `delete-now` passes over one no longer kept. Any other grant is refused in the same words whatever was
 deleted, by the sandbox host and by the daemon from its own record of the grant. A list of what a person deleted is a linked history of theirs, and what was
 deleted from a folder is not in the folder, so a grant on the folder is not a grant on it. This holds
 the clause *never weaken capability confinement*. An id is the name of one delete, the same on
