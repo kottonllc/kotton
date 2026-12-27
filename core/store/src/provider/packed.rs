@@ -5569,7 +5569,8 @@ impl<S: LooseObjectSource + 'static> PackedObjectStorage<S> {
 
     /// The files deleted and still kept, newest first. See
     /// [`SealedObjectAccess::deleted`]. One put back by a write no pass has
-    /// packed is at its path, and is not among them.
+    /// packed is at its path, and is not among them; where another file is
+    /// packed at the path, a write there puts nothing back, as in the pass.
     pub async fn deleted(&self) -> ObjectStorageResult<Vec<DeletedFile>> {
         let Some((_, manifest)) = self.manifest().await? else {
             return Ok(Vec::new());
@@ -5579,8 +5580,10 @@ impl<S: LooseObjectSource + 'static> PackedObjectStorage<S> {
         let mut listed: Vec<(&String, &DeletedEntry)> = Vec::new();
         for (path, kept) in &manifest.deleted {
             let back = match kept.last() {
-                Some(newest) => self.is_put_back_loose(path, &newest.entry).await?,
-                None => false,
+                Some(newest) if !manifest.files.contains_key(path) => {
+                    self.is_put_back_loose(path, &newest.entry).await?
+                }
+                _ => false,
             };
             listed.extend(kept[..kept.len() - usize::from(back)].iter().map(|d| (path, d)));
         }
@@ -10251,48 +10254,68 @@ mod tests {
     #[tokio::test]
     async fn a_file_deleted_written_again_and_deleted_again_goes_back() {
         for between in Between::ALL {
-            for streamed in [false, true] {
-                for (again, kept) in [(&b"content"[..], 1), (&b"other"[..], 2)] {
-                    for oldest in [false, true] {
-                        let when = format!("{between:?}, streamed {streamed}, {kept} kept, oldest {oldest}");
-                        let s = device("did:kel:zA");
-                        s.put(Path::new(TRIP), b"content").await.unwrap();
-                        between.run(&s).await;
-                        s.delete_kept(&[Path::new(TRIP)]).await.unwrap();
-                        let first = deleted_ids(&s).await.remove(0);
-                        between.run(&s).await;
-                        assert!(written_new(&s, streamed, TRIP, again).await, "{when}");
-                        between.run(&s).await;
-                        s.delete_kept(&[Path::new(TRIP)]).await.unwrap();
-                        between.run(&s).await;
+            for (again, kept) in [(&b"content"[..], 1), (&b"other"[..], 2)] {
+                for oldest in [false, true] {
+                    // Paired, not crossed: how it is written again and which goes
+                    // back first do not bear on each other.
+                    let streamed = oldest;
+                    let when = format!("{between:?}, streamed {streamed}, {kept} kept, oldest {oldest}");
+                    let s = device("did:kel:zA");
+                    s.put(Path::new(TRIP), b"content").await.unwrap();
+                    between.run(&s).await;
+                    s.delete_kept(&[Path::new(TRIP)]).await.unwrap();
+                    let first = deleted_ids(&s).await.remove(0);
+                    between.run(&s).await;
+                    assert!(written_new(&s, streamed, TRIP, again).await, "{when}");
+                    between.run(&s).await;
+                    s.delete_kept(&[Path::new(TRIP)]).await.unwrap();
+                    between.run(&s).await;
 
-                        let ids = deleted_ids(&s).await;
-                        assert_eq!(ids.len(), kept, "{when}");
-                        assert_eq!(ids.contains(&first), kept == 2, "{when}");
-                        if kept == 1 {
-                            assert_eq!(s.put_back(&[at_its_place(&first)]).await.unwrap(), [first], "{when}");
-                            assert_eq!(deleted_ids(&s).await, ids, "{when}");
-                        }
-                        let (id, content) = match oldest {
-                            true => (&ids[kept - 1], &b"content"[..]),
-                            false => (&ids[0], again),
-                        };
-                        assert!(s.put_back(&[at_its_place(id)]).await.unwrap().is_empty(), "{when}");
-                        between.run(&s).await;
-                        holds(&s, TRIP, Some(content), &when).await;
-                        let left: Vec<String> = ids.iter().filter(|i| *i != id).cloned().collect();
-                        assert_eq!(deleted_ids(&s).await, left, "{when}");
-                        // And what is left goes back beside it.
-                        for id in left {
-                            let beside = PutBack { id, to: Some("files/notes/trip 2.md".into()) };
-                            assert!(s.put_back(&[beside]).await.unwrap().is_empty(), "{when}");
-                            let other = if oldest { again } else { &b"content"[..] };
-                            holds(&s, "files/notes/trip 2.md", Some(other), &when).await;
-                        }
+                    let ids = deleted_ids(&s).await;
+                    assert_eq!(ids.len(), kept, "{when}");
+                    assert_eq!(ids.contains(&first), kept == 2, "{when}");
+                    if kept == 1 {
+                        assert_eq!(s.put_back(&[at_its_place(&first)]).await.unwrap(), [first], "{when}");
+                        assert_eq!(deleted_ids(&s).await, ids, "{when}");
+                    }
+                    let (id, content) = match oldest {
+                        true => (&ids[kept - 1], &b"content"[..]),
+                        false => (&ids[0], again),
+                    };
+                    assert!(s.put_back(&[at_its_place(id)]).await.unwrap().is_empty(), "{when}");
+                    between.run(&s).await;
+                    holds(&s, TRIP, Some(content), &when).await;
+                    let left: Vec<String> = ids.iter().filter(|i| *i != id).cloned().collect();
+                    assert_eq!(deleted_ids(&s).await, left, "{when}");
+                    // And what is left goes back beside it.
+                    for id in left {
+                        let beside = PutBack { id, to: Some("files/notes/trip 2.md".into()) };
+                        assert!(s.put_back(&[beside]).await.unwrap().is_empty(), "{when}");
+                        let other = if oldest { again } else { &b"content"[..] };
+                        holds(&s, "files/notes/trip 2.md", Some(other), &when).await;
                     }
                 }
             }
         }
+    }
+
+    /// Where another file is packed at the path, the deleted contents written
+    /// there replace that file and put nothing back: the deleted file is listed
+    /// before the pass that packs them, as after it.
+    #[tokio::test]
+    async fn a_deleted_file_written_over_another_is_still_listed_as_deleted() {
+        let s = device("did:kel:zA");
+        s.put(Path::new(TRIP), b"content").await.unwrap();
+        s.delete_kept(&[Path::new(TRIP)]).await.unwrap();
+        let ids = deleted_ids(&s).await;
+        assert_eq!(ids.len(), 1);
+        s.put(Path::new(TRIP), b"other").await.unwrap();
+        s.pack_loose().await.unwrap();
+        s.put(Path::new(TRIP), b"content").await.unwrap();
+        assert_eq!(deleted_ids(&s).await, ids, "before a pass");
+        s.pack_loose().await.unwrap();
+        assert_eq!(deleted_ids(&s).await, ids, "after a pass");
+        holds(&s, TRIP, Some(b"content"), "after a pass").await;
     }
 
     /// The contents of the newest file deleted at a path, written there again,
