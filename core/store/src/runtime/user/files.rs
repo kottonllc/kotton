@@ -394,9 +394,9 @@ impl UserStore {
             .collect())
     }
 
-    /// Put deleted files back, each by its id and at its place, or, where a
-    /// path is given with it, at that path in the same folder. Returns the ids
-    /// not put back: one whose place holds a file or a folder, and one no
+    /// Put deleted files back, in one step, each by its id and at its place, or,
+    /// where a path is given with it, at that path in the same folder. Returns
+    /// the ids of those left as they were: one whose place is taken, and one no
     /// longer kept.
     pub async fn put_back(&self, back: &[(String, Option<String>)]) -> Result<Vec<String>> {
         let back: Vec<PutBack> = back

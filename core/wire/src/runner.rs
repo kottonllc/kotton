@@ -367,8 +367,19 @@ pub enum RunnerFileVerb {
         #[serde(with = "crate::base64_bytes")]
         data: Vec<u8>,
     },
-    /// Delete a file. `not found` when there was none.
+    /// [`Self::Write`], keeping the file it replaces as [`Self::Delete`] keeps
+    /// one, in one step.
+    Replace {
+        path: String,
+        #[serde(with = "crate::base64_bytes")]
+        data: Vec<u8>,
+    },
+    /// Delete a file, which is kept for its term. `not found` when there was
+    /// none.
     Delete { path: String },
+    /// Delete a folder and what is in it, in one step, each file kept as
+    /// [`Self::Delete`] keeps one. `not found` when there was none.
+    DeleteDir { path: String },
     /// Make an empty folder — an object in the store, not a placeholder file.
     /// `already exists` when anything is at the path. Write authority, as
     /// `Write` and `Delete` are.
@@ -385,6 +396,42 @@ pub enum RunnerFileVerb {
     /// asks once per grant target, to shape the handle it mints (one file
     /// handed over, or a tree).
     Kind { path: String },
+    /// At most `limit` of the files deleted and still kept, newest first: those
+    /// after the one whose id is `after`, or from the first. This verb and the
+    /// two below name no path. This one is answered for a grant to read the
+    /// whole tree, and they for one to read and to write it, and for no other.
+    ListDeleted { after: Option<String>, limit: u32 },
+    /// Put deleted files back, each at its place or under another name in the
+    /// folder it was deleted from. Answered by [`RunnerHostReply::FilesLeft`].
+    /// The daemon holds a cap on how many of its own.
+    PutBack { asks: Vec<RunnerPutBackAsk> },
+    /// Let go of deleted files now, for good. An id no longer kept is passed
+    /// over. Capped as [`Self::PutBack`] is.
+    DeleteNow { ids: Vec<String> },
+}
+
+/// One file to put back: `files.put-back-ask` on the wire.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunnerPutBackAsk {
+    /// The [`RunnerDeletedEntry::id`].
+    pub id: String,
+    /// One name in the folder it was deleted from, or `None` for its place.
+    pub other_name: Option<String>,
+}
+
+/// One file deleted and still kept: `files.deleted-entry` on the wire.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RunnerDeletedEntry {
+    /// The id of its delete. It opens nothing and names nothing else.
+    pub id: String,
+    /// The path it was deleted from in the person's tree, with no leading `/`.
+    pub name: String,
+    /// Its length in bytes.
+    pub size: u64,
+    /// When it was deleted, seconds since the Unix epoch.
+    pub deleted: u64,
+    /// When this device lets go of it, seconds since the Unix epoch.
+    pub expires: u64,
 }
 
 /// One immediate child of a listed directory — `files.dir-entry` on the wire.
@@ -1145,7 +1192,7 @@ pub enum RunnerHostReply {
         #[serde(with = "crate::base64_bytes")]
         data: Vec<u8>,
     },
-    /// A write or a delete was done.
+    /// A verb that changes something, and answers nothing else, was done.
     FileDone,
     /// A page of a directory's children, answering [`RunnerFileVerb::List`].
     /// `more` says that others come after the last of `entries`: a page can
@@ -1155,6 +1202,16 @@ pub enum RunnerHostReply {
         entries: Vec<RunnerDirEntry>,
         more: bool,
     },
+    /// A page of the files deleted and still kept, answering
+    /// [`RunnerFileVerb::ListDeleted`]. `more` is as [`Self::FileEntries`]' is.
+    FileDeleted {
+        entries: Vec<RunnerDeletedEntry>,
+        more: bool,
+    },
+    /// The ids of the files that were left as they were, answering
+    /// [`RunnerFileVerb::PutBack`]: the place of each is taken, or it is no
+    /// longer kept. The rest were put back.
+    FilesLeft { ids: Vec<String> },
     /// What a path names, answering [`RunnerFileVerb::Kind`]; `None` is nothing.
     FileKind { kind: Option<RunnerPathKind> },
     /// A `files` verb was refused or failed; the message is shown to the guest.
@@ -1217,7 +1274,7 @@ pub enum RunnerHostReply {
 variant_names!(RunnerHostReply {
     AuthIdentityRead, AuthDisplayNameSet,
     AuthFailed, Devices, Browsers, DeviceFailed, NetworkRelay, NetworkVaults, NetworkDevice,
-    NetworkOperatedRelays, NetworkFailed, FileContent, FileDone, FileEntries, FileKind,
+    NetworkOperatedRelays, NetworkFailed, FileContent, FileDone, FileEntries, FileDeleted, FilesLeft, FileKind,
     FileFailed, SurfaceCreated, SurfaceReleased, SurfaceResized, SurfaceTitled, SurfaceFailed,
     SurfaceWindows, SurfaceRaised,
 });
@@ -1361,7 +1418,9 @@ impl RunnerOutput {
     /// The most bytes this frame may be, its newline included.
     pub fn frame_max(&self) -> usize {
         match self {
-            Self::HostCall { call: RunnerHostCall::Files { verb: RunnerFileVerb::Write { .. } } } => WRITE_FRAME_MAX,
+            Self::HostCall {
+                call: RunnerHostCall::Files { verb: RunnerFileVerb::Write { .. } | RunnerFileVerb::Replace { .. } },
+            } => WRITE_FRAME_MAX,
             Self::Launched { .. } | Self::MessageHandled { .. } | Self::InputHandled { .. } => ANSWER_FRAME_MAX,
             Self::SurfaceErrorHandled | Self::HostCall { .. } | Self::Error { .. } => CALL_FRAME_MAX,
         }
@@ -1373,11 +1432,14 @@ impl RunnerOutput {
     /// tag first. A frame that begins any other way is held to the least of the caps, so what a
     /// runner says of a frame can only be what the frame is then decoded as.
     pub fn frame_max_of(head: &[u8]) -> usize {
-        const WRITE: &[u8] = br#"{"result":"host_call","call":{"call":"files","verb":{"verb":"write","#;
+        const WRITES: [&[u8]; 2] = [
+            br#"{"result":"host_call","call":{"call":"files","verb":{"verb":"write","#,
+            br#"{"result":"host_call","call":{"call":"files","verb":{"verb":"replace","#,
+        ];
         const ANSWERS: [&[u8]; 3] =
             [br#"{"result":"launched","#, br#"{"result":"message_handled","#, br#"{"result":"input_handled","#];
-        const { assert!(WRITE.len() <= FRAME_HEAD) };
-        if head.starts_with(WRITE) {
+        const { assert!(WRITES[0].len() <= FRAME_HEAD && WRITES[1].len() <= FRAME_HEAD) };
+        if WRITES.iter().any(|write| head.starts_with(write)) {
             WRITE_FRAME_MAX
         } else if ANSWERS.iter().any(|answer| head.starts_with(answer)) {
             ANSWER_FRAME_MAX
@@ -1399,7 +1461,9 @@ mod frame_max_tests {
         let path = || "write".to_owned();
         for (output, max) in [
             (files(RunnerFileVerb::Write { path: path(), data: vec![7; 500] }), WRITE_FRAME_MAX),
+            (files(RunnerFileVerb::Replace { path: path(), data: vec![7; 500] }), WRITE_FRAME_MAX),
             (files(RunnerFileVerb::Read { path: path(), offset: 0, length: 1 }), CALL_FRAME_MAX),
+            (files(RunnerFileVerb::PutBack { asks: vec![RunnerPutBackAsk { id: path(), other_name: Some(path()) }] }), CALL_FRAME_MAX),
             (files(RunnerFileVerb::Kind { path: path() }), CALL_FRAME_MAX),
             (RunnerOutput::Launched { patches: vec![], launches: vec![], raises: vec![] }, ANSWER_FRAME_MAX),
             (RunnerOutput::MessageHandled { patches: vec![], launches: vec![], raises: vec![] }, ANSWER_FRAME_MAX),

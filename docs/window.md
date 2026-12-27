@@ -76,7 +76,8 @@ constants in `core/wasm/src/limits.rs`; the daemon's are beside `MAX_RUNNER_STDI
 | Launches one call asks for | 64, and 1 MiB | `launch` answers an error |
 | Handles an app holds at once: surfaces, directories, roots, streams | 4096 | the call answers an error, or stops the app where the contract has none to give |
 | Bytes one file read asks for | 4 MiB | `read` answers an error |
-| Entries one listing asks for | 1024, and 4 MiB of names | `list-entries` answers an error |
+| Entries one listing asks for | 1024, and 4 MiB of names | `list-entries` answers an error, and so does `list-deleted`, which has the same cap |
+| Deleted files one call puts back or lets go of | 1024 | `put-back` or `delete-now` answers an error |
 | A file not yet packed that a read opens | 64 MiB | `read` answers an error until the file is packed |
 | Files not yet packed beneath a folder that a listing opens | 4096, and 512 MiB in all | `list-entries` answers an error until they are packed |
 | A path an app passes | 4096 bytes, beneath the folder it was granted | the call answers an error |
@@ -138,7 +139,35 @@ packed about once an hour. The cap on one file is over the most an app can write
 an app reads back what it wrote. These caps hold for every mount that is a sealed store of this
 device's own. Any other store, as a paired device is, cannot say what a call would cost: `read`
 and `list-entries` on such a mount answer an error, and nothing is asked of it.
-Making a folder, and a delete that names one, list what is beneath it whole.
+Making a folder, and a delete that names one, list what is beneath it whole, and a page of what
+was deleted is taken from the whole list of it, which is in memory.
+
+## What an app deletes
+
+**What an app deletes is kept for thirty days, and the person can put it back.** `delete-file`
+takes a file out of the tree and keeps it. `delete-dir` does that to a folder and everything in
+it, in one step, and each file is kept by its own path. It needs a grant to write that covers the
+folder, and does not delete a folder the app's grants name, which the sandbox host refuses and the daemon does
+too. `replace-file` writes a file and keeps the one
+that was there; `write` over a file keeps nothing. The thirty days run on each device from when it
+first held the delete. This device's own store keeps what is deleted from it. On any other mount a
+file is deleted as that mount deletes, and a folder on a paired device's mount is not deleted.
+
+**What was deleted is listed to an app that may read the person's whole tree, and put back or let
+go of by one that may read and write it, and by no other.** `list-deleted` gives each file's id,
+where it was, its size, when it was deleted and when this device lets it go, newest first and a page
+at a time. `put-back` returns each file to its place, or under another name in the same folder, and
+`delete-now` lets go of files for good. Each takes at most 1024 files and does them in one step. A
+file whose place is taken, or that is no longer kept, is left by `put-back`, which answers with the
+ids it left and puts the rest back; `delete-now` passes over one no longer kept. Any other grant is refused in the same words whatever was
+deleted, by the sandbox host and by the daemon from its own record of the grant. A list of what a person deleted is a linked history of theirs, and what was
+deleted from a folder is not in the folder, so a grant on the folder is not a grant on it. This holds
+the clause *never weaken capability confinement*. An id is the name of one delete, the same on
+each of the person's devices; it opens nothing, and it is given only where the path is given too.
+
+An app built against the contract before these calls loads as it did: the host links a function by
+its name, and none that was there has changed. An app that imports one of them does not load in a
+host built before it.
 
 ## Before unlock
 
@@ -291,6 +320,11 @@ grants, where it was. Its first opening is then behind it, whatever was installe
 - What `keep` records about each device's folders, under `/.kept` in the person's tree, is Kotton's
   and is not shown to an app: whatever folder an app was granted, nothing is there for it to list,
   read or change. A test holds it.
+- An app deletes a folder of a person's, lists what was deleted, puts a file back at its place and
+  beside another, and lets go of one for good, through a real daemon and the real runner; and an
+  app granted a folder is refused all three calls in the same words before and after a file of
+  that folder is deleted. The integration suite holds both. No app from outside this tree calls
+  them yet: the app kits do not carry them.
 - An app that is open for a person is raised when it is asked for again, and restored if it was
   minimised; the one that runs goes on, and nothing is started. A file named for an app that is
   already open is not handed to it: its window is raised and the call says that the file was not

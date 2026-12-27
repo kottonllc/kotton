@@ -668,6 +668,11 @@ pub fn to_object_key(path: &str) -> String {
         .to_string()
 }
 
+/// Whether `name` is one name in a folder, as the store reads it: not empty, no
+/// separator in it, and not `.` or `..`.
+pub fn is_one_name(name: &str) -> bool {
+    !name.is_empty() && !name.contains('/') && to_object_key(name) == name
+}
 
 /// The folder of a person's tree where `keep` records what each of their devices keeps. The
 /// record is Kotton's, and no app is shown it or reaches it.

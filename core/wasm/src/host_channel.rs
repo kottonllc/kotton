@@ -82,7 +82,8 @@ fn measure_write(output: &mut RunnerOutput, most: usize) -> Result<(), ChannelEr
             RunnerOutput::HostCall {
                 call:
                     RunnerHostCall::Files {
-                        verb: RunnerFileVerb::Write { data, .. },
+                        verb:
+                            RunnerFileVerb::Write { data, .. } | RunnerFileVerb::Replace { data, .. },
                     },
             } => Some(data),
             _ => None,
@@ -420,13 +421,12 @@ mod tests {
     /// pads: a frame of exactly the cap passes, as it was, and a byte over is refused.
     #[test]
     fn a_write_is_measured_before_its_file_is_encoded() {
-        for len in [0, 1, 2, 3, 4, 3000] {
-            let call = RunnerHostCall::Files {
-                verb: RunnerFileVerb::Write {
-                    path: "/notes/\u{1}\"a\"".into(),
-                    data: vec![0xff; len],
-                },
-            };
+        let path = || "/notes/\u{1}\"a\"".to_string();
+        let write = |data| RunnerFileVerb::Write { path: path(), data };
+        let replace = |data| RunnerFileVerb::Replace { path: path(), data };
+        let verbs = [0, 1, 2, 3, 4, 3000].map(|len| vec![0xff; len]);
+        for verb in verbs.iter().cloned().map(write).chain(verbs.iter().cloned().map(replace)) {
+            let call = RunnerHostCall::Files { verb };
             let whole = encode(&RunnerOutput::HostCall { call: call.clone() }, WRITE_FRAME_MAX).unwrap();
             let mut output = RunnerOutput::HostCall { call: call.clone() };
             measure_write(&mut output, whole.len()).unwrap();
