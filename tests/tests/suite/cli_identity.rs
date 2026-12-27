@@ -1313,6 +1313,33 @@ async fn a_join_and_a_recovery_make_no_folder() {
     assert_eq!(at_the_root(&clean.env).await, theirs, "the recovered device");
 }
 
+/// **An app that ships opens on a device her words recovered**, in the real runner: it is given
+/// what it asks by one grant recorded there, and reads her files.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_app_that_ships_opens_on_a_recovered_device_and_reads_her_files() {
+    const SHIPS: &str = "sh.kotton.test-files-probe";
+    let (hers, _vault) = alice_and_her_vault(true).await;
+    let words = hers.adds_words();
+    drop(hers);
+
+    let env = TestEnv::spawn_with_real_runner().await;
+    let clean = Machine { cli: Cli::for_env(&env), env };
+    let (manifest, wasm) = crate::joined_device::the_files_probe();
+    let ships = clean.env.desk.with_file_name("apps").join(SHIPS);
+    std::fs::create_dir_all(&ships).unwrap();
+    std::fs::write(ships.join("manifest.toml"), manifest).unwrap();
+    std::fs::write(ships.join("app.wasm"), wasm).unwrap();
+    let recovered = clean.recovers_with(&words);
+    assert!(recovered.ok, "the words did not recover.\n{recovered}");
+
+    let mut alice = clean.reads_her_things("a recovery").await;
+    alice.write_file(USER, "/Notebook/today.txt", b"a note").await.expect("she keeps a file");
+    let read = crate::joined_device::read_by(&mut alice, SHIPS, &[("read", "today.txt")]).await.expect("it opens");
+    assert_eq!(read[0]["bytes"], serde_json::json!(b"a note"), "{read:?}");
+    let held = alice.app_grants(SHIPS).await.expect("what it holds");
+    assert_eq!(held.envelopes.len(), 1, "one opening is one grant: {:?}", held.envelopes);
+}
+
 /// A joined device of alice's as a recovery finds it, for a case to compare: her key log, her
 /// sealed copy and the device's registry as bytes, her recovery copies, the nodes she pairs
 /// there and the drives recorded there.

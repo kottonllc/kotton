@@ -673,6 +673,7 @@ mod tests {
             // A paired-node session grant, not an app grant.
             app_id: None,
             issuer_signature: String::new(),
+            log_event: None,
         };
         let session = EphemeralSession {
             id: "550e8400-e29b-41d4-a716-446655440000".to_string(),

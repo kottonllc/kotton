@@ -24,12 +24,11 @@ use kotton_app::daemon::apps::{app_install, app_launch, AppHost, PersonalTree};
 use kotton_app::daemon::started::{LiveInstances, OpenApps};
 use kotton_diag::service::EventBus;
 use kotton_schemas::{AppManifest, ApprovedCapabilities};
-use kotton_sys::secret::{SecretsResult, SecretsStore};
 use kotton_wire::ipc::UserResponse;
 use kotton_wire::runner::{
     RootsUnread, RunnerDeletedEntry, RunnerDirEntry, RunnerPathKind, RunnerPutBackAsk, RunnerRoot,
 };
-use kotton_wire::{HostWindow, SurfaceHandle, SurfaceSpec};
+use kotton_wire::{GrantEnvelope, HostWindow, SurfaceHandle, SurfaceSpec};
 use serde_json::Value;
 use sqlx::SqlitePool;
 
@@ -160,18 +159,32 @@ impl PersonalTree for Files {
     }
 }
 
-struct NoKeys;
+/// The person's device key here, which signs what they grant an app.
+fn device() -> ed25519_dalek::SigningKey {
+    ed25519_dalek::SigningKey::from_bytes(&[7; 32])
+}
 
-impl SecretsStore for NoKeys {
-    fn get_secret(&self, _: &str) -> SecretsResult<Option<String>> {
-        Ok(None)
-    }
-    fn set_secret(&self, _: &str, _: &str) -> SecretsResult<()> {
-        Ok(())
-    }
-    fn delete_secret(&self, _: &str) -> SecretsResult<()> {
-        Ok(())
-    }
+/// The person's key log on this device: a grant names the identifier it stands for, and an
+/// install is refused where none reads.
+fn a_key_log(base: &Path) {
+    use kotton_wire::kel::{Aid, Authorization, EventKind, KelEvent, KeyState};
+
+    kotton_identity::kel_store::save_chain(
+        base,
+        USER,
+        &[KelEvent {
+            aid: Aid("did:kel:EAliceInception".to_owned()),
+            seq: 0,
+            prev_event_digest: None,
+            kind: EventKind::Inception,
+            key_state: KeyState { group_key: [7u8; 32], threshold: 1, participants: 1 },
+            recovery_commitment: [0u8; 32],
+            recovery_set: Vec::new(),
+            authorization: Authorization::Quorum { sig: vec![0u8; 64] },
+            contest_window: None,
+        }],
+    )
+    .expect("their key log is kept");
 }
 
 struct Host {
@@ -185,8 +198,11 @@ impl AppHost for Host {
     fn events(&self) -> &Arc<EventBus> {
         &self.events
     }
-    fn secrets(&self) -> &dyn SecretsStore {
-        &NoKeys
+    fn sign_app_grant(&self, _: &str, envelope: GrantEnvelope) -> std::io::Result<GrantEnvelope> {
+        Ok(kotton_crypto::app_grant::sign(envelope, &[9; 32], &device())?)
+    }
+    fn device_public_key(&self, _: &str) -> Option<[u8; 32]> {
+        Some(device().verifying_key().to_bytes())
     }
     fn runner(&self) -> &Path {
         &self.runner
@@ -283,6 +299,7 @@ impl Desk {
         let (toml, body) = probe();
         let toml = manifest(toml);
         let base = tempfile::tempdir().unwrap();
+        a_key_log(base.path());
         let db = sqlx::sqlite::SqlitePoolOptions::new()
             .max_connections(1)
             .connect("sqlite::memory:")
@@ -307,7 +324,7 @@ impl Desk {
         };
         let live = Arc::default();
         let open = OpenApps { host: &host, live: &live, person: Some(USER) };
-        let installed = app_install(&open, &db, base.path(), Path::new("no-app-ships"), USER, toml, body, None, &NoKeys, approved)
+        let installed = app_install(&open, &db, base.path(), Path::new("no-app-ships"), USER, toml, body, None, approved)
             .await
             .expect("the probe installs");
         let UserResponse::AppInstalled { app_id, .. } = installed else {

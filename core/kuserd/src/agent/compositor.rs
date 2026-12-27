@@ -317,11 +317,10 @@ impl DeviceDaemon {
     /// What app lifecycle asks of this daemon, borrowed for one call.
     pub(super) fn app_host(&self) -> super::app_host::DaemonAppHost<'_> {
         super::app_host::app_host(
-            self.runtime.event_bus(),
+            &self.runtime,
             &self.surface_proxy,
             &self.runner,
             &self.shipped_apps,
-            self.runtime.secrets(),
             &self.users,
             self.sync_engine.hand_over_signal(),
         )
