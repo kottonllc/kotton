@@ -720,6 +720,20 @@ mod tests {
         pub(super) dropped: u32,
         pub(super) raised: std::sync::Mutex<Vec<(SurfaceHandle, ComputerPick, Option<CopiesAsked>)>>,
         pub(super) locked: bool,
+        /// What the person answers the card with that asks to open a file outside, or `None` where they
+        /// do not.
+        pub(super) opens: Option<kotton_wire::OutsideAnswer>,
+        pub(super) cards: std::sync::Mutex<Vec<Card>>,
+    }
+
+    /// A card that asked to open a file outside.
+    #[derive(Clone)]
+    pub(super) struct Card {
+        pub(super) over: SurfaceHandle,
+        pub(super) file: String,
+        pub(super) copy: PathBuf,
+        /// What the copy held when the card was up.
+        pub(super) held: Option<Vec<u8>>,
     }
 
     #[derive(Default)]
@@ -729,6 +743,8 @@ mod tests {
         pub(super) streams: bool,
         /// The path no write of is taken.
         pub(super) refuses: Option<String>,
+        /// What was replaced and kept.
+        pub(super) kept: std::sync::Mutex<Vec<(String, Vec<u8>)>>,
         /// The files written whole since the last pack, the most there were, and the packs.
         pub(super) loose: std::sync::Mutex<(usize, usize, usize)>,
         pub(super) waits_at: Option<String>,
@@ -781,10 +797,26 @@ mod tests {
         async fn commit(&mut self) -> Result<bool, String> {
             self.0.takes_new(&self.1, &self.2)
         }
+        async fn commit_over(&mut self, expect: &str, keep_replaced: bool) -> Result<Option<String>, String> {
+            let was = self.0.files.lock().unwrap().get(&self.1).cloned();
+            let Some(was) = was.filter(|was| content_id(was) == expect) else { return Ok(None) };
+            self.0.takes(&self.1, &self.2)?;
+            if keep_replaced && was != self.2 {
+                self.0.kept.lock().unwrap().push((self.1.clone(), was));
+            }
+            Ok(Some(content_id(&self.2)))
+        }
+    }
+
+    pub(super) fn content_id(bytes: &[u8]) -> String {
+        format!("the-content-{}", blake3::hash(bytes))
     }
 
     #[async_trait::async_trait]
     impl PersonalTree for Arc<Tree> {
+        async fn content_id(&self, path: &str) -> Result<Option<String>, String> {
+            Ok(self.files.lock().unwrap().get(path).map(|bytes| content_id(bytes)))
+        }
         async fn read(&self, path: &str, offset: u64, length: u32) -> Result<Vec<u8>, String> {
             if self.waits_at.as_deref() == Some(path) && offset > 0 {
                 self.began.notify_one();
@@ -868,6 +900,14 @@ mod tests {
                 None => std::future::pending().await,
             }
         }
+        async fn surface_open_outside(&self, over: SurfaceHandle, file: &str, copy: String) -> kotton_wire::OutsideAnswer {
+            let held = std::fs::read(&copy).ok();
+            self.cards.lock().unwrap().push(Card { over, file: file.to_owned(), copy: copy.into(), held });
+            match self.opens {
+                Some(answer) => answer,
+                None => std::future::pending().await,
+            }
+        }
         fn keys_loaded(&self, _: &str) -> bool {
             true
         }
@@ -912,7 +952,10 @@ mod tests {
 
     impl Open {
         pub(super) async fn on(desk: &Desk) -> Self {
-            let live = Arc::new(LiveInstances::default());
+            Self::among(Arc::new(LiveInstances::default()), desk).await
+        }
+
+        pub(super) async fn among(live: Arc<LiveInstances>, desk: &Desk) -> Self {
             let started = live.start(desk, APP, Some("ana"), 0).unwrap();
             let window = SurfaceHandle::mint();
             started.held().await.unwrap().push(window);

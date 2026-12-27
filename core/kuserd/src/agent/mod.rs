@@ -723,7 +723,9 @@ impl DeviceDaemon {
         // A file deleted for good is off this device's shelf within seconds.
         users.on_removal_owed(sync_engine.removal_signal());
         let sessions: sessions::SessionMap = Arc::new(RwLock::new(HashMap::new()));
-        let live_instances = Arc::new(kotton_app::daemon::started::LiveInstances::default());
+        let live_instances = Arc::new(kotton_app::daemon::started::LiveInstances::copying_outside_under(&base));
+        // Before anyone is let in. One a program still holds is tried again once this serves.
+        live_instances.remove_copies_left_outside().await;
         let pending_confirms: kotton_peer::daemon::nodes::PendingConfirms =
             Arc::new(tokio::sync::Mutex::new(HashMap::new()));
         let runner = beside_the_daemon("kotton-runner")?;
@@ -998,7 +1000,9 @@ impl DeviceDaemon {
         // A file deleted for good is off this device's shelf within seconds.
         users.on_removal_owed(sync_engine.removal_signal());
         let sessions: sessions::SessionMap = Arc::new(RwLock::new(HashMap::new()));
-        let live_instances = Arc::new(kotton_app::daemon::started::LiveInstances::default());
+        let live_instances = Arc::new(kotton_app::daemon::started::LiveInstances::copying_outside_under(&base));
+        // Before anyone is let in. One a program still holds is tried again once this serves.
+        live_instances.remove_copies_left_outside().await;
         let pending_confirms: kotton_peer::daemon::nodes::PendingConfirms =
             Arc::new(tokio::sync::Mutex::new(HashMap::new()));
         let runner = beside_the_daemon("kotton-runner")?;
@@ -1189,6 +1193,8 @@ impl DeviceDaemon {
     /// When it returns the registry holds no store and the table no person.
     pub async fn shutdown(&self) {
         let locked = self.gates.close();
+        // First, so that no copy of a person's file is on the computer once their stores close.
+        self.live_instances.end_all_outside().await;
         // Everyone the daemon could hold anything for: a person with a lock, a
         // person who stands and a person resident. Read after the locks closed,
         // so no door adds one; a call that holds a lock now finishes before the
@@ -1253,6 +1259,8 @@ impl DeviceDaemon {
         // Waits for a compositor, at boot or whenever the display server is switched on.
         this.start_front_door();
         this.start_ending_what_was_started_for_a_person();
+        let live_instances = Arc::clone(&this.live_instances);
+        tokio::spawn(async move { live_instances.keep_removing_copies_left_outside().await });
 
         // Start the runtime. The accept loops do not read this: each ends when
         // its listener closes or its handle is aborted, which shutdown does.
@@ -3785,6 +3793,25 @@ async fn ensure_kuid_running(
     ));
 }
 
+/// What the names of the environment variables that Kotton's processes read start with, but for
+/// kuid's own, `KUID_`.
+const NOT_KUIDS: [&str; 7] = ["KOTTON_", "KUSERD_", "KHTTPD_", "KDEVICED_", "KQUICD_", "KSYNCD_", "KVAULTD_"];
+
+/// The command that starts `kuid`, from an environment of the variables `named`. It is given none of
+/// [`NOT_KUIDS`]: it reads none, and what it starts for a person is given what it has. Windows does
+/// not tell the case of a name.
+fn kuid_command(kuid: &Path, named: impl Iterator<Item = std::ffi::OsString>) -> tokio::process::Command {
+    let mut command = tokio::process::Command::new(kuid);
+    let is_not_kuids = |name: &std::ffi::OsString| {
+        let name = name.as_encoded_bytes().to_ascii_uppercase();
+        NOT_KUIDS.iter().any(|start| name.starts_with(start.as_bytes()))
+    };
+    for name in named.filter(is_not_kuids) {
+        command.env_remove(name);
+    }
+    command
+}
+
 /// Run `kuid` ([`ensure_kuid_running`]) and see to its end, as `kotton_wire::kuid_ipc` states it
 /// under *How the compositor ends*. Exponential backoff (1 s → 2 s → … → 60 s) on crash.
 ///
@@ -3860,15 +3887,16 @@ async fn supervise_kuid(
         // descriptor. Every security property is unchanged, because they all
         // came from *handing the child its ends at spawn*, not from the socket.
 
-        let mut command = tokio::process::Command::new(&kuid_bin);
+        let mut command = kuid_command(&kuid_bin, std::env::vars_os().map(|(name, _)| name));
         command
             // Nothing is *added* to the environment here. A bootstrap token and an
             // endpoint used to go in, and between them they were kuid's entire
             // ability to act as a client of this daemon. Deleting the two variables
             // is what deleting that reach looks like at the spawn site.
             //
+            // Kotton's own variables are left out of it, but for kuid's (`kuid_command`).
             // It is not `env_clear()`, and the difference is load-bearing: kuid
-            // inherits this process's environment, which is how it sees the display
+            // inherits the rest of this process's environment, which is how it sees the display
             // variables and `WSL_DISTRO_NAME` that decide which display server it
             // talks to and whether it draws its own window frame
             // (`wants_client_decorations`, `core/kuid/src/main.rs`). Anything added
@@ -4388,6 +4416,21 @@ mod what_the_daemon_starts {
         assert_eq!(states.read().unwrap()["kuid"].restart_count, 1);
     }
 
+    /// **The compositor is started without Kotton's own environment variables**, and with every other,
+    /// its own among them.
+    #[test]
+    fn a_kuid_is_given_no_variable_of_kottons_but_its_own() {
+        let given = ["KOTTON_SECRETS", "kotton_base_dir", "KUSERD_IPC_SOCKET", "KHTTPD_X", "KDEVICED_IPC_NAME", "KQUICD_ALLOW"];
+        let kept = ["KUID_DECORATIONS", "DISPLAY", "WAYLAND_DISPLAY", "WSL_DISTRO_NAME", "RUST_LOG", "PATH", "MY_KOTTON_"];
+        let named = given.iter().chain(&kept).map(std::ffi::OsString::from);
+        let command = kuid_command("kuid".as_ref(), named);
+        let mut left_out: Vec<_> = command.as_std().get_envs().map(|(name, value)| (name.to_str().unwrap(), value)).collect();
+        left_out.sort();
+        let mut expected = given.map(|name| (name, None));
+        expected.sort();
+        assert_eq!(left_out, expected);
+    }
+
     /// A `kuid` at `dir` that says it ran and exits with `status`, and a desk beside it.
     #[cfg(unix)]
     fn a_window_in(dir: &Path, status: i32) -> WindowParts {
@@ -4642,6 +4685,25 @@ mod what_the_daemon_starts {
             assert_eq!(runs(dir.path()), usize::from(without.is_none()), "{without:?}");
             assert_eq!(log.read().contains("Kotton runs without its window"), without.is_some(), "{without:?}");
         }
+    }
+
+    /// **A copy an earlier daemon left of a file open outside is gone once the next is made**, which is
+    /// before it serves anybody.
+    #[tokio::test]
+    async fn a_daemon_is_made_with_no_copy_left_outside() {
+        let dir = tempfile::tempdir().unwrap();
+        let left = dir.path().join("outside").join("5f0c").join("91ab");
+        std::fs::create_dir_all(&left).unwrap();
+        std::fs::write(left.join("letter.pdf"), "left").unwrap();
+        #[cfg(unix)]
+        let door = IpcEndpoint::UnixSocket(dir.path().join("kuserd.sock"));
+        #[cfg(windows)]
+        let door = IpcEndpoint::NamedPipe(format!("kotton-test-{}", uuid::Uuid::new_v4().simple()));
+        let secrets = Arc::new(kotton_secret::MemorySecrets::new());
+        let supervision = Supervision { principal: None, kdeviced: None };
+        let daemon = DeviceDaemon::new_supervised(dir.path().to_owned(), door, secrets, RelayChoice::None, supervision).await.unwrap();
+        assert!(!dir.path().join("outside").join("5f0c").exists());
+        daemon.shutdown().await;
     }
 
     /// A display is one of two variables set to something on Linux, and is taken to be there on
