@@ -9856,33 +9856,150 @@ mod tests {
         }
     }
 
+    /// Two exchanges through `drive` between `a` and `b`, each packing what is
+    /// loose and removing what is owed after it.
+    async fn settle(drive: &MemoryObjectStorage, a: &TestStore, b: &TestStore) {
+        for _ in 0..2 {
+            for (from, to) in [(a, b), (b, a)] {
+                from.pack_loose().await.unwrap();
+                through(drive, from, to).await;
+                to.pack_loose().await.unwrap();
+            }
+        }
+    }
+
     /// Deleted on one device and edited on another, neither having seen the
-    /// other: the newer clock shows on both. Where that is the edit, the file
-    /// is not listed as deleted; where it is the delete, it is, as it was
-    /// deleted, and the edit is retained.
+    /// other: the edit is at the path on both, whichever clock is ahead,
+    /// whichever device's packs cross first, and whether the edit was packed or
+    /// loose. No conflict holds bytes. Nothing is listed as deleted, and the
+    /// bytes of what was deleted are owed, and go, where they were held; but an
+    /// edit still loose when the delete comes is packed after it and names it,
+    /// so it is another file at the path and the one deleted is listed.
     #[tokio::test]
     async fn a_delete_against_an_edit_made_apart() {
-        for edit_is_newer in [true, false] {
-            let (a, b) = (device("did:kel:zA"), device("did:kel:zB"));
-            let drive = MemoryObjectStorage::new();
-            let now = now_secs().unwrap();
-            write_at(&a, TRIP, b"content", now - 200).await;
-            through(&drive, &a, &b).await;
-            let at = if edit_is_newer { now - 100 } else { now + 100 };
-            a.delete_kept_at(&[Path::new(TRIP)], Some(at)).await.unwrap();
-            b.put(Path::new(TRIP), b"edited").await.unwrap();
-            b.pack_loose().await.unwrap();
-            through(&drive, &a, &b).await;
-            through(&drive, &b, &a).await;
-            for s in [&a, &b] {
-                holds(s, TRIP, edit_is_newer.then_some(b"edited"), "made apart").await;
-                assert_eq!(s.deleted().await.unwrap().len(), usize::from(!edit_is_newer));
+        for skew in [100i64, 0, -100] {
+            for (packed, edit_first) in [(true, true), (true, false), (false, true), (false, false)] {
+                let when = format!("delete {skew}s from the edit, packed {packed}, edit first {edit_first}");
+                let (a, b) = (device("did:kel:zA"), device("did:kel:zB"));
+                let drive = MemoryObjectStorage::new();
+                let now = now_secs().unwrap();
+                write_at(&a, TRIP, b"content", now - 200).await;
+                through(&drive, &a, &b).await;
+                let gone = chunks_of(&a, TRIP).await;
+                a.delete_kept_at(&[Path::new(TRIP)], Some(now.checked_add_signed(skew).unwrap())).await.unwrap();
+                if packed {
+                    write_at(&b, TRIP, b"edited", now).await;
+                } else {
+                    b.put(Path::new(TRIP), b"edited").await.unwrap();
+                }
+                let (first, second) = if edit_first { (&b, &a) } else { (&a, &b) };
+                settle(&drive, first, second).await;
+                for s in [&a, &b] {
+                    holds(s, TRIP, Some(b"edited"), &when).await;
+                    assert!(s.retained_conflicts().await.unwrap().is_empty(), "{when}");
+                    let packed_after_the_delete_came = !packed && !edit_first;
+                    assert_eq!(s.deleted().await.unwrap().len(), usize::from(packed_after_the_delete_came), "{when}");
+                    if packed_after_the_delete_came {
+                        continue;
+                    }
+                    assert!(held_anywhere(s, &gone).await, "{when}: gone with no removal, so this shows nothing");
+                    assert!(!owed(s).await.is_empty(), "{when}: nothing is owed");
+                    s.remove_owed().await.unwrap();
+                    assert!(!held_anywhere(s, &gone).await, "{when}: the deleted contents are still held");
+                    holds(s, TRIP, Some(b"edited"), &when).await;
+                }
             }
-            assert_eq!(a.retained_conflicts().await.unwrap().contains_key(TRIP), !edit_is_newer);
-            if !edit_is_newer {
-                b.put_back(&[at_its_place(&deleted_ids(&b).await[0])]).await.unwrap();
-                holds(&b, TRIP, Some(b"content"), "as it was deleted").await;
-            }
+        }
+    }
+
+    /// The edit a delete did not see stands, and a delete made after seeing it
+    /// holds on both, though the clock it was made by is behind.
+    #[tokio::test]
+    async fn a_second_delete_that_saw_the_edit_holds() {
+        let (a, b) = (device("did:kel:zA"), device("did:kel:zB"));
+        let drive = MemoryObjectStorage::new();
+        let now = now_secs().unwrap();
+        write_at(&a, TRIP, b"content", now - 200).await;
+        through(&drive, &a, &b).await;
+        a.delete_kept_at(&[Path::new(TRIP)], Some(now + 100)).await.unwrap();
+        write_at(&b, TRIP, b"edited", now).await;
+        settle(&drive, &a, &b).await;
+        holds(&a, TRIP, Some(b"edited"), "before the second delete").await;
+        a.delete_kept_at(&[Path::new(TRIP)], Some(now - 100)).await.unwrap();
+        settle(&drive, &a, &b).await;
+        let ids = deleted_ids(&a).await;
+        assert_eq!(deleted_ids(&b).await, ids);
+        for s in [&a, &b] {
+            holds(s, TRIP, None, "deleted after seeing the edit").await;
+            assert!(s.retained_conflicts().await.unwrap().is_empty());
+        }
+        b.put_back(&[at_its_place(&ids[0])]).await.unwrap();
+        holds(&b, TRIP, Some(b"edited"), "put back").await;
+    }
+
+    /// A folder deleted on one device while a file in it was edited on another:
+    /// that file stays at its path on both, every other is listed as deleted on
+    /// both, and put back returns it beside the edit.
+    #[tokio::test]
+    async fn a_file_edited_apart_stays_when_its_folder_is_deleted() {
+        let (a, b) = (device("did:kel:zA"), device("did:kel:zB"));
+        let drive = MemoryObjectStorage::new();
+        let now = now_secs().unwrap();
+        let folder = crate::fs_view::folder_key("files/trip");
+        let (edited, left, deep) = ("files/trip/a.md", "files/trip/b.md", "files/trip/deep/c.md");
+        for key in [edited, left, deep, folder.as_str()] {
+            write_at(&a, key, key.as_bytes(), now - 200).await;
+        }
+        through(&drive, &a, &b).await;
+        write_at(&b, edited, b"edited", now).await;
+        let keys = [edited, left, deep, folder.as_str()].map(Path::new);
+        a.delete_kept_at(&keys, Some(now + 100)).await.unwrap();
+        settle(&drive, &a, &b).await;
+        for s in [&a, &b] {
+            holds(s, edited, Some(b"edited"), "edited apart").await;
+            holds(s, left, None, "deleted with its folder").await;
+            holds(s, deep, None, "deleted with its folder").await;
+            let kept: Vec<String> = s.deleted().await.unwrap().into_iter().map(|d| d.path).collect();
+            assert_eq!(kept, [left, deep]);
+        }
+        let back: Vec<PutBack> = deleted_ids(&b).await.iter().map(|id| at_its_place(id)).collect();
+        assert!(b.put_back(&back).await.unwrap().is_empty());
+        settle(&drive, &b, &a).await;
+        for s in [&a, &b] {
+            holds(s, edited, Some(b"edited"), "beside what was put back").await;
+            holds(s, left, Some(left.as_bytes()), "put back").await;
+            holds(s, deep, Some(deep.as_bytes()), "put back").await;
+            assert!(s.deleted().await.unwrap().is_empty());
+        }
+    }
+
+    /// Two edits made apart, one shown and one held as a conflict, then the
+    /// file deleted: the one held shows on both, and the one deleted is listed.
+    /// The device that deleted it replays the log when it next takes a segment
+    /// from another, and shows it from then.
+    #[tokio::test]
+    async fn a_conflict_a_deleted_file_held_shows_in_its_place() {
+        let (a, b) = (device("did:kel:zA"), device("did:kel:zB"));
+        let drive = MemoryObjectStorage::new();
+        let now = now_secs().unwrap();
+        write_at(&a, TRIP, b"content", now - 200).await;
+        through(&drive, &a, &b).await;
+        write_at(&a, TRIP, b"shown", now - 50).await;
+        write_at(&b, TRIP, b"held", now - 100).await;
+        settle(&drive, &a, &b).await;
+        for s in [&a, &b] {
+            holds(s, TRIP, Some(b"shown"), "two edits").await;
+            assert!(s.retained_conflicts().await.unwrap().contains_key(TRIP));
+        }
+        a.delete_kept_at(&[Path::new(TRIP)], Some(now)).await.unwrap();
+        through(&drive, &a, &b).await;
+        holds(&b, TRIP, Some(b"held"), "where the delete came").await;
+        b.put(Path::new("files/b.md"), b"b").await.unwrap();
+        settle(&drive, &b, &a).await;
+        for s in [&a, &b] {
+            holds(s, TRIP, Some(b"held"), "deleted").await;
+            assert_eq!(s.deleted().await.unwrap().len(), 1);
+            assert!(s.retained_conflicts().await.unwrap().is_empty());
         }
     }
 

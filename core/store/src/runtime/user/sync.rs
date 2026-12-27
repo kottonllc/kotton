@@ -832,6 +832,50 @@ mod keep_tests {
         assert!(on(&a).await.is_empty() && on(&b).await.is_empty());
     }
 
+    /// A folder deleted on one device while a file in it was edited on another
+    /// that had not heard of it: once each has passed, the trees and the lists
+    /// of deleted files are the same on both, and the edit is in its folder.
+    #[tokio::test]
+    async fn a_folder_deleted_against_an_edit_is_the_same_on_both_after_a_pass() {
+        let (dir_a, dir_b, dir_drive) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (a, b) = (device(&dir_a, "did:key:zA"), device(&dir_b, "did:key:zB"));
+        let the_drive = drive(&dir_drive);
+        reach(&a, &the_drive, &dir_drive);
+        reach(&b, &the_drive, &dir_drive);
+        // Packed first and packs alone, as the daemon sends to a drive.
+        async fn pass(rt: &UserStore) {
+            rt.get_remote("local").unwrap().pack_loose().await.unwrap();
+            rt.sync_mount("local", "drive", None, Outbound::PacksOnly).await.unwrap();
+        }
+
+        for path in ["/trip/a.md", "/trip/b.md", "/other.md"] {
+            a.write_file(path, path.as_bytes()).await.unwrap();
+        }
+        pass(&a).await;
+        pass(&b).await;
+        b.write_file("/trip/a.md", b"edited").await.unwrap();
+        b.get_remote("local").unwrap().pack_loose().await.unwrap();
+        // The delete has the newer clock.
+        tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+        a.delete_dir("/trip").await.unwrap();
+        for rt in [&b, &a, &b] {
+            pass(rt).await;
+        }
+
+        let mut both = Vec::new();
+        for rt in [&a, &b] {
+            assert_eq!(rt.read_file("/trip/a.md").await.unwrap(), b"edited");
+            let mut tree = rt.list_files("/").await.unwrap();
+            tree.sort();
+            let deleted: Vec<(String, String)> =
+                rt.deleted_files().await.unwrap().into_iter().map(|d| (d.id, d.path)).collect();
+            assert_eq!(deleted.iter().map(|d| d.1.as_str()).collect::<Vec<_>>(), ["trip/b.md"]);
+            both.push((tree, deleted));
+        }
+        assert_eq!(both[0], both[1]);
+        assert_eq!(both[0].0.len(), 2, "{:?}", both[0].0);
+    }
+
     /// The drive, over a link that drops at the last superblock it lists, with
     /// `writes` made on the device as the first is served.
     struct DropsAtTheLastSuperblock {
