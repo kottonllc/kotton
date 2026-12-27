@@ -424,8 +424,9 @@ pub enum RunnerFileVerb {
     /// The person is done with this file, which is open outside. Write authority, as the ask to open
     /// it is held to ([`RunnerOutsideAsk`]). `not open outside` where it is not.
     CloseOutside { path: String },
-    /// The files this instance asked to open outside. It names no path and is answered from memory,
-    /// by [`RunnerHostReply::FilesOutside`].
+    /// The files this instance asked to open outside, through whichever of its directories: the
+    /// sandbox host tells each through the one it was asked through. It names no path and is answered
+    /// from memory, by [`RunnerHostReply::FilesOutside`].
     OutsideStatus,
 }
 
@@ -525,8 +526,11 @@ pub struct RunnerOutsideAsk {
 pub enum RunnerOutsideState {
     /// The compositor's card is asking the person.
     Asking,
+    /// Over, and no program was started: the ask was refused, the person declined, or the computer has
+    /// no program for the file. `trouble` says which.
+    NotOpened,
     Open,
-    /// Over, with no copy on the computer. An ask that was refused is this, and `trouble` says why.
+    /// The open ended, and its copy is removed.
     Closed,
     /// Over, and the copy is still there.
     NotRemoved,
@@ -1716,6 +1720,7 @@ mod outside_tests {
         }
         for (state, wire) in [
             (RunnerOutsideState::Asking, "asking"),
+            (RunnerOutsideState::NotOpened, "not_opened"),
             (RunnerOutsideState::Open, "open"),
             (RunnerOutsideState::Closed, "closed"),
             (RunnerOutsideState::NotRemoved, "not_removed"),

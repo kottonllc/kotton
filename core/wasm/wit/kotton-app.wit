@@ -118,12 +118,13 @@ interface files {
 
   enum outside-state {
     asking,        // Kotton's window is asking the person
+    not-opened,    // over, and no program was started: `trouble` says why
     open,          // the program was started; saves come back
-    closed,        // done: the copy on the computer is removed
+    closed,        // done: the open ended and the copy on the computer is removed
     not-removed,   // done, and the copy is still there: a program is holding it
   }
   record outside-file {
-    path: string,                 // the app's own name for it
+    path: string,                 // the app's own name for it, beneath the directory it asked through
     state: outside-state,
     saves: u32,                   // saves brought back since it was opened
     kept-before: bool,            // the version from before is in Trash
@@ -250,6 +251,14 @@ interface files {
     /// Say that the person is done with a file open outside. Its last save is brought back and
     /// the copy on the computer is removed.
     close-outside: func(path: string) -> result<_, string>;
+
+    /// The files this app asked to open outside through this directory, since it started. One asked
+    /// for through another of its directories is told by that one, also where the two hold the same
+    /// file. At most 8 are open at once, through all of an app's directories together.
+    ///
+    /// `on-message` is given `{"kind":"kotton:outside-changed","body":null}`, always those bytes,
+    /// when any of this changes. It says only to ask this again.
+    outside-status: func() -> list<outside-file>;
   }
 
   /// How this app's one transfer stands, or `none` where it has asked for none. `over` is
@@ -258,9 +267,6 @@ interface files {
   /// `on-message` is given `{"kind":"kotton:transfer-changed","body":null}`, always those bytes,
   /// when the pick is answered and when the transfer is over. It says only to ask this again.
   transfer-status: func() -> option<transfer>;
-
-  /// The files this app asked to open outside, since it started. At most 8 are open at once.
-  outside-status: func() -> list<outside-file>;
 
   /// The roots this app holds, one handle each. Empty means the app was granted
   /// no file access.

@@ -740,7 +740,7 @@ async fn a_file_asked_for_outside_is_not_opened_yet_and_the_app_is_told() {
     assert_eq!(
         told["outside"],
         json!([{
-            "path": NOTE, "state": "OutsideState::Closed", "saves": 0, "kept-before": false, "beside": null,
+            "path": NOTE, "state": "OutsideState::NotOpened", "saves": 0, "kept-before": false, "beside": null,
             "trouble": "Kotton cannot open a file in another program yet. Export it instead.",
         }]),
         "{told}"

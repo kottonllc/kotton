@@ -28,7 +28,7 @@
 //! other is reported by itself, as `told`, with `transfer` and `outside`.
 //!
 //! Each named `open` is a file to open outside and each named `close` one to be done with, asked with
-//! those above, and `outside` is what `outside-status` answers.
+//! those above, and `outside` is what `outside-status` of the first directory answers.
 
 wit_bindgen::generate!({
     path: "../../../core/wasm/wit/kotton-app.wit",
@@ -37,7 +37,7 @@ wit_bindgen::generate!({
 
 use std::cell::RefCell;
 
-use kotton::app::files::{outside_status, preopens, transfer_status, Directory, PutBackAsk, TransferState};
+use kotton::app::files::{preopens, transfer_status, Directory, PutBackAsk, TransferState};
 
 /// The arguments that change something, and `deleted`, which lists what was. `put-back` and
 /// `delete-now` name a deleted file by where it was, and the id is looked up; one that is not
@@ -174,12 +174,12 @@ fn asked(args: &[(String, String)], directories: &[Directory]) -> Option<String>
         Some(or_null(answer.err()))
     };
     let asked: Vec<String> = args.iter().filter_map(ask).collect();
-    (!asked.is_empty()).then(|| format!(r#","asked":[{}],"transfer":{},"outside":{}"#, asked.join(","), transfer(), outside()))
+    (!asked.is_empty()).then(|| format!(r#","asked":[{}],"transfer":{},"outside":{}"#, asked.join(","), transfer(), outside(first)))
 }
 
-/// What `outside-status` answers.
-fn outside() -> String {
-    let said = outside_status().into_iter().map(|file| {
+/// What `outside-status` of `directory` answers.
+fn outside(directory: &Directory) -> String {
+    let said = directory.outside_status().into_iter().map(|file| {
         format!(
             r#"{{"path":{:?},"state":"{:?}","saves":{},"kept-before":{},"beside":{},"trouble":{}}}"#,
             file.path,
@@ -269,7 +269,7 @@ impl Guest for FilesProbe {
     fn on_message(msg: String) -> Result<(), String> {
         LAUNCHED.with_borrow(|launched| match launched {
             Some(launched) if msg == "ask" => report(&launched.surface, &launched.args, &launched.directories, &[]),
-            Some(launched) => commit(&launched.surface, &format!(r#"{{"told":{msg},"transfer":{},"outside":{}}}"#, transfer(), outside())),
+            Some(launched) => commit(&launched.surface, &format!(r#"{{"told":{msg},"transfer":{},"outside":{}}}"#, transfer(), launched.directories.first().map_or("[]".into(), outside))),
             None => Ok(()),
         })
     }

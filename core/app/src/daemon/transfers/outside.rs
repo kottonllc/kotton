@@ -93,7 +93,7 @@ pub(crate) fn accept(
     tracing::warn!(app_id = %started.app_id(), "a file was not opened outside: {trouble}");
     outside.note(RunnerOutsideFile {
         path,
-        state: RunnerOutsideState::Closed,
+        state: RunnerOutsideState::NotOpened,
         saves: 0,
         kept_before: false,
         beside: None,
@@ -150,7 +150,7 @@ mod tests {
         ] {
             assert!(asks(desk, &open, reach, may_ask, path), "the app is told of {path}");
             let told = open.started.outside_status().pop().expect("it is noted");
-            assert_eq!((told.path, told.state), (in_the_tree(path), RunnerOutsideState::Closed));
+            assert_eq!((told.path, told.state), (in_the_tree(path), RunnerOutsideState::NotOpened));
             assert!(told.trouble.as_ref().is_some_and(|words| words.contains(why)), "{path}: {:?}", told.trouble);
         }
         let noted = open.started.outside_status();
@@ -167,16 +167,16 @@ mod tests {
     /// and one that is over not. A file that is open is not asked for twice, and stays as it is.
     #[tokio::test]
     async fn eight_files_are_open_at_once_and_no_more() {
-        use RunnerOutsideState::{Asking, Closed, NotRemoved, Open as Opened};
+        use RunnerOutsideState::{Asking, Closed, NotOpened, NotRemoved, Open as Opened};
         assert_eq!(OUTSIDE_OPEN_MAX, 8, "the words say eight");
         let desk = Desk::default();
         let open = Open::on(&desk).await;
         let writes = that_writes("/notes");
-        let states = [Asking, Closed, NotRemoved].into_iter().chain([Opened; OUTSIDE_OPEN_MAX - 1]);
+        let states = [Asking, Closed, NotRemoved, NotOpened].into_iter().chain([Opened; OUTSIDE_OPEN_MAX - 1]);
         let files: Vec<_> = states.enumerate().map(|(n, state)| standing(&format!("/notes/{n}.pdf"), state)).collect();
         open.started.outside.lock().unwrap().0 = files.clone();
 
-        for already in ["/notes/0.pdf", "/notes/9.pdf", "/notes/trip/../9.pdf"] {
+        for already in ["/notes/0.pdf", "/notes/10.pdf", "/notes/trip/../10.pdf"] {
             assert!(!asks(&desk, &open, &writes, true, already), "{already}");
         }
         assert_eq!(open.started.outside_status(), files);

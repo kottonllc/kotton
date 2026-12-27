@@ -274,8 +274,10 @@ daemon has the compositor ask the person, on a card of its own over the app's wi
 runner. What the program saves is brought back to the file. The app is told how the file stands and
 is not told which program it was or where on the computer the copy is. The compositor says that the
 program was started, that the person declined, that the computer has no program for the file or that
-no card was shown (`OutsideAnswered`), and nothing else of the program. This holds the clause *never
-weaken capability confinement*.
+no card was shown (`OutsideAnswered`), and nothing else of the program. That there is no program is
+answered only after the person chose **Open** on the card. A card goes with its window, and one that
+went before the person answered is answered as not shown. This holds the clause *never weaken
+capability confinement*.
 
 **An ask is served in answer to the person, or not at all.** It goes to the daemon with the app's
 answer to an input, as an ask to save copies does, for the same three inputs and once in a call. The
@@ -290,12 +292,16 @@ computer runs, or opens as a page with script, is not on it, and neither is an o
 its macros or an old one whose name does not say whether it holds any. What is not on the list is
 refused.
 
-**How a file stands is asked, and what is sent says only to ask.** `outside-status` answers from the
-daemon's memory, for each file the app asked for since it started: whether the person is being asked,
-it is open, it is closed, or it is closed and its copy could not be removed; how many saves came back;
-whether the version from before is in Trash; the name an edit was saved under where the file had
-changed; and why the open or the last save did not go through. An ask the daemon refused is a file that is closed,
-with the reason. The app is sent `{"kind":"kotton:outside-changed","body":null}`, always those bytes,
+**How a file stands is asked, and what is sent says only to ask.** `outside-status` of a directory
+answers from the daemon's memory, for each file the app asked for through that directory since it
+started, by the app's name for it beneath that directory, so files of one name in two directories are
+told apart. A file two directories hold is told by the one it was asked through. The answer is whether
+the person is being asked, it was not opened, it is open, it is closed, or it is closed and its copy
+could not be removed; how many saves came back; whether the version from before is in Trash; the name
+an edit was saved under where the file had changed; and why the open or the last save did not go
+through. A file whose ask was refused, that the person declined, or that the computer has no program
+for is one that was not opened, with the reason: closed says only that an open ended and its copy is
+removed. The app is sent `{"kind":"kotton:outside-changed","body":null}`, always those bytes,
 when any of that changes. An open is not a transfer: one to save copies or to bring files in goes on
 beside it.
 
@@ -475,7 +481,7 @@ grants, where it was. Its first opening is then behind it, whatever was installe
   file is left out, and that no line of the log says where. On Windows a picked link is refused by
   other calls, which have not been run.
 - No file is opened outside yet. An app's ask is taken from the real runner and held to all that is
-  said above, and one that may be made is answered as closed, with the words that Kotton cannot do it
+  said above, and one that may be made is answered as not opened, with the words that Kotton cannot do it
   yet; `close-outside` answers `not open outside`. The integration suite holds that an ask at a click
   is told so by the constant frame, that one at a message is refused, and that the window is asked
   nothing. The daemon's own tests hold each refusal and the two caps, and that the compositor's answer

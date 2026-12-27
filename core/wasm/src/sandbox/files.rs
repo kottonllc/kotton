@@ -41,8 +41,7 @@ pub struct DirHandle {
     writable: bool,
 }
 
-/// A file an app asked to have copied or opened: its path in the person's tree, and the app's name
-/// for it.
+/// A file an app asked to have copied: its path in the person's tree, and the app's name for it.
 struct Copy {
     path: String,
     name: String,
@@ -89,26 +88,31 @@ impl Copies {
     /// What the app called the file at `path`. One it did not ask for has the file's own name, which
     /// says nothing of the folder the handle is on.
     fn name_of(&self, path: &str) -> String {
-        name_among(&self.sent, path)
+        match self.sent.iter().find(|copy| copy.path == path) {
+            Some(copy) => copy.name.clone(),
+            None => path.rsplit('/').next().unwrap_or_default().to_string(),
+        }
     }
 }
 
-/// What the app called the file at `path`, of those it asked for, or the file's own name.
-fn name_among(sent: &[Copy], path: &str) -> String {
-    match sent.iter().find(|copy| copy.path == path) {
-        Some(copy) => copy.name.clone(),
-        None => path.rsplit('/').next().unwrap_or_default().to_string(),
-    }
+/// A file an app asked to have opened in another program.
+struct Opened {
+    /// What was granted that the app asked through ([`DirHandle::granted`]), which tells of it.
+    through: String,
+    path: String,
+    /// The app's name for it.
+    name: String,
 }
 
 /// What an app has asked to have opened in another program of the computer's.
 #[derive(Default)]
 pub(super) struct Outside {
     /// The ask of this call, which goes with its answer.
-    asked: Option<Copy>,
-    /// The files asked for by an ask that went, so that each is told by the app's name for it. One
-    /// the daemon no longer tells of is let go at the next ask.
-    sent: Vec<Copy>,
+    asked: Option<Opened>,
+    /// The files asked for by an ask that went, so that each is told through the handle it was asked
+    /// through and by the app's name for it. One the daemon no longer tells of is let go at the next
+    /// ask.
+    sent: Vec<Opened>,
 }
 
 impl Outside {
@@ -132,6 +136,15 @@ fn in_tree(path: &str) -> String {
 }
 
 impl DirHandle {
+    /// The path that was granted. It is what makes two handles one directory: an app that asks for
+    /// its handles again is given others on the same grants.
+    fn granted(&self) -> String {
+        match &self.only {
+            Some(only) => in_tree(&format!("{}/{only}", self.root)),
+            None => self.root.clone(),
+        }
+    }
+
     /// The path in the person's tree that `name` is, through this handle.
     ///
     /// `..` is resolved in the name before the root is put before it, so a name that
@@ -380,30 +393,6 @@ impl Host for AppState {
             Direction::SavingOut => TransferDirection::SavingOut,
         };
         Some(Transfer { direction, state })
-    }
-
-    async fn outside_status(&mut self) -> Vec<OutsideFile> {
-        let Some(port) = self.ports.files.as_ref() else {
-            return Vec::new();
-        };
-        let files = port.outside_status().await.unwrap_or_else(|words| {
-            tracing::warn!(%words, "the files open outside were not answered");
-            Vec::new()
-        });
-        let told = |file: RunnerOutsideFile| OutsideFile {
-            path: name_among(&self.outside.sent, &file.path),
-            state: match file.state {
-                RunnerOutsideState::Asking => OutsideState::Asking,
-                RunnerOutsideState::Open => OutsideState::Open,
-                RunnerOutsideState::Closed => OutsideState::Closed,
-                RunnerOutsideState::NotRemoved => OutsideState::NotRemoved,
-            },
-            saves: file.saves,
-            kept_before: file.kept_before,
-            beside: file.beside,
-            trouble: file.trouble,
-        };
-        files.into_iter().map(told).collect()
     }
 }
 
@@ -683,8 +672,9 @@ impl HostDirectory for AppState {
         if open().count() >= OUTSIDE_OPEN_MAX {
             return Err(format!("over the limit: an app may have {OUTSIDE_OPEN_MAX} files open outside at once"));
         }
+        let through = handle.granted();
         self.outside.sent.retain(|earlier| files.iter().any(|file| file.path == earlier.path));
-        self.outside.asked = Some(Copy { path, name });
+        self.outside.asked = Some(Opened { through, path, name });
         Ok(())
     }
 
@@ -696,6 +686,36 @@ impl HostDirectory for AppState {
             .close_outside(at)
             .await
             .map_err(|e| failed("close-outside", &name, &["not open outside"], e))
+    }
+
+    async fn outside_status(&mut self, this: Resource<DirHandle>) -> Vec<OutsideFile> {
+        let Ok(handle) = self.directory(&this) else {
+            return Vec::new();
+        };
+        let files = handle.port.outside_status().await.unwrap_or_else(|words| {
+            tracing::warn!(%words, "the files open outside were not answered");
+            Vec::new()
+        });
+        let through = handle.granted();
+        // The daemon tells of every file the app asked for, and this handle of its own.
+        let told = |file: RunnerOutsideFile| {
+            let asked = self.outside.sent.iter().find(|asked| asked.path == file.path && asked.through == through)?;
+            Some(OutsideFile {
+                path: asked.name.clone(),
+                state: match file.state {
+                    RunnerOutsideState::Asking => OutsideState::Asking,
+                    RunnerOutsideState::NotOpened => OutsideState::NotOpened,
+                    RunnerOutsideState::Open => OutsideState::Open,
+                    RunnerOutsideState::Closed => OutsideState::Closed,
+                    RunnerOutsideState::NotRemoved => OutsideState::NotRemoved,
+                },
+                saves: file.saves,
+                kept_before: file.kept_before,
+                beside: file.beside,
+                trouble: file.trouble,
+            })
+        };
+        files.into_iter().filter_map(told).collect()
     }
 
     async fn export_copy(

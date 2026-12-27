@@ -271,8 +271,8 @@ pub enum KuidRequest {
     /// Answered by [`CompositorEvent::OutsideAnswered`] with the same `id`, however long the person
     /// takes. The card is over the window `handle`. `name` is as [`shown_name`] makes one. `path` is a
     /// place the daemon made: the compositor passes it to the call that starts the program, and reads
-    /// and logs none of it.
-    OutsideRaise { id: u64, handle: SurfaceHandle, name: String, path: String, how: OutsideHow },
+    /// and logs none of it. Each is a [`SecretText`], so a `{:?}` of the request prints neither.
+    OutsideRaise { id: u64, handle: SurfaceHandle, name: SecretText, path: SecretText, how: OutsideHow },
 }
 
 /// Which program a [`KuidRequest::OutsideRaise`] starts.
@@ -290,9 +290,10 @@ pub enum OutsideAnswer {
     /// The person chose Open, and the computer was asked to open the file.
     Started,
     Declined,
-    /// The computer has no program for the file.
+    /// The person chose Open, and the computer has no program for the file. It is answered at no
+    /// other time, so a computer with no program is not told of before the person has answered.
     NoProgram,
-    /// No card was shown.
+    /// No card was shown, or the card went before the person answered: a card goes with its window.
     NotShown,
 }
 
@@ -662,7 +663,7 @@ mod tests {
             KuidRequest::SurfaceRaise { handle: h },
             KuidRequest::SurfaceRestore { handle: h },
             KuidRequest::PickRaise { id: 7, handle: h, pick: ComputerPick::SaveInto, saving: None },
-            KuidRequest::OutsideRaise { id: 7, handle: h, name: "a.pdf".into(), path: "/a.pdf".into(), how: OutsideHow::Default },
+            KuidRequest::OutsideRaise { id: 7, handle: h, name: SecretText::new("a.pdf"), path: SecretText::new("/a.pdf"), how: OutsideHow::Default },
         ];
         for req in requests {
             let name = req.variant_name();
@@ -939,10 +940,13 @@ mod tests {
     fn an_open_outside_and_its_answer_cross_as_written() {
         let handle = crate::surface::SurfaceHandle::from_uuid(uuid::Uuid::nil());
         for (how, wire) in [(OutsideHow::Default, "Default"), (OutsideHow::Choose, "Choose")] {
-            let raise = KuidRequest::OutsideRaise { id: 7, handle, name: "a.pdf".into(), path: "/o/5f/a.pdf".into(), how };
+            let raise = KuidRequest::OutsideRaise { id: 7, handle, name: SecretText::new("a.pdf"), path: SecretText::new("/o/5f/a.pdf"), how };
             let wire = serde_json::json!({ "OutsideRaise": {
                 "id": 7, "handle": "00000000-0000-0000-0000-000000000000", "name": "a.pdf", "path": "/o/5f/a.pdf", "how": wire,
             } });
+            let printed = format!("{raise:?}");
+            assert!(!printed.contains("a.pdf") && !printed.contains("/o/5f"), "{printed}");
+            assert!(printed.contains("name: <redacted>, path: <redacted>"), "{printed}");
             assert_eq!(serde_json::to_value(raise).unwrap(), wire);
             let KuidRequest::OutsideRaise { how: back, .. } = serde_json::from_value(wire).unwrap() else {
                 panic!("the raise did not arrive as itself")

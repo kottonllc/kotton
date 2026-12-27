@@ -794,8 +794,8 @@ async fn a_file_is_asked_for_outside_in_answer_to_the_person_and_once_in_a_call(
 async fn a_file_open_outside_is_named_as_the_app_named_it() {
     let tree = notes_and_secrets();
     let mut state = over(&tree, "", approved(both("/notes")));
-    assert!(state.outside_status().await.is_empty());
     let dir = the_one(&mut state).await;
+    assert!(state.outside_status(lent(&dir)).await.is_empty());
     state.copies.may_be_asked_for = true;
     for (name, path) in [("./trip/a.txt", "/notes/trip/a.txt"), ("ok.txt", "/notes/ok.txt")] {
         state.open_outside(lent(&dir), name.into()).await.unwrap();
@@ -804,21 +804,73 @@ async fn a_file_open_outside_is_named_as_the_app_named_it() {
     }
     {
         let mut files = tree.outside.lock().unwrap();
-        files.push(outside("/notes/trip/b.txt", RunnerOutsideState::Asking));
         (files[1].saves, files[1].kept_before) = (2, true);
         (files[1].beside, files[1].trouble) = (Some("ok (2).txt".into()), Some("it changed".into()));
     }
-    let told = state.outside_status().await;
+    let told = state.outside_status(lent(&dir)).await;
     let named: Vec<_> = told.iter().map(|file| (file.path.as_str(), file.state)).collect();
-    assert_eq!(named, [("./trip/a.txt", OutsideState::Open), ("ok.txt", OutsideState::Open), ("b.txt", OutsideState::Asking)]);
+    assert_eq!(named, [("./trip/a.txt", OutsideState::Open), ("ok.txt", OutsideState::Open)]);
     assert_eq!((told[1].saves, told[1].kept_before), (2, true));
     assert_eq!((told[1].beside.as_deref(), told[1].trouble.as_deref()), (Some("ok (2).txt"), Some("it changed")));
 
     state.copies.may_be_asked_for = false;
     state.close_outside(lent(&dir), "trip/a.txt".into()).await.unwrap();
     assert_eq!(state.close_outside(lent(&dir), "trip/a.txt".into()).await, Err("not open outside".into()));
-    let told = state.outside_status().await;
-    assert_eq!((told[0].path.as_str(), told[0].state), ("./trip/a.txt", OutsideState::Closed));
+    let again = the_one(&mut state).await;
+    let told = state.outside_status(again).await;
+    assert_eq!((told[0].path.as_str(), told[0].state), ("./trip/a.txt", OutsideState::Closed), "one grant is one directory");
+}
+
+/// **Each directory tells of the files asked for through it and of no other**, so two that each hold
+/// an `a.txt` are not mixed up. Where one is inside the other, the file is told by the one it was
+/// asked through. The eight that may be open are the app's, through all of them.
+#[tokio::test]
+async fn a_file_open_outside_is_told_by_the_directory_it_was_asked_through() {
+    let tree = Tree::holding(&[("/notes/a.txt", "one"), ("/notes/trip/a.txt", "two"), ("/work/a.txt", "three")]);
+    let grants = ["/notes", "/notes/trip", "/work", "/work/a.txt"].map(both).concat();
+    let mut state = over(&tree, "", approved(grants));
+    let dirs = state.preopens().await.unwrap();
+    let at = |root: &str, only: Option<&str>| {
+        let is = (root.to_string(), only.map(str::to_string));
+        dirs.iter().find(|dir| rooted(&state, dir) == is).map(lent).expect("it was granted")
+    };
+    let (notes, trip, work, file) = (at("/notes", None), at("/notes/trip", None), at("/work", None), at("/work", Some("a.txt")));
+    state.copies.may_be_asked_for = true;
+    for (dir, name, path, now) in [
+        (&notes, "a.txt", "/notes/a.txt", RunnerOutsideState::Open),
+        (&notes, "trip/a.txt", "/notes/trip/a.txt", RunnerOutsideState::NotOpened),
+        (&work, "a.txt", "/work/a.txt", RunnerOutsideState::Asking),
+    ] {
+        state.open_outside(lent(dir), name.into()).await.unwrap();
+        state.outside.take_the_ask().unwrap();
+        tree.outside.lock().unwrap().push(outside(path, now));
+    }
+    let mut told = Vec::new();
+    for dir in [&notes, &trip, &work, &file] {
+        let files = state.outside_status(lent(dir)).await;
+        told.push(files.into_iter().map(|file| (file.path, file.state)).collect::<Vec<_>>());
+    }
+    let row = |name: &str, state| (name.to_string(), state);
+    assert_eq!(
+        told,
+        [
+            vec![row("a.txt", OutsideState::Open), row("trip/a.txt", OutsideState::NotOpened)],
+            vec![],
+            vec![row("a.txt", OutsideState::Asking)],
+            vec![],
+        ]
+    );
+    // One that was not opened is asked for again through the other, which then tells of it.
+    state.open_outside(lent(&trip), "a.txt".into()).await.unwrap();
+    state.outside.take_the_ask().unwrap();
+    let told: Vec<_> = state.outside_status(trip).await.into_iter().map(|file| file.path).collect();
+    assert_eq!(told, ["a.txt"]);
+    assert_eq!(state.outside_status(notes).await.len(), 1);
+
+    let more = (2..OUTSIDE_OPEN_MAX).map(|n| outside(&format!("/work/{n}.txt"), RunnerOutsideState::Open));
+    tree.outside.lock().unwrap().extend(more);
+    let refused = state.open_outside(work, "other.txt".into()).await.unwrap_err();
+    assert!(refused.starts_with("over the limit: "), "{refused}");
 }
 
 /// **A name resolves beneath the handle it was asked through and nowhere else.** A name

@@ -90,6 +90,7 @@
 //! machine never spawns, and a headless machine is a real one.
 
 use kotton_ipc::{frame_within, read_frame_within};
+use kotton_wire::ipc::SecretText;
 use kotton_wire::kuid_ipc::{shown_name, MAX_KUID_FRAME_LEN};
 use kotton_app::daemon::transfers::{NotShown, Picked};
 use kotton_wire::{CompositorEvent, ComputerPick, CopiesAsked, FromCompositor, KuidRequest, KuidResponse, OutsideAnswer, OutsideHow, PromptAnswer};
@@ -817,7 +818,7 @@ impl SurfaceProxy {
                 return OutsideAnswer::NotShown;
             };
             waiting.lock().unwrap().opens.insert(id, tx);
-            let raise = KuidRequest::OutsideRaise { id, handle, name: shown_name(file), path: copy, how: OutsideHow::Default };
+            let raise = KuidRequest::OutsideRaise { id, handle, name: SecretText::new(shown_name(file)), path: SecretText::new(copy), how: OutsideHow::Default };
             if !matches!(guard.write_one(&raise).await, Wrote::Done) {
                 waiting.lock().unwrap().opens.remove(&id);
                 return OutsideAnswer::NotShown;
@@ -1159,7 +1160,6 @@ async fn read_from_compositor(
 mod tests {
     use super::*;
     use kotton_ipc::write_frame;
-    use kotton_wire::ipc::SecretText;
     use kotton_wire::SurfaceRole;
     use tokio::io::{AsyncReadExt, DuplexStream};
 
