@@ -504,6 +504,10 @@ pub trait ObjectSink: Send {
     /// After this returns `Ok`, a `get` of the key serves exactly the
     /// concatenation of every `push`. After an `Err`, the key is unchanged.
     async fn commit(&mut self) -> ObjectStorageResult<()>;
+
+    /// [`commit`](Self::commit) only where nothing is at the key, as
+    /// [`SealedObjectAccess::put_new`] writes only there.
+    async fn commit_new(&mut self) -> ObjectStorageResult<()>;
 }
 
 /// Access to objects as **sealed, self-contained blobs** — the bytes as they
@@ -886,6 +890,20 @@ pub trait SealedObjectAccess: ObjectStorage {
     /// The default is an ordinary write.
     async fn replace_kept(&self, key: &Path, data: &[u8]) -> ObjectStorageResult<()> {
         self.put(key, data).await
+    }
+
+    /// Write `data` at `key` only where nothing is: `AlreadyExists`, and
+    /// nothing written, where a file is shown there or a conflict is held
+    /// there. No other write of this store's lands between the look and the
+    /// write.
+    ///
+    /// The default looks and then puts, so there one may.
+    async fn put_new(&self, key: &Path, data: &[u8]) -> ObjectStorageResult<()> {
+        match self.metadata(key).await {
+            Err(ObjectStorageError::NotFound(_)) => self.put(key, data).await,
+            Ok(_) => Err(ObjectStorageError::AlreadyExists(key.to_string_lossy().into_owned())),
+            Err(e) => Err(e),
+        }
     }
 
     /// The files deleted and still kept, newest first. Empty from a store that

@@ -255,8 +255,9 @@ pub enum KuidRequest {
     /// time, and a raise while another is open is answered `shown: false`.
     ///
     /// `saving` is there for [`ComputerPick::SaveInto`] and for no other, as `count` and `names`
-    /// beside the other fields. The dialog says it: a copy saved out is in the clear, so the person
-    /// is told of what before they pick.
+    /// beside the other fields. The dialog's title carries the count alone; the names are on a card
+    /// the compositor draws beside it. A copy saved out is in the clear, so the person is told of
+    /// what before they pick.
     PickRaise {
         id: u64,
         handle: SurfaceHandle,
@@ -266,7 +267,8 @@ pub enum KuidRequest {
     },
 }
 
-/// What a person is asked to save copies of, for the dialog to say: *3 files: a.pdf, b.txt, c.png*.
+/// What a person is asked to save copies of, for the compositor to say on its card: *3 files: a.pdf,
+/// b.txt, c.png*.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CopiesAsked {
     /// How many files.

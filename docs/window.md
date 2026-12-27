@@ -228,9 +228,10 @@ was left out by its name alone. This holds the clause *never weaken capability c
 
 **A file comes in beside what is there, and is whole or is not there.** Where a file or a folder has
 the name, it stays as it was and the file that comes in is `name (2)`, or the next number that is
-free. After 100 numbers that are taken, the file is left out. The name is looked for in the step that
-writes it, which no write of the app's own comes between. A write by something else in that instant,
-another app or a sync, is not held off: what it put there is replaced, and is not kept. A file of
+free. After 100 numbers that are taken, the file is left out. A name that is taken is never replaced,
+in any instant: the store writes the file only where nothing is, in one step that no other write on
+this device comes between, and a conflict held at the name has it too. A write made on another device
+at the same name is a conflict as any two are, and the one not shown is kept. A file of
 16 MiB or less is one write. One over that is streamed, and nothing is at its name until every byte
 is there; it may be 8 GiB, or 256 MiB in a store that takes a file only whole. What was picked stays
 where it is on the computer.
@@ -430,9 +431,8 @@ grants, where it was. Its first opening is then behind it, whatever was installe
   draws and no file of the daemon's. The daemon's own tests hold the rest: each refusal, each reason a
   file is left out, and that no line of the log says where. On Windows a picked link is refused by
   other calls, which have not been run.
-- Not built: a write that takes a name only where nothing is, which would hold off what else writes
-  there as a file comes in; bringing in or saving a folder; replacing a file by one that comes in; a
-  count while copying; and a way to stop but closing the window.
+- Not built: bringing in or saving a folder; replacing a file by one that comes in; a count while
+  copying; and a way to stop but closing the window.
 - An app that is open for a person is raised when it is asked for again, and restored if it was
   minimised; the one that runs goes on, and nothing is started. A file named for an app that is
   already open is not handed to it: its window is raised and the call says that the file was not

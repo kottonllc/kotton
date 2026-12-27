@@ -242,7 +242,12 @@ pub trait PersonalTree: Send + Sync {
     async fn read(&self, path: &str, offset: u64, length: u32) -> Result<Vec<u8>, String>;
     /// Create or overwrite a file.
     async fn write(&self, path: &str, data: &[u8]) -> Result<(), String>;
-    /// [`Self::write`] a piece at a time, or `None` from a store that takes a file only whole.
+    /// Create a file only where nothing is: `false`, with nothing written, where something is.
+    async fn write_new(&self, path: &str, data: &[u8]) -> Result<bool, String> {
+        let _ = (path, data);
+        Err("this store does not write only where nothing is".to_string())
+    }
+    /// [`Self::write_new`] a piece at a time, or `None` from a store that takes a file only whole.
     async fn begin_write(&self, path: &str) -> Result<Option<Box<dyn FileSink>>, String> {
         let _ = path;
         Ok(None)
@@ -288,8 +293,9 @@ pub trait PersonalTree: Send + Sync {
 pub trait FileSink: Send {
     /// The next bytes of the file.
     async fn push(&mut self, bytes: &[u8]) -> Result<(), String>;
-    /// Put the whole file at its path.
-    async fn commit(&mut self) -> Result<(), String>;
+    /// Put the whole file at its path where nothing is: `false`, with nothing put there, where
+    /// something is.
+    async fn commit(&mut self) -> Result<bool, String>;
 }
 
 /// How many files a transfer writes whole between two packing passes: half of what a listing of the

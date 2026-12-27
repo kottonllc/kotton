@@ -69,12 +69,12 @@ impl Landing {
         holds.then_some(path)
     }
 
-    /// The first path for `name` that nothing is at, and whether it was numbered.
-    async fn free(&self, tree: &dyn PersonalTree, name: &str) -> Result<(String, bool), LeftOutReason> {
-        for number in 1..=NUMBERS {
+    /// The first path for `name` that nothing is at, of the numbers after `tried`, and its number.
+    async fn free(&self, tree: &dyn PersonalTree, name: &str, tried: u32) -> Result<(String, u32), LeftOutReason> {
+        for number in tried + 1..=NUMBERS {
             let path = self.at(&numbered(name, number)).ok_or(LeftOutReason::NameNotUsable)?;
             match tree.kind(&path).await {
-                Ok(None) => return Ok((path, number > 1)),
+                Ok(None) => return Ok((path, number)),
                 Ok(Some(_)) => {}
                 Err(_) => return Err(LeftOutReason::NotWritten),
             }
@@ -172,9 +172,15 @@ impl Asked {
             *loose = Some(Loose::default());
         }
         let written = self.with_the_tree(host, started, |tree| async move {
-            let (path, beside) = into.free(&*tree, name).await?;
-            tree.write(&path, &whole).await.map_err(|_| LeftOutReason::NotWritten)?;
-            Ok(beside)
+            let mut tried = 0;
+            loop {
+                let (path, number) = into.free(&*tree, name, tried).await?;
+                // `false` where something has taken it since.
+                if tree.write_new(&path, &whole).await.map_err(|_| LeftOutReason::NotWritten)? {
+                    return Ok(number > 1);
+                }
+                tried = number;
+            }
         });
         let beside = or_left_out!(written.await?.unwrap_or(Err(LeftOutReason::NotWritten)));
         if let Some(loose) = loose {
@@ -186,13 +192,14 @@ impl Asked {
 
     /// Write `source` a piece at a time, or hand it back where the store takes a file only whole.
     ///
-    /// Its name is looked for again when it is whole, in the step that puts it there: another may
-    /// have taken it meanwhile, and then the file is written again under the next.
+    /// It is put there only where nothing is: another may have taken its name meanwhile, and then the
+    /// file is written again under the next.
     async fn stream(&self, host: &dyn AppHost, started: &Started, into: &Landing, mut source: Source, name: &str) -> Option<Result<Copied, Source>> {
         let left_out = |why| Some(Ok(Copied::LeftOut(why)));
+        let mut tried = 0;
         loop {
-            let found = self.with_the_tree(host, started, |tree| async move { into.free(&*tree, name).await }).await?;
-            let (path, beside) = match found.unwrap_or(Err(LeftOutReason::NotWritten)) {
+            let found = self.with_the_tree(host, started, |tree| async move { into.free(&*tree, name, tried).await }).await?;
+            let (path, number) = match found.unwrap_or(Err(LeftOutReason::NotWritten)) {
                 Ok(found) => found,
                 Err(why) => return left_out(why),
             };
@@ -225,10 +232,15 @@ impl Asked {
             }
             {
                 let _answering = self.answering(started).await?;
-                match tree.kind(&path).await {
-                    Ok(None) if sink.commit().await.is_ok() => return Some(Ok(Copied::whole(beside))),
-                    Ok(Some(_)) => {}
-                    _ => return left_out(LeftOutReason::NotWritten),
+                // A folder made there meanwhile has the name too.
+                let put = match tree.kind(&path).await {
+                    Ok(None) => sink.commit().await,
+                    taken => taken.map(|_| false),
+                };
+                match put {
+                    Ok(true) => return Some(Ok(Copied::whole(number > 1))),
+                    Ok(false) => tried = number,
+                    Err(_) => return left_out(LeftOutReason::NotWritten),
                 }
             }
             drop(sink);
@@ -458,6 +470,26 @@ mod tests {
         open.asks(&desk, true, into(&deep)).unwrap().run(&desk, &open.live, None).await;
         assert_eq!(left(&open.outcome().await), [("cc", LeftOutReason::NameNotUsable)]);
         assert_eq!(desk.files.paths(), [format!("{deep}/b")]);
+    }
+
+    /// **A name taken between the look for it and the write stays as it was**, and what comes in is
+    /// beside it, whether it is written whole or streamed.
+    #[tokio::test]
+    async fn a_name_taken_after_it_was_looked_for_stays_as_it_was() {
+        for whole in [u64::MAX, 0] {
+            let (_there, picks) = computer(&[("a", b"theirs")]);
+            let tree = Tree { streams: true, lands_at: Some("/notes/a".into()), ..Default::default() };
+            let desk = picking(tree, picks);
+            let open = may_write(&desk, "/notes").await;
+            let mut transfer = open.asks(&desk, true, into("/notes")).unwrap();
+            limits(&mut transfer).whole = whole;
+            transfer.run(&desk, &open.live, None).await;
+            let outcome = open.outcome().await;
+            assert_eq!((outcome.copied, outcome.kept_both, outcome.left_out_count), (1, 1, 0));
+            assert_eq!(desk.files.paths(), ["/notes/a", "/notes/a (2)"]);
+            let held = desk.files.files.lock().unwrap();
+            assert_eq!((&held["/notes/a"][..], &held["/notes/a (2)"][..]), (&b"another's"[..], &b"theirs"[..]));
+        }
     }
 
     /// A name is looked for under so many numbers and no more, and then the file is left out.

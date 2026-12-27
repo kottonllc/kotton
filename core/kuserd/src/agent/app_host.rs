@@ -303,12 +303,16 @@ impl kotton_app::daemon::apps::FileSink for StreamedWrite {
         self.sink.push(bytes).await.map_err(|e| e.to_string())
     }
 
-    async fn commit(&mut self) -> Result<(), String> {
-        self.sink.commit().await.map_err(|e| e.to_string())?;
+    async fn commit(&mut self) -> Result<bool, String> {
+        match self.sink.commit_new().await {
+            Ok(()) => {}
+            Err(kotton_sys::store::ObjectStorageError::AlreadyExists(_)) => return Ok(false),
+            Err(e) => return Err(e.to_string()),
+        }
         if let Some((hand_overs, user_id)) = &self.hand_over {
             hand_overs.landed(user_id);
         }
-        Ok(())
+        Ok(true)
     }
 }
 
@@ -346,7 +350,19 @@ impl kotton_app::daemon::apps::PersonalTree for DaemonPersonalTree {
         Ok(())
     }
 
-    /// [`Self::write`] a piece at a time, with the same refusal, and the same signal once the file
+    /// [`Self::write`] only where nothing is, with the same refusal and the same signal.
+    async fn write_new(&self, path: &str, data: &[u8]) -> Result<bool, String> {
+        if is_the_record_of_what_is_kept(path) {
+            return Err(THE_RECORD_IS_KOTTONS.to_string());
+        }
+        let written = self.store.write_new_file(path, data).await.map_err(|e| format!("{e:#}"))?;
+        if written && is_a_hand_over(path) {
+            self.hand_overs.landed(&self.user_id);
+        }
+        Ok(written)
+    }
+
+    /// [`Self::write_new`] a piece at a time, with the same refusal, and the same signal once the file
     /// is there.
     async fn begin_write(&self, path: &str) -> Result<Option<Box<dyn kotton_app::daemon::apps::FileSink>>, String> {
         if is_the_record_of_what_is_kept(path) {
@@ -1400,10 +1416,20 @@ mod tests {
             sink.push(b"bytes").await.unwrap();
             assert_eq!(tree.kind(path).await, Ok(None), "it is there before it is whole");
             assert!(!engine.hand_over_waiting("alice"));
-            sink.commit().await.unwrap();
+            assert_eq!(sink.commit().await, Ok(true));
             assert_eq!(tree.read(path, 0, 99).await.unwrap(), b"twelve bytes");
             assert_eq!(engine.hand_over_waiting("alice"), hands_over);
+
+            // What is there is not written over, whichever way it is asked for.
+            assert_eq!(tree.write_new(path, b"another").await, Ok(false));
+            let mut sink = tree.begin_write(path).await.unwrap().expect("it streams");
+            sink.push(b"another").await.unwrap();
+            assert_eq!(sink.commit().await, Ok(false));
+            assert_eq!(tree.read(path, 0, 99).await.unwrap(), b"twelve bytes");
         }
+        assert_eq!(tree.write_new("/.kept/phone", b"").await, Err(super::THE_RECORD_IS_KOTTONS.to_string()));
+        assert_eq!(tree.write_new("/new", b"bytes").await, Ok(true));
+        assert_eq!(tree.read("/new", 0, 99).await.unwrap(), b"bytes");
 
         tree.write("/whole", b"loose").await.unwrap();
         assert_eq!(tree.store.opened_whole("/whole").await.unwrap(), Some(5));

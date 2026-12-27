@@ -377,6 +377,24 @@ impl UserStore {
         replaced.with_context(|| format!("Failed to replace file '{path}'"))
     }
 
+    /// Write `data` at `path` only where nothing is, in one step on this
+    /// device's own store. `false`, with nothing written, where something is.
+    pub async fn write_new_file(&self, path: &str, data: &[u8]) -> Result<bool> {
+        use kotton_sys::store::ObjectStorageError::AlreadyExists;
+        let door = self.person_door(path);
+        let Some(local) = self.keeping(&door) else {
+            if door.fs().exists(path).await? {
+                return Ok(false);
+            }
+            return door.fs().write(path, data).await.map(|()| true);
+        };
+        match local.put_new(std::path::Path::new(&person_key(path)), data).await {
+            Ok(()) => Ok(true),
+            Err(AlreadyExists(_)) => Ok(false),
+            Err(e) => Err(e).with_context(|| format!("Failed to write file '{path}'")),
+        }
+    }
+
     /// The files deleted from the person's tree and still kept, newest first,
     /// each by its path in the tree (without the leading `/`).
     pub async fn deleted_files(&self) -> Result<Vec<DeletedFile>> {

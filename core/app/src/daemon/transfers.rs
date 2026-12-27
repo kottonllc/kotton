@@ -697,6 +697,8 @@ mod tests {
         /// The files written whole since the last pack, the most there were, and the packs.
         pub(super) loose: std::sync::Mutex<(usize, usize, usize)>,
         pub(super) waits_at: Option<String>,
+        /// A path another writes at once it has been said that nothing is there.
+        pub(super) lands_at: Option<String>,
         /// A file that is written between one ask for its stamp and the next.
         pub(super) written: Option<String>,
         pub(super) stamps: std::sync::atomic::AtomicU64,
@@ -711,6 +713,14 @@ mod tests {
             }
             self.files.lock().unwrap().insert(path.to_owned(), data.to_vec());
             Ok(())
+        }
+
+        fn takes_new(&self, path: &str, data: &[u8]) -> Result<bool, String> {
+            let taken = self.files.lock().unwrap().contains_key(path);
+            if !taken {
+                self.takes(path, data)?;
+            }
+            Ok(!taken)
         }
 
         pub(super) fn paths(&self) -> Vec<String> {
@@ -733,8 +743,8 @@ mod tests {
             self.2.extend_from_slice(bytes);
             Ok(())
         }
-        async fn commit(&mut self) -> Result<(), String> {
-            self.0.takes(&self.1, &self.2)
+        async fn commit(&mut self) -> Result<bool, String> {
+            self.0.takes_new(&self.1, &self.2)
         }
     }
 
@@ -751,22 +761,31 @@ mod tests {
         }
         async fn kind(&self, path: &str) -> Result<Option<RunnerPathKind>, String> {
             let beneath = format!("{path}/");
-            let files = self.files.lock().unwrap();
-            Ok(match files.contains_key(path) {
+            let mut files = self.files.lock().unwrap();
+            let kind = match files.contains_key(path) {
                 true => Some(RunnerPathKind::File),
                 false => files.keys().any(|file| file.starts_with(&beneath)).then_some(RunnerPathKind::Dir),
-            })
+            };
+            if kind.is_none() && self.lands_at.as_deref() == Some(path) {
+                files.insert(path.to_owned(), b"another's".to_vec());
+            }
+            Ok(kind)
         }
         async fn stamp(&self, path: &str) -> Result<Option<(u64, Option<u64>)>, String> {
             let asks = self.stamps.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             Ok(Some((1, Some(if self.written.as_deref() == Some(path) { asks } else { 0 }))))
         }
-        async fn write(&self, path: &str, data: &[u8]) -> Result<(), String> {
-            self.takes(path, data)?;
-            let mut loose = self.loose.lock().unwrap();
-            loose.0 += 1;
-            loose.1 = loose.1.max(loose.0);
-            Ok(())
+        async fn write(&self, _: &str, _: &[u8]) -> Result<(), String> {
+            unreachable!("nothing is written over")
+        }
+        async fn write_new(&self, path: &str, data: &[u8]) -> Result<bool, String> {
+            let written = self.takes_new(path, data)?;
+            if written {
+                let mut loose = self.loose.lock().unwrap();
+                loose.0 += 1;
+                loose.1 = loose.1.max(loose.0);
+            }
+            Ok(written)
         }
         async fn begin_write(&self, path: &str) -> Result<Option<Box<dyn FileSink>>, String> {
             Ok(self.streams.then(|| Box::new(Pieces(Arc::clone(self), path.to_owned(), Vec::new())) as _))
