@@ -30,5 +30,5 @@ pub mod handlers_registry;
 pub mod runner_child;
 /// What is running or starting, whom it is for, and the surfaces it holds.
 pub mod started;
-/// Copies of a person's files, saved out to where on their computer they picked.
+/// Copies of files between a person's own and their computer, where they picked.
 pub mod transfers;

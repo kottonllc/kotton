@@ -232,6 +232,19 @@ pub struct InstalledApp {
 /// cannot disagree when there is one.
 pub const MAX_STREAMED_FILE_BYTES: u64 = 8 * 1024 * 1024 * 1024;
 
+/// What one file may buffer when the store offers no streaming ingest.
+///
+/// A bound on memory. A store that cannot stream refuses above this rather than
+/// trying, because a clean refusal and an out-of-memory are not the same failure.
+pub const MAX_BUFFERED_FILE_BYTES: u64 = 256 * 1024 * 1024;
+
+/// Stream above this; buffer at or below it.
+///
+/// One pack. Below a single pack an object cannot fill a pack of its own, so
+/// streaming would buy nothing and cost a commit — and a change that is right
+/// for a 3 GiB model must not make a 4 KiB note more expensive.
+pub const STREAM_ABOVE_BYTES: u64 = 16 * 1024 * 1024;
+
 /// A model the person has installed (RFC-0085, `DEC-0073`).
 ///
 /// The manifest itself, unchanged — it is the thing that was stored, and this

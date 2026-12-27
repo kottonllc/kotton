@@ -46,15 +46,23 @@ struct Copy {
     name: String,
 }
 
-/// What an app has asked to have copied out.
+/// What an app asked for in one call.
+enum Asked {
+    /// Copies of these files, saved out.
+    Out(Vec<Copy>),
+    /// Files brought into this folder, absolute in the person's tree.
+    Into(String),
+}
+
+/// What an app has asked to have copied, out to the computer or in from it.
 #[derive(Default)]
 pub(super) struct Copies {
     /// Whether the app is answering an input it may ask in. The daemon holds the same, of the
     /// input it sent.
     pub(super) may_be_asked_for: bool,
     /// The ask of this call, which goes with its answer.
-    asked: Option<Vec<Copy>>,
-    /// The files of the last ask that went, so that one left out is told by the app's name for it.
+    asked: Option<Asked>,
+    /// The files the last ask that went named, so that one left out is told by the app's name for it.
     sent: Vec<Copy>,
 }
 
@@ -64,9 +72,16 @@ impl Copies {
     }
 
     pub(super) fn take_the_ask(&mut self) -> Option<RunnerTransferAsk> {
-        self.sent = self.asked.take()?;
-        let paths = self.sent.iter().map(|copy| copy.path.clone()).collect();
-        Some(RunnerTransferAsk::SavingOut { paths })
+        let asked = self.asked.take()?;
+        self.sent.clear();
+        Some(match asked {
+            Asked::Out(files) => {
+                self.sent = files;
+                let paths = self.sent.iter().map(|copy| copy.path.clone()).collect();
+                RunnerTransferAsk::SavingOut { paths }
+            }
+            Asked::Into(folder) => RunnerTransferAsk::BringingIn { folder },
+        })
     }
 
     /// What the app called the file at `path`. One it did not ask for has the file's own name, which
@@ -244,6 +259,35 @@ impl AppState {
             .find(|shape| in_tree(&shape.default_target) == path)
             .map(|shape| shape.label.clone().unwrap_or_else(|| shape.id.clone()))
             .unwrap_or_else(|| "Your files".to_string())
+    }
+
+    /// Refuse an ask for a transfer that is not in answer to the person, or is a second in one call.
+    fn may_ask_for_a_transfer(&self) -> Result<(), String> {
+        if !self.copies.may_be_asked_for {
+            return Err("permission denied: a copy is asked for in answer to a click, a pointer \
+                        release or a key in this app's window, and at no other time"
+                .into());
+        }
+        match self.copies.asked {
+            Some(_) => Err("this call has asked for a transfer already".into()),
+            None => Ok(()),
+        }
+    }
+
+    /// Queue `asked`, which goes with the answer to the input the app is answering.
+    ///
+    /// The daemon starts none beside one that runs. It is asked here so that the app is told, and
+    /// of one that was cut short this tells it nothing.
+    async fn queue(&mut self, port: Arc<dyn FilePort>, verb: &str, asked: Asked) -> Result<(), String> {
+        match port.transfer_status(false).await {
+            Ok(Some(transfer)) if !transfer.is_over() => {
+                return Err("a transfer of this app's is not over".into());
+            }
+            Ok(_) => {}
+            Err(e) => return Err(failed(verb, "", &[], e)),
+        }
+        self.copies.asked = Some(asked);
+        Ok(())
     }
 
     fn directory(&self, this: &Resource<DirHandle>) -> Result<&DirHandle, String> {
@@ -543,21 +587,28 @@ impl HostDirectory for AppState {
             .map_err(|e| failed("delete-now", "", &[], e))
     }
 
-    /// Queue the ask, which goes with the answer to the input the app is answering.
+    async fn import_into(
+        &mut self,
+        this: Resource<DirHandle>,
+        folder: String,
+    ) -> Result<(), String> {
+        let handle = self.directory(&this)?;
+        self.may_ask_for_a_transfer()?;
+        let into = handle.to_write(&folder)?;
+        if handle.only.is_some() {
+            return Err(format!("permission denied: '{}' is a file", handle.label));
+        }
+        let port = Arc::clone(&handle.port);
+        self.queue(port, "import-into", Asked::Into(into)).await
+    }
+
     async fn export_copy(
         &mut self,
         this: Resource<DirHandle>,
         paths: Vec<String>,
     ) -> Result<(), String> {
         let handle = self.directory(&this)?;
-        if !self.copies.may_be_asked_for {
-            return Err("permission denied: a copy is asked for in answer to a click, a pointer \
-                        release or a key in this app's window, and at no other time"
-                .into());
-        }
-        if self.copies.asked.is_some() {
-            return Err("this call has asked for a transfer already".into());
-        }
+        self.may_ask_for_a_transfer()?;
         if paths.is_empty() {
             return Err("no file was named".into());
         }
@@ -567,18 +618,8 @@ impl HostDirectory for AppState {
             let bytes = path.len();
             asked.push(Copy { path, name }, bytes)?;
         }
-        // The daemon starts none beside one that runs. It is asked here so that the app is told, and
-        // of one that was cut short this tells it nothing.
         let port = Arc::clone(&handle.port);
-        match port.transfer_status(false).await {
-            Ok(Some(transfer)) if !transfer.is_over() => {
-                return Err("a transfer of this app's is not over".into());
-            }
-            Ok(_) => {}
-            Err(e) => return Err(failed("export-copy", "", &[], e)),
-        }
-        self.copies.asked = Some(asked.take());
-        Ok(())
+        self.queue(port, "export-copy", Asked::Out(asked.take())).await
     }
 
     async fn drop(&mut self, this: Resource<DirHandle>) -> wasmtime::Result<()> {

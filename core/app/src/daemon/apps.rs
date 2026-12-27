@@ -242,6 +242,16 @@ pub trait PersonalTree: Send + Sync {
     async fn read(&self, path: &str, offset: u64, length: u32) -> Result<Vec<u8>, String>;
     /// Create or overwrite a file.
     async fn write(&self, path: &str, data: &[u8]) -> Result<(), String>;
+    /// [`Self::write`] a piece at a time, or `None` from a store that takes a file only whole.
+    async fn begin_write(&self, path: &str) -> Result<Option<Box<dyn FileSink>>, String> {
+        let _ = path;
+        Ok(None)
+    }
+    /// Pack what was written whole and is not packed yet, which a listing opens file by file and
+    /// refuses past a number of ([`FILES_BETWEEN_PACKS`]). Nothing from a store that does not pack.
+    async fn pack(&self) -> Result<(), String> {
+        Ok(())
+    }
     /// [`Self::write`], keeping the file it replaces as [`Self::delete`] keeps one.
     async fn replace(&self, path: &str, data: &[u8]) -> Result<(), String>;
     /// Delete a file, which is kept; `Err("not found")` when there was none.
@@ -271,6 +281,22 @@ pub trait PersonalTree: Send + Sync {
     /// Let go of deleted files for good. An id that is no longer kept is passed over.
     async fn delete_now(&self, ids: &[String]) -> Result<(), String>;
 }
+
+/// A file being written through [`PersonalTree::begin_write`]. Nothing is at its path until it is
+/// committed, and dropped before that it leaves nothing there.
+#[async_trait::async_trait]
+pub trait FileSink: Send {
+    /// The next bytes of the file.
+    async fn push(&mut self, bytes: &[u8]) -> Result<(), String>;
+    /// Put the whole file at its path.
+    async fn commit(&mut self) -> Result<(), String>;
+}
+
+/// How many files a transfer writes whole between two packing passes: half of what a listing of the
+/// store in `kuserd` opens, so that the folder they go to is listed all the while.
+pub const FILES_BETWEEN_PACKS: usize = 2048;
+/// [`FILES_BETWEEN_PACKS`], of their bytes.
+pub const BYTES_BETWEEN_PACKS: u64 = 256 * 1024 * 1024;
 
 /// What the desk may ask, as the daemon's side of its channel (DEC-0045).
 ///

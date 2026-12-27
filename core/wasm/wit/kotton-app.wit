@@ -82,8 +82,8 @@ interface files {
     not-reached,
   }
 
-  /// A file that was not copied. `name` is the name the app asked for it by, and never a path on
-  /// the computer.
+  /// A file that was not copied. `name` is the name the app asked for it by, or the file's own
+  /// where it was to come in, and never a path on the computer.
   record left-out { name: string, why: left-out-reason }
 
   /// How a transfer ended. It says nothing of where on the computer the person picked.
@@ -96,8 +96,8 @@ interface files {
     /// Those of `copied` whose name was taken where they went, and that are beside what was
     /// there, as `name (2)` or the next number that is free.
     kept-both: u32,
-    /// At most 64, the first left out. `left-out-count` is all of them, so what was
-    /// picked is `copied` and `left-out-count` together.
+    /// At most 64, the first left out. `left-out-count` is all of them, one whose name cannot
+    /// be written here among them, so what was picked is `copied` and `left-out-count` together.
     left-out: list<left-out>,
     left-out-count: u32,
     /// The transfer ended with its window, a lock or the daemon, and no count was kept.
@@ -203,6 +203,14 @@ interface files {
     /// most 1024 ids, and an empty list does nothing. An id that is no longer kept
     /// is passed over, so asking twice is not an error.
     delete-now: func(ids: list<string>) -> result<_, string>;
+
+    /// Ask that files of the computer's, which the person picks in the computer's own dialog, be
+    /// copied into `folder`. The pick is the authority, and the app is not told where it was. A
+    /// taken name is kept, and the file that comes in is `name (2)`. A link is left out, and so is
+    /// a folder. What was picked stays where it is.
+    ///
+    /// Answers at once, and is served as `export-copy` is, for a handle that writes.
+    import-into: func(folder: string) -> result<_, string>;
 
     /// Ask that copies of these files be saved into a folder of the computer's, which the person
     /// picks in the computer's own dialog. The pick is the authority, and the app is not told

@@ -509,7 +509,7 @@ async fn with_the_person_locked_an_app_that_ships_is_not_started() {
 /// In the path of every folder a person here picks, so that a trace of where it was is found.
 const MARKER: &str = "a-place-of-theirs-7f3a";
 
-/// The probe open in a window, where each key asks to save copies of `named`.
+/// The probe open in a window, where each key asks to save copies of files, or to bring files in.
 struct Saving {
     env: TestEnv,
     app_id: String,
@@ -517,23 +517,45 @@ struct Saving {
     surface: SurfaceHandle,
     /// The person's own computer. [`Self::picked`] is a folder in it.
     computer: tempfile::TempDir,
+    /// The dialog a key raises.
+    pick: &'static str,
 }
 
 impl Saving {
     async fn of(named: &[&str]) -> Self {
-        let (mut env, app_id) = a_person_who_keeps_two_folders().await;
+        let args = named.iter().map(|names| ("export".to_string(), names.to_string())).collect();
+        Self::launched(a_person_who_keeps_two_folders().await, args, "SaveInto").await
+    }
+
+    /// Where each key asks to bring files into the folder granted, which the probe lists too.
+    async fn into_the_folder() -> Self {
+        let may_write = |manifest| format!("{manifest}\"files.write\" = [\"/{GRANTED}\"]\n");
+        let args = ["import", "list"].map(|asked| (asked.to_string(), String::new())).to_vec();
+        Self::launched(a_person_whose_probe_asks(may_write).await, args, "Files").await
+    }
+
+    async fn launched((mut env, app_id): (TestEnv, String), args: Vec<(String, String)>, pick: &'static str) -> Self {
         let mut window = Window::open(&env.daemon).await;
-        let args = named.iter().map(|names| ("export".to_string(), names.to_string())).collect::<Vec<_>>();
         env.client.app_launch(&app_id, args).await.expect("the probe launches");
         let opened = window.next("SurfaceOpen").await["handle"].clone();
         let surface = serde_json::from_value(opened).expect("a handle");
         let computer = tempfile::tempdir().expect("the person's own computer");
         std::fs::create_dir(computer.path().join(MARKER)).unwrap();
-        Self { env, app_id, window, surface, computer }
+        Self { env, app_id, window, surface, computer, pick }
     }
 
     fn picked(&self) -> std::path::PathBuf {
         self.computer.path().join(MARKER)
+    }
+
+    /// Put `files` on the computer, and answer where each is, as the compositor says it.
+    fn on_the_computer<'a>(&self, files: impl IntoIterator<Item = (String, &'a [u8])>) -> Vec<String> {
+        let put = |(name, bytes): (String, &[u8])| {
+            let path = self.picked().join(name);
+            std::fs::write(&path, bytes).unwrap();
+            path.to_str().unwrap().to_owned()
+        };
+        files.into_iter().map(put).collect()
     }
 
     async fn reported(&mut self) -> Value {
@@ -566,7 +588,7 @@ impl Saving {
         press(&self.window, self.surface).await;
         let pressed = self.reported().await;
         let raised = self.window.next("PickRaise").await;
-        assert_eq!((&raised["handle"], &raised["pick"]), (&json!(self.surface), &json!("SaveInto")), "{raised}");
+        assert_eq!((&raised["handle"], &raised["pick"]), (&json!(self.surface), &json!(self.pick)), "{raised}");
         (pressed, raised)
     }
 }
@@ -747,5 +769,119 @@ async fn a_transfer_cut_short_leaves_whole_files_and_is_told_of_at_the_next_star
         } else {
             assert_eq!(transfer, Value::Null, "it is told of again");
         }
+    }
+}
+
+// ── Files brought in from the computer ───────────────────────────────────────
+
+/// **A person brings files they pick into a folder of theirs**, through the real runner and into the
+/// sealed store, byte for byte, one of 17 MiB among them. A name taken there stays as it was, and a
+/// link is left out, whatever it names. The files stay where they were on the computer.
+///
+/// Where they were is in no patch of the app's and no file of the daemon's. That no log line has it
+/// is held in `core/app/src/daemon/transfers/bringing_in.rs`.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn files_picked_are_brought_in_whole_and_nothing_a_link_names_is() {
+    let mut bringing = Saving::into_the_folder().await;
+    let launched = bringing.reported().await;
+    assert!(launched["asked"][0].as_str().is_some_and(|words| words.starts_with("permission denied: ")), "{launched}");
+    let film: Vec<u8> = (0..17 * 1024 * 1024).map(|n: u32| (n / 5) as u8).collect();
+    let mut picks = bringing.on_the_computer([(NOTE.to_string(), &b"theirs"[..]), ("film.mov".into(), &film)]);
+    let elsewhere = bringing.computer.path().join("elsewhere");
+    std::fs::write(&elsewhere, "nobody picked this").unwrap();
+    std::os::unix::fs::symlink(&elsewhere, bringing.picked().join("link")).unwrap();
+    picks.push(bringing.picked().join("link").to_str().unwrap().to_owned());
+
+    let (pressed, raised) = bringing.raises().await;
+    assert_eq!(pressed["asked"], json!([null]));
+    assert_eq!(raised.as_object().unwrap().len(), 3, "the dialog is sent more than which it is: {raised}");
+    let said = bringing.answered(raised["id"].as_u64().unwrap(), true, picks).await;
+    let over = json!({
+        "direction": "TransferDirection::BringingIn", "state": "over", "picked": true, "copied": 2, "kept-both": 1,
+        "left-out": [["link", "LeftOutReason::NotAFile"]], "left-out-count": 1, "cut-short": false, "refused": null,
+    });
+    assert_eq!(said.last(), Some(&over), "{said:?}");
+
+    let client = &mut bringing.env.client;
+    let mut own = async |name: &str| client.read_file(USER, &format!("/{GRANTED}/{name}")).await;
+    assert_eq!(own(NOTE).await.unwrap(), note_bytes());
+    assert_eq!(own("today (2).txt").await.unwrap(), b"theirs");
+    assert!(own("film.mov").await.unwrap() == film, "the film is not as it was");
+    own("link").await.expect_err("what a link names was brought in");
+    assert_eq!(names_in(&bringing.picked()), ["film.mov", "link", NOTE]);
+    assert!(!bringing.window.every_frame().iter().any(|frame| frame.contains(MARKER)), "the app was told where");
+    assert!(!holds(&bringing.env.base_dir, MARKER), "the daemon kept where");
+}
+
+/// **A folder is listed all the while files come into it.** With most of what a listing may open
+/// there already, 500 more would be past it, and are packed as they come.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_folder_is_listed_all_the_while_many_files_come_into_it() {
+    const THERE: usize = 3900;
+    const MANY: usize = 500;
+    let mut bringing = Saving::into_the_folder().await;
+    for n in 0..THERE {
+        let path = format!("/{GRANTED}/there/{n}");
+        bringing.env.client.write_file(USER, &path, b"kept").await.expect("the person keeps a file");
+    }
+    bringing.reported().await;
+    let picks = bringing.on_the_computer((0..MANY).map(|n| (format!("new {n:03}"), &b"small"[..])));
+    let (_, id) = bringing.asks().await;
+    bringing.window.say(CompositorEvent::Picked { id, shown: true, paths: picks, dropped: 0 }).await;
+    let mut listed = 0;
+    let over = loop {
+        let report = bringing.reported().await;
+        if report["transfer"]["state"] == "over" {
+            break report["transfer"].clone();
+        }
+        if report.get("told").is_none() {
+            assert!(report["lists"][0]["entries"].is_array(), "it was not listed: {report}");
+            listed += 1;
+        }
+        press(&bringing.window, bringing.surface).await;
+    };
+    assert_eq!((&over["copied"], &over["left-out-count"]), (&json!(MANY), &json!(0)), "{over}");
+    assert!(listed > 1, "it was not asked for while they came in");
+}
+
+/// **An import whose window closes in the middle leaves whole files, and is told of at the app's
+/// next start.**
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_import_cut_short_leaves_whole_files_and_is_told_of_at_the_next_start() {
+    const MANY: usize = 3000;
+    let mut bringing = Saving::into_the_folder().await;
+    bringing.reported().await;
+    let picks = bringing.on_the_computer((0..MANY).map(|n| (format!("new {n:04}"), &b"whole"[..])));
+    let (_, id) = bringing.asks().await;
+    bringing.window.say(CompositorEvent::Picked { id, shown: true, paths: picks, dropped: 0 }).await;
+    let first = format!("/{GRANTED}/new 0000");
+    while bringing.env.client.read_file(USER, &first).await.is_err() {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    bringing.window.say(CompositorEvent::SurfaceClosed { handle: bringing.surface }).await;
+    let opened = loop {
+        bringing.env.client.app_launch(&bringing.app_id, vec![("import".into(), String::new())]).await.expect("it starts again");
+        if let Some(opened) = bringing.window.next_within("SurfaceOpen", Duration::from_secs(1)).await {
+            break opened;
+        }
+    };
+    bringing.surface = serde_json::from_value(opened["handle"].clone()).expect("a handle");
+    let transfer = bringing.reported().await["transfer"].clone();
+    let told = (&transfer["direction"], &transfer["picked"], &transfer["cut-short"], &transfer["copied"]);
+    assert_eq!(told, (&json!("TransferDirection::BringingIn"), &json!(true), &json!(true), &json!(0)), "{transfer}");
+
+    let mut came = 0;
+    for n in 0..MANY {
+        match bringing.env.client.read_file(USER, &format!("/{GRANTED}/new {n:04}")).await {
+            Ok(bytes) => assert_eq!(bytes, b"whole", "{n}"),
+            Err(_) => break,
+        }
+        came += 1;
+    }
+    assert!((1..MANY).contains(&came), "{came} came in before the window closed");
+    let next = format!("/{GRANTED}/new {:04}", came + 1);
+    if came + 1 < MANY {
+        bringing.env.client.read_file(USER, &next).await.expect_err("files came in out of turn, or after the window closed");
     }
 }

@@ -20,7 +20,8 @@
 //! first directory, and `acts` in the launch's report says what each answered.
 
 //!
-//! Each argument named `export` names files to save copies of, with a `|` between them. Every one is
+//! Each argument named `export` names files to save copies of, with a `|` between them, and each named
+//! `import` a folder to bring files into. Every one is
 //! asked for at the launch, and again at each input event, of the first directory and before the
 //! rest of the report. `asked` is what each ask answered, `null` where it was taken, and `transfer`
 //! is what `transfer-status` answers. The message `ask` has it report as an input event does. Any
@@ -156,14 +157,18 @@ fn or_null(words: Option<String>) -> String {
     words.map_or("null".to_string(), |words| format!("{words:?}"))
 }
 
-/// Ask for a copy of what each `export` of `args` names, and say what each answered.
+/// Ask for the transfer each `export` and `import` of `args` names, and say what each answered.
 fn asked(args: &[(String, String)], directories: &[Directory]) -> Option<String> {
     let first = directories.first()?;
-    let ask = |names: &str| {
-        let names: Vec<String> = names.split('|').map(str::to_string).collect();
-        or_null(first.export_copy(&names).err())
+    let ask = |(asked, names): &(String, String)| {
+        let answer = match asked.as_str() {
+            "export" => first.export_copy(&names.split('|').map(str::to_string).collect::<Vec<_>>()),
+            "import" => first.import_into(names),
+            _ => return None,
+        };
+        Some(or_null(answer.err()))
     };
-    let asked: Vec<String> = args.iter().filter(|(asked, _)| asked == "export").map(|(_, names)| ask(names)).collect();
+    let asked: Vec<String> = args.iter().filter_map(ask).collect();
     (!asked.is_empty()).then(|| format!(r#","asked":[{}],"transfer":{}"#, asked.join(","), transfer()))
 }
 

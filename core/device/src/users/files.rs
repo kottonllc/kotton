@@ -311,14 +311,6 @@ impl ReassemblyBody {
 /// still a memory bound and it does not move.
 const MAX_SEALED_OBJECT_BYTES: u64 = 256 * 1024 * 1024;
 
-/// What one file may buffer when the store offers no streaming ingest.
-///
-/// Unchanged in value from the single cap that used to govern both paths, and
-/// unchanged in meaning: memory. A store that cannot stream refuses above this
-/// rather than trying, because a clean refusal and an out-of-memory are not the
-/// same failure.
-pub(super) const MAX_BUFFERED_FILE_BYTES: u64 = 256 * 1024 * 1024;
-
 /// What one **streamed** file may write before its hash is checked.
 ///
 /// Defined on the wire, not here: it is a property of the channel rather than of
@@ -326,13 +318,8 @@ pub(super) const MAX_BUFFERED_FILE_BYTES: u64 = 256 * 1024 * 1024;
 /// [`kotton_wire::ipc::MAX_STREAMED_FILE_BYTES`] for what it bounds and why it
 /// moved.
 use kotton_wire::ipc::MAX_STREAMED_FILE_BYTES;
+use kotton_wire::ipc::{MAX_BUFFERED_FILE_BYTES, STREAM_ABOVE_BYTES};
 
-/// Stream above this; buffer at or below it.
-///
-/// One pack. Below a single pack an object cannot fill a pack of its own, so
-/// streaming would buy nothing and cost a commit — and a change that is right
-/// for a 3 GiB model must not make a 4 KiB note more expensive.
-const STREAM_ABOVE_BYTES: u64 = 16 * 1024 * 1024;
 /// Reap a reassembly buffer a writer abandoned this long ago.
 const REASSEMBLY_TTL: Duration = Duration::from_secs(120);
 

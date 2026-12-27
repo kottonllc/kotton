@@ -678,6 +678,11 @@ pub fn is_one_name(name: &str) -> bool {
 /// record is Kotton's, and no app is shown it or reaches it.
 pub const KEPT_DIR: &str = "/.kept";
 
+/// Whether `path` is [`KEPT_DIR`], or is beneath it.
+pub fn is_the_record_of_what_is_kept(path: &str) -> bool {
+    to_object_key(path).split('/').next() == Some(to_object_key(KEPT_DIR).as_str())
+}
+
 /// Normalize a VFS path string by resolving `.` and `..` components.
 ///
 /// The result always starts with `/` and never escapes the root. For example:

@@ -97,6 +97,7 @@
 //! channel among them, exits with a status that is not 0.
 
 
+use kotton_schemas::petname::{is_hostile_char, renders_blank};
 use serde::{Deserialize, Serialize};
 
 use crate::ipc::SecretText;
@@ -283,10 +284,7 @@ impl CopiesAsked {
     /// Of the files at `paths`. A character that draws nothing or turns the text around it is
     /// `\u{fffd}`, so that a name reads as it is written.
     pub fn of(paths: &[String]) -> Self {
-        let turns = |c: char| {
-            c.is_control()
-                || matches!(c, '\u{61c}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{2069}' | '\u{feff}')
-        };
+        let turns = |c: char| is_hostile_char(c) || renders_blank(c) || matches!(c, '\u{ad}' | '\u{2065}');
         let named = |path: &String| {
             let name = path.trim_end_matches('/').rsplit('/').next().unwrap_or_default();
             let mut shown: Vec<char> = name.chars().take(Self::NAME_CHARS + 1).map(|c| if turns(c) { '\u{fffd}' } else { c }).collect();
@@ -809,6 +807,10 @@ mod tests {
     /// its length, and with nothing in it that hides or turns the text.
     #[test]
     fn a_dialog_is_told_the_first_names_and_how_many() {
+        let hides = ['\u{ad}', '\u{115f}', '\u{1160}', '\u{3164}', '\u{ffa0}', '\u{e0061}', '\u{200b}'];
+        for hidden in hides {
+            assert_eq!(CopiesAsked::of(&[format!("/a/b{hidden}c")]).names, ["b\u{fffd}c"], "{hidden:?}");
+        }
         let paths = ["/a/one.txt", "/b/gpj.\u{202e}exe\n", &format!("/c/{}", "é".repeat(65)), "/d/four"];
         let asked = CopiesAsked::of(&paths.map(str::to_owned));
         assert_eq!(asked.count, 4);
