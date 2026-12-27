@@ -5,14 +5,15 @@ use std::sync::Arc;
 
 use kotton_schemas::{is_one_name, to_object_key, CapabilityKind, CapabilityTarget};
 use kotton_wire::runner::{
-    LeftOutReason as Why, RunnerPathKind, RunnerPutBackAsk, RunnerTransferAsk, RunnerTransferState,
-    TransferDirection as Direction,
+    is_opened_outside, LeftOutReason as Why, RunnerOutsideAsk, RunnerOutsideFile, RunnerOutsideState,
+    RunnerPathKind, RunnerPutBackAsk, RunnerTransferAsk, RunnerTransferState,
+    TransferDirection as Direction, OUTSIDE_OPEN_MAX,
 };
 use wasmtime::component::Resource;
 
 use super::kotton::app::files::{
-    DeletedEntry, DirEntry, Host, HostDirectory, LeftOut, LeftOutReason, PutBackAsk, Transfer,
-    TransferDirection, TransferOutcome, TransferState,
+    DeletedEntry, DirEntry, Host, HostDirectory, LeftOut, LeftOutReason, OutsideFile, OutsideState,
+    PutBackAsk, Transfer, TransferDirection, TransferOutcome, TransferState,
 };
 use super::AppState;
 use crate::file_port::FilePort;
@@ -40,7 +41,7 @@ pub struct DirHandle {
     writable: bool,
 }
 
-/// A file an app asked to have copied out: its path in the person's tree, and the app's name for it.
+/// A file an app asked to have copied: its path in the person's tree, and the app's name for it.
 struct Copy {
     path: String,
     name: String,
@@ -94,6 +95,40 @@ impl Copies {
     }
 }
 
+/// A file an app asked to have opened in another program.
+struct Opened {
+    /// What was granted that the app asked through ([`DirHandle::granted`]), which tells of it.
+    through: String,
+    path: String,
+    /// The app's name for it.
+    name: String,
+}
+
+/// What an app has asked to have opened in another program of the computer's.
+#[derive(Default)]
+pub(super) struct Outside {
+    /// The ask of this call, which goes with its answer.
+    asked: Option<Opened>,
+    /// The files asked for by an ask that went, so that each is told through the handle it was asked
+    /// through and by the app's name for it. One the daemon no longer tells of is let go at the next
+    /// ask.
+    sent: Vec<Opened>,
+}
+
+impl Outside {
+    pub(super) fn forget_the_ask(&mut self) {
+        self.asked = None;
+    }
+
+    pub(super) fn take_the_ask(&mut self) -> Option<RunnerOutsideAsk> {
+        let asked = self.asked.take()?;
+        let path = asked.path.clone();
+        self.sent.retain(|earlier| earlier.path != path);
+        self.sent.push(asked);
+        Some(RunnerOutsideAsk { path })
+    }
+}
+
 /// `path` as the store reads it: absolute, with `\` a separator and `..` resolved. The
 /// store's own rule, so that the name resolved here is the name the store resolves.
 fn in_tree(path: &str) -> String {
@@ -101,6 +136,15 @@ fn in_tree(path: &str) -> String {
 }
 
 impl DirHandle {
+    /// The path that was granted. It is what makes two handles one directory: an app that asks for
+    /// its handles again is given others on the same grants.
+    fn granted(&self) -> String {
+        match &self.only {
+            Some(only) => in_tree(&format!("{}/{only}", self.root)),
+            None => self.root.clone(),
+        }
+    }
+
     /// The path in the person's tree that `name` is, through this handle.
     ///
     /// `..` is resolved in the name before the root is put before it, so a name that
@@ -261,13 +305,20 @@ impl AppState {
             .unwrap_or_else(|| "Your files".to_string())
     }
 
+    /// Refuse an ask for `what` that is not in answer to the person.
+    fn answers_the_person(&self, what: &str) -> Result<(), String> {
+        if self.copies.may_be_asked_for {
+            return Ok(());
+        }
+        Err(format!(
+            "permission denied: {what} is asked for in answer to a click, a pointer release or a \
+             key in this app's window, and at no other time"
+        ))
+    }
+
     /// Refuse an ask for a transfer that is not in answer to the person, or is a second in one call.
     fn may_ask_for_a_transfer(&self) -> Result<(), String> {
-        if !self.copies.may_be_asked_for {
-            return Err("permission denied: a copy is asked for in answer to a click, a pointer \
-                        release or a key in this app's window, and at no other time"
-                .into());
-        }
+        self.answers_the_person("a copy")?;
         match self.copies.asked {
             Some(_) => Err("this call has asked for a transfer already".into()),
             None => Ok(()),
@@ -600,6 +651,71 @@ impl HostDirectory for AppState {
         }
         let port = Arc::clone(&handle.port);
         self.queue(port, "import-into", Asked::Into(into)).await
+    }
+
+    async fn open_outside(&mut self, this: Resource<DirHandle>, name: String) -> Result<(), String> {
+        let handle = self.directory(&this)?;
+        self.answers_the_person("a file opened in another program")?;
+        if self.outside.asked.is_some() {
+            return Err("this call has asked for a file to be opened already".into());
+        }
+        let path = handle.to_write(&name)?;
+        if !is_opened_outside(&path) {
+            return Err("Kotton does not open this kind of file in another program".into());
+        }
+        // The daemon holds each of these. It is asked here so that the app is told.
+        let files = handle.port.outside_status().await.map_err(|e| failed("open-outside", &name, &[], e))?;
+        let open = || files.iter().filter(|file| file.is_open());
+        if open().any(|file| file.path == path) {
+            return Err("this file is open outside already".into());
+        }
+        if open().count() >= OUTSIDE_OPEN_MAX {
+            return Err(format!("over the limit: an app may have {OUTSIDE_OPEN_MAX} files open outside at once"));
+        }
+        let through = handle.granted();
+        self.outside.sent.retain(|earlier| files.iter().any(|file| file.path == earlier.path));
+        self.outside.asked = Some(Opened { through, path, name });
+        Ok(())
+    }
+
+    async fn close_outside(&mut self, this: Resource<DirHandle>, name: String) -> Result<(), String> {
+        let handle = self.directory(&this)?;
+        let at = handle.to_write(&name)?;
+        handle
+            .port
+            .close_outside(at)
+            .await
+            .map_err(|e| failed("close-outside", &name, &["not open outside"], e))
+    }
+
+    async fn outside_status(&mut self, this: Resource<DirHandle>) -> Vec<OutsideFile> {
+        let Ok(handle) = self.directory(&this) else {
+            return Vec::new();
+        };
+        let files = handle.port.outside_status().await.unwrap_or_else(|words| {
+            tracing::warn!(%words, "the files open outside were not answered");
+            Vec::new()
+        });
+        let through = handle.granted();
+        // The daemon tells of every file the app asked for, and this handle of its own.
+        let told = |file: RunnerOutsideFile| {
+            let asked = self.outside.sent.iter().find(|asked| asked.path == file.path && asked.through == through)?;
+            Some(OutsideFile {
+                path: asked.name.clone(),
+                state: match file.state {
+                    RunnerOutsideState::Asking => OutsideState::Asking,
+                    RunnerOutsideState::NotOpened => OutsideState::NotOpened,
+                    RunnerOutsideState::Open => OutsideState::Open,
+                    RunnerOutsideState::Closed => OutsideState::Closed,
+                    RunnerOutsideState::NotRemoved => OutsideState::NotRemoved,
+                },
+                saves: file.saves,
+                kept_before: file.kept_before,
+                beside: file.beside,
+                trouble: file.trouble,
+            })
+        };
+        files.into_iter().filter_map(told).collect()
     }
 
     async fn export_copy(

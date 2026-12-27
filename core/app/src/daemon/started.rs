@@ -10,6 +10,7 @@
 //! A grant taken back ends its app the same way ([`OpenApps::taking_back`]).
 
 use super::apps::{terminate_long_lived_instance, AppHost, LongLivedInstance};
+use super::transfers::outside::Outside;
 use super::transfers::Standing;
 use kotton_wire::{SurfaceHandle, SurfaceSpec};
 use std::collections::HashMap;
@@ -41,6 +42,7 @@ pub struct Started {
     /// Changed when the last window it had on screen closes ([`Self::note_closed`]).
     pub(super) closed: watch::Sender<()>,
     pub(super) transfer: std::sync::Mutex<Standing>,
+    pub(super) outside: std::sync::Mutex<Outside>,
 }
 
 impl Started {
@@ -55,6 +57,7 @@ impl Started {
             gone: watch::Sender::new(false),
             closed: watch::Sender::new(()),
             transfer: Default::default(),
+            outside: Default::default(),
         })
     }
 

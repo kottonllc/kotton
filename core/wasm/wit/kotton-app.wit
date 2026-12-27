@@ -116,6 +116,22 @@ interface files {
 
   record transfer { direction: transfer-direction, state: transfer-state }
 
+  enum outside-state {
+    asking,        // Kotton's window is asking the person
+    not-opened,    // over, and no program was started: `trouble` says why
+    open,          // the program was started; saves come back
+    closed,        // done: the open ended and the copy on the computer is removed
+    not-removed,   // done, and the copy is still there: a program is holding it
+  }
+  record outside-file {
+    path: string,                 // the app's own name for it, beneath the directory it asked through
+    state: outside-state,
+    saves: u32,                   // saves brought back since it was opened
+    kept-before: bool,            // the version from before is in Trash
+    beside: option<string>,       // the name the edit was saved under, where the file had changed
+    trouble: option<string>,      // why the last save, or the open, did not go through: words to show
+  }
+
   /// A rooted subtree this app may address.
   ///
   /// The host mints it from a grant and there is no constructor here: the
@@ -222,6 +238,27 @@ interface files {
     /// second one in the same call, and one while a transfer of this app's is not over each
     /// answer an `err`, and no dialog opens. At most 1024 paths, and 262144 bytes of them.
     export-copy: func(paths: list<string>) -> result<_, string>;
+
+    /// Ask that this file be opened in the computer's own program for its kind, and that what
+    /// that program saves be brought back to the file. The person is asked first, in Kotton's
+    /// own window. The app is not told which program, or where on the computer the copy is.
+    ///
+    /// Answers at once; the rest is told by `outside-status`. Served as `export-copy` is: in
+    /// answer to a click, a pointer release or a key in this app's window, once in a call, for
+    /// a handle that writes. `err` where the file is of a kind Kotton does not open outside.
+    open-outside: func(path: string) -> result<_, string>;
+
+    /// Say that the person is done with a file open outside. Its last save is brought back and
+    /// the copy on the computer is removed.
+    close-outside: func(path: string) -> result<_, string>;
+
+    /// The files this app asked to open outside through this directory, since it started. One asked
+    /// for through another of its directories is told by that one, also where the two hold the same
+    /// file. At most 8 are open at once, through all of an app's directories together.
+    ///
+    /// `on-message` is given `{"kind":"kotton:outside-changed","body":null}`, always those bytes,
+    /// when any of this changes. It says only to ask this again.
+    outside-status: func() -> list<outside-file>;
   }
 
   /// How this app's one transfer stands, or `none` where it has asked for none. `over` is

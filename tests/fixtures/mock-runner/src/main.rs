@@ -128,6 +128,7 @@ fn respond(
                 launches: vec![],
                 raises: vec![],
                 transfer: None,
+                outside: None,
             },
             RunnerOp::Terminate => RunnerOutput::MessageHandled {
                 patches: vec![],

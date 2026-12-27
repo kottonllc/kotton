@@ -30,7 +30,7 @@ use kotton_schemas::{
 };
 use kotton_wire::ipc::types::InputEventPayload;
 use kotton_wire::note::quoted_cut;
-use kotton_wire::runner::{LaunchRequest, RunnerRoots, RunnerTransferAsk, SurfacePatch};
+use kotton_wire::runner::{LaunchRequest, RunnerOutsideAsk, RunnerRoots, RunnerTransferAsk, SurfacePatch};
 use kotton_wire::SurfaceHandle;
 use wasmtime::component::{
     Component, HasSelf, Linker, Resource, ResourceTable, ResourceTableError,
@@ -111,6 +111,7 @@ struct AppState {
     pending_raises: Queue<SurfaceHandle>,
     pending_launches: Queue<LaunchRequest>,
     copies: files::Copies,
+    outside: files::Outside,
 }
 
 impl AppState {
@@ -135,6 +136,7 @@ impl AppState {
             pending_raises: Queue::new(limits::RAISES),
             pending_launches: Queue::new(limits::LAUNCHES),
             copies: files::Copies::default(),
+            outside: files::Outside::default(),
         }
     }
 
@@ -394,6 +396,7 @@ impl WasmSandbox {
             self.take_launches();
             self.take_raises();
             self.store.data_mut().copies.forget_the_ask();
+            self.store.data_mut().outside.forget_the_ask();
         }
         ran
     }
@@ -491,6 +494,11 @@ impl WasmSandbox {
     /// The transfer the app asked for in the input it just answered, if it did.
     pub fn take_transfer(&mut self) -> Option<RunnerTransferAsk> {
         self.store.data_mut().copies.take_the_ask()
+    }
+
+    /// The file the app asked to open outside in the input it just answered, if it did.
+    pub fn take_outside(&mut self) -> Option<RunnerOutsideAsk> {
+        self.store.data_mut().outside.take_the_ask()
     }
 
     /// The surfaces the app asked to raise since this was last asked.

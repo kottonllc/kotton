@@ -90,9 +90,10 @@
 //! machine never spawns, and a headless machine is a real one.
 
 use kotton_ipc::{frame_within, read_frame_within};
-use kotton_wire::kuid_ipc::MAX_KUID_FRAME_LEN;
+use kotton_wire::ipc::SecretText;
+use kotton_wire::kuid_ipc::{shown_name, MAX_KUID_FRAME_LEN};
 use kotton_app::daemon::transfers::{NotShown, Picked};
-use kotton_wire::{CompositorEvent, ComputerPick, CopiesAsked, FromCompositor, KuidRequest, KuidResponse, PromptAnswer};
+use kotton_wire::{CompositorEvent, ComputerPick, CopiesAsked, FromCompositor, KuidRequest, KuidResponse, OutsideAnswer, OutsideHow, PromptAnswer};
 use kotton_wire::SurfaceHandle;
 use std::collections::{HashMap, VecDeque};
 use std::io;
@@ -141,7 +142,8 @@ fn payload_bytes(req: &KuidRequest) -> usize {
 /// Which surface `req` is about. Every *surface* variant on this wire addresses
 /// one, which is what lets the backlog be keyed by surface at all.
 ///
-/// `None` for the computer's dialogs ([`SurfaceProxy::pick`]), and for the platform's prompts, which are the compositor's
+/// `None` for the computer's dialogs ([`SurfaceProxy::pick`]) and the card that asks to open a file
+/// outside ([`SurfaceProxy::open_outside`]), and for the platform's prompts, which are the compositor's
 /// own layer and no surface's — and which are never held: a question asked of a
 /// desk that is not there is answered *no desk* now ([`SurfaceProxy::ask`]),
 /// not asked later of whoever attaches.
@@ -154,7 +156,7 @@ fn handle_of(req: &KuidRequest) -> Option<SurfaceHandle> {
         | KuidRequest::SurfaceSetTitle { handle, .. }
         | KuidRequest::SurfaceRaise { handle }
         | KuidRequest::SurfaceRestore { handle } => Some(*handle),
-        KuidRequest::PromptRaise { .. } | KuidRequest::PromptWithdraw { .. } | KuidRequest::PickRaise { .. } => None,
+        KuidRequest::PromptRaise { .. } | KuidRequest::PromptWithdraw { .. } | KuidRequest::PickRaise { .. } | KuidRequest::OutsideRaise { .. } => None,
     }
 }
 
@@ -182,6 +184,8 @@ struct Waiting {
     /// The computer's dialogs that are open, by id, answered as the prompts are. One whose asker
     /// went is here until it is answered: it is open on the glass until then.
     picks: HashMap<u64, oneshot::Sender<Result<Picked, NotShown>>>,
+    /// The files the person is being asked to open outside, by id, answered as the prompts are.
+    opens: HashMap<u64, oneshot::Sender<OutsideAnswer>>,
 }
 
 type Shared = Arc<std::sync::Mutex<Waiting>>;
@@ -795,6 +799,34 @@ impl SurfaceProxy {
         rx.await.unwrap_or(Err(NotShown::NoWindow)).map_err(|why| if why == NotShown::NoWindow { why } else { not_shown })
     }
 
+    /// Ask the person, on the compositor's card over the window `handle` is, whether the file at
+    /// `file` in their tree may be opened in another program, and on their word have the computer open
+    /// `copy`, a place this daemon made. It waits as long as they take, and is
+    /// [`OutsideAnswer::NotShown`] where no card was shown or the compositor went with it up.
+    ///
+    /// The card is given the file's name as a person can read it ([`shown_name`]), and no folder. An
+    /// answer that finds nobody waiting moves nothing.
+    pub async fn open_outside(&self, handle: SurfaceHandle, file: &str, copy: String) -> OutsideAnswer {
+        if self.owner(handle).is_none() {
+            return OutsideAnswer::NotShown;
+        }
+        let id = self.next_prompt.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        let (tx, rx) = oneshot::channel();
+        {
+            let mut guard = self.conn.lock().await;
+            let Some(waiting) = guard.writer.as_ref().map(|writer| Arc::clone(&writer.waiting)) else {
+                return OutsideAnswer::NotShown;
+            };
+            waiting.lock().unwrap().opens.insert(id, tx);
+            let raise = KuidRequest::OutsideRaise { id, handle, name: SecretText::new(shown_name(file)), path: SecretText::new(copy), how: OutsideHow::Default };
+            if !matches!(guard.write_one(&raise).await, Wrote::Done) {
+                waiting.lock().unwrap().opens.remove(&id);
+                return OutsideAnswer::NotShown;
+            }
+        }
+        rx.await.unwrap_or(OutsideAnswer::NotShown)
+    }
+
     /// Send one request, or hold it until a compositor attaches.
     ///
     /// Always returns `Ok`. A compositor that is not running, or a channel that
@@ -890,7 +922,7 @@ impl Channel {
                     self.backlog.remove(idx);
                 }
             }
-            KuidRequest::PromptRaise { .. } | KuidRequest::PromptWithdraw { .. } | KuidRequest::PickRaise { .. } => {
+            KuidRequest::PromptRaise { .. } | KuidRequest::PromptWithdraw { .. } | KuidRequest::PickRaise { .. } | KuidRequest::OutsideRaise { .. } => {
                 unreachable!("a prompt has no handle and returned above")
             }
             KuidRequest::SurfaceCommit { .. } => {
@@ -1093,6 +1125,14 @@ async fn read_from_compositor(
                     None => tracing::debug!(id, "SurfaceProxy: an answer to a dialog nobody is waiting on"),
                 }
             }
+            FromCompositor::Event(CompositorEvent::OutsideAnswered { id, answer }) => {
+                match waiting.lock().unwrap().opens.remove(&id) {
+                    Some(slot) => {
+                        let _ = slot.send(answer);
+                    }
+                    None => tracing::debug!(id, "SurfaceProxy: an answer about a file to open outside nobody is waiting on"),
+                }
+            }
             FromCompositor::Event(event) => match &events {
                 Some(sink) => {
                     if sink.send(event).is_err() {
@@ -1113,13 +1153,13 @@ async fn read_from_compositor(
     waiting.reply = None;
     waiting.prompts.clear();
     waiting.picks.clear();
+    waiting.opens.clear();
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use kotton_ipc::write_frame;
-    use kotton_wire::ipc::SecretText;
     use kotton_wire::SurfaceRole;
     use tokio::io::{AsyncReadExt, DuplexStream};
 
@@ -1762,30 +1802,104 @@ mod tests {
         assert_eq!(declined, None);
     }
 
+    /// What is logged on this thread while the guard beside it is held, at every level.
+    #[derive(Clone, Default)]
+    struct Logged(Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl io::Write for Logged {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl Logged {
+        fn everything() -> (Self, tracing::subscriber::DefaultGuard) {
+            let logged = Self::default();
+            let writer = logged.clone();
+            let logs = tracing_subscriber::fmt()
+                .with_max_level(tracing_subscriber::filter::LevelFilter::TRACE)
+                .with_writer(move || writer.clone())
+                .finish();
+            (logged, tracing::subscriber::set_default(logs))
+        }
+
+        fn text(&self) -> String {
+            String::from_utf8(self.0.lock().unwrap().clone()).unwrap()
+        }
+    }
+
+    /// **What came of an ask to open a file outside reaches the one waiting for it, by its id**, as a
+    /// pick does, and two are asked at once. The card is sent the file's name without its folder, and
+    /// asks for the computer's own program. With no window, no desk, or a desk that went there is no
+    /// open. Where the copy is is not logged.
+    #[tokio::test]
+    async fn an_open_outside_is_answered_by_its_id() {
+        let (logged, _logging) = Logged::everything();
+        let proxy = SurfaceProxy::new();
+        let (sink, mut drained) = mpsc::unbounded_channel();
+        proxy.on_event(sink);
+        let (_, window) = handle();
+        let spec = kotton_wire::SurfaceSpec { role: SurfaceRole::Window, edge: None, title: "Files".into(), width: 1, height: 1 };
+        proxy.open(window, "sh.kotton.files", spec).await.unwrap();
+        let open = |copy: &str| {
+            let asked = proxy.open_outside(window, "/notes/a\u{202e}.pdf", copy.to_owned());
+            tokio::time::timeout(std::time::Duration::from_secs(5), asked)
+        };
+        assert_eq!(open("/copy/0").await.unwrap(), OutsideAnswer::NotShown, "there is no desk");
+        assert_eq!(proxy.conn.lock().await.backlog.len(), 1, "an ask was held beside the open");
+
+        let (mut kuid_read, daemon_write) = tokio::io::duplex(64 * 1024);
+        let (daemon_read, mut kuid_write) = tokio::io::duplex(64 * 1024);
+        // The first is answered once the second is asked, after an answer to neither. The third is
+        // never answered.
+        let kuid = tokio::spawn(async move {
+            let mut asked = Vec::new();
+            loop {
+                let mut len = [0u8; 4];
+                if kuid_read.read_exact(&mut len).await.is_err() {
+                    return;
+                }
+                let mut body = vec![0u8; u32::from_le_bytes(len) as usize];
+                kuid_read.read_exact(&mut body).await.unwrap();
+                let frame: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                write_frame(&mut kuid_write, &FromCompositor::Response(KuidResponse::SurfaceOk)).await.unwrap();
+                let raise = &frame["OutsideRaise"];
+                let Some(id) = raise["id"].as_u64() else { continue };
+                assert_eq!((&raise["name"], &raise["how"]), (&"a\u{fffd}.pdf".into(), &"Default".into()));
+                asked.push((id, raise["path"] == "/copy/1"));
+                if let [(one, first), (two, _)] = asked[..] {
+                    let said = |first| if first { OutsideAnswer::Started } else { OutsideAnswer::NoProgram };
+                    for (id, answer) in [(one + 100, OutsideAnswer::Declined), (two, said(!first)), (one, said(first)), (one, OutsideAnswer::Declined)] {
+                        write_frame(&mut kuid_write, &FromCompositor::Event(CompositorEvent::OutsideAnswered { id, answer })).await.unwrap();
+                    }
+                }
+            }
+        });
+        proxy.attach(daemon_write, daemon_read).await;
+        assert_eq!(proxy.open_outside(SurfaceHandle::mint(), "/notes/a.pdf", "/copy/0".into()).await, OutsideAnswer::NotShown, "nobody holds that window");
+        let (one, two) = tokio::join!(open("/copy/1"), open("/copy/2"));
+        assert_eq!((one.unwrap(), two.unwrap()), (OutsideAnswer::Started, OutsideAnswer::NoProgram));
+        tokio::join!(async { assert_eq!(open("/copy/3").await.unwrap(), OutsideAnswer::NotShown, "the desk went") }, async {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            kuid.abort();
+        });
+        assert!(drained.try_recv().is_err(), "an answer went to the drain");
+        let logged = logged.text();
+        assert!(logged.contains("a file to open outside nobody is waiting on"), "nothing was logged: {logged}");
+        assert!(!logged.contains("/copy/"), "{logged}");
+    }
+
     /// **A dialog's answer reaches the one waiting for it, by its id, and none that nobody waits
     /// for reaches anything**: an answer to another id, one that comes twice, and one that comes
     /// after the asker went. With no window, no desk, or no dialog shown there is no pick, and an
     /// ask is not held for the next desk. No path of any answer is logged.
     #[tokio::test]
     async fn a_pick_is_answered_by_its_id_and_an_answer_nobody_waits_on_moves_nothing() {
-        #[derive(Clone, Default)]
-        struct Logged(Arc<std::sync::Mutex<Vec<u8>>>);
-        impl io::Write for Logged {
-            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-                self.0.lock().unwrap().extend_from_slice(bytes);
-                Ok(bytes.len())
-            }
-            fn flush(&mut self) -> io::Result<()> {
-                Ok(())
-            }
-        }
-        let logged = Logged::default();
-        let writer = logged.clone();
-        let logs = tracing_subscriber::fmt()
-            .with_max_level(tracing_subscriber::filter::LevelFilter::TRACE)
-            .with_writer(move || writer.clone())
-            .finish();
-        let _logging = tracing::subscriber::set_default(logs);
+        let (logged, _logging) = Logged::everything();
 
         let proxy = SurfaceProxy::new();
         let (sink, mut drained) = mpsc::unbounded_channel();
@@ -1839,7 +1953,7 @@ mod tests {
             kuid.abort();
         });
         assert!(drained.try_recv().is_err(), "a path went to the drain");
-        let logged = String::from_utf8(logged.0.lock().unwrap().clone()).unwrap();
+        let logged = logged.text();
         assert!(logged.contains("a dialog nobody is waiting on"), "nothing was logged: {logged}");
         for path in ["/not/asked", "/picked", "/again", "/not/shown"] {
             assert!(!logged.contains(path), "{logged}");

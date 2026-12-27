@@ -25,7 +25,10 @@
 //! asked for at the launch, and again at each input event, of the first directory and before the
 //! rest of the report. `asked` is what each ask answered, `null` where it was taken, and `transfer`
 //! is what `transfer-status` answers. The message `ask` has it report as an input event does. Any
-//! other is reported by itself, as `told`, with `transfer`.
+//! other is reported by itself, as `told`, with `transfer` and `outside`.
+//!
+//! Each named `open` is a file to open outside and each named `close` one to be done with, asked with
+//! those above, and `outside` is what `outside-status` of the first directory answers.
 
 wit_bindgen::generate!({
     path: "../../../core/wasm/wit/kotton-app.wit",
@@ -157,19 +160,37 @@ fn or_null(words: Option<String>) -> String {
     words.map_or("null".to_string(), |words| format!("{words:?}"))
 }
 
-/// Ask for the transfer each `export` and `import` of `args` names, and say what each answered.
+/// Ask for what each `export`, `import`, `open` and `close` of `args` names, and say what each answered.
 fn asked(args: &[(String, String)], directories: &[Directory]) -> Option<String> {
     let first = directories.first()?;
     let ask = |(asked, names): &(String, String)| {
         let answer = match asked.as_str() {
             "export" => first.export_copy(&names.split('|').map(str::to_string).collect::<Vec<_>>()),
             "import" => first.import_into(names),
+            "open" => first.open_outside(names),
+            "close" => first.close_outside(names),
             _ => return None,
         };
         Some(or_null(answer.err()))
     };
     let asked: Vec<String> = args.iter().filter_map(ask).collect();
-    (!asked.is_empty()).then(|| format!(r#","asked":[{}],"transfer":{}"#, asked.join(","), transfer()))
+    (!asked.is_empty()).then(|| format!(r#","asked":[{}],"transfer":{},"outside":{}"#, asked.join(","), transfer(), outside(first)))
+}
+
+/// What `outside-status` of `directory` answers.
+fn outside(directory: &Directory) -> String {
+    let said = directory.outside_status().into_iter().map(|file| {
+        format!(
+            r#"{{"path":{:?},"state":"{:?}","saves":{},"kept-before":{},"beside":{},"trouble":{}}}"#,
+            file.path,
+            file.state,
+            file.saves,
+            file.kept_before,
+            or_null(file.beside),
+            or_null(file.trouble)
+        )
+    });
+    format!("[{}]", said.collect::<Vec<_>>().join(","))
 }
 
 /// What `transfer-status` answers.
@@ -248,7 +269,7 @@ impl Guest for FilesProbe {
     fn on_message(msg: String) -> Result<(), String> {
         LAUNCHED.with_borrow(|launched| match launched {
             Some(launched) if msg == "ask" => report(&launched.surface, &launched.args, &launched.directories, &[]),
-            Some(launched) => commit(&launched.surface, &format!(r#"{{"told":{msg},"transfer":{}}}"#, transfer())),
+            Some(launched) => commit(&launched.surface, &format!(r#"{{"told":{msg},"transfer":{},"outside":{}}}"#, transfer(), launched.directories.first().map_or("[]".into(), outside))),
             None => Ok(()),
         })
     }

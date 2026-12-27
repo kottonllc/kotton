@@ -715,6 +715,39 @@ async fn an_ask_that_answers_no_act_of_the_persons_raises_no_dialog() {
     assert_eq!(pressed["asked"], json!([null]));
 }
 
+/// **An app asks for a file to be opened outside in answer to the person**, through the real runner,
+/// and at a message or its launch is refused. None is opened yet: the app is sent the constant frame,
+/// and is told so by its own name for the file, and the window is asked nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_file_asked_for_outside_is_not_opened_yet_and_the_app_is_told() {
+    let may_write = |manifest| format!("{manifest}\"files.write\" = [\"/{GRANTED}\"]\n");
+    let args = [("open", "run.exe"), ("open", NOTE), ("close", NOTE)].map(|(asked, name)| (asked.to_string(), name.to_string()));
+    let mut asking = Saving::launched(a_person_whose_probe_asks(may_write).await, args.to_vec(), "").await;
+    let launched = asking.reported().await;
+    asking.env.client.app_message(&asking.app_id, "ask".into()).await.expect("it is delivered");
+    for report in [launched, asking.reported().await] {
+        let words = report["asked"][0].as_str().unwrap_or_else(|| panic!("it was taken: {report}"));
+        assert!(words.starts_with("permission denied: "), "{report}");
+        assert_eq!(report["outside"], json!([]), "{report}");
+    }
+
+    press(&asking.window, asking.surface).await;
+    let pressed = asking.reported().await;
+    assert_eq!((&pressed["asked"][1], &pressed["asked"][2]), (&Value::Null, &json!("not open outside")), "{pressed}");
+    assert!(pressed["asked"][0].as_str().is_some_and(|words| words.contains("this kind of file")), "{pressed}");
+    let told = asking.reported().await;
+    assert_eq!(told["told"], json!({"kind": "kotton:outside-changed", "body": null}), "{told}");
+    assert_eq!(
+        told["outside"],
+        json!([{
+            "path": NOTE, "state": "OutsideState::NotOpened", "saves": 0, "kept-before": false, "beside": null,
+            "trouble": "Kotton cannot open a file in another program yet. Export it instead.",
+        }]),
+        "{told}"
+    );
+    assert!(!asking.window.every_frame().iter().any(|frame| frame.contains("OutsideRaise")), "the window was asked");
+}
+
 /// **A second ask while the dialog is open is refused to the app, raises no dialog, and holds up
 /// nothing**: the app goes on answering its person.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

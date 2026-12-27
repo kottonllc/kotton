@@ -421,6 +421,13 @@ pub enum RunnerFileVerb {
     /// [`RunnerHostReply::FileTransfer`]. `told` is whether the app is told the answer: a transfer
     /// that was cut short is recorded until it has been.
     TransferStatus { told: bool },
+    /// The person is done with this file, which is open outside. Write authority, as the ask to open
+    /// it is held to ([`RunnerOutsideAsk`]). `not open outside` where it is not.
+    CloseOutside { path: String },
+    /// The files this instance asked to open outside, through whichever of its directories: the
+    /// sandbox host tells each through the one it was asked through. It names no path and is answered
+    /// from memory, by [`RunnerHostReply::FilesOutside`].
+    OutsideStatus,
 }
 
 /// A transfer an app asked for while it answered an input, carried by
@@ -503,6 +510,81 @@ impl RunnerTransfer {
     pub fn is_over(&self) -> bool {
         matches!(self.state, RunnerTransferState::Over { .. })
     }
+}
+
+/// A file an app asked to have opened in another program of the computer's while it answered an
+/// input, carried by [`RunnerOutput::InputHandled`] and by no other frame.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RunnerOutsideAsk {
+    /// Absolute in the person's tree. The daemon holds it to a grant that writes.
+    pub path: String,
+}
+
+/// How a file asked to be opened outside stands: `files.outside-state` on the wire.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum RunnerOutsideState {
+    /// The compositor's card is asking the person.
+    Asking,
+    /// Over, and no program was started: the ask was refused, the person declined, or the computer has
+    /// no program for the file. `trouble` says which.
+    NotOpened,
+    Open,
+    /// The open ended, and its copy is removed.
+    Closed,
+    /// Over, and the copy is still there.
+    NotRemoved,
+}
+
+/// A file an app asked to open outside: `files.outside-file` on the wire. Where on the computer its
+/// copy is is not here.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RunnerOutsideFile {
+    /// In the person's tree, as the runner asked for it. The sandbox host tells the app its own name
+    /// for it.
+    pub path: String,
+    pub state: RunnerOutsideState,
+    pub saves: u32,
+    pub kept_before: bool,
+    /// One name, in the file's own folder.
+    pub beside: Option<String>,
+    pub trouble: Option<String>,
+}
+
+impl RunnerOutsideFile {
+    /// Whether it counts toward [`OUTSIDE_OPEN_MAX`], and may not be asked for again.
+    pub fn is_open(&self) -> bool {
+        matches!(self.state, RunnerOutsideState::Asking | RunnerOutsideState::Open)
+    }
+}
+
+/// The most files an app may have open outside at once, one the person is being asked about among
+/// them. Each is a copy in the clear and a program's window: a person works in a few.
+pub const OUTSIDE_OPEN_MAX: usize = 8;
+
+/// The most files an app is told of as asked for outside. The first asked for of those that are over
+/// is let go for one more, so that an app that goes on asking is held to a bound.
+pub const OUTSIDE_TOLD_MAX: usize = 64;
+
+/// The kinds of file opened outside, by the end of the name: documents, pictures, sound and film.
+///
+/// The computer picks the program by this end, so it says what an open does. A kind the computer
+/// runs, or opens as a page with script, is not here, `svg` and `html` among them; nor is an office
+/// kind that is named for its macros, or an old one whose name does not say whether it holds any.
+/// What is not named here is not opened.
+pub const OUTSIDE_KINDS: &[&str] = &[
+    "pdf", "txt", "md", "rtf", "csv", "docx", "xlsx", "pptx", "odt", "ods", "odp", //
+    "png", "jpg", "jpeg", "gif", "webp", "bmp", "tif", "tiff", "heic", "heif", "avif", //
+    "mp3", "m4a", "aac", "wav", "flac", "ogg", "opus", "aif", "aiff", //
+    "mp4", "m4v", "mov", "mkv", "webm", "avi", "mpg", "mpeg",
+];
+
+/// Whether the file at `path` is of a kind opened outside ([`OUTSIDE_KINDS`]). Both the sandbox host
+/// and the daemon ask it.
+pub fn is_opened_outside(path: &str) -> bool {
+    let name = path.rsplit('/').next().unwrap_or_default();
+    name.rsplit_once('.')
+        .is_some_and(|(stem, kind)| !stem.is_empty() && OUTSIDE_KINDS.iter().any(|one| one.eq_ignore_ascii_case(kind)))
 }
 
 /// One file to put back: `files.put-back-ask` on the wire.
@@ -747,6 +829,13 @@ pub const TRANSFER_CHANGED_FRAME_KIND: &str = "kotton:transfer-changed";
 /// one says of a transfer. This says nothing, and what the app pulls is the daemon's.
 pub const TRANSFER_CHANGED_FRAME: &str = r#"{"kind":"kotton:transfer-changed","body":null}"#;
 
+/// The `on-message` envelope kind that tells an app a file it asked to open outside moved on.
+pub const OUTSIDE_CHANGED_FRAME_KIND: &str = "kotton:outside-changed";
+
+/// The whole frame that tells an app to ask `outside-status` again, sent when any of that changes. A
+/// constant, for the reasons [`TRANSFER_CHANGED_FRAME`] is one.
+pub const OUTSIDE_CHANGED_FRAME: &str = r#"{"kind":"kotton:outside-changed","body":null}"#;
+
 #[cfg(test)]
 mod pairing_frame_tests {
     use super::*;
@@ -814,6 +903,16 @@ mod pairing_frame_tests {
         }
         let frame = serde_json::to_string(&HostFrame::new(TRANSFER_CHANGED_FRAME_KIND, ())).unwrap();
         assert_eq!(frame, TRANSFER_CHANGED_FRAME);
+    }
+
+    /// The frame for a file open outside carries as little.
+    #[test]
+    fn the_outside_frame_is_a_kind_and_nothing() {
+        for other in [PAIRING_FRAME_KIND, JOINING_FRAME_KIND, WINDOWS_CHANGED_FRAME_KIND, TRANSFER_CHANGED_FRAME_KIND] {
+            assert_ne!(OUTSIDE_CHANGED_FRAME_KIND, other);
+        }
+        let frame = serde_json::to_string(&HostFrame::new(OUTSIDE_CHANGED_FRAME_KIND, ())).unwrap();
+        assert_eq!(frame, OUTSIDE_CHANGED_FRAME);
     }
 
     /// And every joining state the daemon writes is the shape the guest reads.
@@ -1333,6 +1432,9 @@ pub enum RunnerHostReply {
     /// The instance's transfer, answering [`RunnerFileVerb::TransferStatus`]; `None` where it has
     /// asked for none.
     FileTransfer { transfer: Option<RunnerTransfer> },
+    /// The files the instance asked to open outside, in the order it asked, answering
+    /// [`RunnerFileVerb::OutsideStatus`]. At most [`OUTSIDE_TOLD_MAX`].
+    FilesOutside { files: Vec<RunnerOutsideFile> },
     /// A `files` verb was refused or failed; the message is shown to the guest.
     FileFailed { message: String },
     /// The daemon minted and opened a surface; this is its handle.
@@ -1394,7 +1496,7 @@ variant_names!(RunnerHostReply {
     AuthIdentityRead, AuthDisplayNameSet,
     AuthFailed, Devices, Browsers, DeviceFailed, NetworkRelay, NetworkVaults, NetworkDevice,
     NetworkOperatedRelays, NetworkFailed, FileContent, FileDone, FileEntries, FileDeleted, FilesLeft, FileKind,
-    FileTransfer, FileFailed, SurfaceCreated, SurfaceReleased, SurfaceResized, SurfaceTitled, SurfaceFailed,
+    FileTransfer, FilesOutside, FileFailed, SurfaceCreated, SurfaceReleased, SurfaceResized, SurfaceTitled, SurfaceFailed,
     SurfaceWindows, SurfaceRaised,
 });
 
@@ -1498,6 +1600,10 @@ pub enum RunnerOutput {
         /// can arrive only in answer to an input.
         #[serde(default)]
         transfer: Option<RunnerTransferAsk>,
+        /// The one file the app asked to open outside, if it did. An open is not a transfer, so an
+        /// answer may have both.
+        #[serde(default)]
+        outside: Option<RunnerOutsideAsk>,
     },
     /// `on-surface-error` completed (fire-and-forget; no patches expected).
     SurfaceErrorHandled,
@@ -1573,6 +1679,63 @@ impl RunnerOutput {
 }
 
 #[cfg(test)]
+mod outside_tests {
+    use super::*;
+    use serde_json::json;
+
+    /// A kind is opened outside only where it is on the list. What a computer runs, or opens as a page
+    /// with script, is not, and neither is a name with no kind.
+    #[test]
+    fn a_kind_that_is_not_listed_is_not_opened_outside() {
+        for path in ["/a.docx", "/trip/IMG.JPG", "/a.tar.pdf", "/.kept/a.mp4"] {
+            assert!(is_opened_outside(path), "{path}");
+        }
+        for path in [
+            "/", "", "/a", "/pdf", "/.pdf", "/a.pdf/", "/a.pdf/b", "/a.", "/a.pdf.", "/a.pdf ", "/a.pdf\u{202e}", "/a.docm", "/a.doc",
+            "/a.exe", "/a.pdf.exe", "/a.bat", "/a.cmd", "/a.ps1", "/a.sh", "/a.py", "/a.js", "/a.vbs", "/a.lnk", "/a.url", "/a.desktop",
+            "/a.command", "/a.app", "/a.jar", "/a.msi", "/a.scr", "/a.html", "/a.htm", "/a.xhtml", "/a.svg", "/a.xml", "/a.zip",
+        ] {
+            assert!(!is_opened_outside(path), "{path}");
+        }
+    }
+
+    /// The ask, the two verbs and the answer, as they are on the wire.
+    #[test]
+    fn what_is_asked_of_a_file_open_outside_crosses_as_written() {
+        let path = || "/notes/a.docx".to_owned();
+        let asked = RunnerOutput::InputHandled {
+            patches: vec![],
+            launches: vec![],
+            raises: vec![],
+            transfer: None,
+            outside: Some(RunnerOutsideAsk { path: path() }),
+        };
+        assert_eq!(serde_json::to_value(asked).unwrap()["outside"], json!({ "path": path() }));
+        for (verb, wire) in [
+            (RunnerFileVerb::CloseOutside { path: path() }, json!({ "verb": "close_outside", "path": path() })),
+            (RunnerFileVerb::OutsideStatus, json!({ "verb": "outside_status" })),
+        ] {
+            assert_eq!(serde_json::to_value(&verb).unwrap(), wire);
+            assert_eq!(serde_json::from_value::<RunnerFileVerb>(wire).unwrap(), verb);
+        }
+        for (state, wire) in [
+            (RunnerOutsideState::Asking, "asking"),
+            (RunnerOutsideState::NotOpened, "not_opened"),
+            (RunnerOutsideState::Open, "open"),
+            (RunnerOutsideState::Closed, "closed"),
+            (RunnerOutsideState::NotRemoved, "not_removed"),
+        ] {
+            let file = RunnerOutsideFile { path: path(), state, saves: 2, kept_before: true, beside: Some("a (2).docx".into()), trouble: None };
+            let wire = json!({
+                "path": path(), "state": wire, "saves": 2, "kept_before": true, "beside": "a (2).docx", "trouble": null,
+            });
+            assert_eq!(serde_json::to_value(&file).unwrap(), wire);
+            assert_eq!(serde_json::from_value::<RunnerOutsideFile>(wire).unwrap(), file);
+        }
+    }
+}
+
+#[cfg(test)]
 mod frame_max_tests {
     use super::*;
 
@@ -1590,7 +1753,7 @@ mod frame_max_tests {
             (files(RunnerFileVerb::Kind { path: path() }), CALL_FRAME_MAX),
             (RunnerOutput::Launched { patches: vec![], launches: vec![], raises: vec![] }, ANSWER_FRAME_MAX),
             (RunnerOutput::MessageHandled { patches: vec![], launches: vec![], raises: vec![] }, ANSWER_FRAME_MAX),
-            (RunnerOutput::InputHandled { patches: vec![], launches: vec![], raises: vec![], transfer: None }, ANSWER_FRAME_MAX),
+            (RunnerOutput::InputHandled { patches: vec![], launches: vec![], raises: vec![], transfer: None, outside: None }, ANSWER_FRAME_MAX),
             (RunnerOutput::SurfaceErrorHandled, CALL_FRAME_MAX),
             (RunnerOutput::Error { message: "a".repeat(500) }, CALL_FRAME_MAX),
         ] {
