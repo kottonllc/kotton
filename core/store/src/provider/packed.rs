@@ -2232,7 +2232,7 @@ impl<S: LooseObjectSource + 'static> PackedObjectStorage<S> {
         // So is a path a file was deleted from within the term: the delete is
         // what a device that was away reads to delete it too, and what a put
         // back names. After the term, counted from when this device first held
-        // the delete, the path collapses as any other, and no base carries it.
+        // the delete, it is carried only for one of the reasons below.
         let now = now_secs().unwrap_or(0);
         let deletes = deletes_in(segments.iter().map(|(_, s)| s));
         let held = self.first_held(deletes.iter().map(|d| (d.id.clone(), now))).await?;
@@ -2244,7 +2244,7 @@ impl<S: LooseObjectSource + 'static> PackedObjectStorage<S> {
         // And one with a conflict settled: what was released is held by no
         // device because an entry names it, and a drive keeps the released
         // write for good.
-        let settled = written_again(segments.iter().map(|(_, s)| s));
+        let settled = chosen_again(segments.iter().map(|(_, s)| s));
         kept.extend(settled.into_iter().filter(|p| exclude != Some(*p)).map(str::to_owned));
         for (path, v) in state.live() {
             if exclude == Some(path) || kept.contains(path) {
@@ -3932,25 +3932,23 @@ fn deletes_in<'a>(segments: impl Iterator<Item = &'a Segment>) -> Vec<LoggedDele
         .collect()
 }
 
-/// The paths where `segments` write contents again, out of other contents: as
-/// settling a conflict does ([`PackedObjectStorage::resolve_conflict`]), and
-/// as an edit back to what a file held before does, which nothing in the log
-/// tells apart. A snapshot's copy of a write has the write's own stamp, and is
-/// not the contents written again.
-fn written_again<'a>(segments: impl Iterator<Item = &'a Segment>) -> BTreeSet<&'a str> {
-    let mut first: BTreeMap<(&str, &str), u64> = BTreeMap::new();
-    let mut out_of_others: Vec<(&str, &str, u64)> = Vec::new();
-    for entry in segments.flat_map(|segment| &segment.entries) {
-        if let HistoryEntry::ObjectWrite { path, digest, parent, at, .. } = entry {
-            let earliest = first.entry((path, digest)).or_insert(*at);
-            *earliest = (*earliest).min(*at);
-            if parent.as_ref().is_some_and(|p| !is_delete_id(p)) {
-                out_of_others.push((path, digest, *at));
+/// The paths where `segments` write contents the path held already over other
+/// contents: a write that is not of a put back and says it was written from
+/// the contents it has. Settling a conflict writes so
+/// ([`PackedObjectStorage::resolve_conflict`]), and so does restoring a kept
+/// version. An edit does not, one back to what the file held before included.
+fn chosen_again<'a>(segments: impl Iterator<Item = &'a Segment>) -> BTreeSet<&'a str> {
+    segments
+        .flat_map(|segment| &segment.entries)
+        .filter_map(|entry| match entry {
+            HistoryEntry::ObjectWrite { path, digest, parent: Some(parent), written_from: Some(from), .. }
+                if from == digest && !is_delete_id(parent) =>
+            {
+                Some(path.as_str())
             }
-        }
-    }
-    out_of_others.retain(|(path, digest, at)| first[&(*path, *digest)] < *at);
-    out_of_others.into_iter().map(|(path, ..)| path).collect()
+            _ => None,
+        })
+        .collect()
 }
 
 /// The digest of every chunk `entries` hold.
@@ -4567,10 +4565,12 @@ impl<S: LooseObjectSource + 'static> PackedObjectStorage<S> {
     /// Settle a conflict on `key`: promote a retained version if asked, then
     /// release what was being retained.
     ///
-    /// Promotion is an ordinary `put`, deliberately. The resolution then enters
-    /// the history as a write whose parent is the version it replaced, so it
-    /// replays on another device as a decision rather than a reversal — and it
-    /// needs no merge-state format of its own.
+    /// Promotion is an ordinary write, as a restore is. The resolution then
+    /// enters the history as a write whose parent is the version it replaced,
+    /// so it replays on another device as a decision rather than a reversal —
+    /// and it needs no merge-state format of its own. It says it was written
+    /// from the version promoted, which is how a snapshot knows to carry it
+    /// ([`chosen_again`]).
     ///
     /// So is each release: the contents shown are logged as written again, out
     /// of the version released, so that no device holds it after. Where no
@@ -4582,14 +4582,27 @@ impl<S: LooseObjectSource + 'static> PackedObjectStorage<S> {
         let canon = Self::canon(key);
         // Release after the promotion, so a failure leaves the retained
         // version exactly where it was rather than dropping it half-resolved.
-        if let Some(content_id) = keep {
-            let bytes = self.read_retained(key, content_id).await?;
-            self.put(key, &bytes).await?;
-        }
         self.settle([&canon]).await?;
-
         let intact = "what was not released is still retained";
         let mut writer = PackWriter::content(Arc::clone(&self.inner), self.k_pack);
+        if let Some(content_id) = keep {
+            let not_found = || ObjectStorageError::NotFound(canon.clone());
+            let (generation, base) = self.manifest().await?.ok_or_else(not_found)?;
+            let mut retained = base.conflicts.get(&canon).into_iter().flatten();
+            let promoted = retained.find(|e| e.content_id() == content_id).ok_or_else(not_found)?;
+            let chunks = self.reused(&base, promoted, &mut writer).await?;
+            let mut next = (*base).clone();
+            next.files.insert(canon.clone(), FileEntry { modified: now_secs(), chunks, ..promoted.clone() });
+            keep_what_was_superseded(&base, &mut next);
+            let from = MadeFrom { written_from: Some(content_id.to_owned()), ..MadeFrom::held(&base, &canon) };
+            let change = Change {
+                next,
+                written: vec![canon.clone()],
+                deleted: Vec::new(),
+                made_from: BTreeMap::from([(canon.clone(), from)]),
+            };
+            self.commit_choice(&mut writer, (generation, &base), change, intact).await?;
+        }
         while let Some((generation, base)) = self.manifest().await? {
             let Some(retained) = base.conflicts.get(&canon) else {
                 return Ok(());
@@ -4624,13 +4637,26 @@ impl<S: LooseObjectSource + 'static> PackedObjectStorage<S> {
                 }
                 None => {}
             }
-            let on = (generation, &ShelfReading::of_cached_state(), &made_on);
-            if let Err(moved) = self.commit_change(&mut writer, on, change, intact).await? {
-                // Built on the cached generation: the cache is dropped, so
-                // that asking again builds on what is current.
-                *self.manifest_cache.lock().unwrap() = CacheState::Unloaded;
-                return Err(moved.refused("conflict resolution", intact));
-            }
+            self.commit_choice(&mut writer, (generation, &made_on), change, intact).await?;
+        }
+        Ok(())
+    }
+
+    /// Commit one step of settling a conflict, built on the cached generation.
+    /// Where another writer to the shelf has moved past it the step is
+    /// refused, and the cache dropped, so that asking again builds on what is
+    /// current.
+    async fn commit_choice(
+        &self,
+        writer: &mut PackWriter<S>,
+        (generation, base): (u64, &Manifest),
+        change: Change,
+        intact: &str,
+    ) -> ObjectStorageResult<()> {
+        let on = (generation, &ShelfReading::of_cached_state(), base);
+        if let Err(moved) = self.commit_change(writer, on, change, intact).await? {
+            *self.manifest_cache.lock().unwrap() = CacheState::Unloaded;
+            return Err(moved.refused("conflict resolution", intact));
         }
         Ok(())
     }
@@ -9905,6 +9931,29 @@ mod tests {
         }
     }
 
+    /// A path edited back to contents it held before, with no conflict there to
+    /// settle, collapses in a snapshot to the one entry of what is shown.
+    #[tokio::test]
+    async fn a_path_edited_back_to_earlier_contents_collapses() {
+        let s = logging_store();
+        for content in [b"one", b"two", b"one"] {
+            write_packed(&s, TRIP, content).await;
+        }
+        let entries = || async {
+            let mut out = Vec::new();
+            for r in &s.manifest().await.unwrap().unwrap().1.log {
+                let framed = s.read_framed_chunk(r).await.unwrap();
+                let segment = Segment::from_chunk(&s.log.as_ref().unwrap().k_log, &framed).unwrap();
+                out.extend(segment.entries.into_iter().filter(|e| e.path() == Some(TRIP)));
+            }
+            out
+        };
+        assert_eq!(entries().await.len(), 3);
+        s.snapshot(0, &[]).await.unwrap().unwrap();
+        assert_eq!(entries().await.len(), 1);
+        holds(&s, TRIP, Some(b"one"), "collapsed").await;
+    }
+
     /// A file written once is in no conflict, with a snapshot's copy of the
     /// write beside the write, and a reconcile counts none.
     #[tokio::test]
@@ -10017,7 +10066,7 @@ mod tests {
 
     /// And so should one stamped before it.
     #[tokio::test]
-    #[ignore = "the release reads as a write the delete did not see, so the file is shown and in the list of deleted files"]
+    #[ignore = "#1176: the release reads as a write the delete did not see, so the file is shown and in the list of deleted files"]
     async fn a_delete_before_a_release_made_apart_holds() {
         let differs = released_and_deleted_apart(2, 0).await;
         assert!(differs.is_empty(), "{differs:#?}");

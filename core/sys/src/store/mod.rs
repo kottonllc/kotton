@@ -658,17 +658,19 @@ pub trait SealedObjectAccess: ObjectStorage {
     /// [`DELETED_KEPT_SECS`]: that path's entries are carried forward as they
     /// were made, its deletes among them, so a device away for less than that
     /// reads the delete, and a file put back since is told from one deleted.
-    /// Two more kinds of path are carried whole, for as long as they are so:
-    /// one with a conflict not settled, so that what is held there stays named;
-    /// and one where contents were written again out of other contents, as
-    /// settling a conflict does, so that what was released is not held again
-    /// when its write is next read off a drive.
-    /// Past [`DELETED_KEPT_SECS`], omitting deletions is safe because a device whose high-water mark
-    /// predates the retained window does not *merge*: it adopts the snapshot as
-    /// its base state, exactly as a hosted service tells a client with too old
-    /// a cursor to resync. Merging an ancient segment against a snapshot is the
-    /// case that would resurrect a deleted file, and it is precisely the case
-    /// that never happens.
+    /// Two more kinds of path are carried whole. One is a path with a conflict
+    /// not settled, for as long as it is not, so that what is held there stays
+    /// named. The other is a path whose log says a version was chosen again,
+    /// as settling a conflict and restoring a version do: what was released is
+    /// then not held again when its write is next read off a drive. It is
+    /// carried from then on, its deletes past their term among its entries,
+    /// until it is purged.
+    /// Past [`DELETED_KEPT_SECS`], omitting deletions is safe because a device
+    /// whose high-water mark predates the retained window does not *merge*: it
+    /// adopts the snapshot as its base state, exactly as a hosted service tells
+    /// a client with too old a cursor to resync. Merging an ancient segment
+    /// against a snapshot is the case that would resurrect a deleted file, and
+    /// it is precisely the case that never happens.
     ///
     /// Requires the data keys — snapshotting is merging, and merging is reading
     /// — so a blind storage node returns `None`, as does any store with no log.
