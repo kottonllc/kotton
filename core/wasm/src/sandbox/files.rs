@@ -4,14 +4,21 @@
 use std::sync::Arc;
 
 use kotton_schemas::{is_one_name, to_object_key, CapabilityKind, CapabilityTarget};
-use kotton_wire::runner::{RunnerPathKind, RunnerPutBackAsk};
+use kotton_wire::runner::{
+    LeftOutReason as Why, RunnerPathKind, RunnerPutBackAsk, RunnerTransferAsk, RunnerTransferState,
+    TransferDirection as Direction,
+};
 use wasmtime::component::Resource;
 
-use super::kotton::app::files::{DeletedEntry, DirEntry, Host, HostDirectory, PutBackAsk};
+use super::kotton::app::files::{
+    DeletedEntry, DirEntry, Host, HostDirectory, LeftOut, LeftOutReason, PutBackAsk, Transfer,
+    TransferDirection, TransferOutcome, TransferState,
+};
 use super::AppState;
 use crate::file_port::FilePort;
 use crate::limits::{
-    over_ids, over_listing, over_names, over_path, over_read, LISTING_MAX, PATH_MAX, READ_MAX,
+    over_ids, over_listing, over_names, over_path, over_read, Queue, COPIES, LISTING_MAX, PATH_MAX,
+    READ_MAX,
 };
 
 /// A directory an app holds, made from a grant the host checked.
@@ -31,6 +38,45 @@ pub struct DirHandle {
     label: String,
     readable: bool,
     writable: bool,
+}
+
+/// A file an app asked to have copied out: its path in the person's tree, and the app's name for it.
+struct Copy {
+    path: String,
+    name: String,
+}
+
+/// What an app has asked to have copied out.
+#[derive(Default)]
+pub(super) struct Copies {
+    /// Whether the app is answering an input it may ask in. The daemon holds the same, of the
+    /// input it sent.
+    pub(super) may_be_asked_for: bool,
+    /// The ask of this call, which goes with its answer.
+    asked: Option<Vec<Copy>>,
+    /// The files of the last ask that went, so that one left out is told by the app's name for it.
+    sent: Vec<Copy>,
+}
+
+impl Copies {
+    pub(super) fn forget_the_ask(&mut self) {
+        self.asked = None;
+    }
+
+    pub(super) fn take_the_ask(&mut self) -> Option<RunnerTransferAsk> {
+        self.sent = self.asked.take()?;
+        let paths = self.sent.iter().map(|copy| copy.path.clone()).collect();
+        Some(RunnerTransferAsk::SavingOut { paths })
+    }
+
+    /// What the app called the file at `path`. One it did not ask for has the file's own name, which
+    /// says nothing of the folder the handle is on.
+    fn name_of(&self, path: &str) -> String {
+        match self.sent.iter().find(|copy| copy.path == path) {
+            Some(copy) => copy.name.clone(),
+            None => path.rsplit('/').next().unwrap_or_default().to_string(),
+        }
+    }
 }
 
 /// `path` as the store reads it: absolute, with `\` a separator and `..` resolved. The
@@ -209,6 +255,49 @@ impl Host for AppState {
     async fn preopens(&mut self) -> wasmtime::Result<Vec<Resource<DirHandle>>> {
         let handles = self.granted_vfs_roots().await;
         Ok(self.hand_over(handles)?)
+    }
+
+    async fn transfer_status(&mut self) -> Option<Transfer> {
+        let port = self.ports.files.as_ref()?;
+        let transfer = match port.transfer_status(true).await {
+            Ok(transfer) => transfer?,
+            Err(words) => {
+                tracing::warn!(%words, "a transfer's status was not answered");
+                return None;
+            }
+        };
+        let state = match transfer.state {
+            RunnerTransferState::Choosing => TransferState::Choosing,
+            RunnerTransferState::Running { files } => TransferState::Running(files),
+            RunnerTransferState::Over { outcome } => TransferState::Over(TransferOutcome {
+                picked: outcome.picked,
+                copied: outcome.copied,
+                kept_both: outcome.kept_both,
+                left_out: outcome
+                    .left_out
+                    .into_iter()
+                    .map(|file| LeftOut {
+                        name: self.copies.name_of(&file.path),
+                        why: match file.why {
+                            Why::TooLarge => LeftOutReason::TooLarge,
+                            Why::NotAFile => LeftOutReason::NotAFile,
+                            Why::NotReadable => LeftOutReason::NotReadable,
+                            Why::NameNotUsable => LeftOutReason::NameNotUsable,
+                            Why::NotWritten => LeftOutReason::NotWritten,
+                            Why::NotReached => LeftOutReason::NotReached,
+                        },
+                    })
+                    .collect(),
+                left_out_count: outcome.left_out_count,
+                cut_short: outcome.cut_short,
+                refused: outcome.refused,
+            }),
+        };
+        let direction = match transfer.direction {
+            Direction::BringingIn => TransferDirection::BringingIn,
+            Direction::SavingOut => TransferDirection::SavingOut,
+        };
+        Some(Transfer { direction, state })
     }
 }
 
@@ -452,6 +541,44 @@ impl HostDirectory for AppState {
             .delete_now(ids)
             .await
             .map_err(|e| failed("delete-now", "", &[], e))
+    }
+
+    /// Queue the ask, which goes with the answer to the input the app is answering.
+    async fn export_copy(
+        &mut self,
+        this: Resource<DirHandle>,
+        paths: Vec<String>,
+    ) -> Result<(), String> {
+        let handle = self.directory(&this)?;
+        if !self.copies.may_be_asked_for {
+            return Err("permission denied: a copy is asked for in answer to a click, a pointer \
+                        release or a key in this app's window, and at no other time"
+                .into());
+        }
+        if self.copies.asked.is_some() {
+            return Err("this call has asked for a transfer already".into());
+        }
+        if paths.is_empty() {
+            return Err("no file was named".into());
+        }
+        let mut asked = Queue::new(COPIES);
+        for name in paths {
+            let path = handle.to_read(&name)?;
+            let bytes = path.len();
+            asked.push(Copy { path, name }, bytes)?;
+        }
+        // The daemon starts none beside one that runs. It is asked here so that the app is told, and
+        // of one that was cut short this tells it nothing.
+        let port = Arc::clone(&handle.port);
+        match port.transfer_status(false).await {
+            Ok(Some(transfer)) if !transfer.is_over() => {
+                return Err("a transfer of this app's is not over".into());
+            }
+            Ok(_) => {}
+            Err(e) => return Err(failed("export-copy", "", &[], e)),
+        }
+        self.copies.asked = Some(asked.take());
+        Ok(())
     }
 
     async fn drop(&mut self, this: Resource<DirHandle>) -> wasmtime::Result<()> {

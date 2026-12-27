@@ -14,22 +14,24 @@ use kotton_wire::runner::{
     RootsUnread, RunnerAdmittedBrowser, RunnerDeletedEntry, RunnerDirEntry, RunnerHostReply,
     RunnerIdentity,
     RunnerKeeping, RunnerOperatedRelay, RunnerPairedDevice, RunnerPathKind, RunnerPutBackAsk, RunnerRelay,
-    RunnerResidency, RunnerRoot, RunnerRootMember, RunnerRootTarget, RunnerThisDevice, RunnerVault,
+    RunnerLeftOut, RunnerResidency, RunnerRoot, RunnerRootMember, RunnerRootTarget, RunnerThisDevice,
+    RunnerTransfer, RunnerTransferOutcome, RunnerTransferState, RunnerVault,
 };
 use kotton_wire::{PanelEdge, SurfaceRole, WindowView};
 use wasmtime::component::Resource;
 
 use super::files::DirHandle;
 use super::kotton::app::apps::Host as _;
-use super::kotton::app::files::{Host as _, HostDirectory, PutBackAsk};
+use super::kotton::app::files::{Host as _, HostDirectory, LeftOutReason, PutBackAsk, TransferState};
 use super::kotton::app::roots::{Host as _, HostRoot, Keeping, Residency};
 use super::kotton::app::surface::{Host as _, HostSurface, Size};
 use super::*;
+use kotton_wire::runner::{LeftOutReason as Why, TransferDirection as Direction};
 use crate::file_port::{DeletedPage, Page, StdioFilePort};
 use crate::grant_check::tests::envelope;
 use crate::host_channel::test_daemon::answering;
 use crate::limits::{
-    HANDLES_MAX, LAUNCHES, LISTING_MAX, PATCHES, PATH_MAX, RAISES, READ_MAX,
+    COPIES, HANDLES_MAX, LAUNCHES, LISTING_MAX, PATCHES, PATH_MAX, RAISES, READ_MAX,
 };
 
 // ── What the tests load ──────────────────────────────────────────────────────
@@ -292,6 +294,8 @@ async fn an_app_built_before_a_files_call_was_added_loads() {
         "list-deleted",
         "put-back",
         "delete-now",
+        "export-copy",
+        "transfer-status",
     ];
     let mut grants = both("/notes");
     grants.push(launch_grant());
@@ -355,6 +359,9 @@ struct Tree {
     page: Option<usize>,
     /// The ids and names of what was deleted, newest first.
     deleted: Mutex<Vec<(String, String)>>,
+    transfer: Mutex<Option<RunnerTransfer>>,
+    /// Whether the app was to be told, at each ask how its transfer stands.
+    told: Mutex<Vec<bool>>,
 }
 
 impl Tree {
@@ -433,6 +440,10 @@ impl FilePort for Tree {
             .collect();
         let more = from + entries.len() < deleted.len();
         Ok(DeletedPage { entries, more })
+    }
+    async fn transfer_status(&self, told: bool) -> Result<Option<RunnerTransfer>, String> {
+        self.told.lock().unwrap().push(told);
+        Ok(self.transfer.lock().unwrap().clone())
     }
     async fn put_back(&self, asks: Vec<RunnerPutBackAsk>) -> Result<Vec<String>, String> {
         self.asked.lock().unwrap().push("put-back".into());
@@ -602,6 +613,70 @@ async fn an_app_is_handed_the_directory_it_was_granted() {
         state.delete_file(lent(&dir), "trip/day-1.md".into()).await,
         Err("not found".into())
     );
+}
+
+/// **An app asks for copies in answer to a click or a key, once in a call and beside none that is
+/// not over**, and each name resolves beneath the handle. An ask that is refused queues nothing.
+#[tokio::test]
+async fn copies_are_asked_for_in_answer_to_the_person_and_one_ask_at_a_time() {
+    let tree = notes_and_secrets();
+    let mut state = over(&tree, "", approved(both("/notes")));
+    let dir = the_one(&mut state).await;
+    let ok = || vec!["ok.txt".to_string()];
+
+    let refused = state.export_copy(lent(&dir), ok()).await.unwrap_err();
+    assert!(refused.starts_with("permission denied: "), "{refused}");
+    state.copies.may_be_asked_for = true;
+    state.export_copy(lent(&dir), vec![]).await.unwrap_err();
+    for too_many in [vec!["a".to_string(); COPIES.count + 1], vec!["a".repeat(PATH_MAX); COPIES.bytes / PATH_MAX]] {
+        let refused = state.export_copy(lent(&dir), too_many).await.unwrap_err();
+        assert!(refused.starts_with("over the limit: "), "{refused}");
+    }
+    for state_of_it in [RunnerTransferState::Choosing, RunnerTransferState::Running { files: 1 }] {
+        *tree.transfer.lock().unwrap() = Some(RunnerTransfer { direction: Direction::SavingOut, state: state_of_it });
+        state.export_copy(lent(&dir), ok()).await.unwrap_err();
+    }
+    assert!(state.copies.take_the_ask().is_none(), "a refused ask was queued");
+
+    let over = RunnerTransferState::Over { outcome: RunnerTransferOutcome::default() };
+    *tree.transfer.lock().unwrap() = Some(RunnerTransfer { direction: Direction::SavingOut, state: over });
+    let names = vec!["ok.txt".to_string(), "../secrets/key.pem".to_string()];
+    state.export_copy(lent(&dir), names).await.unwrap();
+    state.export_copy(lent(&dir), ok()).await.unwrap_err();
+    let RunnerTransferAsk::SavingOut { paths } = state.copies.take_the_ask().expect("it was asked");
+    assert_eq!(paths, ["/notes/ok.txt", "/notes/secrets/key.pem"]);
+    assert!(state.copies.take_the_ask().is_none(), "one ask went twice");
+    assert_eq!(std::mem::take(&mut *tree.told.lock().unwrap()), [false; 3], "an ask is not the app being told");
+    state.transfer_status().await.expect("one is over");
+    assert_eq!(*tree.told.lock().unwrap(), [true]);
+}
+
+/// A file left out is told by the name the app asked for it by, and one it did not ask for by the
+/// file's own: neither says where the app's folder is.
+#[tokio::test]
+async fn a_file_left_out_is_named_as_the_app_named_it() {
+    let tree = notes_and_secrets();
+    let mut state = over(&tree, "", approved(both("/notes")));
+    assert!(state.transfer_status().await.is_none());
+    let dir = the_one(&mut state).await;
+    state.copies.may_be_asked_for = true;
+    state.export_copy(lent(&dir), vec!["./trip/a.txt".into()]).await.unwrap();
+    state.copies.take_the_ask().unwrap();
+
+    let left = |path: &str| RunnerLeftOut { path: path.into(), why: Why::NotReached };
+    let outcome = RunnerTransferOutcome {
+        picked: true,
+        left_out: vec![left("/notes/trip/a.txt"), left("/notes/trip/b.txt")],
+        left_out_count: 2,
+        ..Default::default()
+    };
+    let over = RunnerTransferState::Over { outcome };
+    *tree.transfer.lock().unwrap() = Some(RunnerTransfer { direction: Direction::SavingOut, state: over });
+    let Some(TransferState::Over(told)) = state.transfer_status().await.map(|transfer| transfer.state) else {
+        panic!("it is over")
+    };
+    let named: Vec<_> = told.left_out.iter().map(|file| (file.name.as_str(), file.why)).collect();
+    assert_eq!(named, [("./trip/a.txt", LeftOutReason::NotReached), ("b.txt", LeftOutReason::NotReached)]);
 }
 
 /// **A name resolves beneath the handle it was asked through and nowhere else.** A name

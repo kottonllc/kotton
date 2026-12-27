@@ -19,6 +19,13 @@
 //! once, at the launch, before anything is read or listed, in the order they were given and of the
 //! first directory, and `acts` in the launch's report says what each answered.
 
+//!
+//! Each argument named `export` names files to save copies of, with a `|` between them. Every one is
+//! asked for at the launch, and again at each input event, of the first directory and before the
+//! rest of the report. `asked` is what each ask answered, `null` where it was taken, and `transfer`
+//! is what `transfer-status` answers. The message `ask` has it report as an input event does. Any
+//! other is reported by itself, as `told`, with `transfer`.
+
 wit_bindgen::generate!({
     path: "../../../core/wasm/wit/kotton-app.wit",
     world: "app",
@@ -26,7 +33,7 @@ wit_bindgen::generate!({
 
 use std::cell::RefCell;
 
-use kotton::app::files::{preopens, Directory, PutBackAsk};
+use kotton::app::files::{preopens, transfer_status, Directory, PutBackAsk, TransferState};
 
 /// The arguments that change something, and `deleted`, which lists what was. `put-back` and
 /// `delete-now` name a deleted file by where it was, and the id is looked up; one that is not
@@ -38,7 +45,7 @@ const ACTS: [&str; 6] = ["replace", "delete", "delete-dir", "deleted", "put-back
 /// What the probe was launched with, kept for as long as it runs. An app is told of no event on a
 /// surface it let go of.
 struct Launched {
-    _surface: Surface,
+    surface: Surface,
     args: Vec<(String, String)>,
     directories: Vec<Directory>,
 }
@@ -144,6 +151,54 @@ fn each(args: &[(String, String)], key: &str, directories: &[Directory], said: f
     names.flat_map(|(_, name)| directories.iter().map(move |d| said(d, name))).collect()
 }
 
+/// `null`, or `words` as JSON has it.
+fn or_null(words: Option<String>) -> String {
+    words.map_or("null".to_string(), |words| format!("{words:?}"))
+}
+
+/// Ask for a copy of what each `export` of `args` names, and say what each answered.
+fn asked(args: &[(String, String)], directories: &[Directory]) -> Option<String> {
+    let first = directories.first()?;
+    let ask = |names: &str| {
+        let names: Vec<String> = names.split('|').map(str::to_string).collect();
+        or_null(first.export_copy(&names).err())
+    };
+    let asked: Vec<String> = args.iter().filter(|(asked, _)| asked == "export").map(|(_, names)| ask(names)).collect();
+    (!asked.is_empty()).then(|| format!(r#","asked":[{}],"transfer":{}"#, asked.join(","), transfer()))
+}
+
+/// What `transfer-status` answers.
+fn transfer() -> String {
+    let Some(transfer) = transfer_status() else { return "null".to_string() };
+    let direction = format!("{:?}", transfer.direction);
+    let state = match transfer.state {
+        TransferState::Choosing => r#""state":"choosing""#.to_string(),
+        TransferState::Running(files) => format!(r#""state":"running","files":{files}"#),
+        TransferState::Over(over) => {
+            let left: Vec<String> =
+                over.left_out.iter().map(|file| format!(r#"[{:?},"{:?}"]"#, file.name, file.why)).collect();
+            format!(
+                r#""state":"over","picked":{},"copied":{},"kept-both":{},"left-out":[{}],"left-out-count":{},"cut-short":{},"refused":{}"#,
+                over.picked,
+                over.copied,
+                over.kept_both,
+                left.join(","),
+                over.left_out_count,
+                over.cut_short,
+                or_null(over.refused)
+            )
+        }
+    };
+    format!(r#"{{"direction":{direction:?},{state}}}"#)
+}
+
+/// Commit `report`, one JSON object, to `surface`.
+fn commit(surface: &Surface, report: &str) -> Result<(), String> {
+    let mut patch = vec![0x00];
+    patch.extend_from_slice(report.as_bytes());
+    surface.commit(&patch)
+}
+
 /// Ask everything `args` names of `directories`, and commit what each answered to `surface`, with
 /// what each of `acts` did.
 fn report(
@@ -152,6 +207,7 @@ fn report(
     directories: &[Directory],
     acts: &[String],
 ) -> Result<(), String> {
+    let asked = asked(args, directories).unwrap_or_default();
     let reads = each(args, "read", directories, read).join(",");
     let lists = match each(args, "list", directories, list).join(",") {
         none if none.is_empty() => none,
@@ -161,11 +217,8 @@ fn report(
         none if none.is_empty() => none,
         acts => format!(r#","acts":[{acts}]"#),
     };
-    let report = format!(r#"{{"directories":{},"reads":[{reads}]{lists}{acts}}}"#, directories.len());
-
-    let mut patch = vec![0x00];
-    patch.extend_from_slice(report.as_bytes());
-    surface.commit(&patch)
+    let report = format!(r#"{{"directories":{},"reads":[{reads}]{lists}{acts}{asked}}}"#, directories.len());
+    commit(surface, &report)
 }
 
 impl Guest for FilesProbe {
@@ -175,7 +228,7 @@ impl Guest for FilesProbe {
         let acts: Vec<String> =
             asked.filter_map(|(asked, name)| Some(act(directories.first()?, asked, name))).collect();
         report(&first_surface, &args, &directories, &acts)?;
-        LAUNCHED.set(Some(Launched { _surface: first_surface, args, directories }));
+        LAUNCHED.set(Some(Launched { surface: first_surface, args, directories }));
         Ok(())
     }
 
@@ -187,8 +240,12 @@ impl Guest for FilesProbe {
         });
     }
 
-    fn on_message(_msg: String) -> Result<(), String> {
-        Ok(())
+    fn on_message(msg: String) -> Result<(), String> {
+        LAUNCHED.with_borrow(|launched| match launched {
+            Some(launched) if msg == "ask" => report(&launched.surface, &launched.args, &launched.directories, &[]),
+            Some(launched) => commit(&launched.surface, &format!(r#"{{"told":{msg},"transfer":{}}}"#, transfer())),
+            None => Ok(()),
+        })
     }
 
     fn on_surface_error(_reason: String) {}

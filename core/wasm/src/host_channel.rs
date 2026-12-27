@@ -367,9 +367,9 @@ pub(crate) mod test_daemon {
 mod tests {
     use super::test_daemon::{line, person, writing, PERSON};
     use super::*;
-    use crate::limits::{LAUNCHES, PATCHES, RAISES};
+    use crate::limits::{COPIES, LAUNCHES, PATCHES, RAISES};
     use kotton_wire::runner::{
-        LaunchRequest, RunnerInput, RunnerNetworkVerb, SurfacePatch, ANSWER_FRAME_MAX, CALL_FRAME_MAX,
+        LaunchRequest, RunnerInput, RunnerNetworkVerb, RunnerTransferAsk, SurfacePatch, ANSWER_FRAME_MAX, CALL_FRAME_MAX,
         WRITE_FRAME_MAX,
     };
     use kotton_wire::SurfaceHandle;
@@ -457,13 +457,15 @@ mod tests {
             name: Some(String::new()),
             args: vec![],
         };
-        let full = answer_frame(&RunnerOutput::MessageHandled {
+        let path = "\u{1}".repeat(COPIES.bytes / COPIES.count);
+        let full = answer_frame(&RunnerOutput::InputHandled {
             patches: vec![patch; PATCHES.count],
             launches: vec![launch; LAUNCHES.count],
             raises: vec![surface; RAISES.count],
+            transfer: Some(RunnerTransferAsk::SavingOut { paths: vec![path; COPIES.count] }),
         })
         .unwrap();
-        assert!(full.starts_with(br#"{"result":"message_handled""#));
+        assert!(full.starts_with(br#"{"result":"input_handled""#));
         assert!(full.len() <= ANSWER_FRAME_MAX);
 
         let patch = SurfacePatch { surface, patch: vec![0; ANSWER_FRAME_MAX / 4 * 3] };

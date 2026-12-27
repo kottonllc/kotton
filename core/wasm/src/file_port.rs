@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use kotton_wire::runner::{
     RunnerDeletedEntry, RunnerDirEntry, RunnerFileVerb, RunnerHostCall, RunnerHostReply,
-    RunnerPathKind, RunnerPutBackAsk,
+    RunnerPathKind, RunnerPutBackAsk, RunnerTransfer,
 };
 use tokio::io::{AsyncRead, AsyncWrite};
 
@@ -59,6 +59,9 @@ pub trait FilePort: Send + Sync {
     async fn put_back(&self, asks: Vec<RunnerPutBackAsk>) -> Result<Vec<String>, String>;
     /// Let go of deleted files for good. An id no longer kept is passed over.
     async fn delete_now(&self, ids: Vec<String>) -> Result<(), String>;
+    /// How this app's transfer stands, or `None` where it has asked for none. `told` is whether the
+    /// app is given the answer.
+    async fn transfer_status(&self, told: bool) -> Result<Option<RunnerTransfer>, String>;
 }
 
 /// The files calls over the runner's wire: `RunnerHostCall::Files`.
@@ -176,6 +179,13 @@ where
     async fn delete_now(&self, ids: Vec<String>) -> Result<(), String> {
         self.done("files.delete-now", RunnerFileVerb::DeleteNow { ids })
             .await
+    }
+
+    async fn transfer_status(&self, told: bool) -> Result<Option<RunnerTransfer>, String> {
+        match self.ask(RunnerFileVerb::TransferStatus { told }).await? {
+            RunnerHostReply::FileTransfer { transfer } => Ok(transfer),
+            other => Err(unrelated_reply("files.transfer-status", &other)),
+        }
     }
 }
 

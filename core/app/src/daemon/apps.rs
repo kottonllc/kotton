@@ -9,6 +9,7 @@
 use super::db::{app_registry_db as ardb, handler_registry_db as hrdb, role_db};
 use super::runner_child::{Lifetime, RunnerChild, RunnerStdin, RunnerStdout};
 use super::started::{LiveInstances, OpenApps, Started};
+use super::transfers::{self, NotShown, Picked, Transfer};
 use chrono::Utc;
 use hex;
 use kotton_diag::service::{Event, EventBus, EventCategory, EventLevel, EventScope};
@@ -24,7 +25,7 @@ use kotton_wire::runner::{
 };
 use kotton_wire::{GrantEnvelope, GrantLifetime};
 use kotton_wire::{RunnerInput, RunnerMessage, RunnerOp, RunnerOutput};
-use kotton_wire::{SurfaceHandle, SurfaceRole, MAX_SURFACES_PER_INSTANCE};
+use kotton_wire::{ComputerPick, CopiesAsked, SurfaceHandle, SurfaceRole, MAX_SURFACES_PER_INSTANCE};
 use sqlx::SqlitePool;
 use std::future::Future;
 use std::io;
@@ -145,6 +146,18 @@ pub trait AppHost: Send + Sync {
     /// not hold, and it is the only way back from minimise there is.
     async fn surface_restore(&self, handle: SurfaceHandle);
 
+    /// Show the person the computer's own dialog over the window `handle` is, and wait for what
+    /// they pick, as long as they take. An error where no dialog was shown, which is every host
+    /// with no compositor. Dropping the future moves nothing: an answer nobody waits for is
+    /// dropped.
+    ///
+    /// `saving` is what the dialog says a [`ComputerPick::SaveInto`] is of. What is picked is of the
+    /// computer, and goes to no app.
+    async fn surface_pick(&self, handle: SurfaceHandle, pick: ComputerPick, saving: Option<CopiesAsked>) -> Result<Picked, NotShown> {
+        let _ = (handle, pick, saving);
+        Err(NotShown::NoWindow)
+    }
+
     /// The binary that runs an app — the sandbox, as a process.
     ///
     /// Stated once by the host: the daemon finds it beside its own executable at
@@ -243,6 +256,12 @@ pub trait PersonalTree: Send + Sync {
     async fn list(&self, path: &str, after: Option<&str>, limit: usize) -> Result<Vec<RunnerDirEntry>, String>;
     /// Whether `path` names a file, a directory, or nothing.
     async fn kind(&self, path: &str) -> Result<Option<RunnerPathKind>, String>;
+    /// The size of the file at `path` and the second it was written, which a write to it changes
+    /// and nothing else does. `None` where the host cannot say.
+    async fn stamp(&self, path: &str) -> Result<Option<(u64, Option<u64>)>, String> {
+        let _ = path;
+        Ok(None)
+    }
     /// Every file deleted from the tree and still kept, newest first.
     async fn deleted(&self) -> Result<Vec<RunnerDeletedEntry>, String>;
     /// Put deleted files back, each at its place, or under its other name, one name, in the
@@ -452,7 +471,18 @@ impl PersonalReach {
         })
     }
 
-    fn allows(&self, kind: &CapabilityKind, path: &str) -> bool {
+    /// `grants` in the tree of `user_id`.
+    #[cfg(test)]
+    pub(crate) fn granting(user_id: &str, grants: Vec<CapabilityGrant>) -> Self {
+        Self { user_id: user_id.to_owned(), granted: kotton_schemas::CapabilitySet::new(grants) }
+    }
+
+    /// Whose tree.
+    pub(crate) fn person(&self) -> &str {
+        &self.user_id
+    }
+
+    pub(crate) fn allows(&self, kind: &CapabilityKind, path: &str) -> bool {
         self.granted.allows(
             kind,
             &kotton_schemas::CapabilityTarget::Vfs {
@@ -473,7 +503,7 @@ impl PersonalReach {
     /// The most bytes a path on a frame of this instance's may be: [`MAX_FILE_PATH`], the
     /// app's, beneath the longest path it was granted. The root is not the app's to count,
     /// so a path is refused at one length whatever folder the person chose.
-    fn longest_path(&self) -> usize {
+    pub(crate) fn longest_path(&self) -> usize {
         let root = |grant: &CapabilityGrant| match &grant.target {
             CapabilityTarget::Vfs { path } => match kotton_schemas::to_object_key(path).len() {
                 0 => "/".len(),
@@ -560,6 +590,9 @@ pub(crate) async fn service_files_call(
         RunnerFileVerb::Kind { path } => (path, &[CapabilityKind::Read, CapabilityKind::Write]),
         // What was deleted is in no folder, so a grant on one does not reach it.
         RunnerFileVerb::ListDeleted { .. } => ("/", &[CapabilityKind::Read]),
+        RunnerFileVerb::TransferStatus { .. } => {
+            return Err(io::Error::other("a transfer's status is answered from the start it is of, and this is not that"))
+        }
         RunnerFileVerb::PutBack { .. } | RunnerFileVerb::DeleteNow { .. } => {
             ("/", &[CapabilityKind::Read, CapabilityKind::Write])
         }
@@ -677,6 +710,7 @@ pub(crate) async fn service_files_call(
             Err(message) => RunnerHostReply::FileFailed { message },
         },
         RunnerFileVerb::DeleteNow { ids } => done(tree.delete_now(&ids).await),
+        RunnerFileVerb::TransferStatus { .. } => unreachable!("answered above"),
     })
 }
 
@@ -1024,9 +1058,9 @@ fn runner_deadline() -> Duration {
 /// runner reads as one frame, so a frame written is a frame read.
 const MAX_RUNNER_STDIN: usize = 16 * 1024 * 1024;
 /// Cap on the bytes of a file one read asks for, and on the frame that answers a listing.
-const MAX_FILE_READ: usize = 4 * 1024 * 1024;
+pub(crate) const MAX_FILE_READ: usize = 4 * 1024 * 1024;
 /// Cap on the entries one listing asks for.
-const MAX_FILE_LISTING: usize = 1024;
+pub(crate) const MAX_FILE_LISTING: usize = 1024;
 /// Cap on the bytes of a path an app passes ([`PersonalReach::longest_path`]).
 pub const MAX_FILE_PATH: usize = 4096;
 /// Cap on the bytes kept of a runner's stderr: all a one-op runner writes, and all
@@ -2607,11 +2641,15 @@ async fn launch_instance(
             user_id,
             launch_args,
             as_of,
+            transfers,
         } => {
             // What asked for it may have ended with its person since, and so does what it asked.
             refuse_for_an_asker_whose_person_is_out(asked_by, user_id.as_deref())?;
             // After `prepare`, which decides whether this is for a person or for nobody.
             let started = live_instances.start(host, &app_id, user_id.as_deref(), as_of)?;
+            if let Some(db) = &transfers {
+                started.recall_transfer(db).await;
+            }
             let presented = spawn_and_present(
                 host,
                 &live_instances,
@@ -2664,6 +2702,9 @@ enum PreparedLaunch {
         launch_args: Vec<(String, String)>,
         /// [`LiveInstances::taken_back`], as it was before the grants in `input` were read.
         as_of: u64,
+        /// The database that records a transfer of the app's under way, for an app that has a
+        /// person's files.
+        transfers: Option<Arc<SqlitePool>>,
     },
 }
 
@@ -2856,6 +2897,7 @@ async fn prepare_launch(
         title: manifest.app.name.clone(),
         kind: manifest.kind,
         input: Box::new(input),
+        transfers: user_id.is_some().then(|| Arc::clone(user_db)),
         user_id,
         launch_args,
         as_of,
@@ -2942,6 +2984,7 @@ async fn prepare_desk(
         user_id: Some(user_id.to_owned()),
         launch_args: vec![],
         as_of,
+        transfers: None,
     })
 }
 
@@ -3365,6 +3408,9 @@ pub async fn app_message(
                 op: RunnerOp::Message { msg: msg.clone() },
             };
             let started = live_instances.start(host, &app_id, user_id.as_deref(), as_of)?;
+            if user_id.is_some() {
+                started.recall_transfer(user_db).await;
+            }
             // This path opens no launch surface of its own, but the guest can still ask for one
             // while its init frame is serviced, and a start that failed closes those.
             let spawned = spawn_long_lived_runner(
@@ -3575,6 +3621,9 @@ pub async fn app_message(
 /// for `app_id` the event is dropped silently — there is no persistent state to
 /// route it to.  Any element patches the app produces in its `on-input` handler
 /// are committed back to the compositor.
+///
+/// A transfer the app asked for in answer is taken here and handed back, for the caller to run
+/// ([`Transfer::run`]) on a task of its own: the person takes as long as they take to pick.
 #[allow(clippy::too_many_arguments)]
 pub async fn app_input_event(
     host: &dyn AppHost,
@@ -3598,14 +3647,15 @@ pub async fn app_input_event(
     // answered only for the instance the daemon started as the desk
     // ([`drain_until_result`]).
     occupant: Option<&dyn OccupantHost>,
-) -> io::Result<UserResponse> {
+) -> io::Result<(UserResponse, Option<Transfer>)> {
     let mut instances = live_instances.lock().await;
 
     // No running instance → nothing to deliver input to.
     if !instances.contains_key(&app_id) {
-        return Ok(UserResponse::AppMessageDelivered { patches: vec![] });
+        return Ok((UserResponse::AppMessageDelivered { patches: vec![] }, None));
     }
 
+    let may_ask = event.may_ask_for_a_transfer();
     let op = op_frame(RunnerOp::Input { surface, event })?;
     // Take ownership; on any I/O error the instance is dropped (not re-inserted)
     // so a future launch respawns it.
@@ -3626,7 +3676,12 @@ pub async fn app_input_event(
             patches,
             launches,
             raises,
+            transfer,
         } => {
+            let transfer = match transfer {
+                Some(ask) => transfers::accept(host, &started, instance.personal.as_ref(), user_db, surface, may_ask, ask)?,
+                None => None,
+            };
             instances.insert(app_id.clone(), instance);
             for p in &patches {
                 host.surface_commit(p.surface, p.patch.clone()).await;
@@ -3661,9 +3716,7 @@ pub async fn app_input_event(
                     ),
                 }
             }
-            Ok(UserResponse::AppMessageDelivered {
-                patches: bare_patches(&patches),
-            })
+            Ok((UserResponse::AppMessageDelivered { patches: bare_patches(&patches) }, transfer))
         }
         RunnerOutput::Error { message } => Err(runner_failed("runner", &message)),
         _ => Err(io::Error::other("unexpected runner output for input op")),
@@ -3708,10 +3761,41 @@ pub async fn app_windows_changed(
             return Ok(());
         }
     };
-    let op = op_frame(RunnerOp::Message { msg: kotton_wire::runner::WINDOWS_CHANGED_FRAME.to_string() })?;
+    say(host, &mut instances, &app_id, kotton_wire::runner::WINDOWS_CHANGED_FRAME, occupant).await
+}
+
+/// Tell the app `started` is a start of that its transfer changed, where it is still running.
+///
+/// **What is sent is [`kotton_wire::runner::TRANSFER_CHANGED_FRAME`], a constant**, for the
+/// reason [`app_windows_changed`] sends one: it says *now*, to the app that asked, and how the
+/// transfer stands is answered when the app asks.
+pub(crate) async fn tell(
+    host: &dyn AppHost,
+    live_instances: &LiveInstances,
+    started: &Arc<Started>,
+    occupant: Option<&dyn OccupantHost>,
+) -> io::Result<()> {
+    let mut instances = live_instances.lock().await;
+    let asked = instances.get(started.app_id()).is_some_and(|instance| Arc::ptr_eq(&instance.started, started));
+    if !asked {
+        return Ok(());
+    }
+    say(host, &mut instances, started.app_id(), kotton_wire::runner::TRANSFER_CHANGED_FRAME, occupant).await
+}
+
+/// Deliver `word`, the daemon's own, to the running `app_id`, and serve the patches it answers
+/// with and nothing else.
+async fn say(
+    host: &dyn AppHost,
+    instances: &mut std::collections::HashMap<String, LongLivedInstance>,
+    app_id: &str,
+    word: &str,
+    occupant: Option<&dyn OccupantHost>,
+) -> io::Result<()> {
+    let op = op_frame(RunnerOp::Message { msg: word.to_owned() })?;
     // Take ownership, as every exchange does: on an I/O error the instance is not
     // put back, so the next launch respawns it.
-    let mut instance = instances.remove(&app_id).unwrap();
+    let mut instance = instances.remove(app_id).ok_or_else(|| io::Error::other("it is not running"))?;
     let runner_out = exchange(
         &mut instance,
         op,
@@ -3725,7 +3809,7 @@ pub async fn app_windows_changed(
             launches,
             raises,
         } => {
-            instances.insert(app_id.clone(), instance);
+            instances.insert(app_id.to_owned(), instance);
             for p in &patches {
                 host.surface_commit(p.surface, p.patch.clone()).await;
             }
@@ -3983,11 +4067,16 @@ async fn drain_until_result(
             RunnerHostCall::Surface { verb } => {
                 let mut held = started.held().await?;
                 let reply = service_surface_call(verb, &mut instance.surface_view(&mut held), host).await?;
+                started.note_closed(&held);
                 // A desk is what stands behind the windows, so one that shows nothing has ended.
                 if instance.designated && held.is_empty() {
                     return Err(io::Error::other("the desk gave back its last surface"));
                 }
                 reply
+            }
+            // From memory, and holding nothing a transfer that is reading holds.
+            RunnerHostCall::Files { verb: RunnerFileVerb::TransferStatus { told } } if instance.personal.is_some() => {
+                RunnerHostReply::FileTransfer { transfer: started.transfer_status(told).await }
             }
             // The person's files: whose they are and what the grant covers are
             // the instance's, so they are answered here for the reason the
@@ -5487,6 +5576,7 @@ mod host_call_tests {
 #[cfg(test)]
 mod desk_tests {
     use super::*;
+    use crate::daemon::db::transfers_db;
 
     /// The desk's own id, which an installed app may also declare.
     const DESKS_ID: &str = "sh.kotton.shell";
@@ -6645,6 +6735,55 @@ desc    = "The folder this editor reads and saves files in."
         assert!(why.starts_with("over the limit: ") && why.contains(&MAX_RUNNER_STDIN.to_string()), "{why}");
     }
 
+    /// **Whether an app may ask for a transfer is read off the input this process sent**, and not
+    /// off what the runner answers: one that hands back an ask to every input is served at a click,
+    /// a pointer release and a key, and at every other is refused with no dialog asked for.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_runner_that_asks_for_a_transfer_at_every_input_is_served_at_the_persons_own() {
+        use kotton_wire::ipc::types::{InputEventPayload as Input, PasteOrigin, PointerAction};
+        use kotton_wire::runner::{RunnerTransfer, RunnerTransferAsk, RunnerTransferState as State};
+        let ask = RunnerTransferAsk::SavingOut { paths: vec!["/notes/a".to_owned()] };
+        let answer = RunnerOutput::InputHandled { patches: vec![], launches: vec![], raises: vec![], transfer: Some(ask) };
+        let answer = serde_json::to_string(&answer).unwrap();
+        let db = Arc::new(SqlitePool::connect("sqlite::memory:").await.unwrap());
+        let tmp = tempfile::tempdir().unwrap();
+        let host = a_host_with(Some(Arc::new(TooMuch(0))));
+
+        let pointer = |action| Input::Pointer { x: 0.0, y: 0.0, button_pressed: true, action };
+        let dom = |kind: &str| Input::Dom { element_id: 1, event_type: kind.to_owned(), x: 0.0, y: 0.0, value: None };
+        for (event, served) in [
+            (Input::Key { key: "a".into(), pressed: true, shift: false, ctrl: false, alt: false }, true),
+            (pointer(PointerAction::Up), true),
+            (dom("click"), true),
+            (pointer(PointerAction::Down), false),
+            (pointer(PointerAction::Move), false),
+            (dom("input"), false),
+            (Input::Paste { text: "a".into(), origin: PasteOrigin::HostClipboard }, false),
+            (Input::Resize { width: 1, height: 1 }, false),
+            (Input::CloseRequest, false),
+        ] {
+            let what = format!("{event:?}");
+            let mut instance = launched_for_ana(an_instance_running(&format!("read -r op; echo '{answer}'; exec sleep 600")));
+            instance.personal = Some(PersonalReach::granting("ana", vec![CapabilityGrant::vfs(CapabilityKind::Read, "/notes")]));
+            let started = Arc::clone(&instance.started);
+            let live = Arc::new(LiveInstances::default());
+            live.lock().await.insert(EDITOR.to_owned(), instance);
+            let window = SurfaceHandle::mint();
+            let sent =
+                app_input_event(&host, Some(&db), tmp.path(), live, EDITOR.to_owned(), window, event, Some("ana".to_owned()), None);
+            let (_, transfer) = sent.await.unwrap();
+            assert!(transfer.is_some_and(|transfer| transfer.raises_a_dialog() == served), "{what}");
+            match started.transfer_status(true).await {
+                Some(RunnerTransfer { state: State::Choosing, .. }) => assert!(served, "{what}"),
+                Some(RunnerTransfer { state: State::Over { outcome }, .. }) => {
+                    assert!(!served && outcome.refused.is_some_and(|words| words.contains("only when you click or press a key")), "{what}");
+                }
+                other => panic!("{what}: {other:?}"),
+            }
+        }
+    }
+
     /// **An op over the cap is not sent, and leaves the instance as it was**: the call fails
     /// by name, and the next op is the first the runner reads.
     #[cfg(unix)]
@@ -6675,7 +6814,7 @@ desc    = "The folder this editor reads and saves files in."
             None,
         )
         .await;
-        names_the_frame_cap(&typed.expect_err("over the cap").to_string());
+        names_the_frame_cap(&typed.err().expect("over the cap").to_string());
 
         assert!(live.lock().await.contains_key(EDITOR), "the instance was not kept");
         app_surface_error(live.clone(), EDITOR.to_owned(), "short".to_owned()).await.expect("it goes on");
@@ -7516,6 +7655,7 @@ desc    = "The folder this editor reads and saves files in."
             kotton_grant::daemon::db::schema_grants_db::set_grant(&db, app_id, "com.example.entry", true, true, true).await.unwrap();
             hrdb::upsert_handler(&db, app_id, "com.example.entry", 0).await.unwrap();
             role_db::set_role(&db, &format!("role of {app_id}"), app_id).await.unwrap();
+            transfers_db::begin(&db, app_id, kotton_wire::runner::TransferDirection::SavingOut).await.unwrap();
         }
         let (before, editors) = (rows_under(&db, LEDGER).await, rows_under(&db, EDITOR).await);
         assert!(before.values().all(|rows| *rows > 0), "a table this test records nothing in: {before:?}");

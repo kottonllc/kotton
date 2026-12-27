@@ -78,6 +78,8 @@ constants in `core/wasm/src/limits.rs`; the daemon's are beside `MAX_RUNNER_STDI
 | Bytes one file read asks for | 4 MiB | `read` answers an error |
 | Entries one listing asks for | 1024, and 4 MiB of names | `list-entries` answers an error, and so does `list-deleted`, which has the same cap |
 | Deleted files one call puts back or lets go of | 1024 | `put-back` or `delete-now` answers an error |
+| Files one ask may name to save copies of | 1024, and 256 KiB of their paths | `export-copy` answers an error |
+| Files a transfer names as left out | 64 | the rest are counted and not named |
 | A file not yet packed that a read opens | 64 MiB | `read` answers an error until the file is packed |
 | Files not yet packed beneath a folder that a listing opens | 4096, and 512 MiB in all | `list-entries` answers an error until they are packed |
 | A path an app passes | 4096 bytes, beneath the folder it was granted | the call answers an error |
@@ -122,7 +124,7 @@ With every cap at its most, for one app and beside its own memory in the engine:
 | The runner | it answers | 37 MiB: 13 of queues, 24 of the frame |
 | The daemon | it reads a file write | 176 MiB: 64 of the frame, 64 of the base64, 48 of the file |
 | The daemon | it answers a read of a file already packed | 16 MiB: 4 of the file, 6 of the base64, 6 of the frame |
-| The daemon | it reads an answer with every queue full | 52 MiB: 23 of the frame, 29 while it is decoded |
+| The daemon | it reads an answer with every queue full | 53 MiB: 24 of the frame, 29 while it is decoded |
 
 A frame's first bytes name its kind, so the daemon reads those, takes the cap of that kind, and
 reads no more than one byte past it; a frame that names no kind first is held to the least cap.
@@ -173,9 +175,55 @@ deleted from a folder is not in the folder, so a grant on the folder is not a gr
 the clause *never weaken capability confinement*. An id is the name of one delete, the same on
 each of the person's devices; it opens nothing, and it is given only where the path is given too.
 
-An app built against the contract before these calls loads as it did: the host links a function by
+An app built against the contract before these calls, or before those that follow, loads as it did: the host links a function by
 its name, and none that was there has changed. An app that imports one of them does not load in a
 host built before it.
+
+## What an app saves out
+
+**An app asks that copies be saved to the computer, and the person picks where.** `export-copy`
+names files under a directory the app was granted, for reading at least. The daemon has the
+compositor open the computer's own dialog over the app's window, and the folder the person picks
+there is the authority to write: beneath it, for that one transfer. The app is told how many files
+were copied and which were left out and why, by its own names for them, and never where they went.
+The dialog says what is saved: `PickRaise` carries how many files were asked for and the names of the
+first three, without their folders and each cut to 64 characters. They are from the daemon's own record of the ask,
+every path of which it held to the grant, and a character that would hide or turn the text is
+replaced. So nothing of a person's is written in the clear without their being told what.
+The path goes from the compositor to the daemon and no further: no frame to a runner has it, no
+line of the log does, and the daemon keeps no record of it. This holds the clause *never weaken
+capability confinement*.
+
+**An ask is served in answer to the person, or not at all.** It goes to the daemon with the app's
+answer to an input, and only a click, a pointer release or a key is one it may go with. The
+sandbox host refuses any other, and so does the daemon, which knows what input it sent. The daemon
+holds each path to its own record of the grant, and an app has one transfer at a time. An ask that
+is refused opens no dialog. One dialog is open at a time on the computer. Where none is shown the app is told
+which it was: another one is open, the compositor is not there, or the computer has none.
+
+**A copy is written over nothing, and is whole or is not there.** It is written as
+`name.kotton-part` and takes its name by a rename once every byte is written. Where the name is
+taken it is `name (2)`, or the next number that is free. A folder is left out, and so is a file that
+does not read or whose name the computer cannot hold, and the rest are copied. So is one that was
+written while it was copied, which is told by its size and the second it was last written: an edit
+that keeps the size, in the same second as the write before it, is not seen. Only a file of 4 MiB or
+more is read in more than one piece, and so could be a mix. Where the folder
+takes no more, the transfer stops at that file. On Windows a character no name there may hold
+becomes `_`. A copy is an ordinary file of the computer's: it is not sealed, and does not follow a
+later change to the file. What a daemon killed in the middle can leave is one `name.kotton-part`,
+which nothing comes back for.
+
+**How a transfer stands is asked, and what is sent says only to ask.** `transfer-status` answers
+from the daemon's memory: the dialog is open, so many files are being copied, or it is over and
+how. The app is sent `{"kind":"kotton:transfer-changed","body":null}`, always those bytes, when the
+pick is answered and when the transfer is over. The files move in a task of their own, so other
+windows, and the app itself, go on meanwhile.
+
+**A transfer ends with its window.** It ends too with a lock, with a grant of the app taken back and
+with the daemon. The files already whole stay. One row in the person's own database on this device
+says that the app had a transfer under way and which way it went, from when copying begins until it
+is over by itself; it holds no name, no count and no place. One found at the app's next start is
+answered as cut short, once, and removed.
 
 ## Before unlock
 
@@ -333,6 +381,17 @@ grants, where it was. Its first opening is then behind it, whatever was installe
   app granted a folder is refused all three calls in the same words before and after a file of
   that folder is deleted. The integration suite holds both. No app from outside this tree calls
   them yet: the app kits do not carry them.
+- An app saves copies of a person's files out to a folder they pick, through a real daemon and the
+  real runner, with a test playing the compositor. The integration suite holds that the copies are
+  the files byte for byte, that a taken name stays as it was with the copy beside it, that the window is sent the count and the
+  names, that an ask at a message or at any other input raises no dialog, that nothing is
+  written elsewhere or on an answer nobody waits for, and that where they went is in nothing the app
+  draws and no file of the daemon's. The daemon's own tests hold each refusal, each reason a file is
+  left out, and that no line of the log says where. The rename on Windows and macOS has not been run.
+- Not built: the dialog itself, which is `kotton-compositor`'s to land, so no window opens one yet; a
+  way to bring files in from the computer, for which the contract has no call, though its words for a
+  transfer have that direction; saving a folder; a count while copying; and a way to stop but closing
+  the window.
 - An app that is open for a person is raised when it is asked for again, and restored if it was
   minimised; the one that runs goes on, and nothing is started. A file named for an app that is
   already open is not handed to it: its window is raised and the call says that the file was not

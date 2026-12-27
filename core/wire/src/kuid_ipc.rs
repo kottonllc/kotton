@@ -246,6 +246,67 @@ pub enum KuidRequest {
     /// Take prompt `id` down unanswered: the daemon stopped waiting for it.
     /// A withdraw for a prompt no longer up is nothing.
     PromptWithdraw { id: u64 },
+    /// **Open one of the computer's own file dialogs** over the window `handle`, titled in the
+    /// compositor's own words.
+    ///
+    /// Answered by [`CompositorEvent::Picked`] with the same `id`, however long the person takes.
+    /// There is no withdraw: such a dialog cannot be closed from outside it. One is open at a
+    /// time, and a raise while another is open is answered `shown: false`.
+    ///
+    /// `saving` is there for [`ComputerPick::SaveInto`] and for no other, as `count` and `names`
+    /// beside the other fields. The dialog says it: a copy saved out is in the clear, so the person
+    /// is told of what before they pick.
+    PickRaise {
+        id: u64,
+        handle: SurfaceHandle,
+        pick: ComputerPick,
+        #[serde(flatten, default, skip_serializing_if = "Option::is_none")]
+        saving: Option<CopiesAsked>,
+    },
+}
+
+/// What a person is asked to save copies of, for the dialog to say: *3 files: a.pdf, b.txt, c.png*.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CopiesAsked {
+    /// How many files.
+    pub count: u32,
+    /// The names of the first [`Self::NAMED`] of them, without their folders.
+    pub names: Vec<String>,
+}
+
+impl CopiesAsked {
+    /// The most names given.
+    pub const NAMED: usize = 3;
+    /// The most characters of a name. One that is longer is cut, and ends in `…`.
+    pub const NAME_CHARS: usize = 64;
+
+    /// Of the files at `paths`. A character that draws nothing or turns the text around it is
+    /// `\u{fffd}`, so that a name reads as it is written.
+    pub fn of(paths: &[String]) -> Self {
+        let turns = |c: char| {
+            c.is_control()
+                || matches!(c, '\u{61c}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{2069}' | '\u{feff}')
+        };
+        let named = |path: &String| {
+            let name = path.trim_end_matches('/').rsplit('/').next().unwrap_or_default();
+            let mut shown: Vec<char> = name.chars().take(Self::NAME_CHARS + 1).map(|c| if turns(c) { '\u{fffd}' } else { c }).collect();
+            if shown.len() > Self::NAME_CHARS {
+                shown.truncate(Self::NAME_CHARS - 1);
+                shown.push('…');
+            }
+            shown.into_iter().collect()
+        };
+        Self { count: paths.len() as u32, names: paths.iter().take(Self::NAMED).map(named).collect() }
+    }
+}
+
+/// Which of the computer's dialogs a [`KuidRequest::PickRaise`] opens.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ComputerPick {
+    /// Files to bring in, one or many.
+    Files,
+    /// One folder to save copies into.
+    SaveInto,
 }
 
 /// **What the platform is asking**, as facts the compositor words and draws.
@@ -446,6 +507,20 @@ pub enum CompositorEvent {
     /// raised the prompt, which is the one place that knows what was asked. An answer of
     /// a kind the prompt does not take ([`PlatformPrompt::takes`]) is read as declined.
     PromptAnswered { id: u64, answer: Option<PromptAnswer> },
+    /// **What the person picked in the dialog `id`.**
+    ///
+    /// The paths go to the daemon and no further: the compositor opens none of them, and neither
+    /// process logs one. One whose `id` the daemon does not wait on is dropped unread.
+    Picked {
+        id: u64,
+        /// False where no dialog could be shown: one is open, the surface is gone, or the
+        /// computer offers none.
+        shown: bool,
+        /// What was picked, at most 4096, each as Unicode. Empty where the person closed it.
+        paths: Vec<String>,
+        /// Picks left out for not being Unicode, or for being past the 4096th.
+        dropped: u32,
+    },
 }
 
 impl CompositorEvent {
@@ -458,6 +533,7 @@ impl CompositorEvent {
             Self::WindowsChanged { .. } => "WindowsChanged",
             Self::QuitRequested => "QuitRequested",
             Self::PromptAnswered { .. } => "PromptAnswered",
+            Self::Picked { .. } => "Picked",
         }
     }
 }
@@ -504,6 +580,7 @@ impl KuidRequest {
             Self::SurfaceRestore { .. } => "SurfaceRestore",
             Self::PromptRaise { .. } => "PromptRaise",
             Self::PromptWithdraw { .. } => "PromptWithdraw",
+            Self::PickRaise { .. } => "PickRaise",
         }
     }
 }
@@ -546,6 +623,7 @@ mod tests {
             },
             KuidRequest::SurfaceRaise { handle: h },
             KuidRequest::SurfaceRestore { handle: h },
+            KuidRequest::PickRaise { id: 7, handle: h, pick: ComputerPick::SaveInto, saving: None },
         ];
         for req in requests {
             let name = req.variant_name();
@@ -725,6 +803,53 @@ mod tests {
                 other => panic!("the answer did not arrive as itself: {other:?}"),
             }
         }
+    }
+
+    /// A dialog says how many files and the first three names, each without its folder, within
+    /// its length, and with nothing in it that hides or turns the text.
+    #[test]
+    fn a_dialog_is_told_the_first_names_and_how_many() {
+        let paths = ["/a/one.txt", "/b/gpj.\u{202e}exe\n", &format!("/c/{}", "é".repeat(65)), "/d/four"];
+        let asked = CopiesAsked::of(&paths.map(str::to_owned));
+        assert_eq!(asked.count, 4);
+        assert_eq!(asked.names, ["one.txt", "gpj.\u{fffd}exe\u{fffd}", &format!("{}…", "é".repeat(63))]);
+        let whole = "é".repeat(CopiesAsked::NAME_CHARS);
+        assert_eq!(CopiesAsked::of(&[format!("/{whole}")]).names, [whole]);
+    }
+
+    /// The two dialog messages, as they are on the wire.
+    #[test]
+    fn a_pick_and_its_answer_cross_as_written() {
+        let handle = crate::surface::SurfaceHandle::from_uuid(uuid::Uuid::nil());
+        let asked = CopiesAsked::of(&["/notes/a.pdf".to_owned()]);
+        let nil = "00000000-0000-0000-0000-000000000000";
+        for (pick, saving, wire) in [
+            (ComputerPick::Files, None, serde_json::json!({ "id": 7, "handle": nil, "pick": "Files" })),
+            (
+                ComputerPick::SaveInto,
+                Some(asked),
+                serde_json::json!({ "id": 7, "handle": nil, "pick": "SaveInto", "count": 1, "names": ["a.pdf"] }),
+            ),
+        ] {
+            let wire = serde_json::json!({ "PickRaise": wire });
+            let raise = KuidRequest::PickRaise { id: 7, handle, pick, saving: saving.clone() };
+            assert_eq!(serde_json::to_value(raise).unwrap(), wire);
+            let KuidRequest::PickRaise { saving: back, .. } = serde_json::from_value(wire).unwrap() else {
+                panic!("the raise did not arrive as itself")
+            };
+            assert_eq!(back, saving);
+        }
+        let picked = CompositorEvent::Picked { id: 7, shown: true, paths: vec!["/a".into()], dropped: 1 };
+        let framed = serde_json::to_value(FromCompositor::Event(picked)).unwrap();
+        let wire = serde_json::json!({ "Event": { "Picked": {
+            "id": 7, "shown": true, "paths": ["/a"], "dropped": 1,
+        } } });
+        assert_eq!(framed, wire);
+        let back = serde_json::from_value::<FromCompositor>(wire).unwrap();
+        let FromCompositor::Event(CompositorEvent::Picked { id, shown, paths, dropped }) = back else {
+            panic!("the pick did not arrive as itself")
+        };
+        assert_eq!((id, shown, paths, dropped), (7, true, vec!["/a".to_owned()], 1));
     }
 
     const PASSPHRASE: &str = "velvet-orchard-passphrase-4417";
