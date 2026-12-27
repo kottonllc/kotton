@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use kotton_wire::runner::{
     RunnerDeletedEntry, RunnerDirEntry, RunnerFileVerb, RunnerHostCall, RunnerHostReply,
-    RunnerPathKind, RunnerPutBackAsk, RunnerTransfer,
+    RunnerOutsideFile, RunnerPathKind, RunnerPutBackAsk, RunnerTransfer,
 };
 use tokio::io::{AsyncRead, AsyncWrite};
 
@@ -62,6 +62,10 @@ pub trait FilePort: Send + Sync {
     /// How this app's transfer stands, or `None` where it has asked for none. `told` is whether the
     /// app is given the answer.
     async fn transfer_status(&self, told: bool) -> Result<Option<RunnerTransfer>, String>;
+    /// Say that the person is done with a file open outside. `Err("not open outside")` when it is not.
+    async fn close_outside(&self, path: String) -> Result<(), String>;
+    /// The files this app asked to open outside, in the order it asked.
+    async fn outside_status(&self) -> Result<Vec<RunnerOutsideFile>, String>;
 }
 
 /// The files calls over the runner's wire: `RunnerHostCall::Files`.
@@ -185,6 +189,18 @@ where
         match self.ask(RunnerFileVerb::TransferStatus { told }).await? {
             RunnerHostReply::FileTransfer { transfer } => Ok(transfer),
             other => Err(unrelated_reply("files.transfer-status", &other)),
+        }
+    }
+
+    async fn close_outside(&self, path: String) -> Result<(), String> {
+        self.done("files.close-outside", RunnerFileVerb::CloseOutside { path })
+            .await
+    }
+
+    async fn outside_status(&self) -> Result<Vec<RunnerOutsideFile>, String> {
+        match self.ask(RunnerFileVerb::OutsideStatus).await? {
+            RunnerHostReply::FilesOutside { files } => Ok(files),
+            other => Err(unrelated_reply("files.outside-status", &other)),
         }
     }
 }

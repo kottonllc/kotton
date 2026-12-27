@@ -80,6 +80,8 @@ constants in `core/wasm/src/limits.rs`; the daemon's are beside `MAX_RUNNER_STDI
 | Deleted files one call puts back or lets go of | 1024 | `put-back` or `delete-now` answers an error |
 | Files one ask may name to save copies of | 1024, and 256 KiB of their paths | `export-copy` answers an error |
 | Files a transfer names as left out | 64 | the rest are counted and not named |
+| Files an app has open outside at once, one the person is being asked about among them | 8 | `open-outside` answers an error |
+| Files an app is told of as asked for outside | 64 | the first asked for of those that are over is told of no more |
 | A file not yet packed that a read opens | 64 MiB | `read` answers an error until the file is packed |
 | Files not yet packed beneath a folder that a listing opens | 4096, and 512 MiB in all | `list-entries` answers an error until they are packed |
 | A path an app passes | 4096 bytes, beneath the folder it was granted | the call answers an error |
@@ -262,6 +264,45 @@ says that the app had a transfer under way and which way it went, from when copy
 is over by itself; it holds no name, no count and no place. One found at the app's next start is
 answered as cut short, once, and removed.
 
+## What an app opens outside
+
+**An app asks that a file be opened in the computer's own program for its kind, and the person is
+asked first.** `open-outside` names one file under a directory the app was granted, for writing. The
+daemon has the compositor ask the person, on a card of its own over the app's window
+(`OutsideRaise`), and only on **Open** is the program started, by the compositor and never by a
+runner. What the program saves is brought back to the file. The app is told how the file stands and
+is not told which program it was or where on the computer the copy is. The compositor says that the
+program was started, that the person declined, that the computer has no program for the file or that
+no card was shown (`OutsideAnswered`), and nothing else of the program. This holds the clause *never
+weaken capability confinement*.
+
+**An ask is served in answer to the person, or not at all.** It goes to the daemon with the app's
+answer to an input, as an ask to save copies does, for the same three inputs and once in a call. The
+sandbox host refuses any other, and so does the daemon from what it knows itself: the input it sent,
+its own record of the grant, the file's kind and how many files the app has open. An ask that is
+refused shows no card and writes nothing on the computer. A grant that reads and does not write is
+refused: what comes back is a write. A file that is open is not asked for again until it is closed.
+
+**The kinds opened are a list**, `OUTSIDE_KINDS` in `core/wire/src/runner.rs`: documents, pictures,
+sound and film, by the end of the name, which is what the computer picks a program by. A kind the
+computer runs, or opens as a page with script, is not on it, and neither is an office kind named for
+its macros or an old one whose name does not say whether it holds any. What is not on the list is
+refused.
+
+**How a file stands is asked, and what is sent says only to ask.** `outside-status` answers from the
+daemon's memory, for each file the app asked for since it started: whether the person is being asked,
+it is open, it is closed, or it is closed and its copy could not be removed; how many saves came back;
+whether the version from before is in Trash; the name an edit was saved under where the file had
+changed; and why the open or the last save did not go through. An ask the daemon refused is a file that is closed,
+with the reason. The app is sent `{"kind":"kotton:outside-changed","body":null}`, always those bytes,
+when any of that changes. An open is not a transfer: one to save copies or to bring files in goes on
+beside it.
+
+**The person says when they are done.** No computer Kotton runs on says that a program closed a file.
+`close-outside` says it for them: the last save is brought back and the copy is removed. What else
+ends an open, and what is done then with a save that has not come back, is written here when it is
+built.
+
 ## Before unlock
 
 **Until a person is unlocked, no app runs.** The welcome, making an identity and unlocking are
@@ -432,6 +473,12 @@ grants, where it was. Its first opening is then behind it, whatever was installe
   draws and no file of the daemon's. The daemon's own tests hold the rest: each refusal, each reason a
   file is left out, and that no line of the log says where. On Windows a picked link is refused by
   other calls, which have not been run.
+- No file is opened outside yet. An app's ask is taken from the real runner and held to all that is
+  said above, and one that may be made is answered as closed, with the words that Kotton cannot do it
+  yet; `close-outside` answers `not open outside`. The integration suite holds that an ask at a click
+  is told so by the constant frame, that one at a message is refused, and that the window is asked
+  nothing. The daemon's own tests hold each refusal and the two caps, and that the compositor's answer
+  reaches the one waiting for it. The copy, the program and what it saves are not built.
 - Not built: bringing in or saving a folder; replacing a file by one that comes in; a count while
   copying; and a way to stop but closing the window.
 - An app that is open for a person is raised when it is asked for again, and restored if it was

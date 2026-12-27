@@ -265,6 +265,35 @@ pub enum KuidRequest {
         #[serde(flatten, default, skip_serializing_if = "Option::is_none")]
         saving: Option<CopiesAsked>,
     },
+    /// Ask the person, on a card of the compositor's own, whether `name` may be opened in
+    /// another program, and on Open start the computer's program for `path`.
+    ///
+    /// Answered by [`CompositorEvent::OutsideAnswered`] with the same `id`, however long the person
+    /// takes. The card is over the window `handle`. `name` is as [`shown_name`] makes one. `path` is a
+    /// place the daemon made: the compositor passes it to the call that starts the program, and reads
+    /// and logs none of it.
+    OutsideRaise { id: u64, handle: SurfaceHandle, name: String, path: String, how: OutsideHow },
+}
+
+/// Which program a [`KuidRequest::OutsideRaise`] starts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum OutsideHow {
+    /// The one the computer uses for the file's kind.
+    Default,
+    /// One the person picks in the computer's own chooser. The daemon does not ask for it yet.
+    Choose,
+}
+
+/// What became of a [`KuidRequest::OutsideRaise`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum OutsideAnswer {
+    /// The person chose Open, and the computer was asked to open the file.
+    Started,
+    Declined,
+    /// The computer has no program for the file.
+    NoProgram,
+    /// No card was shown.
+    NotShown,
 }
 
 /// What a person is asked to save copies of, for the compositor to say on its card: *3 files: a.pdf,
@@ -283,21 +312,25 @@ impl CopiesAsked {
     /// The most characters of a name. One that is longer is cut, and ends in `…`.
     pub const NAME_CHARS: usize = 64;
 
-    /// Of the files at `paths`. A character that draws nothing or turns the text around it is
-    /// `\u{fffd}`, so that a name reads as it is written.
+    /// Of the files at `paths`, each by its [`shown_name`].
     pub fn of(paths: &[String]) -> Self {
-        let turns = |c: char| is_hostile_char(c) || renders_blank(c) || matches!(c, '\u{ad}' | '\u{2065}');
-        let named = |path: &String| {
-            let name = path.trim_end_matches('/').rsplit('/').next().unwrap_or_default();
-            let mut shown: Vec<char> = name.chars().take(Self::NAME_CHARS + 1).map(|c| if turns(c) { '\u{fffd}' } else { c }).collect();
-            if shown.len() > Self::NAME_CHARS {
-                shown.truncate(Self::NAME_CHARS - 1);
-                shown.push('…');
-            }
-            shown.into_iter().collect()
-        };
-        Self { count: paths.len() as u32, names: paths.iter().take(Self::NAMED).map(named).collect() }
+        Self { count: paths.len() as u32, names: paths.iter().take(Self::NAMED).map(|path| shown_name(path)).collect() }
     }
+}
+
+/// The name of the file at `path`, without its folder, as the compositor's card shows it: cut to
+/// [`CopiesAsked::NAME_CHARS`]. A character that draws nothing or turns the text around it is
+/// `\u{fffd}`, so that a name reads as it is written.
+pub fn shown_name(path: &str) -> String {
+    let turns = |c: char| is_hostile_char(c) || renders_blank(c) || matches!(c, '\u{ad}' | '\u{2065}');
+    let name = path.trim_end_matches('/').rsplit('/').next().unwrap_or_default();
+    let mut shown: Vec<char> =
+        name.chars().take(CopiesAsked::NAME_CHARS + 1).map(|c| if turns(c) { '\u{fffd}' } else { c }).collect();
+    if shown.len() > CopiesAsked::NAME_CHARS {
+        shown.truncate(CopiesAsked::NAME_CHARS - 1);
+        shown.push('…');
+    }
+    shown.into_iter().collect()
 }
 
 /// Which of the computer's dialogs a [`KuidRequest::PickRaise`] opens.
@@ -521,6 +554,8 @@ pub enum CompositorEvent {
         /// Picks left out for not being Unicode, or for being past the 4096th.
         dropped: u32,
     },
+    /// What became of `id`. Nothing of the program is said: not its name, not whether it is running.
+    OutsideAnswered { id: u64, answer: OutsideAnswer },
 }
 
 impl CompositorEvent {
@@ -534,6 +569,7 @@ impl CompositorEvent {
             Self::QuitRequested => "QuitRequested",
             Self::PromptAnswered { .. } => "PromptAnswered",
             Self::Picked { .. } => "Picked",
+            Self::OutsideAnswered { .. } => "OutsideAnswered",
         }
     }
 }
@@ -581,6 +617,7 @@ impl KuidRequest {
             Self::PromptRaise { .. } => "PromptRaise",
             Self::PromptWithdraw { .. } => "PromptWithdraw",
             Self::PickRaise { .. } => "PickRaise",
+            Self::OutsideRaise { .. } => "OutsideRaise",
         }
     }
 }
@@ -624,6 +661,7 @@ mod tests {
             KuidRequest::SurfaceRaise { handle: h },
             KuidRequest::SurfaceRestore { handle: h },
             KuidRequest::PickRaise { id: 7, handle: h, pick: ComputerPick::SaveInto, saving: None },
+            KuidRequest::OutsideRaise { id: 7, handle: h, name: "a.pdf".into(), path: "/a.pdf".into(), how: OutsideHow::Default },
         ];
         for req in requests {
             let name = req.variant_name();
@@ -854,6 +892,37 @@ mod tests {
             panic!("the pick did not arrive as itself")
         };
         assert_eq!((id, shown, paths, dropped), (7, true, vec!["/a".to_owned()], 1));
+    }
+
+    /// The ask to open a file outside and its answer, as they are on the wire.
+    #[test]
+    fn an_open_outside_and_its_answer_cross_as_written() {
+        let handle = crate::surface::SurfaceHandle::from_uuid(uuid::Uuid::nil());
+        for (how, wire) in [(OutsideHow::Default, "Default"), (OutsideHow::Choose, "Choose")] {
+            let raise = KuidRequest::OutsideRaise { id: 7, handle, name: "a.pdf".into(), path: "/o/5f/a.pdf".into(), how };
+            let wire = serde_json::json!({ "OutsideRaise": {
+                "id": 7, "handle": "00000000-0000-0000-0000-000000000000", "name": "a.pdf", "path": "/o/5f/a.pdf", "how": wire,
+            } });
+            assert_eq!(serde_json::to_value(raise).unwrap(), wire);
+            let KuidRequest::OutsideRaise { how: back, .. } = serde_json::from_value(wire).unwrap() else {
+                panic!("the raise did not arrive as itself")
+            };
+            assert_eq!(back, how);
+        }
+        for (answer, wire) in [
+            (OutsideAnswer::Started, "Started"),
+            (OutsideAnswer::Declined, "Declined"),
+            (OutsideAnswer::NoProgram, "NoProgram"),
+            (OutsideAnswer::NotShown, "NotShown"),
+        ] {
+            let framed = serde_json::to_value(FromCompositor::Event(CompositorEvent::OutsideAnswered { id: 7, answer })).unwrap();
+            let wire = serde_json::json!({ "Event": { "OutsideAnswered": { "id": 7, "answer": wire } } });
+            assert_eq!(framed, wire);
+            let FromCompositor::Event(CompositorEvent::OutsideAnswered { id: 7, answer: back }) = serde_json::from_value(wire).unwrap() else {
+                panic!("the answer did not arrive as itself")
+            };
+            assert_eq!(back, answer);
+        }
     }
 
     const PASSPHRASE: &str = "velvet-orchard-passphrase-4417";

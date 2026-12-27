@@ -9,7 +9,7 @@
 use super::db::{app_registry_db as ardb, handler_registry_db as hrdb, role_db};
 use super::runner_child::{Lifetime, RunnerChild, RunnerStdin, RunnerStdout};
 use super::started::{LiveInstances, OpenApps, Started};
-use super::transfers::{self, NotShown, Picked, Transfer};
+use super::transfers::{self, Asks, NotShown, Picked};
 use chrono::Utc;
 use hex;
 use kotton_diag::service::{Event, EventBus, EventCategory, EventLevel, EventScope};
@@ -616,14 +616,15 @@ pub(crate) async fn service_files_call(
         | RunnerFileVerb::Replace { path, .. }
         | RunnerFileVerb::Delete { path }
         | RunnerFileVerb::DeleteDir { path }
-        | RunnerFileVerb::CreateDir { path } => (path, &[CapabilityKind::Write]),
+        | RunnerFileVerb::CreateDir { path }
+        | RunnerFileVerb::CloseOutside { path } => (path, &[CapabilityKind::Write]),
         // Asked once per grant target to shape a handle, and a target granted
         // write alone is still a handle.
         RunnerFileVerb::Kind { path } => (path, &[CapabilityKind::Read, CapabilityKind::Write]),
         // What was deleted is in no folder, so a grant on one does not reach it.
         RunnerFileVerb::ListDeleted { .. } => ("/", &[CapabilityKind::Read]),
-        RunnerFileVerb::TransferStatus { .. } => {
-            return Err(io::Error::other("a transfer's status is answered from the start it is of, and this is not that"))
+        RunnerFileVerb::TransferStatus { .. } | RunnerFileVerb::OutsideStatus => {
+            return Err(io::Error::other("how an ask stands is answered from the start it is of, and this is not that"))
         }
         RunnerFileVerb::PutBack { .. } | RunnerFileVerb::DeleteNow { .. } => {
             ("/", &[CapabilityKind::Read, CapabilityKind::Write])
@@ -742,7 +743,9 @@ pub(crate) async fn service_files_call(
             Err(message) => RunnerHostReply::FileFailed { message },
         },
         RunnerFileVerb::DeleteNow { ids } => done(tree.delete_now(&ids).await),
-        RunnerFileVerb::TransferStatus { .. } => unreachable!("answered above"),
+        // No file is opened outside yet.
+        RunnerFileVerb::CloseOutside { .. } => return refused("not open outside".to_string()),
+        RunnerFileVerb::TransferStatus { .. } | RunnerFileVerb::OutsideStatus => unreachable!("answered above"),
     })
 }
 
@@ -3654,8 +3657,9 @@ pub async fn app_message(
 /// route it to.  Any element patches the app produces in its `on-input` handler
 /// are committed back to the compositor.
 ///
-/// A transfer the app asked for in answer is taken here and handed back, for the caller to run
-/// ([`Transfer::run`]) on a task of its own: the person takes as long as they take to pick.
+/// A transfer, or a file to open outside, that the app asked for in answer is taken here and handed
+/// back, for the caller to run ([`Asks::run`]) on a task of its own: the person takes as long as they
+/// take to answer.
 #[allow(clippy::too_many_arguments)]
 pub async fn app_input_event(
     host: &dyn AppHost,
@@ -3679,12 +3683,12 @@ pub async fn app_input_event(
     // answered only for the instance the daemon started as the desk
     // ([`drain_until_result`]).
     occupant: Option<&dyn OccupantHost>,
-) -> io::Result<(UserResponse, Option<Transfer>)> {
+) -> io::Result<(UserResponse, Asks)> {
     let mut instances = live_instances.lock().await;
 
     // No running instance → nothing to deliver input to.
     if !instances.contains_key(&app_id) {
-        return Ok((UserResponse::AppMessageDelivered { patches: vec![] }, None));
+        return Ok((UserResponse::AppMessageDelivered { patches: vec![] }, Asks::default()));
     }
 
     let may_ask = event.may_ask_for_a_transfer();
@@ -3709,9 +3713,15 @@ pub async fn app_input_event(
             launches,
             raises,
             transfer,
+            outside,
         } => {
+            let reach = instance.personal.as_ref();
             let transfer = match transfer {
-                Some(ask) => transfers::accept(host, &started, instance.personal.as_ref(), user_db, surface, may_ask, ask)?,
+                Some(ask) => transfers::accept(host, &started, reach, user_db, surface, may_ask, ask)?,
+                None => None,
+            };
+            let outside = match outside {
+                Some(ask) => transfers::outside::accept(host, &started, reach, may_ask, ask)?,
                 None => None,
             };
             instances.insert(app_id.clone(), instance);
@@ -3748,7 +3758,7 @@ pub async fn app_input_event(
                     ),
                 }
             }
-            Ok((UserResponse::AppMessageDelivered { patches: bare_patches(&patches) }, transfer))
+            Ok((UserResponse::AppMessageDelivered { patches: bare_patches(&patches) }, Asks { transfer, outside }))
         }
         RunnerOutput::Error { message } => Err(runner_failed("runner", &message)),
         _ => Err(io::Error::other("unexpected runner output for input op")),
@@ -3796,15 +3806,16 @@ pub async fn app_windows_changed(
     say(host, &mut instances, &app_id, kotton_wire::runner::WINDOWS_CHANGED_FRAME, occupant).await
 }
 
-/// Tell the app `started` is a start of that its transfer changed, where it is still running.
+/// Tell the app `started` is a start of that what it asked for changed, where it is still running.
 ///
-/// **What is sent is [`kotton_wire::runner::TRANSFER_CHANGED_FRAME`], a constant**, for the
-/// reason [`app_windows_changed`] sends one: it says *now*, to the app that asked, and how the
-/// transfer stands is answered when the app asks.
+/// **What is sent is `frame`, a constant**: [`kotton_wire::runner::TRANSFER_CHANGED_FRAME`] or
+/// [`kotton_wire::runner::OUTSIDE_CHANGED_FRAME`], for the reason [`app_windows_changed`] sends one: it
+/// says *now*, to the app that asked, and how the ask stands is answered when the app asks.
 pub(crate) async fn tell(
     host: &dyn AppHost,
     live_instances: &LiveInstances,
     started: &Arc<Started>,
+    frame: &'static str,
     occupant: Option<&dyn OccupantHost>,
 ) -> io::Result<()> {
     let mut instances = live_instances.lock().await;
@@ -3812,7 +3823,7 @@ pub(crate) async fn tell(
     if !asked {
         return Ok(());
     }
-    say(host, &mut instances, started.app_id(), kotton_wire::runner::TRANSFER_CHANGED_FRAME, occupant).await
+    say(host, &mut instances, started.app_id(), frame, occupant).await
 }
 
 /// Deliver `word`, the daemon's own, to the running `app_id`, and serve the patches it answers
@@ -4109,6 +4120,9 @@ async fn drain_until_result(
             // From memory, and holding nothing a transfer that is reading holds.
             RunnerHostCall::Files { verb: RunnerFileVerb::TransferStatus { told } } if instance.personal.is_some() => {
                 RunnerHostReply::FileTransfer { transfer: started.transfer_status(told).await }
+            }
+            RunnerHostCall::Files { verb: RunnerFileVerb::OutsideStatus } if instance.personal.is_some() => {
+                RunnerHostReply::FilesOutside { files: started.outside_status() }
             }
             // The person's files: whose they are and what the grant covers are
             // the instance's, so they are answered here for the reason the
@@ -6767,20 +6781,22 @@ desc    = "The folder this editor reads and saves files in."
         assert!(why.starts_with("over the limit: ") && why.contains(&MAX_RUNNER_STDIN.to_string()), "{why}");
     }
 
-    /// **Whether an app may ask for a transfer is read off the input this process sent**, and not
-    /// off what the runner answers: one that hands back an ask to every input is served at a click,
-    /// a pointer release and a key, and at every other is refused with no dialog asked for.
+    /// **Whether an app may ask for a transfer, or for a file to be opened outside, is read off the
+    /// input this process sent**, and not off what the runner answers: one that hands back both asks to
+    /// every input is served at a click, a pointer release and a key, and at every other is refused with
+    /// no dialog asked for.
     #[cfg(unix)]
     #[tokio::test]
     async fn a_runner_that_asks_for_a_transfer_at_every_input_is_served_at_the_persons_own() {
         use kotton_wire::ipc::types::{InputEventPayload as Input, PasteOrigin, PointerAction};
-        use kotton_wire::runner::{RunnerTransfer, RunnerTransferAsk, RunnerTransferState as State};
+        use kotton_wire::runner::{RunnerOutsideAsk, RunnerTransfer, RunnerTransferAsk, RunnerTransferState as State};
         let ask = RunnerTransferAsk::SavingOut { paths: vec!["/notes/a".to_owned()] };
-        let answer = RunnerOutput::InputHandled { patches: vec![], launches: vec![], raises: vec![], transfer: Some(ask) };
+        let answer = RunnerOutput::InputHandled { patches: vec![], launches: vec![], raises: vec![], transfer: Some(ask), outside: Some(RunnerOutsideAsk { path: "/notes/a.pdf".to_owned() }) };
         let answer = serde_json::to_string(&answer).unwrap();
         let db = Arc::new(SqlitePool::connect("sqlite::memory:").await.unwrap());
         let tmp = tempfile::tempdir().unwrap();
         let host = a_host_with(Some(Arc::new(TooMuch(0))));
+        let both = [CapabilityKind::Read, CapabilityKind::Write].map(|kind| CapabilityGrant::vfs(kind, "/notes"));
 
         let pointer = |action| Input::Pointer { x: 0.0, y: 0.0, button_pressed: true, action };
         let dom = |kind: &str| Input::Dom { element_id: 1, event_type: kind.to_owned(), x: 0.0, y: 0.0, value: None };
@@ -6797,15 +6813,19 @@ desc    = "The folder this editor reads and saves files in."
         ] {
             let what = format!("{event:?}");
             let mut instance = launched_for_ana(an_instance_running(&format!("read -r op; echo '{answer}'; exec sleep 600")));
-            instance.personal = Some(PersonalReach::granting("ana", vec![CapabilityGrant::vfs(CapabilityKind::Read, "/notes")]));
+            instance.personal = Some(PersonalReach::granting("ana", both.to_vec()));
             let started = Arc::clone(&instance.started);
             let live = Arc::new(LiveInstances::default());
             live.lock().await.insert(EDITOR.to_owned(), instance);
             let window = SurfaceHandle::mint();
             let sent =
                 app_input_event(&host, Some(&db), tmp.path(), live, EDITOR.to_owned(), window, event, Some("ana".to_owned()), None);
-            let (_, transfer) = sent.await.unwrap();
-            assert!(transfer.is_some_and(|transfer| transfer.raises_a_dialog() == served), "{what}");
+            let (_, asks) = sent.await.unwrap();
+            assert!(asks.outside.is_some(), "{what}: the app is told either way");
+            let [file] = &started.outside_status()[..] else { panic!("{what}: one file was asked for") };
+            let refused = file.trouble.as_ref().is_some_and(|words| words.contains("only when you click or press a key"));
+            assert_eq!(refused, !served, "{what}: {file:?}");
+            assert!(asks.transfer.is_some_and(|transfer| transfer.raises_a_dialog() == served), "{what}");
             match started.transfer_status(true).await {
                 Some(RunnerTransfer { state: State::Choosing, .. }) => assert!(served, "{what}"),
                 Some(RunnerTransfer { state: State::Over { outcome }, .. }) => {
@@ -8743,6 +8763,20 @@ mod files_call_tests {
         }
     }
 
+    /// A file that is not open outside is closed by nobody, and one the grant does not cover is refused
+    /// first, in other words. How the files asked for stand is no question for the tree.
+    #[tokio::test]
+    async fn a_file_that_is_not_open_outside_is_not_closed() {
+        let spy = Arc::new(Spy::default());
+        for (path, why) in [("/documents/a.pdf", "not open outside"), ("/documents/../photos/a.pdf", "permission denied: ")] {
+            let answer = ask(RunnerFileVerb::CloseOutside { path: path.into() }, Some(&both("/documents")), &spy).await.unwrap();
+            assert!(matches!(&answer, RunnerHostReply::FileFailed { message } if message.starts_with(why)), "{answer:?}");
+        }
+        assert!(ask(RunnerFileVerb::OutsideStatus, Some(&both("/")), &spy).await.is_err());
+        assert!(ask(RunnerFileVerb::OutsideStatus, None, &spy).await.is_err());
+        assert!(spy.asked.lock().unwrap().is_empty(), "the tree was asked");
+    }
+
     /// **Read and write are separate.** A read-only grant lists and reads, and
     /// a write or delete through it is refused before the tree hears of it.
     #[tokio::test]
@@ -8762,6 +8796,7 @@ mod files_call_tests {
             RunnerFileVerb::DeleteDir { path: "/trip".into() },
             RunnerFileVerb::Delete { path: "/mine.md".into() },
             RunnerFileVerb::CreateDir { path: "/trip".into() },
+            RunnerFileVerb::CloseOutside { path: "/mine.pdf".into() },
         ] {
             let answer = ask(verb, Some(&reach), &spy).await.unwrap();
             assert!(

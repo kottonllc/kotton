@@ -14,15 +14,16 @@ use kotton_wire::runner::{
     RootsUnread, RunnerAdmittedBrowser, RunnerDeletedEntry, RunnerDirEntry, RunnerHostReply,
     RunnerIdentity,
     RunnerKeeping, RunnerOperatedRelay, RunnerPairedDevice, RunnerPathKind, RunnerPutBackAsk, RunnerRelay,
-    RunnerLeftOut, RunnerResidency, RunnerRoot, RunnerRootMember, RunnerRootTarget, RunnerThisDevice,
+    RunnerLeftOut, RunnerOutsideAsk, RunnerOutsideFile, RunnerOutsideState, RunnerResidency, RunnerRoot, RunnerRootMember, RunnerRootTarget, RunnerThisDevice,
     RunnerTransfer, RunnerTransferOutcome, RunnerTransferState, RunnerVault,
+    OUTSIDE_OPEN_MAX,
 };
 use kotton_wire::{PanelEdge, SurfaceRole, WindowView};
 use wasmtime::component::Resource;
 
 use super::files::DirHandle;
 use super::kotton::app::apps::Host as _;
-use super::kotton::app::files::{Host as _, HostDirectory, LeftOutReason, PutBackAsk, TransferState};
+use super::kotton::app::files::{Host as _, HostDirectory, LeftOutReason, OutsideState, PutBackAsk, TransferState};
 use super::kotton::app::roots::{Host as _, HostRoot, Keeping, Residency};
 use super::kotton::app::surface::{Host as _, HostSurface, Size};
 use super::*;
@@ -297,6 +298,9 @@ async fn an_app_built_before_a_files_call_was_added_loads() {
         "import-into",
         "export-copy",
         "transfer-status",
+        "open-outside",
+        "close-outside",
+        "outside-status",
     ];
     let mut grants = both("/notes");
     grants.push(launch_grant());
@@ -363,6 +367,8 @@ struct Tree {
     transfer: Mutex<Option<RunnerTransfer>>,
     /// Whether the app was to be told, at each ask how its transfer stands.
     told: Mutex<Vec<bool>>,
+    /// What it says was asked for outside.
+    outside: Mutex<Vec<RunnerOutsideFile>>,
 }
 
 impl Tree {
@@ -445,6 +451,17 @@ impl FilePort for Tree {
     async fn transfer_status(&self, told: bool) -> Result<Option<RunnerTransfer>, String> {
         self.told.lock().unwrap().push(told);
         Ok(self.transfer.lock().unwrap().clone())
+    }
+    async fn close_outside(&self, path: String) -> Result<(), String> {
+        let path = self.at("close-outside", &path);
+        match self.outside.lock().unwrap().iter_mut().find(|file| file.path == path && file.is_open()) {
+            Some(file) => file.state = RunnerOutsideState::Closed,
+            None => return Err("not open outside".into()),
+        }
+        Ok(())
+    }
+    async fn outside_status(&self) -> Result<Vec<RunnerOutsideFile>, String> {
+        Ok(self.outside.lock().unwrap().clone())
     }
     async fn put_back(&self, asks: Vec<RunnerPutBackAsk>) -> Result<Vec<String>, String> {
         self.asked.lock().unwrap().push("put-back".into());
@@ -722,6 +739,86 @@ async fn a_file_left_out_is_named_as_the_app_named_it() {
         panic!("it is over")
     };
     assert_eq!(told.left_out[0].name, "a.txt");
+}
+
+/// A file open outside at `path`, as the daemon tells of it.
+fn outside(path: &str, state: RunnerOutsideState) -> RunnerOutsideFile {
+    RunnerOutsideFile { path: path.into(), state, saves: 0, kept_before: false, beside: None, trouble: None }
+}
+
+/// **An app asks for a file to be opened outside through a handle that writes, in answer to a click
+/// or a key and at no other time**, once in a call, for a kind that is opened, and no ninth while
+/// eight are open. It goes beside an ask for copies. An ask that is refused queues nothing.
+#[tokio::test]
+async fn a_file_is_asked_for_outside_in_answer_to_the_person_and_once_in_a_call() {
+    let tree = notes_and_secrets();
+    let mut state = over(&tree, "", approved(both("/notes")));
+    let dir = the_one(&mut state).await;
+    let refused = state.open_outside(lent(&dir), "ok.txt".into()).await.unwrap_err();
+    assert!(refused.starts_with("permission denied: "), "{refused}");
+    state.copies.may_be_asked_for = true;
+    for name in ["", "trip", "run.exe", "page.html"] {
+        let refused = state.open_outside(lent(&dir), name.into()).await.unwrap_err();
+        assert!(refused.contains("this kind of file"), "{refused}");
+    }
+    let eight: Vec<_> = (0..OUTSIDE_OPEN_MAX).map(|n| outside(&format!("/notes/{n}.txt"), RunnerOutsideState::Open)).collect();
+    *tree.outside.lock().unwrap() = eight;
+    let refused = state.open_outside(lent(&dir), "ok.txt".into()).await.unwrap_err();
+    assert!(refused.starts_with("over the limit: "), "{refused}");
+    tree.outside.lock().unwrap()[0].state = RunnerOutsideState::NotRemoved;
+    let refused = state.open_outside(lent(&dir), "trip/../1.txt".into()).await.unwrap_err();
+    assert!(refused.contains("open outside already"), "{refused}");
+    assert!(state.outside.take_the_ask().is_none(), "a refused ask was queued");
+
+    for (name, path) in [("ok.txt", "/notes/ok.txt"), ("../secrets/key.pdf", "/notes/secrets/key.pdf")] {
+        state.open_outside(lent(&dir), name.into()).await.unwrap();
+        state.open_outside(lent(&dir), "other.txt".into()).await.unwrap_err();
+        state.export_copy(lent(&dir), vec!["ok.txt".into()]).await.unwrap();
+        assert_eq!(state.outside.take_the_ask(), Some(RunnerOutsideAsk { path: path.into() }));
+        assert!(state.outside.take_the_ask().is_none(), "one ask went twice");
+        state.copies.take_the_ask().expect("the copies are asked for beside it");
+    }
+
+    let mut state = over(&tree, "", approved(vec![CapabilityGrant::vfs(CapabilityKind::Read, "/notes")]));
+    let dir = the_one(&mut state).await;
+    state.copies.may_be_asked_for = true;
+    for refused in [state.open_outside(lent(&dir), "ok.txt".into()).await, state.close_outside(lent(&dir), "1.txt".into()).await] {
+        assert!(refused.unwrap_err().starts_with("permission denied: "));
+    }
+    assert!(state.outside.take_the_ask().is_none());
+}
+
+/// A file open outside is told by the name the app asked for it by, for as long as the daemon tells of
+/// it, and closed by any name that is it. Neither says where the app's folder is.
+#[tokio::test]
+async fn a_file_open_outside_is_named_as_the_app_named_it() {
+    let tree = notes_and_secrets();
+    let mut state = over(&tree, "", approved(both("/notes")));
+    assert!(state.outside_status().await.is_empty());
+    let dir = the_one(&mut state).await;
+    state.copies.may_be_asked_for = true;
+    for (name, path) in [("./trip/a.txt", "/notes/trip/a.txt"), ("ok.txt", "/notes/ok.txt")] {
+        state.open_outside(lent(&dir), name.into()).await.unwrap();
+        state.outside.take_the_ask().unwrap();
+        tree.outside.lock().unwrap().push(outside(path, RunnerOutsideState::Open));
+    }
+    {
+        let mut files = tree.outside.lock().unwrap();
+        files.push(outside("/notes/trip/b.txt", RunnerOutsideState::Asking));
+        (files[1].saves, files[1].kept_before) = (2, true);
+        (files[1].beside, files[1].trouble) = (Some("ok (2).txt".into()), Some("it changed".into()));
+    }
+    let told = state.outside_status().await;
+    let named: Vec<_> = told.iter().map(|file| (file.path.as_str(), file.state)).collect();
+    assert_eq!(named, [("./trip/a.txt", OutsideState::Open), ("ok.txt", OutsideState::Open), ("b.txt", OutsideState::Asking)]);
+    assert_eq!((told[1].saves, told[1].kept_before), (2, true));
+    assert_eq!((told[1].beside.as_deref(), told[1].trouble.as_deref()), (Some("ok (2).txt"), Some("it changed")));
+
+    state.copies.may_be_asked_for = false;
+    state.close_outside(lent(&dir), "trip/a.txt".into()).await.unwrap();
+    assert_eq!(state.close_outside(lent(&dir), "trip/a.txt".into()).await, Err("not open outside".into()));
+    let told = state.outside_status().await;
+    assert_eq!((told[0].path.as_str(), told[0].state), ("./trip/a.txt", OutsideState::Closed));
 }
 
 /// **A name resolves beneath the handle it was asked through and nowhere else.** A name

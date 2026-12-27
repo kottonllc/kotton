@@ -209,17 +209,18 @@ async fn dispatch_op(sandbox: &mut WasmSandbox, op: RunnerOp) -> RunnerOutput {
         RunnerOp::Input { surface, event } => {
             let ran = sandbox.on_input(surface, event).await;
             // Read now, so that an ask goes with the answer to its own input or not at all.
-            let asked = sandbox.take_transfer();
+            let asked = (sandbox.take_transfer(), sandbox.take_outside());
             let mut output = answer(sandbox, name, ran, |patches, launches, raises| {
                 RunnerOutput::InputHandled {
                     patches,
                     launches,
                     raises,
                     transfer: None,
+                    outside: None,
                 }
             });
-            if let RunnerOutput::InputHandled { transfer, .. } = &mut output {
-                *transfer = asked;
+            if let RunnerOutput::InputHandled { transfer, outside, .. } = &mut output {
+                (*transfer, *outside) = asked;
             }
             output
         }

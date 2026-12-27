@@ -207,6 +207,9 @@ impl DeviceDaemon {
             CompositorEvent::Picked { id, .. } => {
                 tracing::debug!(id, "kuserd: a dialog's answer reached the drain with no one waiting");
             }
+            CompositorEvent::OutsideAnswered { id, .. } => {
+                tracing::debug!(id, "kuserd: an answer about a file to open outside reached the drain with no one waiting");
+            }
         }
     }
 
@@ -394,13 +397,13 @@ impl DeviceDaemon {
         .await;
         match delivered {
             // On a task of its own: this is the drain, and every other window's input is behind it.
-            Ok((_, Some(transfer))) => {
+            Ok((_, asks)) if !asks.is_empty() => {
                 let this = Arc::clone(self);
                 tokio::spawn(async move {
-                    transfer.run(&this.app_host(), &this.live_instances, Some(&this.occupant_host())).await;
+                    asks.run(&this.app_host(), &this.live_instances, Some(&this.occupant_host())).await;
                 });
             }
-            Ok((_, None)) => {}
+            Ok(_) => {}
             Err(e) => tracing::warn!(error = %e, "kuserd: input event failed"),
         }
     }

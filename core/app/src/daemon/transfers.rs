@@ -17,7 +17,7 @@ use super::started::{LiveInstances, Started};
 use kotton_schemas::{is_the_record_of_what_is_kept, CapabilityKind};
 use kotton_wire::runner::{
     LeftOutReason, RunnerLeftOut, RunnerPathKind, RunnerTransfer, RunnerTransferAsk, RunnerTransferOutcome, RunnerTransferState,
-    TransferDirection, LEFT_OUT_NAMED,
+    TransferDirection, LEFT_OUT_NAMED, TRANSFER_CHANGED_FRAME,
 };
 use kotton_wire::{ComputerPick, CopiesAsked, SurfaceHandle};
 use sqlx::SqlitePool;
@@ -29,6 +29,7 @@ use tempfile::TempPath;
 use tokio::sync::{watch, MutexGuard};
 
 mod bringing_in;
+pub(crate) mod outside;
 use bringing_in::Landing;
 
 /// What the person picked in the computer's dialog.
@@ -118,6 +119,43 @@ impl Started {
             Ok(Some(direction)) => self.was_cut_short(direction, Arc::clone(db)),
             Err(e) => tracing::warn!(app_id = %self.app_id(), error = %e, "whether a transfer was cut short did not read"),
         }
+    }
+}
+
+/// What an app asked for in answer to one input, taken and not yet run. An open outside is not a
+/// transfer, so an answer may have both.
+#[derive(Default)]
+pub struct Asks {
+    pub(crate) transfer: Option<Transfer>,
+    pub(crate) outside: Option<outside::Ask>,
+}
+
+impl Asks {
+    /// Whether there is nothing to run.
+    pub fn is_empty(&self) -> bool {
+        self.transfer.is_none() && self.outside.is_none()
+    }
+
+    /// Run each, beside the other ([`Transfer::run`]).
+    pub async fn run(self, host: &dyn AppHost, live: &LiveInstances, occupant: Option<&dyn OccupantHost>) {
+        let transfer = async {
+            if let Some(transfer) = self.transfer {
+                transfer.run(host, live, occupant).await;
+            }
+        };
+        let outside = async {
+            if let Some(outside) = self.outside {
+                outside.run(host, live, occupant).await;
+            }
+        };
+        tokio::join!(transfer, outside);
+    }
+}
+
+/// [`tell`] the app `frame`, or log that it was not told.
+async fn tell_or_say(host: &dyn AppHost, live: &LiveInstances, started: &Arc<Started>, frame: &'static str, occupant: Option<&dyn OccupantHost>) {
+    if let Err(e) = tell(host, live, started, frame, occupant).await {
+        tracing::warn!(app_id = %started.app_id(), error = %e, "an app was not told that what it asked for changed");
     }
 }
 
@@ -246,11 +284,7 @@ impl Transfer {
     /// the file in flight leaves nothing, and what is recorded is left for the app's next start.
     pub async fn run(self, host: &dyn AppHost, live: &LiveInstances, occupant: Option<&dyn OccupantHost>) {
         let Self { started, asked } = self;
-        let tell = || async {
-            if let Err(e) = tell(host, live, &started, occupant).await {
-                tracing::warn!(app_id = %started.app_id(), error = %e, "an app was not told its transfer changed");
-            }
-        };
+        let tell = || tell_or_say(host, live, &started, TRANSFER_CHANGED_FRAME, occupant);
         let Some(mut asked) = asked else { return tell().await };
         let direction = match asked.moves {
             Moves::Out(_) => TransferDirection::SavingOut,
