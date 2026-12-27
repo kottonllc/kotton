@@ -153,6 +153,14 @@ that was there; `write` over a file keeps nothing. The thirty days run on each d
 first held the delete. This device's own store keeps what is deleted from it. On any other mount a
 file is deleted as that mount deletes, and a folder on a paired device's mount is not deleted.
 
+**A write and a delete made without seeing each other leave the write.** Where a file is edited on
+one device and deleted on another that had not seen the edit, the edit is at its path on both once
+they sync, whatever the two clocks say, and a delete made after that holds. What the edit replaced
+is not listed as deleted, unless the edit was not yet packed when the delete came. Where the write
+is another file made at that path, it stands there and the deleted one is listed. A folder follows
+this file by file. A put back of a file deleted twice apart stands unless the other delete has the
+later clock; the file is then deleted, and still kept.
+
 **What was deleted is listed to an app that may read the person's whole tree, and put back or let
 go of by one that may read and write it, and by no other.** `list-deleted` gives each file's id,
 where it was, its size, when it was deleted and when this device lets it go, newest first and a page

@@ -22,8 +22,10 @@
 //! - **Concurrent** — A and B claim the *same* parent. Neither saw the other.
 //!   That is a conflict as a matter of fact, not a guess about clocks.
 //!
-//! Time picks which concurrent version is shown first, and the losing version
-//! is retained rather than overwritten.
+//! Between a write and a delete of contents made without seeing each other the
+//! write stands, whatever the clocks say: the delete did not remove it
+//! ([`settle_unseen`]). Between two writes time picks which is shown first, and
+//! the losing version is retained rather than overwritten.
 //!
 //! A parent names **contents**, and one path can be written with the same
 //! contents more than once: written, deleted, and put back. A write that names
@@ -221,6 +223,23 @@ fn settle_for_good(versions: &[Recorded<'_>], heads: &mut Vec<usize>) {
     });
     ahead.extend(behind);
     *heads = ahead;
+}
+
+/// Move each delete that names contents, and is not a delete for good, behind
+/// every write among the heads. Both are heads only where the delete did not
+/// remove the write and the write was not made after seeing the delete. A
+/// delete that names nothing does not say what it saw, and stays where the
+/// clock puts it.
+fn settle_unseen(versions: &[Recorded<'_>], heads: &mut Vec<usize>) {
+    let Some(last_write) = heads.iter().rposition(|&h| !versions[h].version.is_delete()) else {
+        return;
+    };
+    let after = heads.split_off(last_write + 1);
+    let (behind, ahead): (Vec<usize>, Vec<usize>) = heads.iter().copied().partition(|&h| {
+        let v = &versions[h].version;
+        v.is_delete() && v.parent.is_some() && !v.is_for_good()
+    });
+    *heads = [ahead, behind, after].concat();
 }
 
 /// The deletes of contents that a person can still undo, newest first
@@ -435,7 +454,7 @@ pub fn replay(segments: &[(SegmentName, Segment)]) -> ReplayState {
         versions.sort_by(|a, b| b.moment().cmp(&a.moment()));
 
         let made_out_of = made_out_of(&versions);
-        let heads: Vec<usize> = if versions.iter().any(|v| v.version.names_delete().is_some()) {
+        let mut heads: Vec<usize> = if versions.iter().any(|v| v.version.names_delete().is_some()) {
             heads_by_id(&versions, &made_out_of)
         } else {
             // What remains are the heads: the versions nobody built on, and
@@ -444,6 +463,7 @@ pub fn replay(segments: &[(SegmentName, Segment)]) -> ReplayState {
             kept.extend(since_put_back(&versions));
             kept.into_iter().collect()
         };
+        settle_unseen(&versions, &mut heads);
         let deleted = still_deleted(&versions, &made_out_of, &heads);
         if !deleted.is_empty() {
             state.deleted.insert(path.clone(), deleted);
@@ -577,7 +597,7 @@ mod tests {
     }
 
     /// Delete on one device, edit on another, neither having seen the other.
-    /// Both are heads; the newer shows, and the other is kept rather than lost.
+    /// Both are heads; the write shows, and the delete is kept beside it.
     #[test]
     fn a_delete_concurrent_with_a_write_is_a_conflict() {
         let s = replay(&[
@@ -771,11 +791,12 @@ mod tests {
     /// folded, carrying entries in any order:
     ///
     /// - nothing the names alone hold is dropped;
-    /// - a delete they show is undone only where a write that names no parent
-    ///   is stamped after it;
+    /// - where they hold a write, a write shows;
+    /// - where they hold only deletes, one is undone only where a write that
+    ///   names no parent is stamped after the newest;
     /// - where the clocks agree and nothing was folded, the last act shows;
     /// - every order the segments arrive in gives the same result, and the
-    ///   order of a snapshot's entries does not matter to the first two.
+    ///   order of a snapshot's entries does not matter to the first three.
     #[test]
     fn over_random_histories_nothing_held_is_dropped_and_no_delete_undone() {
         use rand::{rngs::StdRng, seq::SliceRandom, Rng, SeedableRng};
@@ -845,7 +866,9 @@ mod tests {
             for v in &before {
                 assert!(now_held.contains(v), "run {run}: dropped {v:?} of {log:?}");
             }
-            if before[0].0.is_none() && !shown.is_delete() {
+            if before.iter().any(|(digest, ..)| digest.is_some()) {
+                assert!(!shown.is_delete(), "run {run}: a delete shows over a write it did not see, of {log:?}");
+            } else if !shown.is_delete() {
                 let later = log.iter().flat_map(|(_, s)| &s.entries).any(|e| {
                     matches!(e, Entry::ObjectWrite { parent: None, at, .. } if *at > before[0].1)
                 });
@@ -995,17 +1018,141 @@ mod tests {
     }
 
     /// A delete that lost to an edit made apart is not one a person can undo:
-    /// the file went on. One that won is.
+    /// the file went on. With either clock ahead, it lost.
     #[test]
     fn a_delete_that_lost_to_an_edit_is_not_kept() {
-        for (at, kept) in [(30, vec![]), (10, vec![20])] {
+        for at in [30, 10] {
             let s = replayed(&[
                 seg("did:a", 1, vec![write("f", "d1", None, 5)]),
                 seg("did:a", 2, vec![delete("f", Some("d1"), 20)]),
                 seg("did:b", 1, vec![write("f", "d2", Some("d1"), at)]),
             ]);
-            assert_eq!(s.current["f"].is_delete(), !kept.is_empty());
-            assert_eq!(deleted_at(&s), kept);
+            assert!(!s.current["f"].is_delete(), "edited at {at}");
+            assert!(deleted_at(&s).is_empty());
+            assert_eq!(s.conflicts["f"].len(), 1);
+        }
+    }
+
+    /// An edit, and an edit of that edit, stand over a delete of what they were
+    /// made from that saw neither, with either clock ahead and in one second.
+    #[test]
+    fn a_write_stands_over_a_delete_that_did_not_see_it() {
+        for at in [10, 20, 30] {
+            let mut log = vec![
+                seg("did:a", 1, vec![write("f", "d1", None, 5)]),
+                seg("did:a", 2, vec![delete("f", Some("d1"), 20)]),
+            ];
+            for (seq, content, from) in [(1, "d2", "d1"), (2, "d3", "d2")] {
+                log.push(seg("did:b", seq, vec![write("f", content, Some(from), at + seq)]));
+                let s = replayed(&log);
+                assert_eq!(s.current["f"].digest.as_deref(), Some(content), "edited at {at}");
+                assert!(s.deleted.is_empty());
+                assert!(s.conflicts["f"].iter().all(Version::is_delete), "no conflict holds bytes");
+            }
+            // A delete that saw the last edit holds.
+            log.push(seg("did:b", 3, vec![delete("f", Some("d3"), 40)]));
+            let s = replayed(&log);
+            assert!(s.current["f"].is_delete());
+            assert!(deleted_at(&s).contains(&40));
+        }
+    }
+
+    /// Where the write was not made from what was deleted, it stands and the
+    /// deleted file can still be put back: another file made at the path, or a
+    /// conflict the deleted file held.
+    #[test]
+    fn the_file_a_delete_removed_is_listed_where_the_write_was_not_made_from_it() {
+        for at in [10, 30] {
+            let mut log = vec![
+                seg("did:a", 1, vec![write("f", "d1", None, 5)]),
+                seg("did:a", 2, vec![delete("f", Some("d1"), 20)]),
+                seg("did:b", 1, vec![write("f", "d2", None, at)]),
+            ];
+            let s = replayed(&log);
+            assert_eq!(s.current["f"].digest.as_deref(), Some("d2"), "made at {at}");
+            assert_eq!(deleted_at(&s), [20]);
+            log.push(seg("did:a", 3, vec![delete("f", Some("d2"), 40)]));
+            let s = replayed(&log);
+            assert!(s.current["f"].is_delete());
+            assert_eq!(deleted_at(&s), [40, 20]);
+        }
+
+        let mut log = vec![
+            seg("did:a", 1, vec![write("f", "d1", None, 5)]),
+            seg("did:a", 2, vec![write("f", "shown", Some("d1"), 12)]),
+            seg("did:b", 1, vec![write("f", "held", Some("d1"), 10)]),
+        ];
+        assert_eq!(replayed(&log).current["f"].digest.as_deref(), Some("shown"));
+        log.push(seg("did:a", 3, vec![delete("f", Some("shown"), 20)]));
+        let s = replayed(&log);
+        assert_eq!(s.current["f"].digest.as_deref(), Some("held"));
+        assert_eq!(deleted_at(&s), [20]);
+        log.push(seg("did:a", 4, vec![delete("f", Some("held"), 30)]));
+        let s = replayed(&log);
+        assert!(s.current["f"].is_delete());
+        assert_eq!(deleted_at(&s), [30, 20]);
+    }
+
+    /// Letting go of a deleted file lets go of that file, and an edit of it
+    /// that neither delete saw shows.
+    #[test]
+    fn a_delete_for_good_and_an_edit_it_did_not_see_show_the_edit() {
+        for at in [10, 30, 50] {
+            let s = replayed(&[
+                seg("did:a", 1, vec![write("f", "d1", None, 5)]),
+                seg("did:a", 2, vec![delete("f", Some("d1"), 20)]),
+                seg("did:a", 3, vec![delete("f", Some(&del("d1", 20)), 40)]),
+                seg("did:b", 1, vec![write("f", "d2", Some("d1"), at)]),
+            ]);
+            assert_eq!(s.current["f"].digest.as_deref(), Some("d2"), "edited at {at}");
+            assert!(s.deleted.is_empty());
+        }
+    }
+
+    /// A put back stands over a second delete made apart from it and stamped
+    /// before it. One stamped after it names the same contents, and reads as a
+    /// delete of what was put back: the file is deleted, and kept.
+    #[test]
+    fn a_put_back_stands_over_a_second_delete_made_apart() {
+        for (at, stands) in [(30, true), (22, false)] {
+            let s = replayed(&[
+                seg("did:a", 1, vec![write("f", "d1", None, 10)]),
+                seg("did:a", 2, vec![delete("f", Some("d1"), 20)]),
+                seg("did:b", 1, vec![delete("f", Some("d1"), 25)]),
+                seg("did:c", 1, vec![write("f", "d1", Some(&del("d1", 20)), at)]),
+            ]);
+            assert_eq!(!s.current["f"].is_delete(), stands, "put back at {at}");
+            assert_eq!(deleted_at(&s), if stands { vec![] } else { vec![25] });
+        }
+    }
+
+    /// A put back and a delete for good of one delete, made apart: the newer
+    /// shows and the other is kept beside it.
+    #[test]
+    fn a_put_back_and_a_delete_for_good_made_apart_show_the_newer() {
+        let gone = del("d1", 20);
+        for (at, stands) in [(40, false), (60, true)] {
+            let s = replayed(&[
+                seg("did:a", 1, vec![write("f", "d1", None, 10)]),
+                seg("did:a", 2, vec![delete("f", Some("d1"), 20)]),
+                seg("did:a", 3, vec![delete("f", Some(&gone), 50)]),
+                seg("did:b", 1, vec![write("f", "d1", Some(&gone), at)]),
+            ]);
+            assert_eq!(!s.current["f"].is_delete(), stands, "put back at {at}");
+            assert_eq!(s.conflicts["f"].len(), 1);
+            assert!(s.deleted.is_empty());
+        }
+    }
+
+    /// A delete that names nothing does not say what it saw: the newer shows.
+    #[test]
+    fn a_delete_that_names_nothing_is_ordered_by_the_clock() {
+        for (at, stands) in [(10, false), (30, true)] {
+            let s = replayed(&[
+                seg("did:a", 1, vec![delete("f", None, 20)]),
+                seg("did:b", 1, vec![write("f", "d1", None, at)]),
+            ]);
+            assert_eq!(!s.current["f"].is_delete(), stands, "written at {at}");
             assert_eq!(s.conflicts["f"].len(), 1);
         }
     }
