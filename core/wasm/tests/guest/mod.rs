@@ -46,7 +46,8 @@ pub fn whole_app_without(added: &[&str]) -> Vec<u8> {
         .unwrap();
     for name in added {
         let method = format!("[method]directory.{name}");
-        assert!(files.functions.shift_remove(&method).is_some(), "{name}");
+        let removed = files.functions.shift_remove(&method).or_else(|| files.functions.shift_remove(*name));
+        assert!(removed.is_some(), "{name}");
     }
     let module = dummy_module(&resolve, world, ManglingAndAbi::Legacy(LiftLowerAbi::Sync));
     encode(module, &resolve, world)

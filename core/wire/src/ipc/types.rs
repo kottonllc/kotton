@@ -594,6 +594,50 @@ pub enum InputEventPayload {
     CloseRequest,
 }
 
+impl InputEventPayload {
+    /// Whether this is a click, a pointer release or a key: something the person did, which an app
+    /// may answer by asking for the computer's own file dialog.
+    pub fn may_ask_for_a_transfer(&self) -> bool {
+        match self {
+            Self::Key { .. } => true,
+            Self::Pointer { action, .. } => matches!(action, PointerAction::Up),
+            Self::Dom { event_type, .. } => event_type == "click",
+            Self::Paste { .. } | Self::Resize { .. } | Self::CloseRequest => false,
+        }
+    }
+}
+
+#[cfg(test)]
+mod transfer_input_tests {
+    use super::*;
+
+    #[test]
+    fn a_click_a_release_and_a_key_may_ask_for_a_transfer_and_nothing_else_may() {
+        let pointer = |action| InputEventPayload::Pointer { x: 0.0, y: 0.0, button_pressed: true, action };
+        let dom = |event_type: &str| InputEventPayload::Dom {
+            element_id: 1,
+            event_type: event_type.into(),
+            x: 0.0,
+            y: 0.0,
+            value: None,
+        };
+        let key = InputEventPayload::Key { key: "Enter".into(), pressed: true, shift: false, ctrl: false, alt: false };
+        for asks in [key, pointer(PointerAction::Up), dom("click")] {
+            assert!(asks.may_ask_for_a_transfer(), "{asks:?}");
+        }
+        let paste = InputEventPayload::Paste { text: "a".into(), origin: PasteOrigin::HostClipboard };
+        for does_not in [
+            pointer(PointerAction::Move),
+            pointer(PointerAction::Down),
+            dom("input"),
+            paste,
+            InputEventPayload::CloseRequest,
+        ] {
+            assert!(!does_not.may_ask_for_a_transfer(), "{does_not:?}");
+        }
+    }
+}
+
 /// The source of a [`InputEventPayload::Paste`] (RFC-0032). Lets a
 /// security-sensitive app treat host-originated content with more suspicion.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]

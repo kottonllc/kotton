@@ -3,7 +3,7 @@
 //!
 //! The table is created by `migrations/0006_v0_6_app_registry.sql`.
 
-use super::{db_err, handler_registry_db, role_db};
+use super::{db_err, handler_registry_db, role_db, transfers_db};
 use kotton_grant::daemon::db::{grant_db, schema_grants_db};
 use kotton_wire::ipc::InstalledApp;
 use kotton_wire::GrantEnvelope;
@@ -63,7 +63,8 @@ pub async fn get_wasm_hash(db: &Arc<SqlitePool>, app_id: &str) -> io::Result<Opt
 }
 
 /// Delete an app's row and everything else recorded under its id, all or none: its grants and
-/// how long each lasts, its schema grants, the schemas it handles, and its roles.
+/// how long each lasts, its schema grants, the schemas it handles, its roles, and that a copy of
+/// its was under way.
 ///
 /// What stays is that the person was given grants for an app that ships under the id
 /// ([`shipped_was_given`]): that is of the body beside the daemon, which an uninstall does not
@@ -75,6 +76,7 @@ pub async fn delete_app(db: &Arc<SqlitePool>, app_id: &str) -> io::Result<()> {
     schema_grants_db::delete_all_for_app(&mut *tx, app_id).await?;
     handler_registry_db::delete_all_for_app(&mut *tx, app_id).await?;
     role_db::delete_all_for_app(&mut *tx, app_id).await?;
+    transfers_db::forget(&mut *tx, app_id).await?;
     sqlx::query("DELETE FROM app_registry WHERE app_id = ?")
         .bind(app_id)
         .execute(&mut *tx)

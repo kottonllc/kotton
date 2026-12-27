@@ -503,3 +503,209 @@ async fn with_the_person_locked_an_app_that_ships_is_not_started() {
     let opened = window.next("SurfaceOpen").await["handle"].clone();
     assert_eq!(reported(&mut window, &opened).await["directories"], 1);
 }
+
+// ── Copies saved out to the computer ─────────────────────────────────────────
+
+/// In the path of every folder a person here picks, so that a trace of where it was is found.
+const MARKER: &str = "a-place-of-theirs-7f3a";
+
+/// The probe open in a window, where each key asks to save copies of `named`.
+struct Saving {
+    env: TestEnv,
+    app_id: String,
+    window: Window,
+    surface: SurfaceHandle,
+    /// The person's own computer. [`Self::picked`] is a folder in it.
+    computer: tempfile::TempDir,
+}
+
+impl Saving {
+    async fn of(named: &[&str]) -> Self {
+        let (mut env, app_id) = a_person_who_keeps_two_folders().await;
+        let mut window = Window::open(&env.daemon).await;
+        let args = named.iter().map(|names| ("export".to_string(), names.to_string())).collect::<Vec<_>>();
+        env.client.app_launch(&app_id, args).await.expect("the probe launches");
+        let opened = window.next("SurfaceOpen").await["handle"].clone();
+        let surface = serde_json::from_value(opened).expect("a handle");
+        let computer = tempfile::tempdir().expect("the person's own computer");
+        std::fs::create_dir(computer.path().join(MARKER)).unwrap();
+        Self { env, app_id, window, surface, computer }
+    }
+
+    fn picked(&self) -> std::path::PathBuf {
+        self.computer.path().join(MARKER)
+    }
+
+    async fn reported(&mut self) -> Value {
+        reported(&mut self.window, &json!(self.surface)).await
+    }
+
+    /// Answer the dialog that is open, and what the app then says of its transfer at each frame,
+    /// until it says that it is over.
+    async fn answered(&mut self, id: u64, shown: bool, paths: Vec<String>) -> Vec<Value> {
+        self.window.say(CompositorEvent::Picked { id, shown, paths, dropped: 0 }).await;
+        let mut said = Vec::new();
+        loop {
+            let told = self.reported().await;
+            assert_eq!(told["told"], json!({"kind": "kotton:transfer-changed", "body": null}), "{told}");
+            said.push(told["transfer"].clone());
+            if told["transfer"]["state"] == "over" {
+                return said;
+            }
+        }
+    }
+
+    /// Press a key, and answer what the app then says and the id of the dialog it raises.
+    async fn asks(&mut self) -> (Value, u64) {
+        press(&self.window, self.surface).await;
+        let pressed = self.reported().await;
+        let raised = self.window.next("PickRaise").await;
+        assert_eq!((&raised["handle"], &raised["pick"]), (&json!(self.surface), &json!("SaveInto")), "{raised}");
+        (pressed, raised["id"].as_u64().expect("a pick has an id"))
+    }
+}
+
+fn names_in(folder: &Path) -> Vec<String> {
+    let mut names: Vec<_> =
+        std::fs::read_dir(folder).unwrap().map(|entry| entry.unwrap().file_name().into_string().unwrap()).collect();
+    names.sort();
+    names
+}
+
+/// Whether any file under `folder` holds `marker`, or has it in its path.
+fn holds(folder: &Path, marker: &str) -> bool {
+    std::fs::read_dir(folder).into_iter().flatten().flatten().any(|entry| {
+        let path = entry.path();
+        entry.file_name().to_string_lossy().contains(marker)
+            || holds(&path, marker)
+            || std::fs::read(&path).is_ok_and(|bytes| bytes.windows(marker.len()).any(|at| at == marker.as_bytes()))
+    })
+}
+
+/// **A person saves copies of their files out to a folder they pick**, through the real runner,
+/// byte for byte. A name taken there stays as it was, and the copy is beside it as `(2)`. Nothing is
+/// written beside the folder, the files are still the person's, and the app is told what came of it
+/// and not where. Asked at its launch, which is no act of the person's, or twice in one call, the
+/// app is refused.
+///
+/// Where they picked is in no patch of the app's and no file of the daemon's. That no log line has
+/// it is held where the lines are written, by `core/app/src/daemon/transfers.rs` and
+/// `core/kuserd/src/surface_proxy.rs`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn copies_are_saved_out_whole_to_the_folder_a_person_picks_and_nowhere_else() {
+    let mut saving = Saving::of(&[&format!("{NOTE}|{NESTED}|2026|none.txt"), NOTE]).await;
+    let launched = saving.reported().await;
+    for refused in launched["asked"].as_array().expect("it asked at its launch") {
+        assert!(refused.as_str().is_some_and(|words| words.starts_with("permission denied: ")), "{launched}");
+    }
+    assert_eq!(launched["transfer"], Value::Null);
+    std::fs::write(saving.picked().join(NOTE), "theirs already").unwrap();
+
+    let (pressed, id) = saving.asks().await;
+    assert_eq!(pressed["asked"][0], Value::Null, "{pressed}");
+    assert!(pressed["asked"][1].is_string(), "two asks in one call were taken: {pressed}");
+    // One nobody waits on, and one after the pick is answered, move nothing.
+    let elsewhere = saving.computer.path().join("elsewhere");
+    std::fs::create_dir(&elsewhere).unwrap();
+    let stray = |id| CompositorEvent::Picked { id, shown: true, paths: vec![elsewhere.to_str().unwrap().into()], dropped: 0 };
+    saving.window.say(stray(id + 1)).await;
+    let said = saving.answered(id, true, vec![saving.picked().to_str().unwrap().into()]).await;
+    saving.window.say(stray(id)).await;
+
+    let over = json!({
+        "direction": "TransferDirection::SavingOut", "state": "over", "picked": true, "copied": 2, "kept-both": 1,
+        "left-out": [["2026", "LeftOutReason::NotAFile"], ["none.txt", "LeftOutReason::NotReadable"]],
+        "left-out-count": 2, "cut-short": false, "refused": null,
+    });
+    assert_eq!(said.last(), Some(&over), "{said:?}");
+    assert_eq!(said.len(), 2, "one frame when the pick was answered and one when it was over: {said:?}");
+
+    assert_eq!(names_in(&saving.picked()), ["lake.txt", "today (2).txt", NOTE]);
+    let copy = |name: &str| std::fs::read(saving.picked().join(name)).unwrap();
+    assert_eq!(copy("lake.txt"), NESTED_BYTES);
+    assert_eq!(copy("today (2).txt"), note_bytes());
+    assert_eq!(copy(NOTE), b"theirs already");
+    assert_eq!(names_in(saving.computer.path()), [MARKER, "elsewhere"]);
+    assert!(names_in(&elsewhere).is_empty(), "a pick nobody waited on was written to");
+    let own = saving.env.client.read_file(USER, &format!("/{GRANTED}/{NOTE}")).await.expect("the person's own read");
+    assert_eq!(own, note_bytes());
+
+    assert!(!saving.window.every_frame().iter().any(|frame| frame.contains(MARKER)), "the app was told where");
+    assert!(!holds(&saving.env.base_dir, MARKER), "the daemon kept where");
+}
+
+/// **A dialog closed with no pick copies nothing and is told of in one frame**, and so is one that
+/// could not be shown, with words for the person. The app may ask again after either.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_dialog_closed_or_not_shown_copies_nothing() {
+    let mut saving = Saving::of(&[NOTE]).await;
+    saving.reported().await;
+    for (shown, refused) in [(true, Value::Null), (false, json!("This computer has no file picker Kotton can open."))] {
+        let (pressed, id) = saving.asks().await;
+        assert_eq!(pressed["asked"], json!([null]));
+        let said = saving.answered(id, shown, vec![]).await;
+        let over = json!({
+            "direction": "TransferDirection::SavingOut", "state": "over", "picked": false, "copied": 0, "kept-both": 0,
+            "left-out": [], "left-out-count": 0, "cut-short": false, "refused": refused,
+        });
+        assert_eq!(said, [over]);
+    }
+    assert!(names_in(&saving.picked()).is_empty());
+}
+
+/// **A second ask while the dialog is open is refused to the app, raises no dialog, and holds up
+/// nothing**: the app goes on answering its person.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_app_goes_on_while_the_dialog_is_open_and_asks_for_no_second() {
+    let mut saving = Saving::of(&[NOTE]).await;
+    saving.reported().await;
+    let (_, id) = saving.asks().await;
+    press(&saving.window, saving.surface).await;
+    let pressed = saving.reported().await;
+    assert!(pressed["asked"][0].is_string(), "{pressed}");
+    assert_eq!(pressed["transfer"]["state"], "choosing", "{pressed}");
+    assert!(saving.window.next_within("PickRaise", A_WHILE).await.is_none(), "a second dialog was raised");
+    let said = saving.answered(id, true, vec![saving.picked().to_str().unwrap().into()]).await;
+    assert_eq!(said.last().unwrap()["copied"], 1);
+}
+
+/// **A transfer whose window closes in the middle leaves whole files and no part of one, and is told
+/// of at the app's next start, once.**
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_transfer_cut_short_leaves_whole_files_and_is_told_of_at_the_next_start_only() {
+    // As many as one ask may name, so that the window closes with most of them to go.
+    const MANY: usize = 1024;
+    let mut saving = Saving::of(&[&[NOTE; MANY].join("|")]).await;
+    saving.reported().await;
+    let (_, id) = saving.asks().await;
+    let picked = vec![saving.picked().to_str().unwrap().into()];
+    saving.window.say(CompositorEvent::Picked { id, shown: true, paths: picked, dropped: 0 }).await;
+    while !saving.picked().join(NOTE).exists() {
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    for cut_short in [true, false] {
+        saving.window.say(CompositorEvent::SurfaceClosed { handle: saving.surface }).await;
+        // Launched before the daemon has read that its window closed, it is raised and not started.
+        let opened = loop {
+            let args = vec![("export".to_string(), NOTE.to_string())];
+            saving.env.client.app_launch(&saving.app_id, args).await.expect("it starts again");
+            if let Some(opened) = saving.window.next_within("SurfaceOpen", Duration::from_secs(1)).await {
+                break opened;
+            }
+        };
+        saving.surface = serde_json::from_value(opened["handle"].clone()).expect("a handle");
+        let transfer = saving.reported().await["transfer"].clone();
+        if cut_short {
+            let told = (&transfer["state"], &transfer["picked"], &transfer["cut-short"], &transfer["copied"]);
+            assert_eq!(told, (&json!("over"), &json!(true), &json!(true), &json!(0)), "{transfer}");
+            let names = names_in(&saving.picked());
+            assert!(names.len() < MANY, "it was over before the window closed");
+            for name in names {
+                assert!(!name.ends_with(".kotton-part"), "{name}");
+                assert_eq!(std::fs::read(saving.picked().join(&name)).unwrap(), note_bytes(), "{name}");
+            }
+        } else {
+            assert_eq!(transfer, Value::Null, "it is told of again");
+        }
+    }
+}

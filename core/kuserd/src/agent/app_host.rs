@@ -15,6 +15,7 @@
 
 use crate::surface_proxy::SurfaceProxy;
 use kotton_app::daemon::apps::{AppHost, MAX_FILE_PATH};
+use kotton_app::daemon::transfers::Picked;
 use kotton_diag::service::EventBus;
 use kotton_wire::runner::{RootsUnread, RunnerRoot};
 use kotton_wire::GrantEnvelope;
@@ -93,6 +94,10 @@ impl AppHost for DaemonAppHost<'_> {
 
     async fn surface_restore(&self, handle: kotton_wire::SurfaceHandle) {
         let _ = self.surface.restore(handle).await;
+    }
+
+    async fn surface_pick(&self, handle: kotton_wire::SurfaceHandle, pick: kotton_wire::ComputerPick) -> Option<Picked> {
+        self.surface.pick(handle, pick).await
     }
 
     fn runner(&self) -> &Path {

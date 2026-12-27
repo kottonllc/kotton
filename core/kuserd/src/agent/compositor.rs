@@ -203,6 +203,10 @@ impl DeviceDaemon {
             CompositorEvent::PromptAnswered { id, .. } => {
                 tracing::debug!(id, "kuserd: a prompt's answer reached the drain with no one waiting");
             }
+            // Fulfilled where it is read, as a prompt's answer is.
+            CompositorEvent::Picked { id, .. } => {
+                tracing::debug!(id, "kuserd: a dialog's answer reached the drain with no one waiting");
+            }
         }
     }
 
@@ -376,7 +380,7 @@ impl DeviceDaemon {
         // instance the daemon started as the desk.
         let occupant = self.occupant_host();
 
-        if let Err(e) = kotton_app::daemon::apps::app_input_event(
+        let delivered = kotton_app::daemon::apps::app_input_event(
             &self.app_host(),
             user_db.as_ref(),
             &self.base,
@@ -387,9 +391,17 @@ impl DeviceDaemon {
             launched_for,
             Some(&occupant),
         )
-        .await
-        {
-            tracing::warn!(error = %e, "kuserd: input event failed");
+        .await;
+        match delivered {
+            // On a task of its own: this is the drain, and every other window's input is behind it.
+            Ok((_, Some(transfer))) => {
+                let this = Arc::clone(self);
+                tokio::spawn(async move {
+                    transfer.run(&this.app_host(), &this.live_instances, Some(&this.occupant_host())).await;
+                });
+            }
+            Ok((_, None)) => {}
+            Err(e) => tracing::warn!(error = %e, "kuserd: input event failed"),
         }
     }
 }

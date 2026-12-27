@@ -208,13 +208,20 @@ async fn dispatch_op(sandbox: &mut WasmSandbox, op: RunnerOp) -> RunnerOutput {
         }
         RunnerOp::Input { surface, event } => {
             let ran = sandbox.on_input(surface, event).await;
-            answer(sandbox, name, ran, |patches, launches, raises| {
+            // Read now, so that an ask goes with the answer to its own input or not at all.
+            let asked = sandbox.take_transfer();
+            let mut output = answer(sandbox, name, ran, |patches, launches, raises| {
                 RunnerOutput::InputHandled {
                     patches,
                     launches,
                     raises,
+                    transfer: None,
                 }
-            })
+            });
+            if let RunnerOutput::InputHandled { transfer, .. } = &mut output {
+                *transfer = asked;
+            }
+            output
         }
         // The answer has no place for a patch, so one committed here goes with the next op's,
         // and counts toward that op's caps.

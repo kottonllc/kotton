@@ -64,6 +64,58 @@ interface files {
     other-name: option<string>,
   }
 
+  /// Which way a transfer goes, between the person's files and their computer's.
+  enum transfer-direction { bringing-in, saving-out }
+
+  /// Why a file was not copied.
+  enum left-out-reason {
+    /// Over the most one file may be.
+    too-large,
+    /// A folder, a link or a special file.
+    not-a-file,
+    not-readable,
+    /// A name the tree, or the computer, cannot hold.
+    name-not-usable,
+    /// Where it was going would not take it. The transfer stopped here.
+    not-written,
+    /// The transfer stopped before it.
+    not-reached,
+  }
+
+  /// A file that was not copied. `name` is the name the app asked for it by, and never a path on
+  /// the computer.
+  record left-out { name: string, why: left-out-reason }
+
+  /// How a transfer ended. It says nothing of where on the computer the person picked.
+  record transfer-outcome {
+    /// Whether the person picked anything. False where they closed the dialog, and where none
+    /// could be shown.
+    picked: bool,
+    /// The files copied, each whole.
+    copied: u32,
+    /// Those of `copied` whose name was taken where they went, and that are beside what was
+    /// there, as `name (2)` or the next number that is free.
+    kept-both: u32,
+    /// At most 64, the first left out. `left-out-count` is all of them, so what was
+    /// picked is `copied` and `left-out-count` together.
+    left-out: list<left-out>,
+    left-out-count: u32,
+    /// The transfer ended with its window, a lock or the daemon, and no count was kept.
+    cut-short: bool,
+    /// Why the ask was not served, in words to show the person.
+    refused: option<string>,
+  }
+
+  variant transfer-state {
+    /// The computer's dialog is open.
+    choosing,
+    /// Copying this many files.
+    running(u32),
+    over(transfer-outcome),
+  }
+
+  record transfer { direction: transfer-direction, state: transfer-state }
+
   /// A rooted subtree this app may address.
   ///
   /// The host mints it from a grant and there is no constructor here: the
@@ -151,7 +203,25 @@ interface files {
     /// most 1024 ids, and an empty list does nothing. An id that is no longer kept
     /// is passed over, so asking twice is not an error.
     delete-now: func(ids: list<string>) -> result<_, string>;
+
+    /// Ask that copies of these files be saved into a folder of the computer's, which the person
+    /// picks in the computer's own dialog. The pick is the authority, and the app is not told
+    /// where it was. A copy is written over nothing: a taken name gets `name (2)`. A folder is
+    /// left out.
+    ///
+    /// Answers at once, and the rest is told by `transfer-status`. Served only in answer to a
+    /// click, a pointer release or a key in this app's window: an ask made at any other time, a
+    /// second one in the same call, and one while a transfer of this app's is not over each
+    /// answer an `err`, and no dialog opens. At most 1024 paths, and 262144 bytes of them.
+    export-copy: func(paths: list<string>) -> result<_, string>;
   }
+
+  /// How this app's one transfer stands, or `none` where it has asked for none. `over` is
+  /// answered until the next ask.
+  ///
+  /// `on-message` is given `{"kind":"kotton:transfer-changed","body":null}`, always those bytes,
+  /// when the pick is answered and when the transfer is over. It says only to ask this again.
+  transfer-status: func() -> option<transfer>;
 
   /// The roots this app holds, one handle each. Empty means the app was granted
   /// no file access.

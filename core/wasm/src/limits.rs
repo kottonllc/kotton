@@ -25,7 +25,7 @@
 //! For one app, beside its own memory in the engine, this process holds at most:
 //!
 //! - **205 MiB while the app calls the host:** 13 of queues (12 of patches, 1 of launches,
-//!   16 KiB of raises), 128 of the call's arguments, which is the engine's own default for one
+//!   16 KiB of raises, 256 KiB of the paths of a copy), 128 of the call's arguments, which is the engine's own default for one
 //!   call, and 64 of the frame. A file write that is sent holds 189: the queues, 48 of the
 //!   file, 64 of its base64 string and 64 of the frame.
 //! - **29 MiB while it takes a file read:** the queues, 6 of the daemon's frame, 6 of the
@@ -160,6 +160,15 @@ pub(crate) const LAUNCHES: QueueLimit = QueueLimit {
     what: "launches",
     count: 64,
     bytes: 1024 * 1024,
+};
+
+/// The files one call may ask to have copied out, which is as many as a listing gives, and the
+/// bytes of their paths. A person picks files out of a folder, whose path each repeats, and the
+/// bytes are what an answer has room for beside every other queue at its most.
+pub(crate) const COPIES: QueueLimit = QueueLimit {
+    what: "files to copy",
+    count: LISTING_MAX as usize,
+    bytes: 256 * 1024,
 };
 
 /// The handles an app may hold at once: its surfaces, directories, roots, and WASI's streams

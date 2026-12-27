@@ -28,6 +28,9 @@ hex = "0.4"
 serde = { workspace = true }
 serde_json = { workspace = true }
 uuid = { version = "1.6", features = ["v4"] }
+# A copy saved out is an unfinished file until it is whole: removed if it never is, and renamed over
+# nothing when it is, on every operating system.
+tempfile = "3.8"
 sqlx = { version = "0.8", features = ["runtime-tokio", "sqlite", "migrate"] }
 tokio = { workspace = true }
 tracing = { workspace = true }
@@ -40,10 +43,8 @@ tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 # Test-only: `kel_store::save_chain`, which plants a key log for a case and is compiled for
 # cases alone.
 kotton-identity = { path = "../identity", features = ["test-support"] }
-tempfile = "3.8"
-
-# What the daemon logs of a runner, for a failure of `tests/windows_launch.rs` to print.
-[target.'cfg(windows)'.dev-dependencies]
+# What the daemon logs: for a case to find nothing of a person's in, and for a failure of
+# `tests/windows_launch.rs` to print.
 tracing-subscriber = { workspace = true }
 
 [lints]

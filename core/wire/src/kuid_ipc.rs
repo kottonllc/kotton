@@ -246,6 +246,22 @@ pub enum KuidRequest {
     /// Take prompt `id` down unanswered: the daemon stopped waiting for it.
     /// A withdraw for a prompt no longer up is nothing.
     PromptWithdraw { id: u64 },
+    /// **Open one of the computer's own file dialogs** over the window `handle`, titled in the
+    /// compositor's own words.
+    ///
+    /// Answered by [`CompositorEvent::Picked`] with the same `id`, however long the person takes.
+    /// There is no withdraw: such a dialog cannot be closed from outside it. One is open at a
+    /// time, and a raise while another is open is answered `shown: false`.
+    PickRaise { id: u64, handle: SurfaceHandle, pick: ComputerPick },
+}
+
+/// Which of the computer's dialogs a [`KuidRequest::PickRaise`] opens.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ComputerPick {
+    /// Files to bring in, one or many.
+    Files,
+    /// One folder to save copies into.
+    SaveInto,
 }
 
 /// **What the platform is asking**, as facts the compositor words and draws.
@@ -446,6 +462,20 @@ pub enum CompositorEvent {
     /// raised the prompt, which is the one place that knows what was asked. An answer of
     /// a kind the prompt does not take ([`PlatformPrompt::takes`]) is read as declined.
     PromptAnswered { id: u64, answer: Option<PromptAnswer> },
+    /// **What the person picked in the dialog `id`.**
+    ///
+    /// The paths go to the daemon and no further: the compositor opens none of them, and neither
+    /// process logs one. One whose `id` the daemon does not wait on is dropped unread.
+    Picked {
+        id: u64,
+        /// False where no dialog could be shown: one is open, the surface is gone, or the
+        /// computer offers none.
+        shown: bool,
+        /// What was picked, at most 4096, each as Unicode. Empty where the person closed it.
+        paths: Vec<String>,
+        /// Picks left out for not being Unicode, or for being past the 4096th.
+        dropped: u32,
+    },
 }
 
 impl CompositorEvent {
@@ -458,6 +488,7 @@ impl CompositorEvent {
             Self::WindowsChanged { .. } => "WindowsChanged",
             Self::QuitRequested => "QuitRequested",
             Self::PromptAnswered { .. } => "PromptAnswered",
+            Self::Picked { .. } => "Picked",
         }
     }
 }
@@ -504,6 +535,7 @@ impl KuidRequest {
             Self::SurfaceRestore { .. } => "SurfaceRestore",
             Self::PromptRaise { .. } => "PromptRaise",
             Self::PromptWithdraw { .. } => "PromptWithdraw",
+            Self::PickRaise { .. } => "PickRaise",
         }
     }
 }
@@ -546,6 +578,7 @@ mod tests {
             },
             KuidRequest::SurfaceRaise { handle: h },
             KuidRequest::SurfaceRestore { handle: h },
+            KuidRequest::PickRaise { id: 7, handle: h, pick: ComputerPick::SaveInto },
         ];
         for req in requests {
             let name = req.variant_name();
@@ -725,6 +758,31 @@ mod tests {
                 other => panic!("the answer did not arrive as itself: {other:?}"),
             }
         }
+    }
+
+    /// The two dialog messages, as they are on the wire.
+    #[test]
+    fn a_pick_and_its_answer_cross_as_written() {
+        let handle = crate::surface::SurfaceHandle::from_uuid(uuid::Uuid::nil());
+        for (pick, name) in [(ComputerPick::Files, "Files"), (ComputerPick::SaveInto, "SaveInto")] {
+            let raise = serde_json::to_value(KuidRequest::PickRaise { id: 7, handle, pick }).unwrap();
+            let wire = serde_json::json!({ "PickRaise": {
+                "id": 7, "handle": "00000000-0000-0000-0000-000000000000", "pick": name,
+            } });
+            assert_eq!(raise, wire);
+            assert_eq!(serde_json::from_value::<KuidRequest>(wire).unwrap().variant_name(), "PickRaise");
+        }
+        let picked = CompositorEvent::Picked { id: 7, shown: true, paths: vec!["/a".into()], dropped: 1 };
+        let framed = serde_json::to_value(FromCompositor::Event(picked)).unwrap();
+        let wire = serde_json::json!({ "Event": { "Picked": {
+            "id": 7, "shown": true, "paths": ["/a"], "dropped": 1,
+        } } });
+        assert_eq!(framed, wire);
+        let back = serde_json::from_value::<FromCompositor>(wire).unwrap();
+        let FromCompositor::Event(CompositorEvent::Picked { id, shown, paths, dropped }) = back else {
+            panic!("the pick did not arrive as itself")
+        };
+        assert_eq!((id, shown, paths, dropped), (7, true, vec!["/a".to_owned()], 1));
     }
 
     const PASSPHRASE: &str = "velvet-orchard-passphrase-4417";

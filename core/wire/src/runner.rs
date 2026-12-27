@@ -417,6 +417,88 @@ pub enum RunnerFileVerb {
     /// Let go of deleted files now, for good. An id no longer kept is passed
     /// over. Capped as [`Self::PutBack`] is.
     DeleteNow { ids: Vec<String> },
+    /// How this instance's transfer stands. It names no path and is answered from memory, by
+    /// [`RunnerHostReply::FileTransfer`].
+    TransferStatus,
+}
+
+/// A transfer an app asked for while it answered an input, carried by
+/// [`RunnerOutput::InputHandled`] and by no other frame.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "direction", rename_all = "snake_case")]
+pub enum RunnerTransferAsk {
+    /// Save copies of these files, absolute in the person's tree, into a folder of the computer's
+    /// that the person picks. The daemon holds each path to the grant, and a cap on how many.
+    SavingOut { paths: Vec<String> },
+}
+
+/// Which way a transfer goes.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum TransferDirection {
+    BringingIn,
+    SavingOut,
+}
+
+/// Why a file was not copied.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum LeftOutReason {
+    TooLarge,
+    NotAFile,
+    NotReadable,
+    NameNotUsable,
+    /// Where it was going would not take it, and the transfer stopped at it.
+    NotWritten,
+    /// The transfer stopped before it.
+    NotReached,
+}
+
+/// A file that was not copied, by its path in the person's tree, as the runner asked for it. The
+/// sandbox host tells the app its own name for it.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RunnerLeftOut {
+    pub path: String,
+    pub why: LeftOutReason,
+}
+
+/// How a transfer ended: counts, and names in the person's tree. Where on the computer is not here.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RunnerTransferOutcome {
+    pub picked: bool,
+    pub copied: u32,
+    pub kept_both: u32,
+    /// The first [`LEFT_OUT_NAMED`] of `left_out_count`.
+    pub left_out: Vec<RunnerLeftOut>,
+    pub left_out_count: u32,
+    pub cut_short: bool,
+    pub refused: Option<String>,
+}
+
+/// The most files an outcome names as left out.
+pub const LEFT_OUT_NAMED: usize = 64;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum RunnerTransferState {
+    /// The computer's dialog is open.
+    Choosing,
+    Running { files: u32 },
+    Over { outcome: RunnerTransferOutcome },
+}
+
+/// An app's one transfer, as it stands.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RunnerTransfer {
+    pub direction: TransferDirection,
+    pub state: RunnerTransferState,
+}
+
+impl RunnerTransfer {
+    /// Whether it has ended, so that another may be asked for.
+    pub fn is_over(&self) -> bool {
+        matches!(self.state, RunnerTransferState::Over { .. })
+    }
 }
 
 /// One file to put back: `files.put-back-ask` on the wire.
@@ -650,6 +732,17 @@ pub const WINDOWS_CHANGED_FRAME_KIND: &str = "kotton:windows-changed";
 /// nothing.
 pub const WINDOWS_CHANGED_FRAME: &str = r#"{"kind":"kotton:windows-changed","body":null}"#;
 
+/// The `on-message` envelope kind that tells an app its transfer moved on.
+pub const TRANSFER_CHANGED_FRAME_KIND: &str = "kotton:transfer-changed";
+
+/// The whole frame that tells an app to ask `transfer-status` again. It is sent when the pick is
+/// answered and when the transfer is over.
+///
+/// A constant, for the reason [`WINDOWS_CHANGED_FRAME`] is one, and for one more: a string on
+/// `on-message` may come from a client on the person's session too, so an app is not to believe what
+/// one says of a transfer. This says nothing, and what the app pulls is the daemon's.
+pub const TRANSFER_CHANGED_FRAME: &str = r#"{"kind":"kotton:transfer-changed","body":null}"#;
+
 #[cfg(test)]
 mod pairing_frame_tests {
     use super::*;
@@ -707,6 +800,16 @@ mod pairing_frame_tests {
             serde_json::to_string(&HostFrame::new(WINDOWS_CHANGED_FRAME_KIND, ())).unwrap(),
             WINDOWS_CHANGED_FRAME
         );
+    }
+
+    /// **The transfer's frame carries nothing**: a kind no other frame has, and a `null` body.
+    #[test]
+    fn the_transfer_frame_is_a_kind_and_nothing() {
+        for other in [PAIRING_FRAME_KIND, JOINING_FRAME_KIND, WINDOWS_CHANGED_FRAME_KIND] {
+            assert_ne!(TRANSFER_CHANGED_FRAME_KIND, other);
+        }
+        let frame = serde_json::to_string(&HostFrame::new(TRANSFER_CHANGED_FRAME_KIND, ())).unwrap();
+        assert_eq!(frame, TRANSFER_CHANGED_FRAME);
     }
 
     /// And every joining state the daemon writes is the shape the guest reads.
@@ -1223,6 +1326,9 @@ pub enum RunnerHostReply {
     FilesLeft { ids: Vec<String> },
     /// What a path names, answering [`RunnerFileVerb::Kind`]; `None` is nothing.
     FileKind { kind: Option<RunnerPathKind> },
+    /// The instance's transfer, answering [`RunnerFileVerb::TransferStatus`]; `None` where it has
+    /// asked for none.
+    FileTransfer { transfer: Option<RunnerTransfer> },
     /// A `files` verb was refused or failed; the message is shown to the guest.
     FileFailed { message: String },
     /// The daemon minted and opened a surface; this is its handle.
@@ -1284,7 +1390,7 @@ variant_names!(RunnerHostReply {
     AuthIdentityRead, AuthDisplayNameSet,
     AuthFailed, Devices, Browsers, DeviceFailed, NetworkRelay, NetworkVaults, NetworkDevice,
     NetworkOperatedRelays, NetworkFailed, FileContent, FileDone, FileEntries, FileDeleted, FilesLeft, FileKind,
-    FileFailed, SurfaceCreated, SurfaceReleased, SurfaceResized, SurfaceTitled, SurfaceFailed,
+    FileTransfer, FileFailed, SurfaceCreated, SurfaceReleased, SurfaceResized, SurfaceTitled, SurfaceFailed,
     SurfaceWindows, SurfaceRaised,
 });
 
@@ -1384,6 +1490,10 @@ pub enum RunnerOutput {
         /// so the daemon forwards it without an ownership check.
         #[serde(default)]
         raises: Vec<crate::surface::SurfaceHandle>,
+        /// The one transfer the app asked for, if it did. No other answer has this field, so an ask
+        /// can arrive only in answer to an input.
+        #[serde(default)]
+        transfer: Option<RunnerTransferAsk>,
     },
     /// `on-surface-error` completed (fire-and-forget; no patches expected).
     SurfaceErrorHandled,
@@ -1411,8 +1521,8 @@ variant_names!(RunnerOutput {
 pub const WRITE_FRAME_MAX: usize = 64 * 1024 * 1024;
 
 /// The bytes one frame from the runner may be where it answers a launch, a message or an input.
-/// It holds what a call may queue at its most, which is 23 MiB: the patches in base64, and the
-/// launches in the longest form JSON gives them.
+/// It holds what a call may queue at its most, which is just under it: the patches in base64, and
+/// the launches and the paths of a copy in the longest form JSON gives them.
 pub const ANSWER_FRAME_MAX: usize = 24 * 1024 * 1024;
 
 /// The bytes any other frame from the runner may be. The longest it has to hold are paths, a
@@ -1476,7 +1586,7 @@ mod frame_max_tests {
             (files(RunnerFileVerb::Kind { path: path() }), CALL_FRAME_MAX),
             (RunnerOutput::Launched { patches: vec![], launches: vec![], raises: vec![] }, ANSWER_FRAME_MAX),
             (RunnerOutput::MessageHandled { patches: vec![], launches: vec![], raises: vec![] }, ANSWER_FRAME_MAX),
-            (RunnerOutput::InputHandled { patches: vec![], launches: vec![], raises: vec![] }, ANSWER_FRAME_MAX),
+            (RunnerOutput::InputHandled { patches: vec![], launches: vec![], raises: vec![], transfer: None }, ANSWER_FRAME_MAX),
             (RunnerOutput::SurfaceErrorHandled, CALL_FRAME_MAX),
             (RunnerOutput::Error { message: "a".repeat(500) }, CALL_FRAME_MAX),
         ] {

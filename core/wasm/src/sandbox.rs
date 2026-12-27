@@ -30,7 +30,7 @@ use kotton_schemas::{
 };
 use kotton_wire::ipc::types::InputEventPayload;
 use kotton_wire::note::quoted_cut;
-use kotton_wire::runner::{LaunchRequest, RunnerRoots, SurfacePatch};
+use kotton_wire::runner::{LaunchRequest, RunnerRoots, RunnerTransferAsk, SurfacePatch};
 use kotton_wire::SurfaceHandle;
 use wasmtime::component::{
     Component, HasSelf, Linker, Resource, ResourceTable, ResourceTableError,
@@ -110,6 +110,7 @@ struct AppState {
     pending_patches: Queue<SurfacePatch>,
     pending_raises: Queue<SurfaceHandle>,
     pending_launches: Queue<LaunchRequest>,
+    copies: files::Copies,
 }
 
 impl AppState {
@@ -133,6 +134,7 @@ impl AppState {
             pending_patches: Queue::new(limits::PATCHES),
             pending_raises: Queue::new(limits::RAISES),
             pending_launches: Queue::new(limits::LAUNCHES),
+            copies: files::Copies::default(),
         }
     }
 
@@ -391,6 +393,7 @@ impl WasmSandbox {
             self.take_patches();
             self.take_launches();
             self.take_raises();
+            self.store.data_mut().copies.forget_the_ask();
         }
         ran
     }
@@ -430,11 +433,13 @@ impl WasmSandbox {
             return Ok(());
         };
         self.arm();
+        self.store.data_mut().copies.may_be_asked_for = event.may_ask_for_a_transfer();
         let event = surface::input_event(event);
         let ran = self
             .exports
             .call_on_input(&mut self.store, lent, &event)
             .await;
+        self.store.data_mut().copies.may_be_asked_for = false;
         self.settled(ran.map_err(SandboxError::from))
     }
 
@@ -481,6 +486,11 @@ impl WasmSandbox {
     /// The launches the app asked for since this was last asked.
     pub fn take_launches(&mut self) -> Vec<LaunchRequest> {
         self.store.data_mut().pending_launches.take()
+    }
+
+    /// The transfer the app asked for in the input it just answered, if it did.
+    pub fn take_transfer(&mut self) -> Option<RunnerTransferAsk> {
+        self.store.data_mut().copies.take_the_ask()
     }
 
     /// The surfaces the app asked to raise since this was last asked.

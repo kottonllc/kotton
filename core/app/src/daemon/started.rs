@@ -10,6 +10,7 @@
 //! A grant taken back ends its app the same way ([`OpenApps::taking_back`]).
 
 use super::apps::{terminate_long_lived_instance, AppHost, LongLivedInstance};
+use super::transfers::Standing;
 use kotton_wire::{SurfaceHandle, SurfaceSpec};
 use std::collections::HashMap;
 use std::future::Future;
@@ -37,6 +38,9 @@ pub struct Started {
     answering: Mutex<()>,
     over: watch::Sender<bool>,
     gone: watch::Sender<bool>,
+    /// Changed when the last window it had on screen closes ([`Self::note_closed`]).
+    pub(super) closed: watch::Sender<()>,
+    pub(super) transfer: std::sync::Mutex<Standing>,
 }
 
 impl Started {
@@ -49,6 +53,8 @@ impl Started {
             answering: Mutex::new(()),
             over: watch::Sender::new(false),
             gone: watch::Sender::new(false),
+            closed: watch::Sender::new(()),
+            transfer: Default::default(),
         })
     }
 
@@ -85,6 +91,22 @@ impl Started {
     pub async fn gone(&self) {
         // The sender is `self`'s, so the wait ends by the value alone.
         let _ = self.gone.subscribe().wait_for(|gone| *gone).await;
+    }
+
+    /// Wait until it has been ended.
+    pub(crate) async fn until_over(&self) {
+        let _ = self.over.subscribe().wait_for(|over| *over).await;
+    }
+
+    pub(crate) fn is_gone(&self) -> bool {
+        *self.gone.borrow()
+    }
+
+    /// Note that a surface of its closed and left `held`. A transfer ends with the last window.
+    pub(crate) fn note_closed(&self, held: &[SurfaceHandle]) {
+        if held.iter().all(|one| self.unshown.get() == Some(one)) {
+            self.closed.send_replace(());
+        }
     }
 
     pub(crate) fn note_gone(&self) {
@@ -260,6 +282,7 @@ impl LiveInstances {
             let mut surfaces = one.surfaces.lock().await;
             let Some(held) = surfaces.as_mut().filter(|held| held.contains(&handle)) else { continue };
             held.retain(|h| *h != handle);
+            one.note_closed(held);
             let holds_none = held.is_empty();
             drop(surfaces);
             return holds_none.then_some(one);
