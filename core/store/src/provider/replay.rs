@@ -1056,6 +1056,9 @@ mod tests {
     /// - where its writer had seen every other act and some entry names a
     ///   delete, whoever wrote what.
     ///
+    /// A save of the contents shown is among the acts and logs nothing, as the
+    /// store logs nothing for it, so it excuses no write from either.
+    ///
     /// Of contents two devices wrote with neither having seen the other's, an
     /// entry that names them supersedes both: it names contents, and not which
     /// write of them it saw.
@@ -1072,6 +1075,8 @@ mod tests {
             // was made after seeing.
             let mut seen: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); writers.len()];
             let mut built_on: BTreeSet<usize> = BTreeSet::new();
+            // Whether the last act was made after seeing every other.
+            let mut last_saw_all = false;
             for seq in 1..=rng.gen_range(3..10u64) {
                 now += if rng.gen_bool(0.5) { 0 } else { rng.gen_range(1..=20) };
                 let who = rng.gen_range(0..writers.len());
@@ -1089,11 +1094,16 @@ mod tests {
                     (0 | 1, None, Some(d)) => write("f", d.parent.as_deref().unwrap(), Some(&d.id), at),
                     (2, _, Some(d)) => delete("f", Some(&d.id), at),
                     _ => {
+                        let content = ["d1", "d2", "d3"][rng.gen_range(0..3)];
+                        if shown.as_deref() == Some(content) {
+                            continue;
+                        }
                         let parent = shown.clone().or(kept.first().map(|d| d.id.clone()));
-                        write("f", ["d1", "d2", "d3"][rng.gen_range(0..3)], parent.as_deref(), at)
+                        write("f", content, parent.as_deref(), at)
                     }
                 };
                 built_on.extend(&seen[who]);
+                last_saw_all = seen[who].len() == log.len();
                 seen[who].insert(log.len());
                 log.push(seg(writers[who], seq, vec![entry]));
             }
@@ -1111,7 +1121,6 @@ mod tests {
                 _ => None,
             };
             let last = log.len() - 1;
-            let last_saw_all = seen.iter().any(|seen| seen.contains(&last) && seen.len() == log.len());
             let names_a_delete = log.iter().any(|(_, s)| match &s.entries[0] {
                 Entry::ObjectWrite { parent, .. } | Entry::ObjectDelete { parent, .. } => {
                     parent.as_deref().is_some_and(is_delete_id)
@@ -1131,8 +1140,9 @@ mod tests {
     /// Over histories of one path by two devices, each act made after seeing
     /// the one before, some in one second, with clocks that agree and clocks up
     /// to 30 seconds apart: writes, deletes, put backs and deletes for good,
-    /// each naming what it was made from as the store does, some folded into a
-    /// snapshot that a device holds with or without what it folded:
+    /// each naming what it was made from as the store does, and a save of the
+    /// contents held logging nothing, some folded into a snapshot that a device
+    /// holds with or without what it folded:
     ///
     /// - every order the segments arrive in gives the same result;
     /// - nothing the names alone hold is dropped but a delete an entry names;
@@ -1195,6 +1205,9 @@ mod tests {
                     }
                     _ => {
                         let content = ["d1", "d2", "d3"][rng.gen_range(0..3)];
+                        if held == Some(content) {
+                            continue;
+                        }
                         let newest = kept.iter().max_by_key(|k| k.1).copied();
                         let parent = held.map(str::to_owned).or(newest.map(|(c, was)| del(c, was)));
                         if held.is_none() && newest.is_some_and(|k| k.0 == content) {
@@ -1307,6 +1320,9 @@ mod tests {
                     }
                     _ => {
                         let content = ["A", "B", "C"][rnd(3)];
+                        if current == Some(content) {
+                            continue;
+                        }
                         let parent = match current {
                             Some(held) => Some(held.to_owned()),
                             None => kept.last().map(|&(content, was)| del(content, was)),
