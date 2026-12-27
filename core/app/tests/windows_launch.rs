@@ -164,6 +164,29 @@ fn device() -> ed25519_dalek::SigningKey {
     ed25519_dalek::SigningKey::from_bytes(&[7; 32])
 }
 
+/// The person's key log on this device: a grant names the identifier it stands for, and an
+/// install is refused where none reads.
+fn a_key_log(base: &Path) {
+    use kotton_wire::kel::{Aid, Authorization, EventKind, KelEvent, KeyState};
+
+    kotton_identity::kel_store::save_chain(
+        base,
+        USER,
+        &[KelEvent {
+            aid: Aid("did:kel:EAliceInception".to_owned()),
+            seq: 0,
+            prev_event_digest: None,
+            kind: EventKind::Inception,
+            key_state: KeyState { group_key: [7u8; 32], threshold: 1, participants: 1 },
+            recovery_commitment: [0u8; 32],
+            recovery_set: Vec::new(),
+            authorization: Authorization::Quorum { sig: vec![0u8; 64] },
+            contest_window: None,
+        }],
+    )
+    .expect("their key log is kept");
+}
+
 struct Host {
     events: Arc<EventBus>,
     runner: PathBuf,
@@ -276,6 +299,7 @@ impl Desk {
         let (toml, body) = probe();
         let toml = manifest(toml);
         let base = tempfile::tempdir().unwrap();
+        a_key_log(base.path());
         let db = sqlx::sqlite::SqlitePoolOptions::new()
             .max_connections(1)
             .connect("sqlite::memory:")
