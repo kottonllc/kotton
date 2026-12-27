@@ -2241,6 +2241,11 @@ impl<S: LooseObjectSource + 'static> PackedObjectStorage<S> {
         // And a path with a conflict not settled yet: one entry for what is
         // shown there would leave what is held named by nothing.
         kept.extend(manifest.conflicts.keys().filter(|p| exclude != Some(p.as_str())).cloned());
+        // And one with a conflict settled: what was released is held by no
+        // device because an entry names it, and a drive keeps the released
+        // write for good.
+        let settled = written_again(segments.iter().map(|(_, s)| s));
+        kept.extend(settled.into_iter().filter(|p| exclude != Some(*p)).map(str::to_owned));
         for (path, v) in state.live() {
             if exclude == Some(path) || kept.contains(path) {
                 continue;
@@ -3927,6 +3932,27 @@ fn deletes_in<'a>(segments: impl Iterator<Item = &'a Segment>) -> Vec<LoggedDele
         .collect()
 }
 
+/// The paths where `segments` write contents again, out of other contents: as
+/// settling a conflict does ([`PackedObjectStorage::resolve_conflict`]), and
+/// as an edit back to what a file held before does, which nothing in the log
+/// tells apart. A snapshot's copy of a write has the write's own stamp, and is
+/// not the contents written again.
+fn written_again<'a>(segments: impl Iterator<Item = &'a Segment>) -> BTreeSet<&'a str> {
+    let mut first: BTreeMap<(&str, &str), u64> = BTreeMap::new();
+    let mut out_of_others: Vec<(&str, &str, u64)> = Vec::new();
+    for entry in segments.flat_map(|segment| &segment.entries) {
+        if let HistoryEntry::ObjectWrite { path, digest, parent, at, .. } = entry {
+            let earliest = first.entry((path, digest)).or_insert(*at);
+            *earliest = (*earliest).min(*at);
+            if parent.as_ref().is_some_and(|p| !is_delete_id(p)) {
+                out_of_others.push((path, digest, *at));
+            }
+        }
+    }
+    out_of_others.retain(|(path, digest, at)| first[&(*path, *digest)] < *at);
+    out_of_others.into_iter().map(|(path, ..)| path).collect()
+}
+
 /// The digest of every chunk `entries` hold.
 fn digests<'a>(entries: impl Iterator<Item = &'a FileEntry>) -> BTreeSet<&'a str> {
     entries.flat_map(|entry| &entry.chunks).map(|r| r.digest.as_str()).collect()
@@ -4568,6 +4594,9 @@ impl<S: LooseObjectSource + 'static> PackedObjectStorage<S> {
             let Some(retained) = base.conflicts.get(&canon) else {
                 return Ok(());
             };
+            // None too where a file is shown whose place has not arrived here:
+            // what is released is then deleted, and in the list of deleted
+            // files, rather than named by contents this store does not hold.
             let shown = base.files.get(&canon).map(FileEntry::content_id);
             let released = retained.iter().find(|e| Some(e.content_id()) != shown);
             let mut made_on = (*base).clone();
@@ -9925,6 +9954,73 @@ mod tests {
                 assert!(s.retained_conflicts().await.unwrap().is_empty());
             }
         }
+    }
+
+    /// At a path whose log names a delete, a conflict released on one device
+    /// and the file deleted on the other, neither having seen the other: what
+    /// differs from the file being deleted on both, in the list of deleted
+    /// files, with nothing held. `held` versions are released, each a second
+    /// after the last, and the delete is stamped `later` than the first.
+    async fn released_and_deleted_apart(held: usize, later: u64) -> Vec<String> {
+        let mut differs = Vec::new();
+        let (a, b) = (device("did:kel:zA"), device("did:kel:zB"));
+        let drive = MemoryObjectStorage::new();
+        let now = now_secs().unwrap() - 100;
+        write_at(&a, TRIP, b"first", now - 90).await;
+        a.delete_kept_at(&[Path::new(TRIP)], Some(now - 80)).await.unwrap();
+        let id = deleted_ids(&a).await.remove(0);
+        a.put_back_at(&[at_its_place(&id)], now - 70).await.unwrap();
+        settle(&drive, &a, &b).await;
+        let others: Vec<TestStore> = (0..held).map(|n| device(&format!("did:kel:zC{n}"))).collect();
+        for (n, other) in others.iter().enumerate() {
+            through(&drive, &a, other).await;
+            write_at(other, TRIP, format!("held {n}").as_bytes(), now - 20).await;
+        }
+        write_at(&b, TRIP, b"shown", now).await;
+        for s in others.iter().chain([&b, &a, &b]) {
+            through(&drive, s, s).await;
+        }
+        assert_eq!(a.retained_conflicts().await.unwrap()[TRIP].len(), held);
+        holds(&b, TRIP, Some(b"shown"), "before").await;
+
+        a.resolve_conflict(Path::new(TRIP), None).await.unwrap();
+        b.delete_kept_at(&[Path::new(TRIP)], Some(now + 1 + later)).await.unwrap();
+        let stamps = |s: TestStore| async move {
+            let log = s.log.as_ref().unwrap().k_log;
+            let scanned = s.scan_log_and_manifests(&log).await.unwrap();
+            let at = scanned.segments.iter().flat_map(|(_, _, segment)| &segment.entries).filter(|e| e.path() == Some(TRIP));
+            (at.map(|e| e.at() as i64 - now as i64).max(), s)
+        };
+        let ((released, a), (deleted, b)) = (stamps(a).await, stamps(b).await);
+        settle(&drive, &a, &b).await;
+        for (s, name) in [(&a, "A"), (&b, "B")] {
+            let shown = s.get(Path::new(TRIP)).await.ok().map(|b| String::from_utf8_lossy(&b).into_owned());
+            let conflicts = s.retained_conflicts().await.unwrap().len();
+            let listed = s.deleted().await.unwrap().len();
+            if (shown.as_deref(), conflicts, listed) != (None, 0, 1) {
+                differs.push(format!(
+                    "released at {released:?}, deleted at {deleted:?}, on {name}: shows {shown:?}, {conflicts} held, {listed} deleted"
+                ));
+            }
+        }
+        differs
+    }
+
+    /// A delete stamped with or after the release it did not see holds.
+    #[tokio::test]
+    async fn a_delete_no_earlier_than_a_release_made_apart_holds() {
+        for later in [0, 10] {
+            let differs = released_and_deleted_apart(1, later).await;
+            assert!(differs.is_empty(), "{differs:#?}");
+        }
+    }
+
+    /// And so should one stamped before it.
+    #[tokio::test]
+    #[ignore = "the release reads as a write the delete did not see, so the file is shown and in the list of deleted files"]
+    async fn a_delete_before_a_release_made_apart_holds() {
+        let differs = released_and_deleted_apart(2, 0).await;
+        assert!(differs.is_empty(), "{differs:#?}");
     }
 
     /// Where a conflict is held beside no file, releasing it deletes it: it is

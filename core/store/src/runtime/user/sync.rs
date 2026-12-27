@@ -1158,6 +1158,32 @@ mod keep_tests {
         assert!(differs.is_empty(), "{differs:#?}");
     }
 
+    /// **A choice made while away holds.** The log is folded past it, by the
+    /// window or by a purge of another file, and what was folded reclaimed,
+    /// before the device that made it reaches the drive: what was released is
+    /// listed on neither device, whichever contents were chosen.
+    #[tokio::test]
+    async fn a_choice_folded_into_a_snapshot_before_it_travels_holds() {
+        for purges in [false, true] {
+            for (keep, chosen) in [(None, "bravo"), (Some("alpha"), "alpha")] {
+                let both = WrittenApart::new().await;
+                WrittenApart::resolve(&both.a, keep).await;
+                for n in 10..13 {
+                    if purges {
+                        both.a.write_file("/other.md", b"other").await.unwrap();
+                        both.a.purge_file("/other.md").await.unwrap();
+                        both.a.get_remote("local").unwrap().compact().await.unwrap();
+                    } else {
+                        both.tidy(n).await;
+                    }
+                }
+                both.pass().await;
+                let differs = both.differs((chosen, &[])).await;
+                assert!(differs.is_empty(), "by a purge {purges}, chosen {chosen}: {differs:#?}");
+            }
+        }
+    }
+
     /// **A choice does not outlive the file.** A conflict is settled on one
     /// device, and the file deleted on the other once it has seen that: the
     /// file stays deleted on both and nothing is held, whichever contents
