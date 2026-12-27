@@ -97,7 +97,7 @@
 //! channel among them, exits with a status that is not 0.
 
 
-use kotton_schemas::petname::{is_hostile_char, renders_blank};
+use kotton_schemas::petname::is_printed_as_is;
 use serde::{Deserialize, Serialize};
 
 use crate::ipc::SecretText;
@@ -255,9 +255,9 @@ pub enum KuidRequest {
     /// time, and a raise while another is open is answered `shown: false`.
     ///
     /// `saving` is there for [`ComputerPick::SaveInto`] and for no other, as `count` and `names`
-    /// beside the other fields. The dialog's title carries the count alone; the names are on a card
-    /// the compositor draws beside it. A copy saved out is in the clear, so the person is told of
-    /// what before they pick.
+    /// beside the other fields. The person is shown every name, on a card the compositor draws before
+    /// the dialog opens; the dialog's title carries the count alone. A copy saved out is in the clear,
+    /// so the person is told of what before they pick.
     PickRaise {
         id: u64,
         handle: SurfaceHandle,
@@ -296,36 +296,37 @@ pub enum OutsideAnswer {
     NotShown,
 }
 
-/// What a person is asked to save copies of, for the compositor to say on its card: *3 files: a.pdf,
-/// b.txt, c.png*.
+/// What a person is asked to save copies of, for the compositor to say on its card: how many files,
+/// and the name of every one.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CopiesAsked {
-    /// How many files.
+    /// How many files, which is how many `names` there are.
     pub count: u32,
-    /// The names of the first [`Self::NAMED`] of them, without their folders.
+    /// The name of each, without its folder, in the order the app named them. As many as one ask may
+    /// name, which the daemon holds to 1024, cross in one frame ([`MAX_KUID_FRAME_LEN`]).
     pub names: Vec<String>,
 }
 
 impl CopiesAsked {
-    /// The most names given.
-    pub const NAMED: usize = 3;
-    /// The most characters of a name. One that is longer is cut, and ends in `…`.
-    pub const NAME_CHARS: usize = 64;
+    /// The most characters of a name. One that is longer is cut, and ends in `…`. It is also the
+    /// longest name a copy is written under, so no name of a file that is saved is cut.
+    pub const NAME_CHARS: usize = 255;
 
     /// Of the files at `paths`, each by its [`shown_name`].
     pub fn of(paths: &[String]) -> Self {
-        Self { count: paths.len() as u32, names: paths.iter().take(Self::NAMED).map(|path| shown_name(path)).collect() }
+        Self { count: paths.len() as u32, names: paths.iter().map(|path| shown_name(path)).collect() }
     }
 }
 
 /// The name of the file at `path`, without its folder, as the compositor's card shows it: cut to
-/// [`CopiesAsked::NAME_CHARS`]. A character that draws nothing or turns the text around it is
-/// `\u{fffd}`, so that a name reads as it is written.
+/// [`CopiesAsked::NAME_CHARS`]. Each character that [`is_printed_as_is`] does not hold is
+/// `\u{fffd}`, but for `\`, which stays; and a run of spaces is one space. So what draws nothing,
+/// what reorders the text and every separator but the space are seen to be there, and no run of
+/// spaces pushes the end of a name out of sight.
 pub fn shown_name(path: &str) -> String {
-    let turns = |c: char| is_hostile_char(c) || renders_blank(c) || matches!(c, '\u{ad}' | '\u{2065}');
     let name = path.trim_end_matches('/').rsplit('/').next().unwrap_or_default();
-    let mut shown: Vec<char> =
-        name.chars().take(CopiesAsked::NAME_CHARS + 1).map(|c| if turns(c) { '\u{fffd}' } else { c }).collect();
+    let mut shown: Vec<char> = name.chars().map(|c| if c == '\\' || is_printed_as_is(c, false) { c } else { '\u{fffd}' }).collect();
+    shown.dedup_by(|c, before| (*c, *before) == (' ', ' '));
     if shown.len() > CopiesAsked::NAME_CHARS {
         shown.truncate(CopiesAsked::NAME_CHARS - 1);
         shown.push('…');
@@ -843,20 +844,59 @@ mod tests {
         }
     }
 
-    /// A dialog says how many files and the first three names, each without its folder, within
-    /// its length, and with nothing in it that hides or turns the text.
+    /// The person is told of every file, however many: each by its name, in the order asked for.
     #[test]
-    fn a_dialog_is_told_the_first_names_and_how_many() {
-        let hides = ['\u{ad}', '\u{115f}', '\u{1160}', '\u{3164}', '\u{ffa0}', '\u{e0061}', '\u{200b}'];
+    fn a_dialog_is_told_the_name_of_every_file() {
+        for count in [3, 40, 1024] {
+            // Not in the order of their names.
+            let names: Vec<String> = (0..count).rev().map(|n| format!("{n}.txt")).collect();
+            let paths: Vec<String> = names.iter().enumerate().map(|(n, name)| format!("/folder {n}/{name}")).collect();
+            let asked = CopiesAsked::of(&paths);
+            assert_eq!((asked.count as usize, asked.names), (count, names));
+        }
+    }
+
+    /// The most files one ask may name, each with the longest name in the most bytes, are one frame
+    /// with room to spare.
+    #[test]
+    fn every_name_of_the_largest_ask_fits_one_frame() {
+        for widest in ["\u{1f4c4}", "\"", "\\", "\u{1}"] {
+            let saving = CopiesAsked::of(&vec![format!("/{}", widest.repeat(4096 / widest.len())); 1024]);
+            assert!(saving.names.iter().all(|name| name.chars().count() == CopiesAsked::NAME_CHARS));
+            let handle = crate::surface::SurfaceHandle::from_uuid(uuid::Uuid::nil());
+            let raise = KuidRequest::PickRaise { id: u64::MAX, handle, pick: ComputerPick::SaveInto, saving: Some(saving) };
+            let frame = serde_json::to_vec(&raise).unwrap().len();
+            assert!(frame < MAX_KUID_FRAME_LEN / 16, "{widest:?}: {frame} bytes");
+        }
+    }
+
+    /// A dialog is told each name without its folder, within its length, and with what draws nothing or
+    /// reorders the text replaced. A run of spaces is one, and an ordinary name of any script is as it
+    /// was.
+    #[test]
+    fn a_dialog_is_told_names_that_read_as_they_are_written() {
+        let hides = [
+            '\u{ad}', '\u{115f}', '\u{1160}', '\u{3164}', '\u{ffa0}', '\u{e0061}', '\u{200b}', '\u{2800}', '\u{200f}', '\u{202e}', '\u{2066}',
+            '\u{a0}', '\u{2003}', '\u{3000}', '\u{2028}', '\t', '\u{e000}',
+        ];
         for hidden in hides {
             assert_eq!(CopiesAsked::of(&[format!("/a/b{hidden}c")]).names, ["b\u{fffd}c"], "{hidden:?}");
         }
-        let paths = ["/a/one.txt", "/b/gpj.\u{202e}exe\n", &format!("/c/{}", "é".repeat(65)), "/d/four"];
+        let paths = ["/a/one.txt", "/b/gpj.\u{202e}exe\n", &format!("/c/{}", "é".repeat(256)), "/d/four"];
         let asked = CopiesAsked::of(&paths.map(str::to_owned));
         assert_eq!(asked.count, 4);
-        assert_eq!(asked.names, ["one.txt", "gpj.\u{fffd}exe\u{fffd}", &format!("{}…", "é".repeat(63))]);
+        assert_eq!(asked.names, ["one.txt", "gpj.\u{fffd}exe\u{fffd}", &format!("{}…", "é".repeat(254)), "four"]);
         let whole = "é".repeat(CopiesAsked::NAME_CHARS);
         assert_eq!(CopiesAsked::of(&[format!("/{whole}")]).names, [whole]);
+        for (name, shown) in [("a.pdf      .exe", "a.pdf .exe"), (&format!("a{}b", " ".repeat(4000)), "a b"), ("  a  b c ", " a b c ")] {
+            assert_eq!(CopiesAsked::of(&[format!("/{name}")]).names, [shown], "{name:?}");
+        }
+        for name in [
+            "Letter to Zoë (2).docx", "cafe\u{301}.txt", "письмо.pdf", "γράμμα.pdf", "契約書 最終版.pdf", "편지.txt", "رسالة.pdf",
+            "מכתב.pdf", "चिट्ठी.pdf", "จดหมาย.pdf", "a\\b_#1 & 50%.csv", "📄 plan.md",
+        ] {
+            assert_eq!(CopiesAsked::of(&[format!("/notes/{name}")]).names, [name]);
+        }
     }
 
     /// The two dialog messages, as they are on the wire.

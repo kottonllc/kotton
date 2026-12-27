@@ -252,6 +252,12 @@ pub trait PersonalTree: Send + Sync {
         let _ = path;
         Ok(None)
     }
+    /// The id of the content of the file at `path`, which [`FileSink::commit_over`] is told to
+    /// expect, or `None` where no file is.
+    async fn content_id(&self, path: &str) -> Result<Option<String>, String> {
+        let _ = path;
+        Err("this store names no content".to_string())
+    }
     /// Pack what was written whole and is not packed yet, which a listing opens file by file and
     /// refuses past a number of ([`FILES_BETWEEN_PACKS`]). Nothing from a store that does not pack.
     async fn pack(&self) -> Result<(), String> {
@@ -296,6 +302,15 @@ pub trait FileSink: Send {
     /// Put the whole file at its path where nothing is: `false`, with nothing put there, where
     /// something is.
     async fn commit(&mut self) -> Result<bool, String>;
+    /// Put the whole file at its path only over the content `expect` names
+    /// ([`PersonalTree::content_id`]), and answer the id of what is there after: `None`, with
+    /// nothing put there, where other content is there, or none, or a conflict is held. With
+    /// `keep_replaced`, what it replaces is kept as [`PersonalTree::delete`] keeps one. The bytes
+    /// already there are not written again and nothing is kept.
+    async fn commit_over(&mut self, expect: &str, keep_replaced: bool) -> Result<Option<String>, String> {
+        let _ = (expect, keep_replaced);
+        Err("this store does not write over one content alone".to_string())
+    }
 }
 
 /// How many files a transfer writes whole between two packing passes: half of what a listing of the

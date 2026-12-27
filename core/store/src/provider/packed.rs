@@ -1067,7 +1067,7 @@ impl<S: LooseObjectSource + 'static> PackedObjectStorage<S> {
     ///
     /// [`over`]: Self::over
     pub fn new(inner: S, k_pack: [u8; 32]) -> Self {
-        Self::with_state(inner, k_pack, PackState::own(&k_pack))
+        Self::with_state(Arc::new(inner), k_pack, PackState::own(&k_pack))
     }
 
     /// Wrap `inner`, which rests on `backing`, sealing packs under `k_pack`,
@@ -1079,12 +1079,22 @@ impl<S: LooseObjectSource + 'static> PackedObjectStorage<S> {
     /// through one is the next read's through the other, and a stream
     /// through one is out of the other's passes.
     pub fn over(inner: S, k_pack: [u8; 32], backing: &Backing) -> Self {
-        Self::with_state(inner, k_pack, PackState::of(backing, k_pack))
+        Self::with_state(Arc::new(inner), k_pack, PackState::of(backing, k_pack))
     }
 
-    fn with_state(inner: S, k_pack: [u8; 32], state: Arc<PackState>) -> Self {
+    /// This store again, for a sink to hold: the same backing, keys, log and
+    /// state.
+    fn again(&self) -> Self {
         Self {
-            inner: Arc::new(inner),
+            log: self.log.clone(),
+            retiring: self.retiring.clone(),
+            ..Self::with_state(Arc::clone(&self.inner), self.k_pack, Arc::clone(&self.state))
+        }
+    }
+
+    fn with_state(inner: Arc<S>, k_pack: [u8; 32], state: Arc<PackState>) -> Self {
+        Self {
+            inner,
             k_pack,
             log: None,
             manifest_cache: Arc::clone(&state.manifest_cache),
@@ -3629,7 +3639,7 @@ async fn commit_new_state<S: SealedObjectAccess + ?Sized>(
     deleted: &mut [Deletes],
     made_from: &mut BTreeMap<String, MadeFrom>,
     intact: &str,
-    only_new: Option<OnlyNew<'_>>,
+    only_where: Option<OnlyWhere<'_>>,
 ) -> ObjectStorageResult<Result<(u64, usize, String), Superseded>> {
     // Stamped before serialization so the sealed manifest carries the
     // generation it is about to be committed at — the only thing a recovery scan
@@ -3769,7 +3779,7 @@ async fn commit_new_state<S: SealedObjectAccess + ?Sized>(
         )));
     }
 
-    Ok(commit_where_free(store, k_pack, commit_lock, base_gen, manifest_ref, only_new)
+    Ok(commit_only_where(store, k_pack, commit_lock, base_gen, manifest_ref, only_where)
         .await?
         .map(|key| (generation, packs_written, key)))
 }
@@ -4014,37 +4024,59 @@ async fn commit_on_base<S: SealedObjectAccess + ?Sized>(
     base_gen: u64,
     manifest: PackChunkRef,
 ) -> ObjectStorageResult<Result<String, Superseded>> {
-    commit_where_free(store, k_pack, commit_lock, base_gen, manifest, None).await
+    commit_only_where(store, k_pack, commit_lock, base_gen, manifest, None).await
 }
 
-/// What a commit that takes a name only where nothing is
-/// ([`ObjectSink::commit_new`]) is held to: the locks every delete and every
-/// put hold, taken in that order after the commit lock, and the claim on the
-/// path, which a put or a delete landing there takes away.
+/// What a streamed write may land on.
+#[derive(PartialEq)]
+enum LandsOn {
+    /// Whatever is at its path ([`ObjectSink::commit`]).
+    Anything,
+    /// Nothing ([`ObjectSink::commit_new`]).
+    Nothing,
+    /// The content of this id ([`ObjectSink::commit_over`]).
+    Content(String),
+}
+
+impl LandsOn {
+    /// What a write to `path` is answered where it may not land.
+    fn refused(&self, path: &str) -> ObjectStorageError {
+        match self {
+            Self::Content(_) => ObjectStorageError::NotTheContent(path.to_owned()),
+            Self::Anything | Self::Nothing => ObjectStorageError::AlreadyExists(path.to_owned()),
+        }
+    }
+}
+
+/// What a commit that lands only on nothing, or on one content ([`LandsOn`]),
+/// is held to: the locks every delete and every put hold, taken in that order
+/// after the commit lock, and the claim on the path, which a put or a delete
+/// landing there takes away.
 #[derive(Clone, Copy)]
-struct OnlyNew<'a> {
+struct OnlyWhere<'a> {
     tombstone_lock: &'a tokio::sync::Mutex<()>,
     loose_lock: &'a tokio::sync::RwLock<()>,
     claim: &'a StreamClaim,
+    lands_on: &'a LandsOn,
 }
 
-/// [`commit_on_base`], and with `only_new`, `AlreadyExists` and nothing
+/// [`commit_on_base`], and with `only_where`, its refusal and nothing
 /// committed once anything has landed on its path. No put and no delete lands
 /// between that check and the superblock's write.
-async fn commit_where_free<S: SealedObjectAccess + ?Sized>(
+async fn commit_only_where<S: SealedObjectAccess + ?Sized>(
     store: &S,
     k_pack: &[u8; 32],
     commit_lock: &tokio::sync::Mutex<()>,
     base_gen: u64,
     manifest: PackChunkRef,
-    only_new: Option<OnlyNew<'_>>,
+    only_where: Option<OnlyWhere<'_>>,
 ) -> ObjectStorageResult<Result<String, Superseded>> {
     let _one_commit = commit_lock.lock().await;
-    let _nothing_lands = match only_new {
-        Some(only_new) => {
-            let held = (only_new.tombstone_lock.lock().await, only_new.loose_lock.write().await);
-            if !only_new.claim.decides() {
-                return Err(ObjectStorageError::AlreadyExists(only_new.claim.path.clone()));
+    let _nothing_lands = match only_where {
+        Some(only_where) => {
+            let held = (only_where.tombstone_lock.lock().await, only_where.loose_lock.write().await);
+            if !only_where.claim.decides() {
+                return Err(only_where.lands_on.refused(&only_where.claim.path));
             }
             Some(held)
         }
@@ -4179,9 +4211,12 @@ struct PackStreamSink<S: LooseObjectSource + 'static> {
     /// The file this write replaces is kept as a deleted file is
     /// ([`PackedObjectStorage::replace_kept`]).
     keeps_replaced: bool,
-    /// Whether it commits only where nothing is at its path
-    /// ([`ObjectSink::commit_new`]).
-    only_new: bool,
+    /// What may be at its path when it commits.
+    lands_on: LandsOn,
+    /// The store it writes to, for the packing pass that settles its path
+    /// before it replaces what is there
+    /// ([`claim_settled`](PackedObjectStorage::claim_settled)).
+    of: PackedObjectStorage<S>,
 }
 
 impl<S: LooseObjectSource + 'static> PackStreamSink<S> {
@@ -4222,11 +4257,11 @@ impl<S: LooseObjectSource + 'static> ObjectSink for PackStreamSink<S> {
         // names it or applies a tombstone to it, and a put or a delete that
         // lands on it from now on is what the store reads after this commit.
         let claim = StreamClaim::take(Arc::clone(&self.packing), self.path.clone());
-        self.commit_claimed(claim).await
+        self.commit_claimed(claim).await.map(drop)
     }
 
     async fn commit_new(&mut self) -> ObjectStorageResult<()> {
-        self.only_new = true;
+        self.lands_on = LandsOn::Nothing;
         let claim = {
             let _no_put_lands = self.loose_lock.write().await;
             if is_loose(&*self.store, &self.path).await? {
@@ -4234,13 +4269,21 @@ impl<S: LooseObjectSource + 'static> ObjectSink for PackStreamSink<S> {
             }
             StreamClaim::take(Arc::clone(&self.packing), self.path.clone())
         };
+        self.commit_claimed(claim).await.map(drop)
+    }
+
+    async fn commit_over(&mut self, expect: &str, keep_replaced: bool) -> ObjectStorageResult<String> {
+        self.lands_on = LandsOn::Content(expect.to_owned());
+        self.keeps_replaced = keep_replaced;
+        let claim = self.of.claim_settled(&self.path).await?;
         self.commit_claimed(claim).await
     }
 }
 
 impl<S: LooseObjectSource + 'static> PackStreamSink<S> {
-    /// [`commit`](ObjectSink::commit), the path claimed.
-    async fn commit_claimed(&mut self, claim: StreamClaim) -> ObjectStorageResult<()> {
+    /// [`commit`](ObjectSink::commit), the path claimed. The content id of what
+    /// it wrote.
+    async fn commit_claimed(&mut self, claim: StreamClaim) -> ObjectStorageResult<String> {
         let mut chunker = std::mem::take(&mut self.chunker);
         for chunk in chunker.finish() {
             self.place(&chunk).await?;
@@ -4254,6 +4297,7 @@ impl<S: LooseObjectSource + 'static> PackStreamSink<S> {
             chunks: std::mem::take(&mut self.chunks),
             keep_versions: false,
         };
+        let content = entry.content_id();
         let written = [self.path.clone()];
         let intact = "the object's previous version is untouched";
 
@@ -4271,12 +4315,33 @@ impl<S: LooseObjectSource + 'static> PackStreamSink<S> {
                     Some(c) => (c.base_generation(), c.reading(), c.manifest),
                     None => (0, ShelfReading::default(), Manifest::new()),
                 };
-            // Its own claim is on the path.
-            if self.only_new
-                && is_taken(&*self.store, &self.k_pack, &self.tombstone_cache, &self.packing, &base_manifest, &self.path, 1)
-                    .await?
-            {
-                return Err(ObjectStorageError::AlreadyExists(self.path.clone()));
+            match &self.lands_on {
+                LandsOn::Anything => {}
+                LandsOn::Nothing => {
+                    // Its own claim is on the path.
+                    if is_taken(&*self.store, &self.k_pack, &self.tombstone_cache, &self.packing, &base_manifest, &self.path, 1)
+                        .await?
+                    {
+                        return Err(self.lands_on.refused(&self.path));
+                    }
+                }
+                LandsOn::Content(expect) => {
+                    let tombs = load_tombstones_from(&*self.store, &self.k_pack, &self.tombstone_cache).await?;
+                    let shown = base_manifest
+                        .files
+                        .get(&self.path)
+                        .filter(|_| !base_manifest.conflicts.contains_key(&self.path) && !tombs.deleted.contains_key(&self.path))
+                        .map(FileEntry::content_id);
+                    // While it decides the path nothing has landed there since
+                    // it was claimed, so what the manifest shows is what is
+                    // there.
+                    if shown.as_ref() == Some(&content) && claim.decides() {
+                        return Ok(content);
+                    }
+                    if shown.as_ref() != Some(expect) {
+                        return Err(self.lands_on.refused(&self.path));
+                    }
+                }
             }
             let mut new_manifest = base_manifest.clone();
             // What a replacing write replaces is deleted in the same commit,
@@ -4287,14 +4352,14 @@ impl<S: LooseObjectSource + 'static> PackStreamSink<S> {
             if let Some(replaced) = base_manifest
                 .files
                 .get(&self.path)
-                .filter(|held| self.keeps_replaced && held.content_id() != entry.content_id())
+                .filter(|held| self.keeps_replaced && held.content_id() != content)
             {
-                let content = replaced.content_id();
+                let replaced_id = replaced.content_id();
                 let at = now_secs().unwrap_or(0);
                 new_manifest.keep_deleted(&self.path, replaced.clone(), at);
                 made_from.insert(
                     self.path.clone(),
-                    MadeFrom { parent: Some(delete_id(&self.path, Some(&content), at)), written_from: None },
+                    MadeFrom { parent: Some(delete_id(&self.path, Some(&replaced_id), at)), written_from: None },
                 );
                 deleted.push(Deletes { path: self.path.clone(), at, for_good: None });
             }
@@ -4324,10 +4389,11 @@ impl<S: LooseObjectSource + 'static> PackStreamSink<S> {
                 &mut deleted,
                 &mut made_from,
                 intact,
-                self.only_new.then_some(OnlyNew {
+                (self.lands_on != LandsOn::Anything).then_some(OnlyWhere {
                     tombstone_lock: &self.tombstone_lock,
                     loose_lock: &self.loose_lock,
                     claim: &claim,
+                    lands_on: &self.lands_on,
                 }),
             )
             .await?
@@ -4384,7 +4450,7 @@ impl<S: LooseObjectSource + 'static> PackStreamSink<S> {
         if let Err(e) = retire_superseded(&*self.store, &self.k_pack, &self.known, &committed_key, &reading).await {
             tracing::warn!(error = %e, "old superblock retirement failed; harmless, retried next pass");
         }
-        Ok(())
+        Ok(content)
     }
 }
 
@@ -5416,22 +5482,28 @@ impl<S: LooseObjectSource + 'static> PackedObjectStorage<S> {
     /// See [`SealedObjectAccess::replace_kept`].
     ///
     /// The write is a streamed one ([`PackStreamSink`]). It takes its path
-    /// while no loose copy is there, so a copy written before it is packed and
-    /// kept, and a put after it stands over it.
+    /// settled ([`claim_settled`](Self::claim_settled)), so a copy written
+    /// before it is packed and kept, and a put after it stands over it.
     pub async fn replace_kept(&self, key: &Path, data: &[u8]) -> ObjectStorageResult<()> {
         let path = Self::canon(key);
         let mut sink = PackStreamSink { keeps_replaced: true, ..self.sink(key).await };
         sink.push(data).await?;
+        let claim = self.claim_settled(&path).await?;
+        sink.commit_claimed(claim).await.map(drop)
+    }
+
+    /// Claim `path` for a streamed write that replaces what is there, while no
+    /// loose copy is there and no put or delete is under way: a copy written
+    /// before is packed first, and the manifest and the tombstones say what is
+    /// there for as long as the claim decides the path.
+    async fn claim_settled(&self, path: &String) -> ObjectStorageResult<StreamClaim> {
         for _ in 0..BUILDS_ON_A_MOVED_BASE {
-            self.settle([&path]).await?;
-            let claim = {
-                let _no_put_lands = self.loose_lock.write().await;
-                if self.is_loose(&path).await? {
-                    continue;
-                }
-                StreamClaim::take(Arc::clone(&self.packing), path.clone())
-            };
-            return sink.commit_claimed(claim).await;
+            self.settle([path]).await?;
+            let _no_delete_lands = self.tombstone_lock.lock().await;
+            let _no_put_lands = self.loose_lock.write().await;
+            if !self.is_loose(path).await? {
+                return Ok(StreamClaim::take(Arc::clone(&self.packing), path.clone()));
+            }
         }
         Err(ObjectStorageError::BackendError(format!(
             "{path} was not replaced: it is being written; its content is untouched"
@@ -5463,18 +5535,60 @@ impl<S: LooseObjectSource + 'static> PackedObjectStorage<S> {
         self.inner.put(key, data).await
     }
 
+    /// The content id of what is at `key`. See
+    /// [`SealedObjectAccess::content_id`].
+    pub async fn content_id(&self, key: &Path) -> ObjectStorageResult<Option<String>> {
+        match self.inner.get(key).await {
+            Ok(loose) => return Ok(Some(content_id_of(&loose))),
+            Err(ObjectStorageError::NotFound(_)) => {}
+            Err(e) => return Err(e),
+        }
+        let path = Self::canon(key);
+        if self.load_tombstones().await?.deleted.contains_key(&path) {
+            return Ok(None);
+        }
+        Ok(self.manifest().await?.and_then(|(_, m)| m.files.get(&path).map(FileEntry::content_id)))
+    }
+
+    /// Whether a loose copy at `path` has the contents of `newest`, the newest
+    /// file deleted from it: that file put back, which the pass that packs the
+    /// copy commits ([`put_back_by_writing`]).
+    async fn is_put_back_loose(&self, path: &str, newest: &FileEntry) -> ObjectStorageResult<bool> {
+        let key = Path::new(path);
+        let loose = match self.inner.metadata(key).await {
+            Ok(loose) if loose.size == newest.size => self.inner.get(key).await,
+            Ok(_) => return Ok(false),
+            Err(e) => Err(e),
+        };
+        match loose {
+            Ok(loose) => Ok(content_id_of(&loose) == newest.content_id()),
+            Err(ObjectStorageError::NotFound(_)) => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
     /// The files deleted and still kept, newest first. See
-    /// [`SealedObjectAccess::deleted`].
+    /// [`SealedObjectAccess::deleted`]. One put back by a write no pass has
+    /// packed is at its path, and is not among them; where another file is
+    /// packed at the path, a write there puts nothing back, as in the pass.
     pub async fn deleted(&self) -> ObjectStorageResult<Vec<DeletedFile>> {
         let Some((_, manifest)) = self.manifest().await? else {
             return Ok(Vec::new());
         };
         let now = now_secs().unwrap_or(0);
         let held = self.held().await?;
-        let mut out: Vec<DeletedFile> = manifest
-            .deleted
-            .iter()
-            .flat_map(|(path, kept)| kept.iter().map(move |d| (path, d)))
+        let mut listed: Vec<(&String, &DeletedEntry)> = Vec::new();
+        for (path, kept) in &manifest.deleted {
+            let back = match kept.last() {
+                Some(newest) if !manifest.files.contains_key(path) => {
+                    self.is_put_back_loose(path, &newest.entry).await?
+                }
+                _ => false,
+            };
+            listed.extend(kept[..kept.len() - usize::from(back)].iter().map(|d| (path, d)));
+        }
+        let mut out: Vec<DeletedFile> = listed
+            .into_iter()
             .map(|(path, d)| {
                 let id = d.id(path);
                 let since = held.since.get(&id).copied().unwrap_or(now);
@@ -5759,7 +5873,8 @@ impl<S: LooseObjectSource + 'static> PackedObjectStorage<S> {
             seen: HashMap::new(),
             size: 0,
             keeps_replaced: false,
-            only_new: false,
+            lands_on: LandsOn::Anything,
+            of: self.again(),
         }
     }
 }
@@ -6168,6 +6283,10 @@ impl<S: LooseObjectSource + 'static> SealedObjectAccess for PackedObjectStorage<
         PackedObjectStorage::put_new(self, key, data).await
     }
 
+    async fn content_id(&self, key: &Path) -> ObjectStorageResult<Option<String>> {
+        PackedObjectStorage::content_id(self, key).await
+    }
+
     async fn deleted(&self) -> ObjectStorageResult<Vec<DeletedFile>> {
         PackedObjectStorage::deleted(self).await
     }
@@ -6473,6 +6592,9 @@ impl<S: LooseObjectSource + 'static> SealedObjectAccess for RetiringTree<S> {
     }
     async fn put_new(&self, key: &Path, _data: &[u8]) -> ObjectStorageResult<()> {
         Err(Self::refused("put", Some(key)))
+    }
+    async fn content_id(&self, key: &Path) -> ObjectStorageResult<Option<String>> {
+        self.store.content_id(key).await
     }
     async fn deleted(&self) -> ObjectStorageResult<Vec<DeletedFile>> {
         self.store.deleted().await
@@ -6841,6 +6963,9 @@ impl<S: LooseObjectSource + 'static> SealedObjectAccess for StandingStore<S> {
     }
     async fn put_new(&self, key: &Path, data: &[u8]) -> ObjectStorageResult<()> {
         standing_write!(self, "put", Some(key), put_new(key, data))
+    }
+    async fn content_id(&self, key: &Path) -> ObjectStorageResult<Option<String>> {
+        standing_read!(self, content_id(key))
     }
     async fn deleted(&self) -> ObjectStorageResult<Vec<DeletedFile>> {
         standing_read!(self, deleted())
@@ -7906,6 +8031,108 @@ mod tests {
                 assert!(held > 1, "{verb:?} was held at only {held} (loose: {loose}, reads: {reads})");
             }
         }
+    }
+
+    /// **A put or a delete that lands while a write over one content commits,
+    /// at any one of its writes or reads, is what the store reads after**: the
+    /// write lands before it or not at all. What it replaced is kept where it
+    /// landed, and nothing is kept where it did not.
+    #[tokio::test]
+    async fn a_put_or_a_delete_during_a_write_over_one_content_is_not_lost() {
+        const FIRST: &[u8] = b"first";
+        const PUT: &[u8] = b"put while it was committed";
+        let path = Path::new(TRIP);
+        for (loose, reads, put) in [
+            (false, false, true),
+            (false, true, true),
+            (true, false, true),
+            (true, true, true),
+            (false, false, false),
+            (false, true, false),
+            (true, false, false),
+            (true, true, false),
+        ] {
+            let mut outcomes = BTreeSet::new();
+            for n in 0.. {
+                let (s, stop) = stopping_store();
+                s.put(path, FIRST).await.unwrap();
+                if !loose {
+                    s.pack_loose().await.unwrap();
+                }
+                let mut sink = s.begin_stream(path).await.unwrap().unwrap();
+                sink.push(b"saved").await.unwrap();
+                if reads {
+                    stop.hold_read_after(n);
+                } else {
+                    stop.hold_after(n);
+                }
+                let landed = std::cell::Cell::new(None);
+                let run = async {
+                    match sink.commit_over(&content_id_of(FIRST), true).await {
+                        Ok(written) => {
+                            assert_eq!(written, content_id_of(b"saved"));
+                            landed.set(Some(true));
+                        }
+                        Err(ObjectStorageError::NotTheContent(at)) => {
+                            assert_eq!(at, TRIP);
+                            landed.set(Some(false));
+                        }
+                        Err(e) => return Err(e),
+                    }
+                    Ok(())
+                };
+                let lands = async {
+                    if put {
+                        s.put(path, PUT).await.unwrap();
+                    } else {
+                        s.delete(path).await.unwrap();
+                    }
+                };
+                let may_land_now = || s.loose_lock.try_read().is_ok() && s.tombstone_lock.try_lock().is_ok();
+                if !a_pass_with_writes_at_the_hold(&stop, run, lands, may_land_now).await {
+                    break;
+                }
+                let landed = landed.get().unwrap();
+                outcomes.insert(landed);
+                for after in ["the write", "the next pass"] {
+                    let when = format!("held at {n}, loose: {loose}, reads: {reads}, put: {put}, landed: {landed}, after {after}");
+                    reads_as(&s, &[(TRIP, put.then_some(PUT))], &when).await;
+                    let base = s.base().await.unwrap().2;
+                    let kept: Vec<String> =
+                        base.deleted.get(TRIP).into_iter().flatten().map(|d| d.entry.content_id()).collect();
+                    let owed = if landed { vec![content_id_of(FIRST)] } else { Vec::new() };
+                    assert_eq!(kept, owed, "{when}");
+                    s.pack_loose().await.unwrap();
+                }
+            }
+            assert_eq!(outcomes.len(), 2, "it was not both landed over and refused (loose: {loose}, reads: {reads}, put: {put})");
+        }
+    }
+
+    /// A write over one content that begins to commit in the middle of a
+    /// delete of its file waits for the delete, and is then refused.
+    #[tokio::test]
+    async fn a_write_over_one_content_waits_for_a_delete_under_way() {
+        let (s, stop) = stopping_store();
+        let path = Path::new(TRIP);
+        s.put(path, b"first").await.unwrap();
+        s.pack_loose().await.unwrap();
+        let mut sink = s.begin_stream(path).await.unwrap().unwrap();
+        sink.push(b"saved").await.unwrap();
+        stop.hold_after(0);
+        let first = content_id_of(b"first");
+        let (deleted, written) = tokio::join!(s.delete(path), async {
+            stop.held().await;
+            let commit = sink.commit_over(&first, true);
+            tokio::pin!(commit);
+            let early = tokio::time::timeout(std::time::Duration::from_millis(100), &mut commit).await;
+            assert!(early.is_err(), "it did not wait for the delete: {early:?}");
+            stop.release();
+            commit.await
+        });
+        deleted.unwrap();
+        assert!(matches!(written, Err(ObjectStorageError::NotTheContent(_))), "{written:?}");
+        reads_as(&s, &[(TRIP, None)], "deleted").await;
     }
 
     /// Whether nothing the pass may hold at a hold stands in the way of a
@@ -9957,7 +10184,7 @@ mod tests {
                 let s = device("did:kel:zA");
                 let mut sink = s.sink(Path::new(TRIP)).await;
                 sink.push(b"new").await.unwrap();
-                sink.only_new = true;
+                sink.lands_on = LandsOn::Nothing;
                 let claim = || StreamClaim::take(Arc::clone(&s.packing), TRIP.to_owned());
                 let held = in_its_commit.then(claim);
                 if held.is_some() {
@@ -9971,7 +10198,7 @@ mod tests {
                     s.put(Path::new(TRIP), b"theirs").await.unwrap();
                 }
                 let refused = match held {
-                    Some(claim) => sink.commit_claimed(claim).await,
+                    Some(claim) => sink.commit_claimed(claim).await.map(drop),
                     None => sink.commit_new().await,
                 };
                 let when = format!("by a stream {by_stream}, in its commit {in_its_commit}");
@@ -9990,6 +10217,138 @@ mod tests {
         let written: Vec<&[u8]> = [a, b, c].into_iter().flatten().collect();
         assert_eq!(written.len(), 1);
         holds(&s, TRIP, Some(written[0]), "of many at once").await;
+    }
+
+    /// What may run on its own between two things a person does.
+    #[derive(Debug, Clone, Copy)]
+    enum Between {
+        Nothing,
+        APass,
+        ACompaction,
+        ASnapshot,
+    }
+
+    impl Between {
+        const ALL: [Self; 4] = [Self::Nothing, Self::APass, Self::ACompaction, Self::ASnapshot];
+
+        async fn run(self, s: &TestStore) {
+            if !matches!(self, Self::Nothing) {
+                s.pack_loose().await.unwrap();
+            }
+            match self {
+                Self::ACompaction => {
+                    s.run_compaction_pass().await.unwrap();
+                    s.run_compaction_pass().await.unwrap();
+                }
+                Self::ASnapshot => drop(s.snapshot(0, &[]).await.unwrap()),
+                Self::Nothing | Self::APass => {}
+            }
+        }
+    }
+
+    /// Deleted, written again where nothing is, and deleted again, whatever
+    /// runs between. The same contents again are the deleted file put back, so
+    /// one file is then kept; other contents are another file, so two are.
+    /// Each that is listed goes back whole, the newest first or the oldest,
+    /// and an id no longer listed is left and takes nothing with it.
+    #[tokio::test]
+    async fn a_file_deleted_written_again_and_deleted_again_goes_back() {
+        for between in Between::ALL {
+            for (again, kept) in [(&b"content"[..], 1), (&b"other"[..], 2)] {
+                for oldest in [false, true] {
+                    // Paired, not crossed: how it is written again and which goes
+                    // back first do not bear on each other.
+                    let streamed = oldest;
+                    let when = format!("{between:?}, streamed {streamed}, {kept} kept, oldest {oldest}");
+                    let s = device("did:kel:zA");
+                    s.put(Path::new(TRIP), b"content").await.unwrap();
+                    between.run(&s).await;
+                    s.delete_kept(&[Path::new(TRIP)]).await.unwrap();
+                    let first = deleted_ids(&s).await.remove(0);
+                    between.run(&s).await;
+                    assert!(written_new(&s, streamed, TRIP, again).await, "{when}");
+                    between.run(&s).await;
+                    s.delete_kept(&[Path::new(TRIP)]).await.unwrap();
+                    between.run(&s).await;
+
+                    let ids = deleted_ids(&s).await;
+                    assert_eq!(ids.len(), kept, "{when}");
+                    assert_eq!(ids.contains(&first), kept == 2, "{when}");
+                    if kept == 1 {
+                        assert_eq!(s.put_back(&[at_its_place(&first)]).await.unwrap(), [first], "{when}");
+                        assert_eq!(deleted_ids(&s).await, ids, "{when}");
+                    }
+                    let (id, content) = match oldest {
+                        true => (&ids[kept - 1], &b"content"[..]),
+                        false => (&ids[0], again),
+                    };
+                    assert!(s.put_back(&[at_its_place(id)]).await.unwrap().is_empty(), "{when}");
+                    between.run(&s).await;
+                    holds(&s, TRIP, Some(content), &when).await;
+                    let left: Vec<String> = ids.iter().filter(|i| *i != id).cloned().collect();
+                    assert_eq!(deleted_ids(&s).await, left, "{when}");
+                    // And what is left goes back beside it.
+                    for id in left {
+                        let beside = PutBack { id, to: Some("files/notes/trip 2.md".into()) };
+                        assert!(s.put_back(&[beside]).await.unwrap().is_empty(), "{when}");
+                        let other = if oldest { again } else { &b"content"[..] };
+                        holds(&s, "files/notes/trip 2.md", Some(other), &when).await;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Where another file is packed at the path, the deleted contents written
+    /// there replace that file and put nothing back: the deleted file is listed
+    /// before the pass that packs them, as after it.
+    #[tokio::test]
+    async fn a_deleted_file_written_over_another_is_still_listed_as_deleted() {
+        let s = device("did:kel:zA");
+        s.put(Path::new(TRIP), b"content").await.unwrap();
+        s.delete_kept(&[Path::new(TRIP)]).await.unwrap();
+        let ids = deleted_ids(&s).await;
+        assert_eq!(ids.len(), 1);
+        s.put(Path::new(TRIP), b"other").await.unwrap();
+        s.pack_loose().await.unwrap();
+        s.put(Path::new(TRIP), b"content").await.unwrap();
+        assert_eq!(deleted_ids(&s).await, ids, "before a pass");
+        s.pack_loose().await.unwrap();
+        assert_eq!(deleted_ids(&s).await, ids, "after a pass");
+        holds(&s, TRIP, Some(b"content"), "after a pass").await;
+    }
+
+    /// The contents of the newest file deleted at a path, written there again,
+    /// are that file put back from the moment they are written, not from the
+    /// pass that packs them: it is at its path, so it is not among the deleted
+    /// files. Deleted again before a pass, it is among them once.
+    #[tokio::test]
+    async fn a_deleted_file_written_again_is_not_listed_as_deleted() {
+        for streamed in [false, true] {
+            for packed in [false, true] {
+                let when = format!("streamed {streamed}, packed {packed}");
+                let s = device("did:kel:zA");
+                for content in [&b"older"[..], b"content"] {
+                    s.put(Path::new(TRIP), content).await.unwrap();
+                    s.delete_kept(&[Path::new(TRIP)]).await.unwrap();
+                }
+                let ids = deleted_ids(&s).await;
+                assert_eq!(ids.len(), 2);
+                assert!(written_new(&s, streamed, TRIP, b"content").await);
+                if packed {
+                    s.pack_loose().await.unwrap();
+                }
+                holds(&s, TRIP, Some(b"content"), &when).await;
+                assert_eq!(deleted_ids(&s).await, ids[1..], "{when}");
+                // Every file listed is kept: asked for, it goes back, or is
+                // left because its place is taken and is listed still.
+                assert_eq!(s.put_back(&[at_its_place(&ids[1])]).await.unwrap(), ids[1..], "{when}");
+                assert_eq!(deleted_ids(&s).await, ids[1..], "{when}");
+                holds(&s, TRIP, Some(b"content"), &when).await;
+                s.delete_kept(&[Path::new(TRIP)]).await.unwrap();
+                assert_eq!(s.deleted().await.unwrap().len(), 2, "{when}");
+            }
+        }
     }
 
     /// Replace keeps what it replaced, an edit no pass had packed among it, in
@@ -10030,6 +10389,156 @@ mod tests {
         a.replace_kept(Path::new("files/new.md"), b"new").await.unwrap();
         holds(&a, "files/new.md", Some(b"new"), "nothing replaced").await;
         assert!(a.deleted().await.unwrap().is_empty());
+    }
+
+    /// Stream `content` over what `expect` names at [`TRIP`]; whether it was
+    /// written.
+    async fn written_over(s: &TestStore, expect: &str, keep_replaced: bool, content: &[u8]) -> bool {
+        let mut sink = s.begin_stream(Path::new(TRIP)).await.unwrap().unwrap();
+        for piece in content.chunks(1_000_000) {
+            sink.push(piece).await.unwrap();
+        }
+        match sink.commit_over(expect, keep_replaced).await {
+            Ok(written) => {
+                assert_eq!(written, content_id_of(content));
+                true
+            }
+            Err(ObjectStorageError::NotTheContent(at)) => {
+                assert_eq!(at, TRIP);
+                false
+            }
+            Err(e) => panic!("{e}"),
+        }
+    }
+
+    /// **A write over the content its writer expects keeps what it replaced
+    /// where that is asked, and not where it is not**, whether that was loose
+    /// or packed and larger than one pack; and what was kept is put back.
+    #[tokio::test]
+    async fn a_write_over_the_content_expected_keeps_what_it_replaced_where_asked() {
+        let film = noise(crate::pack::PACK_SIZE + 3_000_000, 11);
+        for (packed, keep) in [(false, true), (true, true), (false, false), (true, false)] {
+            let when = format!("packed {packed}, kept {keep}");
+            let s = device("did:kel:zA");
+            s.put(Path::new(TRIP), b"before").await.unwrap();
+            if packed {
+                s.pack_loose().await.unwrap();
+            }
+            let before = s.content_id(Path::new(TRIP)).await.unwrap().unwrap();
+            assert_eq!(before, content_id_of(b"before"), "{when}");
+            assert!(written_over(&s, &before, keep, &film).await, "{when}");
+            holds(&s, TRIP, Some(&film), &when).await;
+            assert_eq!(s.content_id(Path::new(TRIP)).await.unwrap(), Some(content_id_of(&film)), "{when}");
+            let ids = deleted_ids(&s).await;
+            assert_eq!(ids.len(), usize::from(keep), "{when}");
+
+            // The next is over what this one wrote, and keeps nothing.
+            assert!(written_over(&s, &content_id_of(&film), false, b"after").await, "{when}");
+            holds(&s, TRIP, Some(b"after"), &when).await;
+            assert_eq!(deleted_ids(&s).await, ids, "{when}");
+
+            s.delete(Path::new(TRIP)).await.unwrap();
+            assert_eq!(s.content_id(Path::new(TRIP)).await.unwrap(), None, "{when}");
+            s.pack_loose().await.unwrap();
+            for id in &ids {
+                assert!(s.put_back(&[at_its_place(id)]).await.unwrap().is_empty());
+                holds(&s, TRIP, Some(b"before"), "put back").await;
+            }
+        }
+    }
+
+    /// **A write over one content writes nothing where that is not what is
+    /// there**: another put or stream landed, the file was deleted, none was
+    /// ever there, or a conflict is held there, whether a file is shown or not.
+    #[tokio::test]
+    async fn a_write_over_one_content_writes_nothing_where_other_content_is() {
+        let path = Path::new(TRIP);
+        let first = content_id_of(b"first");
+        for landed in ["a put", "a packed put", "a stream", "a delete", "a kept delete", "nothing ever"] {
+            let s = device("did:kel:zA");
+            if landed != "nothing ever" {
+                s.put(path, b"first").await.unwrap();
+                s.pack_loose().await.unwrap();
+            }
+            let left: Option<&[u8]> = match landed {
+                "a put" | "a packed put" => {
+                    s.put(path, b"theirs").await.unwrap();
+                    if landed == "a packed put" {
+                        s.pack_loose().await.unwrap();
+                    }
+                    Some(b"theirs")
+                }
+                "a stream" => {
+                    let mut other = s.begin_stream(path).await.unwrap().unwrap();
+                    other.push(b"theirs").await.unwrap();
+                    other.commit().await.unwrap();
+                    Some(b"theirs")
+                }
+                "a delete" => {
+                    s.delete(path).await.unwrap();
+                    None
+                }
+                "a kept delete" => {
+                    s.delete_kept(&[path]).await.unwrap();
+                    None
+                }
+                _ => None,
+            };
+            let kept = deleted_ids(&s).await;
+            for keep in [true, false] {
+                assert!(!written_over(&s, &first, keep, b"saved").await, "{landed}");
+            }
+            s.pack_loose().await.unwrap();
+            holds(&s, TRIP, left, landed).await;
+            assert_eq!(deleted_ids(&s).await, kept, "{landed}");
+        }
+
+        // Two devices write over one file apart: one is shown and both are held.
+        let (a, b) = (device("did:kel:zA"), device("did:kel:zB"));
+        let drive = MemoryObjectStorage::new();
+        write_packed(&a, TRIP, b"first").await;
+        settle(&drive, &a, &b).await;
+        write_packed(&a, TRIP, b"from a").await;
+        write_packed(&b, TRIP, b"from b").await;
+        settle(&drive, &a, &b).await;
+        let held = a.retained_conflicts().await.unwrap();
+        assert!(held.contains_key(TRIP));
+        let shown = a.get(path).await.unwrap();
+        for content in [b"saved".as_slice(), &shown] {
+            assert!(!written_over(&a, &content_id_of(&shown), true, content).await, "a conflict is held");
+        }
+        holds(&a, TRIP, Some(&shown), "a conflict is held").await;
+        assert_eq!(a.retained_conflicts().await.unwrap(), held);
+        assert!(deleted_ids(&a).await.is_empty());
+    }
+
+    /// **The bytes already there are written over nothing**: no commit is made,
+    /// no pack is written and nothing is kept, whatever was expected.
+    #[tokio::test]
+    async fn a_write_of_the_bytes_already_there_writes_and_keeps_nothing() {
+        let s = device("did:kel:zA");
+        write_packed(&s, TRIP, b"first").await;
+        let (generation, _) = s.manifest().await.unwrap().unwrap();
+        let packs = content_packs(&s).await;
+        for expect in [content_id_of(b"first"), content_id_of(b"another")] {
+            assert!(written_over(&s, &expect, true, b"first").await);
+            assert_eq!(s.base().await.unwrap().0, generation, "it committed");
+            assert_eq!(content_packs(&s).await, packs, "it wrote a pack");
+            assert!(deleted_ids(&s).await.is_empty());
+        }
+    }
+
+    /// Of two writes over one content at once, one lands, and the other is
+    /// answered that the content is no longer there.
+    #[tokio::test]
+    async fn of_two_writes_over_one_content_one_lands() {
+        let s = device("did:kel:zA");
+        write_packed(&s, TRIP, b"first").await;
+        let first = content_id_of(b"first");
+        let (a, b) = tokio::join!(written_over(&s, &first, true, b"a"), written_over(&s, &first, true, b"b"));
+        assert!(a != b, "a: {a}, b: {b}");
+        holds(&s, TRIP, Some(if a { b"a" } else { b"b" }), "of two at once").await;
+        assert_eq!(deleted_ids(&s).await.len(), 1);
     }
 
     /// Replacing a file that keeps versions is its delete and a write: the

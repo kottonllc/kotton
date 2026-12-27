@@ -66,8 +66,9 @@ impl NotShown {
 /// The end of the name a copy has until it is whole.
 const PART: &str = ".kotton-part";
 
-/// The most bytes one name in a folder may be, on every system Kotton runs on.
-const NAME_MAX: usize = 255;
+/// The most one name in a folder may be, on every system Kotton runs on, as [`length`] counts it. It
+/// is what the person is shown of a name, so that each name a copy is written under is shown whole.
+const NAME_MAX: usize = CopiesAsked::NAME_CHARS;
 
 /// How many numbers are tried for a name that is taken.
 const NUMBERS: u32 = 10_000;

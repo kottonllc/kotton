@@ -42,6 +42,10 @@ pub enum ObjectStorageError {
     #[error("I/O error: {0}")]
     IoError(String),
 
+    /// What is at the key is not the content the write was to replace
+    #[error("Not the content expected: {0}")]
+    NotTheContent(String),
+
     /// Invalid object key
     #[error("Invalid key: {0}")]
     InvalidKey(String),
@@ -508,6 +512,20 @@ pub trait ObjectSink: Send {
     /// [`commit`](Self::commit) only where nothing is at the key, as
     /// [`SealedObjectAccess::put_new`] writes only there.
     async fn commit_new(&mut self) -> ObjectStorageResult<()>;
+
+    /// [`commit`](Self::commit) only where the content at the key is `expect`,
+    /// by its content id ([`SealedObjectAccess::content_id`]), and answer the
+    /// content id of what is there after.
+    ///
+    /// `NotTheContent`, and nothing written, where other content is there, or
+    /// none, or a conflict is held there. No put, delete or commit on this
+    /// device can land between the look and the write. Where the object is the
+    /// content already there, nothing is written and nothing kept, whatever
+    /// `expect` says.
+    ///
+    /// With `keep_replaced`, what it replaces is kept as
+    /// [`SealedObjectAccess::replace_kept`] keeps it, in the same step.
+    async fn commit_over(&mut self, expect: &str, keep_replaced: bool) -> ObjectStorageResult<String>;
 }
 
 /// Access to objects as **sealed, self-contained blobs** — the bytes as they
@@ -904,6 +922,18 @@ pub trait SealedObjectAccess: ObjectStorage {
             Ok(_) => Err(ObjectStorageError::AlreadyExists(key.to_string_lossy().into_owned())),
             Err(e) => Err(e),
         }
+    }
+
+    /// The content id of what is at `key`: the same for the same bytes, and
+    /// what [`ObjectSink::commit_over`] is told to expect. `None` where no file
+    /// is. A file not yet packed is opened whole to name it.
+    ///
+    /// The default refuses: such a store names no content.
+    async fn content_id(&self, key: &Path) -> ObjectStorageResult<Option<String>> {
+        Err(ObjectStorageError::BackendError(format!(
+            "{} is in a store that names no content",
+            key.to_string_lossy()
+        )))
     }
 
     /// The files deleted and still kept, newest first. Empty from a store that

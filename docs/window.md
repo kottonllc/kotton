@@ -188,12 +188,13 @@ names files under a directory the app was granted, for reading at least. The dae
 compositor open the computer's own dialog over the app's window, and the folder the person picks
 there is the authority to write: beneath it, for that one transfer. The app is told how many files
 were copied and which were left out and why, by its own names for them, and never where they went.
-The person is told how many files are saved and the names of the first three, in the order the app
-named them: `PickRaise` carries both, the names without their folders and each cut to 64 characters.
-`kuid` draws them on a card of its own beside the dialog, which is not given them.
-So an app that asks for more than three chooses which are named. They are from the daemon's own record of the ask,
-every path of which it held to the grant, and a character that would hide or turn the text is
-replaced. So nothing of a person's is written in the clear without their being told how much.
+The person is shown the name of every file, in the order the app named them, on a card `kuid` draws
+before the computer's dialog opens; the dialog's title carries only how many. `PickRaise` carries the
+count and every name, each without its folder. A name is cut past 255 characters, which is the longest
+a copy is written under, and an ask for the most files one may name is one frame with room to spare.
+The names are from the daemon's own record of the ask, every path of which it held to the grant. In
+each, a character that draws nothing or reorders the text is replaced by U+FFFD, and so is every
+separator but the space, and a run of spaces is one. So nothing of a person's is written in the clear without their being told what.
 The path goes from the compositor to the daemon and no further: no frame to a runner has it, no
 line of the log does, and the daemon keeps no record of it. This holds the clause *never weaken
 capability confinement*.
