@@ -74,6 +74,22 @@ pub(crate) async fn create_user(
     answered
 }
 
+/// The folders a new identity's tree starts with. They are the person's from then on, to
+/// rename or delete, and nothing else knows these names.
+const FIRST_FOLDERS: [&str; 2] = ["Documents", "Photos"];
+
+/// Make [`FIRST_FOLDERS`], empty, at the root of a new person's tree. Called where an identity is
+/// created and nowhere else, so a device that joins or recovers makes none, and one the person
+/// deleted stays deleted. A folder that cannot be made is reported and does not unwind the
+/// identity: the person can make it themselves.
+async fn make_first_folders(store: &kotton_store::runtime::user::UserStore, user_id: &str) {
+    for folder in FIRST_FOLDERS {
+        if let Err(e) = store.create_dir(folder).await {
+            tracing::error!(%user_id, %folder, error = %e, "created the identity but not this folder of it");
+        }
+    }
+}
+
 /// [`create_user`]'s answer, its section held.
 #[allow(clippy::too_many_arguments)]
 async fn created_answer(
@@ -118,6 +134,7 @@ async fn created_answer(
                 },
                 None => None,
             };
+            make_first_folders(&user_rt, &user_id).await;
             users.insert(held, user_rt);
             #[cfg(test)]
             gates.at(crate::agent::custody_window::holds::CREATE_INSTALLED, &user_id).await;

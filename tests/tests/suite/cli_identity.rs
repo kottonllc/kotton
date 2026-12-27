@@ -1251,6 +1251,68 @@ async fn a_joined_device_makes_no_words_and_the_words_made_before_it_joined_reco
     clean.holds_her_things("the words made before the join", &recovered).await;
 }
 
+/// What is at the root of alice's tree on `env`'s device, by name, and whether it is a folder.
+async fn at_the_root(env: &TestEnv) -> Vec<(String, bool)> {
+    let store = env.daemon.users().get(USER).expect("alice is resident");
+    let mut listed: Vec<_> =
+        store.list_children("/").await.expect("the root lists").into_iter().map(|c| (c.name, c.is_dir)).collect();
+    listed.sort();
+    listed
+}
+
+/// **A new identity starts with two empty folders, `Documents` and `Photos`, and one the person
+/// deletes stays deleted**: after the device is locked as a restart leaves it, and unlocked.
+#[tokio::test]
+async fn a_new_identity_has_two_folders_and_a_deleted_one_does_not_return() {
+    let (mut env, _cli) = ready().await;
+    let folder = |name: &str| (name.to_string(), true);
+    assert_eq!(at_the_root(&env).await, [folder("Documents"), folder("Photos")]);
+    let store = env.daemon.users().get(USER).expect("alice is resident");
+    for name in ["Documents", "Photos"] {
+        assert!(store.list_children(name).await.expect("it lists").is_empty(), "{name} is not empty");
+    }
+
+    store.delete_dir("Documents").await.expect("the person deletes it");
+    drop(store);
+    for again in ["the first", "the second"] {
+        env.lock_as_a_restart_would(USER).await;
+        let opened = env.client.unlock_with_pin(USER, TEST_PASSPHRASE).await.expect("unlock");
+        assert_eq!(opened, kotton::PinUnlock::Unlocked);
+        assert_eq!(at_the_root(&env).await, [folder("Photos")], "after {again} unlock");
+    }
+}
+
+/// **A device that joins an identity, or recovers it, makes no folder.** Alice deleted both of
+/// hers before the second device joined, so one that is there on it, or on the machine her words
+/// recover, was made by the join or the recovery. Her other things are there on both.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_join_and_a_recovery_make_no_folder() {
+    let (hers, _vault) = alice_and_her_vault(false).await;
+    let store = hers.env.daemon.users().get(USER).expect("alice is resident");
+    for name in ["Documents", "Photos"] {
+        store.delete_dir(name).await.expect("the person deletes it");
+    }
+    let theirs = at_the_root(&hers.env).await;
+    assert_eq!(theirs, [("notes.txt".into(), false), ("papers".into(), true), ("photo.bin".into(), false)]);
+    let synced = hers.cli.run(&["sync", "--user", USER]);
+    assert!(synced.status.success(), "`kotton sync` failed.\n{}", said(&synced));
+    let words = hers.adds_words();
+
+    let joined = joins_from(&hers).await;
+    let made = at_the_root(&joined.env).await;
+    assert!(made.iter().all(|entry| theirs.contains(entry)), "the join made a folder: {made:?}");
+    let synced = joined.cli.run(&["sync", "--user", USER]);
+    assert!(synced.status.success(), "the joined device's sync.\n{}", said(&synced));
+    assert_eq!(at_the_root(&joined.env).await, theirs, "the joined device");
+    drop((hers, joined));
+
+    let clean = Machine::clean().await;
+    let recovered = clean.recovers_with(&words);
+    assert!(recovered.ok, "the words did not recover.\n{recovered}");
+    clean.holds_her_things("a recovery", &recovered).await;
+    assert_eq!(at_the_root(&clean.env).await, theirs, "the recovered device");
+}
+
 /// A joined device of alice's as a recovery finds it, for a case to compare: her key log, her
 /// sealed copy and the device's registry as bytes, her recovery copies, the nodes she pairs
 /// there and the drives recorded there.
