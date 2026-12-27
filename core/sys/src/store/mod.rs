@@ -771,7 +771,8 @@ pub trait SealedObjectAccess: ObjectStorage {
     /// `key` as an ordinary new version, so the resolution enters the log as a
     /// write naming what it superseded. Another device replaying sees a decision
     /// rather than a reversal it cannot account for. `None` keeps the current
-    /// version and simply releases the rest.
+    /// version. Each version released is logged too, as the contents shown
+    /// written again out of it, so the choice holds on every device.
     ///
     /// This is what bounds R3's cost. Retention holds a losing write until
     /// somebody chooses, and without a way to choose it holds forever — the same
