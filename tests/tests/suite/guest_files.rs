@@ -26,7 +26,7 @@ use std::time::Duration;
 use base64::prelude::{Engine as _, BASE64_STANDARD};
 use kotton_wire::ipc::SecretText;
 use kotton_wire::{CompositorEvent, PromptAnswer, SurfaceHandle};
-use serde_json::Value;
+use serde_json::{json, Value};
 
 use crate::common::cli::{said, Cli};
 use crate::common::window::{put_a_desk_at, Window};
@@ -68,7 +68,13 @@ fn probe() -> (String, Vec<u8>) {
 /// `kotton keep`, and the probe installed with their approval to read one. The probe's id is
 /// the second of the pair.
 async fn a_person_who_keeps_two_folders() -> (TestEnv, String) {
+    a_person_whose_probe_asks(|manifest| manifest).await
+}
+
+/// [`a_person_who_keeps_two_folders`], with the probe's manifest as `asks` makes it.
+async fn a_person_whose_probe_asks(asks: impl Fn(String) -> String) -> (TestEnv, String) {
     let (manifest, wasm) = probe();
+    let manifest = asks(manifest);
     let mut env = TestEnv::spawn_with_real_runner().await;
     env.client.create_user(USER, TEST_PASSPHRASE).await.expect("create_user");
     let cli = Cli::for_env(&env);
@@ -154,6 +160,92 @@ async fn an_app_reads_no_file_outside_the_folder_it_was_granted() {
         assert!(report["reads"][i].get("bytes").is_none(), "{report}");
     }
     assert_eq!(report["reads"][3]["bytes"], serde_json::json!(NESTED_BYTES), "{report}");
+}
+
+/// Launch the probe to do each of `acts`, and return what each answered.
+async fn asked_to_do(env: &mut TestEnv, app_id: &str, acts: &[(&str, &str)]) -> Vec<Value> {
+    let args = acts.iter().map(|(act, name)| (act.to_string(), name.to_string())).collect();
+    let launched = env.client.app_launch(app_id, args).await.expect("the probe launches");
+    let patch = launched.patches.first().expect("the probe commits its report as it launches");
+    let report: Value = serde_json::from_slice(&patch[1..]).expect("the report is JSON after its format byte");
+    let answered = report["acts"].as_array().unwrap_or_else(|| panic!("nothing was done: {report}")).clone();
+    assert_eq!(answered.len(), acts.len(), "{report}");
+    answered
+}
+
+/// **An app the person gave their whole tree deletes a folder, lists what was deleted, and puts
+/// it back**, through the real runner: at its place, beside what is there now, and never over it.
+/// What cannot go back is left and named, and the rest go.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_app_given_the_whole_tree_puts_back_what_it_deleted() {
+    let (mut env, app_id) = a_person_whose_probe_asks(|manifest| {
+        let folder = r#""files.read" = ["/Notebook"]"#;
+        assert!(manifest.contains(folder), "{manifest}");
+        manifest.replace(folder, "\"files.read\" = [\"/\"]\n\"files.write\" = [\"/\"]")
+    })
+    .await;
+    let (note, nested, secret) =
+        (format!("{GRANTED}/{NOTE}"), format!("{GRANTED}/{NESTED}"), format!("{UNGRANTED}/{SECRET}"));
+    let beside = format!("{note}>today 2.txt");
+    let one_unknown = format!("{nested}|del-none|{note}");
+    let one_taken = format!("{note}|{nested}");
+    let did = asked_to_do(
+        &mut env,
+        &app_id,
+        &[
+            ("delete-dir", GRANTED),
+            ("deleted", ""),
+            ("put-back", &one_unknown),
+            ("replace", &note),
+            ("delete", &nested),
+            ("put-back", &one_taken),
+            ("put-back", &beside),
+            ("delete", &secret),
+            ("delete-now", &secret),
+            ("delete-now", &secret),
+            ("put-back", &secret),
+            ("deleted", ""),
+        ],
+    )
+    .await;
+    assert!(did.iter().all(|act| act.get("error").is_none()), "{did:?}");
+    let left: Vec<&Value> = did.iter().filter_map(|act| act.get("left")).collect();
+    assert_eq!(left, [&json!(["del-none"]), &json!([note]), &json!([]), &json!([secret])], "{did:?}");
+    let mut listed: Vec<&str> = did[1]["names"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+    listed.sort_unstable();
+    assert_eq!(listed, [nested.as_str(), note.as_str()]);
+    assert_eq!(did[11]["names"], json!([]), "{did:?}");
+
+    for (path, bytes) in [
+        (nested, NESTED_BYTES.to_vec()),
+        (note, b"replaced".to_vec()),
+        (format!("{GRANTED}/today 2.txt"), note_bytes()),
+    ] {
+        let own = env.client.read_file(USER, &format!("/{path}")).await.expect("the person's own read");
+        assert_eq!(own, bytes, "{path}");
+    }
+    env.client.read_file(USER, &format!("/{secret}")).await.expect_err("a file let go of was read");
+}
+
+/// **An app granted a folder is told nothing of what was deleted**, a file it deleted from that
+/// folder itself among it: the three calls answer the same refusal before the delete and after.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_app_granted_a_folder_is_told_nothing_of_what_was_deleted() {
+    let (mut env, app_id) = a_person_whose_probe_asks(|manifest| {
+        format!("{manifest}\"files.write\" = [\"/{GRANTED}\"]\n")
+    })
+    .await;
+    let asks = [("deleted", ""), ("put-back", NESTED), ("delete-now", NESTED)];
+    let mut acts = asks.to_vec();
+    acts.push(("delete", NESTED));
+    acts.extend(asks);
+    let did = asked_to_do(&mut env, &app_id, &acts).await;
+    assert_eq!(did[3].get("error"), None, "its own file was not deleted: {did:?}");
+    for answer in &did[..3] {
+        let error = answer["error"].as_str().unwrap_or_else(|| panic!("it was answered: {answer}"));
+        assert!(error.starts_with("permission denied: "), "{error}");
+    }
+    assert_eq!(did[4..], did[..3]);
 }
 
 /// **The runner that read the file is confined by the kernel.** The daemon's confinement ends

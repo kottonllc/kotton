@@ -4612,6 +4612,11 @@ fn put_back_by_writing(base: &Manifest, next: &mut Manifest, path: &str) {
     }
 }
 
+/// Every folder `path` is in, nearest first.
+fn folders_above(path: &str) -> Vec<String> {
+    path.match_indices('/').rev().map(|(at, _)| path[..at].to_owned()).collect()
+}
+
 /// The content id `bytes` would have once packed — the same value
 /// [`FileEntry::content_id`] reports for them, computed without packing.
 ///
@@ -5194,8 +5199,11 @@ impl<S: LooseObjectSource + 'static> PackedObjectStorage<S> {
 
     async fn put_back_at(&self, back: &[PutBack], now: u64) -> ObjectStorageResult<Vec<String>> {
         let _writing = self.writing().await;
-        let asked: BTreeMap<&str, Option<String>> =
-            back.iter().map(|b| (b.id.as_str(), b.to.as_deref().map(Self::canon))).collect();
+        // A file asked for twice goes where it was first asked for.
+        let mut asked: BTreeMap<&str, Option<String>> = BTreeMap::new();
+        for b in back {
+            asked.entry(&b.id).or_insert_with(|| b.to.as_deref().map(Self::canon));
+        }
         // Where each file goes, of those kept.
         let places = |manifest: &Manifest| -> ObjectStorageResult<BTreeMap<String, (String, String)>> {
             let mut places = BTreeMap::new();
@@ -5215,7 +5223,9 @@ impl<S: LooseObjectSource + 'static> PackedObjectStorage<S> {
             Ok(places)
         };
         let targets: Vec<String> = places(&self.base().await?.2)?.into_values().map(|(_, to)| to).collect();
-        self.settle(&targets).await?;
+        let mut settled: BTreeSet<String> = targets.iter().cloned().collect();
+        settled.extend(targets.iter().flat_map(|to| folders_above(to)));
+        self.settle(&settled).await?;
 
         // No put lands during the look at each place. One that lands after it
         // is a write made after, and stands over the file put back.
@@ -5247,11 +5257,22 @@ impl<S: LooseObjectSource + 'static> PackedObjectStorage<S> {
                     left.push(id);
                     continue;
                 };
-                if change.next.files.contains_key(to) || tombs.deleted.contains_key(to) || taken.contains(to) {
+                // What the others of this call put back is in `next`, and is
+                // there as much as what the base held.
+                let beneath = format!("{to}/");
+                let files = &change.next.files;
+                let is_folder = files
+                    .range(beneath.clone()..)
+                    .take_while(|(path, _)| path.starts_with(&beneath))
+                    .any(|(path, _)| !tombs.deleted.contains_key(path));
+                let in_a_file = folders_above(to).iter().any(|folder| files.contains_key(folder));
+                let is_taken = files.contains_key(to) || tombs.deleted.contains_key(to) || taken.contains(to);
+                if is_taken || is_folder || in_a_file {
                     left.push(id);
                     continue;
                 }
                 let Some(kept) = change.next.take_deleted(path, &id) else {
+                    left.push(id);
                     continue;
                 };
                 let chunks = self.reused(&base, &kept.entry, &mut writer).await?;
@@ -9514,6 +9535,22 @@ mod tests {
             assert_eq!(s.put_back(&[at_its_place(&ids[0])]).await.unwrap(), ids);
             holds(&s, TRIP, Some(b"second"), "left").await;
             assert_eq!(deleted_ids(&s).await, ids);
+            // What was asked for with it goes back, in one commit.
+            let free = ["files/free", "files/notes/free"];
+            for key in free {
+                s.put(Path::new(key), key.as_bytes()).await.unwrap();
+            }
+            s.delete_kept(&free.map(Path::new)).await.unwrap();
+            let mut back: Vec<PutBack> = deleted_ids(&s).await.iter().map(|id| at_its_place(id)).collect();
+            back.push(at_its_place("del-none"));
+            let before = s.manifest().await.unwrap().unwrap().0;
+            assert_eq!(s.put_back(&back).await.unwrap(), [ids[0].as_str(), "del-none"]);
+            assert_eq!(s.manifest().await.unwrap().unwrap().0, before + 1);
+            for key in free {
+                holds(&s, key, Some(key.as_bytes()), "asked for beside one that was left").await;
+            }
+            holds(&s, TRIP, Some(b"second"), "left").await;
+            assert_eq!(deleted_ids(&s).await, ids);
 
             let to = |key: &str| [PutBack { id: ids[0].clone(), to: Some(key.into()) }];
             assert!(matches!(
@@ -10341,6 +10378,46 @@ mod tests {
             assert_eq!(deleted_ids(&s).await, ids);
             holds(&s, TRIP, None, "a folder is there").await;
             holds(&s, inside, Some(b"inside"), "left").await;
+        }
+    }
+
+    /// Of two files asked for in one call where only one can be, the first asked
+    /// for goes back and the other is left: both at one place, or one at the
+    /// folder the other was in. Nor does a file go back into a folder that is a
+    /// file now, packed or loose. One asked for twice goes where it was first
+    /// asked for, and is not said to be left.
+    #[tokio::test]
+    async fn of_two_put_back_at_one_place_the_first_lands() {
+        let inside = format!("{TRIP}/a");
+        for other in [TRIP, &inside] {
+            for first in [0, 1] {
+                let s = logging_store();
+                for (key, content) in [(TRIP, b"one"), (other, b"two")] {
+                    s.put(Path::new(key), content).await.unwrap();
+                    s.delete_kept(&[Path::new(key)]).await.unwrap();
+                }
+                let mut back: Vec<PutBack> = deleted_ids(&s).await.iter().map(|id| at_its_place(id)).collect();
+                back.rotate_left(first);
+                assert_eq!(s.put_back(&back).await.unwrap(), [back[1].id.as_str()], "{other} {first}");
+                assert_eq!(deleted_ids(&s).await, [back[1].id.as_str()]);
+            }
+        }
+        for packed in [true, false] {
+            let s = logging_store();
+            s.put(Path::new(&inside), b"inside").await.unwrap();
+            s.delete_kept(&[Path::new(&inside)]).await.unwrap();
+            s.put(Path::new(TRIP), b"a file now").await.unwrap();
+            if packed {
+                s.pack_loose().await.unwrap();
+            }
+            let ids = deleted_ids(&s).await;
+            assert_eq!(s.put_back(&[at_its_place(&ids[0])]).await.unwrap(), ids);
+            holds(&s, TRIP, Some(b"a file now"), "left").await;
+
+            s.delete_kept(&[Path::new(TRIP)]).await.unwrap();
+            let again = PutBack { id: ids[0].clone(), to: Some(format!("{TRIP}/b").into()) };
+            assert!(s.put_back(&[at_its_place(&ids[0]), again]).await.unwrap().is_empty());
+            holds(&s, &inside, Some(b"inside"), "asked for twice").await;
         }
     }
 

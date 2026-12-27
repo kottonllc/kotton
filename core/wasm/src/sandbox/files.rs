@@ -3,15 +3,15 @@
 
 use std::sync::Arc;
 
-use kotton_schemas::{to_object_key, CapabilityKind, CapabilityTarget};
-use kotton_wire::runner::RunnerPathKind;
+use kotton_schemas::{is_one_name, to_object_key, CapabilityKind, CapabilityTarget};
+use kotton_wire::runner::{RunnerPathKind, RunnerPutBackAsk};
 use wasmtime::component::Resource;
 
-use super::kotton::app::files::{DirEntry, Host, HostDirectory};
+use super::kotton::app::files::{DeletedEntry, DirEntry, Host, HostDirectory, PutBackAsk};
 use super::AppState;
 use crate::file_port::FilePort;
 use crate::limits::{
-    over_listing, over_names, over_path, over_read, LISTING_MAX, PATH_MAX, READ_MAX,
+    over_ids, over_listing, over_names, over_path, over_read, LISTING_MAX, PATH_MAX, READ_MAX,
 };
 
 /// A directory an app holds, made from a grant the host checked.
@@ -82,6 +82,33 @@ impl DirHandle {
             return Err(format!("permission denied: '{}' is read-only", self.label));
         }
         self.resolve(name)
+    }
+
+    /// Refuse unless this handle reads the person's whole tree. What was deleted from a folder
+    /// is no longer in it, so a handle on the folder does not reach it.
+    fn to_list_deleted(&self) -> Result<(), String> {
+        if self.root == "/" && self.only.is_none() && self.readable {
+            return Ok(());
+        }
+        Err(format!(
+            "permission denied: '{}' is not all of the person's files, to read",
+            self.label
+        ))
+    }
+
+    /// Refuse unless this handle reads and writes the person's whole tree, and `files` are no
+    /// more than one call may name.
+    fn to_change_deleted(&self, files: usize) -> Result<(), String> {
+        if self.to_list_deleted().is_err() || !self.writable {
+            return Err(format!(
+                "permission denied: '{}' is not all of the person's files, to read and to write",
+                self.label
+            ));
+        }
+        if files > LISTING_MAX as usize {
+            return Err(over_ids());
+        }
+        Ok(())
     }
 }
 
@@ -230,6 +257,21 @@ impl HostDirectory for AppState {
             .map_err(|e| failed("write", &path, &[], e))
     }
 
+    async fn replace_file(
+        &mut self,
+        this: Resource<DirHandle>,
+        path: String,
+        data: Vec<u8>,
+    ) -> Result<(), String> {
+        let handle = self.directory(&this)?;
+        let at = handle.to_write(&path)?;
+        handle
+            .port
+            .replace(at, data)
+            .await
+            .map_err(|e| failed("replace-file", &path, &[], e))
+    }
+
     async fn delete_file(&mut self, this: Resource<DirHandle>, path: String) -> Result<(), String> {
         let handle = self.directory(&this)?;
         let at = handle.to_write(&path)?;
@@ -238,6 +280,23 @@ impl HostDirectory for AppState {
             .delete(at)
             .await
             .map_err(|e| failed("delete-file", &path, &["not found"], e))
+    }
+
+    async fn delete_dir(&mut self, this: Resource<DirHandle>, path: String) -> Result<(), String> {
+        let handle = self.directory(&this)?;
+        let at = handle.to_write(&path)?;
+        // What was granted is a file, or is the folder itself, and neither is a folder in it.
+        if handle.only.is_some() || at == handle.root {
+            return Err(format!(
+                "permission denied: '{}' is not a folder inside what was granted",
+                handle.label
+            ));
+        }
+        handle
+            .port
+            .delete_dir(at)
+            .await
+            .map_err(|e| failed("delete-dir", &path, &["not found"], e))
     }
 
     async fn create_dir(&mut self, this: Resource<DirHandle>, path: String) -> Result<(), String> {
@@ -311,6 +370,88 @@ impl HostDirectory for AppState {
                 return Ok(entries);
             }
         }
+    }
+
+    async fn list_deleted(
+        &mut self,
+        this: Resource<DirHandle>,
+        after: Option<String>,
+        limit: u32,
+    ) -> Result<Vec<DeletedEntry>, String> {
+        let handle = self.directory(&this)?;
+        handle.to_list_deleted()?;
+        if limit == 0 || limit > LISTING_MAX {
+            return Err(over_listing());
+        }
+        let mut after = after;
+        // As many pages as it takes, as for `list_entries`.
+        let mut entries: Vec<DeletedEntry> = Vec::new();
+        let mut names = 0;
+        loop {
+            let left = limit - entries.len() as u32;
+            let page = handle
+                .port
+                .list_deleted(after, left)
+                .await
+                .map_err(|e| failed("list-deleted", "", &["not found"], e))?;
+            after = page.entries.last().map(|file| file.id.clone());
+            for file in page.entries.into_iter().take(left as usize) {
+                names += file.name.len();
+                if names > READ_MAX {
+                    return Err(over_names());
+                }
+                entries.push(DeletedEntry {
+                    id: file.id,
+                    name: file.name,
+                    size: file.size,
+                    deleted: file.deleted,
+                    expires: file.expires,
+                });
+            }
+            if !page.more || after.is_none() || entries.len() == limit as usize {
+                return Ok(entries);
+            }
+        }
+    }
+
+    async fn put_back(
+        &mut self,
+        this: Resource<DirHandle>,
+        asks: Vec<PutBackAsk>,
+    ) -> Result<Vec<String>, String> {
+        let handle = self.directory(&this)?;
+        handle.to_change_deleted(asks.len())?;
+        for name in asks.iter().filter_map(|ask| ask.other_name.as_ref()) {
+            if name.len() > PATH_MAX {
+                return Err(over_path());
+            }
+            if !is_one_name(name) {
+                return Err("'other-name' is not one name in a folder".into());
+            }
+        }
+        let asks = asks
+            .into_iter()
+            .map(|ask| RunnerPutBackAsk { id: ask.id, other_name: ask.other_name })
+            .collect();
+        handle
+            .port
+            .put_back(asks)
+            .await
+            .map_err(|e| failed("put-back", "", &[], e))
+    }
+
+    async fn delete_now(
+        &mut self,
+        this: Resource<DirHandle>,
+        ids: Vec<String>,
+    ) -> Result<(), String> {
+        let handle = self.directory(&this)?;
+        handle.to_change_deleted(ids.len())?;
+        handle
+            .port
+            .delete_now(ids)
+            .await
+            .map_err(|e| failed("delete-now", "", &[], e))
     }
 
     async fn drop(&mut self, this: Resource<DirHandle>) -> wasmtime::Result<()> {

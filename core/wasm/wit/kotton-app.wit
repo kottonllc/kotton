@@ -38,6 +38,32 @@ interface files {
     modified: option<u64>,
   }
 
+  /// A file that was deleted and is still kept.
+  record deleted-entry {
+    /// What `put-back` and `delete-now` name it by. The same on every device of
+    /// the person's.
+    id: string,
+    /// Where it was, relative to this handle's root.
+    name: string,
+    /// Length in bytes.
+    size: u64,
+    /// When it was deleted, in seconds since the Unix epoch.
+    deleted: u64,
+    /// When this device lets it go for good if nothing is done, in seconds since
+    /// the Unix epoch.
+    expires: u64,
+  }
+
+  /// One deleted file to put back.
+  record put-back-ask {
+    /// The `id` that `list-deleted` gave.
+    id: string,
+    /// The name to put it back under, in the folder it was in, which is how it is
+    /// kept beside a file now at its place. One name, with no separator in it.
+    /// Without it, the file goes back where it was.
+    other-name: option<string>,
+  }
+
   /// A rooted subtree this app may address.
   ///
   /// The host mints it from a grant and there is no constructor here: the
@@ -51,7 +77,7 @@ interface files {
 
     /// Whether this handle carries write authority.
     ///
-    /// A read-only handle rejects `write`, `delete-file` and `create-dir` with
+    /// A read-only handle rejects every call that changes something with
     /// `err("permission denied: ...")`. Ask before offering a save button.
     writable: func() -> bool;
 
@@ -62,11 +88,22 @@ interface files {
     /// comes back short. `length` is at most 4194304 (4 MiB).
     read: func(path: string, offset: u64, length: u32) -> result<list<u8>, string>;
 
-    /// Create or overwrite a file. One call carries the whole of it.
+    /// Create or overwrite a file. One call carries the whole of it. What was
+    /// there is not kept as a deleted file: `replace-file` keeps it.
     write: func(path: string, data: list<u8>) -> result<_, string>;
 
-    /// Delete a file. `err("not found")` if no file was there.
+    /// `write`, and keep the file that was there as `delete-file` keeps one, in
+    /// one step. With no file there it is `write`.
+    replace-file: func(path: string, data: list<u8>) -> result<_, string>;
+
+    /// Delete a file. It leaves the tree and is kept for thirty days, where the
+    /// person can put it back. `err("not found")` if no file was there.
     delete-file: func(path: string) -> result<_, string>;
+
+    /// Delete a folder and everything in it, in one step, each file kept as
+    /// `delete-file` keeps one. `err("not found")` if no folder was there, and
+    /// `err("permission denied: ...")` for the root of a handle.
+    delete-dir: func(path: string) -> result<_, string>;
 
     /// Make an empty folder, and any missing parents.
     ///
@@ -85,6 +122,35 @@ interface files {
     /// the folder changes gives no entry twice, and can miss a name made at or
     /// before the one last returned.
     list-entries: func(path: string, after: option<string>, limit: u32) -> result<list<dir-entry>, string>;
+
+    /// List at most `limit` of the files deleted from the person's tree and
+    /// still kept, newest first. A folder is listed as the files that were in it.
+    ///
+    /// With `after`, an `id` this list gave, the list starts after it, and is
+    /// `err("not found")` if that file is no longer kept. A list shorter than
+    /// `limit` is the last. `limit` and the names of one list are bounded as they
+    /// are for `list-entries`.
+    ///
+    /// Answered only by a handle that reads the person's whole tree, and
+    /// `put-back` and `delete-now` only by one that reads and writes it. Any other
+    /// answers `err("permission denied: ...")`, whatever was deleted.
+    list-deleted: func(after: option<string>, limit: u32) -> result<list<deleted-entry>, string>;
+
+    /// Put deleted files back, in one step, each where it was or under its
+    /// `other-name` in that folder. At most 1024 asks, and an empty list does
+    /// nothing.
+    ///
+    /// Answers the ids of the files it left deleted, in the order asked, and puts
+    /// the rest back. One is left where its place is taken, by a file or a folder
+    /// there, a file where its folder was, or an ask before it; and where it is no
+    /// longer kept. An id asked twice is asked once, as it was first. On an `err`,
+    /// which is a refusal of the call, none is put back.
+    put-back: func(asks: list<put-back-ask>) -> result<list<string>, string>;
+
+    /// Delete deleted files for good, now, in one step. There is no way back. At
+    /// most 1024 ids, and an empty list does nothing. An id that is no longer kept
+    /// is passed over, so asking twice is not an error.
+    delete-now: func(ids: list<string>) -> result<_, string>;
   }
 
   /// The roots this app holds, one handle each. Empty means the app was granted

@@ -26,7 +26,9 @@ use kotton_diag::service::EventBus;
 use kotton_schemas::{AppManifest, ApprovedCapabilities};
 use kotton_sys::secret::{SecretsResult, SecretsStore};
 use kotton_wire::ipc::UserResponse;
-use kotton_wire::runner::{RootsUnread, RunnerDirEntry, RunnerPathKind, RunnerRoot};
+use kotton_wire::runner::{
+    RootsUnread, RunnerDeletedEntry, RunnerDirEntry, RunnerPathKind, RunnerPutBackAsk, RunnerRoot,
+};
 use kotton_wire::{HostWindow, SurfaceHandle, SurfaceSpec};
 use serde_json::Value;
 use sqlx::SqlitePool;
@@ -127,6 +129,23 @@ impl PersonalTree for Files {
     async fn list(&self, path: &str, _: Option<&str>, _: usize) -> Result<Vec<RunnerDirEntry>, String> {
         self.asked(path);
         Err("this tree lists nothing".to_owned())
+    }
+    async fn replace(&self, path: &str, _: &[u8]) -> Result<(), String> {
+        self.asked(path);
+        Err("this tree is only read".to_owned())
+    }
+    async fn delete_dir(&self, path: &str) -> Result<(), String> {
+        self.asked(path);
+        Err("this tree is only read".to_owned())
+    }
+    async fn deleted(&self) -> Result<Vec<RunnerDeletedEntry>, String> {
+        Err("this tree lists nothing".to_owned())
+    }
+    async fn put_back(&self, _: &[RunnerPutBackAsk]) -> Result<Vec<String>, String> {
+        Err("this tree is only read".to_owned())
+    }
+    async fn delete_now(&self, _: &[String]) -> Result<(), String> {
+        Err("this tree is only read".to_owned())
     }
     async fn kind(&self, path: &str) -> Result<Option<RunnerPathKind>, String> {
         self.asked(path);
