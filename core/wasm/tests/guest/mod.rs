@@ -35,6 +35,23 @@ pub fn whole_world(name: &str) -> Vec<u8> {
     encode(module, &resolve, world)
 }
 
+/// [`whole_world`] of `app` as the contract was before `files` had `added`.
+#[allow(dead_code)] // `sandbox/tests.rs` builds this file too, and asks it of the linker.
+pub fn whole_app_without(added: &[&str]) -> Vec<u8> {
+    let (mut resolve, world) = world("app");
+    let (_, files) = resolve
+        .interfaces
+        .iter_mut()
+        .find(|(_, interface)| interface.name.as_deref() == Some("files"))
+        .unwrap();
+    for name in added {
+        let method = format!("[method]directory.{name}");
+        assert!(files.functions.shift_remove(&method).is_some(), "{name}");
+    }
+    let module = dummy_module(&resolve, world, ManglingAndAbi::Legacy(LiftLowerAbi::Sync));
+    encode(module, &resolve, world)
+}
+
 /// An app that tells the test what it was handed, by committing patches.
 ///
 /// - Launched, it commits `launched`. With launch arguments it runs `extra` on that word and
