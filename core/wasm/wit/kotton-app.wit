@@ -109,6 +109,10 @@ interface files {
     /// Of a move: whether the thing left the directory it was in. False for every other
     /// direction, and for a move that ended as a copy or copied nothing.
     removed: bool,
+    /// Between drives, the name the file or folder has in the folder it went to: its own, or the
+    /// `name (2)` it is beside what was there as. A name and no path. None where nothing of it is
+    /// there, and for every other direction.
+    kept-as: option<string>,
   }
 
   variant transfer-state {

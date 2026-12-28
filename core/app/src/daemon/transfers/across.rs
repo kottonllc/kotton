@@ -586,6 +586,12 @@ impl Mover<'_> {
         }
         tally.outcome.kept_both += u32::from(made.beside && !made.folders.is_empty());
         tally.outcome.removed = removed;
+        // Of a folder it is the folder's own, whatever came of the files in it.
+        let at = match (&holds.folders[..], &made.files[..]) {
+            ([], [Became::There { path, .. }]) => Some(path),
+            _ => made.folders.first(),
+        };
+        tally.outcome.kept_as = at.and_then(|path| path.rsplit('/').next()).map(str::to_owned);
         tally.outcome
     }
 }
@@ -829,6 +835,31 @@ mod tests {
             assert_eq!(counts(&open.outcome().await), (1, 1, 0, true));
             assert_eq!(desk.own.files.lock().unwrap()["/a.txt"], b"another's");
             assert_eq!(desk.own.files.lock().unwrap()["/a (2).txt"], b"mine");
+        }
+    }
+
+    /// **The app is told the name the thing has where it went**, its own or `name (2)`, and no more of where
+    /// that is. Where nothing of it is there, it is told none.
+    #[tokio::test]
+    async fn the_app_is_told_the_name_a_thing_was_kept_under() {
+        let taken = || holding(&[("/in/a.txt", b"theirs"), ("/in/trip/a", b"theirs too")]);
+        let free = || holding(&[("/in/else", b"theirs")]);
+        for removes in [false, true] {
+            for (there, thing, name) in [
+                (free(), "/trip", "trip"),
+                (taken(), "/trip", "trip (2)"),
+                (free(), "/a.txt", "a.txt"),
+                (taken(), "/a.txt", "a (2).txt"),
+            ] {
+                let from = holding(&[("/a.txt", b"mine"), ("/trip/a", b"one"), ("/trip/day/c", b"three")]);
+                let (desk, open) = between(from, there, all()).await;
+                assert_eq!(ran(&desk, &open, ask(thing, "/in", removes)).await.kept_as.as_deref(), Some(name), "{thing}, {removes}");
+            }
+        }
+        for thing in ["/a.txt", "/none"] {
+            let there = Tree { refuses: Some("/a.txt".into()), ..Default::default() };
+            let (desk, open) = between(holding(&[("/a.txt", b"mine")]), there, all()).await;
+            assert_eq!(ran(&desk, &open, ask(thing, "/", true)).await.kept_as, None, "{thing}");
         }
     }
 

@@ -179,7 +179,7 @@ each of the person's devices; it opens nothing, and it is given only where the p
 
 An app built against the contract before these calls, or before those that follow, loads as it did: the host links a function by
 its name, and none that was there has changed but `outside-status`, which gained a state, and
-`transfer-status`, which gained two directions and what a move removed: an app that imports either is
+`transfer-status`, which gained two directions, what a move removed and the name a thing was kept under: an app that imports either is
 built again. An app that imports one of them does not load in a
 host built before it.
 
@@ -275,7 +275,8 @@ keep. A file written into the folder between the last look and the delete goes t
 content id is told to an app or written to the log.
 
 **A folder comes with everything in it**, its empty folders too, and where its name is taken it is
-`name (2)` beside what is there; two folders are never merged. A file over 8 GiB is left out, the rest
+`name (2)` beside what is there; two folders are never merged. `kept-as` in the outcome is the name the
+thing has there, and not where that is. A file over 8 GiB is left out, the rest
 is copied and nothing is removed. Where a file does not read or is not written, or the app calls
 `stop-transfer`, what had come is taken back and is not in that drive's Trash. `stop-transfer` stops no
 transfer to or from the computer.

@@ -507,6 +507,9 @@ pub struct RunnerTransferOutcome {
     pub refused: Option<String>,
     /// Whether what moved left the drive it was in.
     pub removed: bool,
+    /// Between drives, the name the thing has in the folder it went to, or `None` where nothing of it is
+    /// there. A name and no path.
+    pub kept_as: Option<String>,
 }
 
 /// The most files an outcome names as left out.

@@ -473,6 +473,7 @@ impl Host for AppState {
                 cut_short: outcome.cut_short,
                 refused: outcome.refused,
                 removed: outcome.removed,
+                kept_as: outcome.kept_as,
             }),
         };
         let direction = match transfer.direction {

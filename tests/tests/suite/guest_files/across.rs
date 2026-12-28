@@ -97,11 +97,12 @@ impl Saving {
     }
 }
 
-/// The outcome of one that copied `copied` files and left none out.
-fn over(direction: &str, copied: usize, kept_both: usize, removed: bool) -> Value {
+/// The outcome of one that copied `copied` files and left none out, where the thing is now `kept_as`.
+fn over(direction: &str, copied: usize, kept_both: usize, removed: bool, kept_as: &str) -> Value {
     json!({
         "direction": format!("TransferDirection::{direction}"), "state": "over", "picked": true, "copied": copied,
         "kept-both": kept_both, "left-out": [], "left-out-count": 0, "cut-short": false, "refused": null, "removed": removed,
+        "kept-as": kept_as,
     })
 }
 
@@ -131,7 +132,7 @@ async fn two_drives_share_no_pack_after_a_copy() {
     let mut asking = Saving::launched((env, app_id), args(STARTING_NAME, "copy-to", "trip|Desk|"), "").await;
     let launched = asking.reported().await;
     assert!(launched["asked"][0].as_str().is_some_and(|words| words.starts_with("permission denied: ")), "{launched}");
-    assert_eq!(asking.crosses().await, over("CopyingAcross", 3, 0, false));
+    assert_eq!(asking.crosses().await, over("CopyingAcross", 3, 0, false, "trip"));
 
     let was = ids(&asking.env, STARTING_NAME, "/trip", &FILES).await;
     assert!(was.iter().all(Option::is_some));
@@ -193,7 +194,7 @@ async fn a_move_into_the_drive_a_host_keeps_ends_with_the_host_away() {
     let was = ids(&env, STARTING_NAME, "/trip", &FILES).await;
     let mut asking = Saving::launched((env, app_id), args(STARTING_NAME, "move-to", "trip|personal|"), "").await;
     asking.reported().await;
-    assert_eq!(asking.crosses().await, over("MovingAcross", 2, 0, true));
+    assert_eq!(asking.crosses().await, over("MovingAcross", 2, 0, true, "trip"));
     assert_eq!(ids(&asking.env, FIRST_DRIVE_NAME, "/trip", &FILES).await, was);
     for (name, bytes) in FILES.iter().zip([b"one", b"two"]) {
         assert_eq!(asking.env.client.read_file(USER, &format!("/trip/{name}")).await.expect("it reads"), bytes);
@@ -203,7 +204,7 @@ async fn a_move_into_the_drive_a_host_keeps_ends_with_the_host_away() {
 
     asking.starts_again(args(FIRST_DRIVE_NAME, "move-to", &format!("trip/in|{STARTING_NAME}|"))).await;
     asking.reported().await;
-    assert_eq!(asking.crosses().await, over("MovingAcross", 1, 0, true));
+    assert_eq!(asking.crosses().await, over("MovingAcross", 1, 0, true, "in"));
     assert_eq!(ids(&asking.env, STARTING_NAME, "/in", &["b.txt"]).await, was[1..]);
     assert_eq!(ids(&asking.env, FIRST_DRIVE_NAME, "/trip", &FILES).await, [was[0].clone(), None]);
     assert_eq!(deleted(&asking.env, FIRST_DRIVE_NAME).await, ["trip/in/b.txt"]);
@@ -248,7 +249,7 @@ async fn a_move_the_daemon_stops_in_leaves_the_folder_whole_and_ends_when_asked_
     let said = (&told["direction"], &told["state"], &told["cut-short"], &told["removed"]);
     assert_eq!(said, (&json!("TransferDirection::MovingAcross"), &json!("over"), &json!(true), &json!(false)), "{told}");
 
-    assert_eq!(asking.crosses().await, over("MovingAcross", 4, 1, true));
+    assert_eq!(asking.crosses().await, over("MovingAcross", 4, 1, true, "trip (2)"));
     assert_eq!(ids(&asking.env, DESK, "/trip (2)", &FILES).await, was);
     assert_eq!(ids(&asking.env, STARTING_NAME, "/trip", &FILES).await, [None, None, None, None]);
     assert_eq!(deleted(&asking.env, STARTING_NAME).await, FILES.map(|name| format!("trip/{name}")));

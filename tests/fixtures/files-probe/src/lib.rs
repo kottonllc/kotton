@@ -36,7 +36,7 @@
 //!
 //! Each named `copy-to` and each named `move-to` is asked with those above of the directory the asks
 //! are of, and names the thing, the drive it goes to and the folder there, with a `|` between them.
-//! `removed` is in `transfer` where that is between two drives. The message `stop` has it ask for that
+//! `removed` and `kept-as` are in `transfer` where that is between two drives. The message `stop` has it ask for that
 //! transfer to stop and report what that answered, as `stopped`.
 //!
 //! One named `new-drive` asks for the card a drive is made on and one named `settings` for the card of
@@ -254,7 +254,7 @@ fn transfer() -> String {
         TransferState::Over(over) => {
             let left: Vec<String> =
                 over.left_out.iter().map(|file| format!(r#"[{:?},"{:?}"]"#, file.name, file.why)).collect();
-            let removed = if across { format!(r#","removed":{}"#, over.removed) } else { String::new() };
+            let removed = if across { format!(r#","removed":{},"kept-as":{}"#, over.removed, or_null(over.kept_as)) } else { String::new() };
             format!(
                 r#""state":"over","picked":{},"copied":{},"kept-both":{},"left-out":[{}],"left-out-count":{},"cut-short":{},"refused":{}{removed}"#,
                 over.picked,
