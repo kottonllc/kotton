@@ -227,6 +227,13 @@ impl From<Vec<CapabilityGrant>> for Held {
     }
 }
 
+#[cfg(test)]
+impl Held {
+    pub(crate) fn until(grants: Vec<CapabilityGrant>, until: i64) -> Self {
+        Self(grants.into_iter().map(|grant| (grant, Some(until))).collect())
+    }
+}
+
 /// Now, in Unix seconds.
 pub(crate) fn now() -> i64 {
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();

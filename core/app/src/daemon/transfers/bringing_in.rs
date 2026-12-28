@@ -29,6 +29,7 @@ pub(super) struct Landing {
 }
 
 /// How much is written at a time, and the most one file may be.
+#[derive(Clone, Copy)]
 pub(super) struct Limits {
     /// A file over this is streamed.
     pub(super) whole: u64,
@@ -60,7 +61,7 @@ pub(super) struct Loose {
 impl Landing {
     /// The path of `name` in the folder, or `None` where the tree cannot hold it as one name there
     /// that the app could say.
-    fn at(&self, name: &str) -> Option<String> {
+    pub(super) fn at(&self, name: &str) -> Option<String> {
         let path = format!("{}/{name}", self.folder.trim_end_matches('/'));
         let holds = is_one_name(name)
             && !name.contains('\0')
@@ -70,7 +71,7 @@ impl Landing {
     }
 
     /// The first path for `name` that nothing is at, of the numbers after `tried`, and its number.
-    async fn free(&self, tree: &dyn PersonalTree, name: &str, tried: u32) -> Result<(String, u32), LeftOutReason> {
+    pub(super) async fn free(&self, tree: &dyn PersonalTree, name: &str, tried: u32) -> Result<(String, u32), LeftOutReason> {
         for number in tried + 1..=NUMBERS {
             let path = self.at(&numbered(name, number)).ok_or(LeftOutReason::NameNotUsable)?;
             match tree.kind(&path).await {
@@ -339,7 +340,7 @@ mod tests {
     use super::super::tests::{holding, Desk, Logged, Open, Tree, APP, OWN};
     #[cfg(unix)]
     use super::super::transfers_db;
-    use super::super::{Moves, NotShown, Transfer};
+    use super::super::{Moves, NotShown, Picks, Transfer};
     use super::*;
     use crate::daemon::apps::PersonalReach;
     use kotton_schemas::{CapabilityGrant, CapabilityKind, GrantDrive};
@@ -361,9 +362,9 @@ mod tests {
     }
 
     fn limits(transfer: &mut Transfer) -> &mut Limits {
-        match &mut transfer.asked.as_mut().expect("it was taken").moves {
-            Moves::In(into) => &mut into.limits,
-            Moves::Out(_) => panic!("it saves out"),
+        match &mut transfer.asked.as_mut().expect("it was taken").1 {
+            Moves::Picked(Picks::In(into)) => &mut into.limits,
+            _ => panic!("it brings nothing in"),
         }
     }
 
