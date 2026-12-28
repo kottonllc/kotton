@@ -72,15 +72,19 @@ sure to keep, and the read-back may be answered from memory. What a cut in the s
 pass can leave:
 
 - the new superblock absent or torn: the store opens on the generation before, whose packs were
-  all kept;
+  all kept, only if that generation had itself reached the disk: maintenance commits a packing
+  pass, a snapshot and a compaction seconds apart, and only two superblocks are kept;
 - the superblock whole and the pack holding its manifest torn: the store does not open, and says
   so, with the generation before and its packs still on the shelf;
 - both of those whole and a content pack torn: the store opens, and a file whose bytes were moved
   into that pack is refused, never answered wrong. The packs they were moved from stay only until
   a compaction that follows one more commit.
 
-The same holds of a packing pass, whose loose originals are deleted after its commit. An
-S3-compatible shelf answers for what it has accepted.
+The same holds of a packing pass, and after one the loose originals are gone, so a pack of it
+that is torn leaves the files in it unreadable on that shelf. An S3-compatible shelf answers for
+what it has accepted.
+
+The guarantee that what a directory shelf has accepted is on the disk is built in kotton #1216.
 
 ## What a vault can read
 
