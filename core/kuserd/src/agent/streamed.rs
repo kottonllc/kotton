@@ -246,19 +246,24 @@ fn opening<'a>(
             ttl_seconds,
             port,
             posture,
-        } => Box::pin(pairing::handle_device_add(
-            Arc::clone(&ctx.runtime),
-            residency(),
-            Arc::clone(&ctx.db),
-            Arc::clone(&ctx.device_db),
-            ctx.runtime.set_for(user_id).unwrap_or_default(),
-            Arc::clone(&ctx.pending_confirms),
-            user_id.clone(),
-            as_name.clone(),
-            *ttl_seconds,
-            *port,
-            *posture,
-        )),
+        } => Box::pin(async move {
+            let ended = super::drives_told::at_the_end_of_a_ceremony(ctx, user_id).await;
+            pairing::handle_device_add(
+                Arc::clone(&ctx.runtime),
+                residency(),
+                Arc::clone(&ctx.db),
+                Arc::clone(&ctx.device_db),
+                ctx.runtime.set_for(user_id).unwrap_or_default(),
+                Arc::clone(&ctx.pending_confirms),
+                user_id.clone(),
+                as_name.clone(),
+                *ttl_seconds,
+                *port,
+                *posture,
+                ended,
+            )
+            .await
+        }),
         // A contact ceremony: two people, a spoken code, this node's relay.
         // Both require a session, and the gate holds the `user_id` they name
         // to that session's user (`target_user_id`), so a contact is admitted
@@ -304,6 +309,7 @@ fn opening<'a>(
                     Err(message) => return Ok(one_frame(UserResponse::Error { message })),
                 },
             };
+            let ended = super::drives_told::at_the_end_of_a_ceremony(ctx, user_id).await;
             pairing::handle_device_admit(
                 Arc::clone(&ctx.runtime),
                 residency(),
@@ -316,6 +322,7 @@ fn opening<'a>(
                 *ttl_seconds,
                 *posture,
                 pinned,
+                ended,
             )
             .await
         }),

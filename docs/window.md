@@ -473,8 +473,10 @@ drives, `personal` and each of this device's own in the order they were made. A 
 a drive answers `drive`: its name, who keeps it (this device, a storage on a computer of the person's, or
 one a host runs), the keeper's name, and how many places hold all of it. A directory on less answers nothing. When a
 drive an app reaches is made or removed on this device, or one it holds the whole of is renamed or its
-facts change here, the app is sent `{"kind":"kotton:drives-changed","body":null}`, always those bytes, and
-asks for its directories again. What another device changed is answered when the app next asks. An app opened on
+facts change here, by something the person asked of this device, the app is sent
+`{"kind":"kotton:drives-changed","body":null}`, always those bytes, and asks for its directories again. It is
+sent when what was asked has ended: a drive made or moved, a storage or a device admitted, a sync. What a sync
+nobody asked for wrote or learnt is answered when the app next asks. An app opened on
 a file by the desk or the terminal may be told the drive it is in, by name, as `drive` beside `path`; a
 name that is no drive's and one the asker does not hold are answered in the same words.
 
@@ -658,8 +660,11 @@ grants, where it was. Its first opening is then behind it, whatever was installe
   from any other instance ends that instance, and a test holds it.
 - The daemon alone verifies an app's grants. The runner is sent what comes of them: which
   interfaces the app has and until when, and, when it asks, each path it reaches and the number of the
-  drive it is in. No grant, no key and no identifier of the person's or of a drive's is in what it
-  is sent, and a test that searches those bytes holds it.
+  drive it is in. No grant, no key and no drive's id is in what it is sent. Nor, for an app that is not
+  the desk, is the person's identifier or the name they are kept under here: where the app's program is,
+  which it is sent, is in Kotton's own folder and in none of the person's. A test that searches those
+  bytes holds it. The desk's runner is sent the roots of what its person keeps, each with its members'
+  identifiers and where on this computer its files are.
 - The integration suite holds, through the real runner, that a file an app writes in a drive of one
   device's own is in no directory of the same app on another device, and that the storage keeps nothing of it.
 - The runner's wire carries the calls the two worlds have and no other: it has no frame that

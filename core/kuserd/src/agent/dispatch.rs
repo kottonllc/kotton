@@ -714,7 +714,7 @@ pub(super) async fn handle_request(
         session_user => answer_request(ctx, request, caller, conn_session, session_user).await,
     };
     if let Some(drives) = drives {
-        drives.tell(ctx.clone());
+        drives.tell(ctx.clone(), drives_told::pass_begun_by(&answered));
     }
     answered
 }

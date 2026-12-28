@@ -8121,20 +8121,24 @@ desc    = "The folder this editor reads and saves files in."
         assert!(sent.held.is_empty(), "what was taken back was given again: {sent:?}");
     }
 
-    /// **No drive's id is in what a runner is sent, or in what any call of its is answered**: the
-    /// bytes are searched. The app holds every drive, one of the device's own among them.
+    /// **No drive's id, and nothing of who the person is, is in what a runner is sent, or in what a call
+    /// of its for files is answered**: the bytes are searched, for their root identifier and the name they
+    /// are kept under here too. The app holds every drive, one of the device's own among them.
     #[tokio::test]
     async fn no_frame_and_no_runner_input_carries_a_drive_id() {
         let (tmp, db) = a_person_and_their_database().await;
-        a_chain_for_the_person(tmp.path());
+        let root = a_chain_for_the_person(tmp.path());
         std::fs::write(the_ledger_ships(tmp.path()).join("manifest.toml"), asks_for_all_drives()).unwrap();
+        let names_the_person = |bytes: &str| bytes.contains(OWNER) || bytes.contains(&root);
         // The first drive's id is a word, so it is looked for as the grant spells it.
         let names_one = |bytes: &str| bytes.contains(OWN_DRIVE) || bytes.contains("\"first\"") || bytes.contains("envelope");
         let (sent, _) = sent_on_launch(tmp.path(), &db, LEDGER, Some(OWNER), true).await;
         let held = serde_json::to_string(&sent.held).unwrap();
         assert!(held.contains("\"all\""), "the premise: it holds every drive: {held}");
         let input = serde_json::to_string(&*sent).unwrap();
-        assert!(!names_one(&input) && !input.contains("\"all\""), "{input}");
+        assert!(!names_one(&input) && !input.contains("\"all\"") && !names_the_person(&input), "{input}");
+        let envelope = grant_db::get_envelopes_for_app(&db, LEDGER).await.unwrap().remove(0);
+        assert!(names_the_person(&serde_json::to_string(&envelope).unwrap()), "the premise: the grant names them");
 
         let grants = [CapabilityKind::Read, CapabilityKind::Write]
             .into_iter()
@@ -8154,7 +8158,7 @@ desc    = "The folder this editor reads and saves files in."
         for reply in replies {
             let frame = runner_frame(&RunnerMessage { op: RunnerOp::HostReply { reply } }).unwrap().unwrap();
             let frame = String::from_utf8(frame).unwrap();
-            assert!(!names_one(&frame), "{frame}");
+            assert!(!names_one(&frame) && !names_the_person(&frame), "{frame}");
         }
     }
 

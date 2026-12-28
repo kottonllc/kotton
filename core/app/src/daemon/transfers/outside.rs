@@ -876,6 +876,7 @@ impl Opening {
     async fn watch(&self, host: &dyn AppHost, folder: &Folder, mut known: Known, changed: &watch::Sender<()>) -> Option<&'static str> {
         let limits = self.opens().limits;
         let mut seen: Option<(Stamp, Instant)> = None;
+        let mut gone: Option<Instant> = None;
         let mut trouble = None;
         let mut looked = 0;
         loop {
@@ -890,10 +891,13 @@ impl Opening {
             }
             let mut taken = None;
             if ends.is_none() && asked.is_none() {
-                let now = folder.stamp().await.filter(|now| Some(*now) != known.read);
+                let there = folder.stamp().await;
+                gone = there.is_none().then(|| gone.unwrap_or_else(Instant::now));
+                let now = there.filter(|now| Some(*now) != known.read);
                 seen = now.map(|now| seen.filter(|(was, _)| *was == now).unwrap_or_else(|| (now, Instant::now())));
-                // Told from the look that sees the copy changed until what it has is in the file.
-                if self.opened().has_a_save_coming_in(seen.is_some()) {
+                // Told from the look that sees the copy changed until what it has is in the file. A
+                // program may take the copy away for a moment and put a new one at its name.
+                if gone.is_none_or(|gone| gone.elapsed() >= limits.settled) && self.opened().has_a_save_coming_in(seen.is_some()) {
                     changed.send_replace(());
                 }
                 let Some((now, since)) = seen else { continue };
@@ -1516,6 +1520,15 @@ mod tests {
         std::fs::write(&card.copy, &written).unwrap();
         writing.stands(|file| file.state == Saving).await;
         writing.stands(|file| (file.state, file.saves) == (Open, 1)).await;
+
+        // The copy away for a moment, as while a program puts another at its name, it is still coming in,
+        // and away for longer than a save settles in it is not.
+        std::fs::write(&card.copy, "dear c").unwrap();
+        writing.stands(|file| file.state == Saving).await;
+        std::fs::remove_file(&card.copy).unwrap();
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(now(), (Saving, 1));
+        writing.stands(|file| file.state == Open).await;
 
         std::fs::write(&card.copy, "dear bo").unwrap();
         writing.stands(|file| file.state == Saving).await;

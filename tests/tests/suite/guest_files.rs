@@ -1239,3 +1239,42 @@ async fn an_import_cut_short_leaves_whole_files_and_is_told_of_at_the_next_start
         bringing.env.client.read_file(USER, &next).await.expect_err("files came in out of turn, or after the window closed");
     }
 }
+
+/// **A running app is told when a storage begins to keep its person's drive.** The app holds the
+/// whole of every drive and is open while its person enrols their first storage from this device: it
+/// is sent the one constant line, and asked then says that the storage keeps `personal`. A sync the
+/// person asks for after tells it what the pass wrote: this device keeps the drive whole too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_enrolment_of_the_first_storage_tells_a_running_app() {
+    let folder = "[capabilities]\n\"files.read\" = [\"/Notebook\"]\n";
+    let every = "[[capabilities]]\nid = \"all\"\ntype = \"vfs-tree\"\ndrives = \"all\"\naccess = [\"read\"]\ndefault = \"/\"\n";
+    let open = a_person_whose_probe_asks(|manifest| {
+        assert!(manifest.contains(folder), "{manifest}");
+        manifest.replace(folder, every)
+    })
+    .await;
+    let mut saving = Saving::launched(open, vec![], "SaveInto").await;
+    let opened = saving.reported().await;
+    assert_eq!((&opened["drives"][0]["name"], &opened["drives"][0]["kept-by"]), (&json!("personal"), &json!("this-device")), "{opened}");
+
+    let vault = crate::vault::spawn_vault("vault").await;
+    let token = saving.env.client.session_token.clone().expect("she is in");
+    let mut enrols = crate::common::connect_when_ready(&saving.env.endpoint, "her device").await;
+    enrols.authenticate(&token).await.expect("her session");
+    let (mut enrols, _) = crate::vault::enrol_vault_from(enrols, "device-a", &vault, USER, "vault").await;
+    let changed = json!({"kind": "kotton:drives-changed", "body": null});
+    let told = saving.reported().await;
+    assert_eq!(told["told"], changed, "{told}");
+    saving.env.client.app_message(&saving.app_id, "ask".into()).await.expect("it answers");
+    let now = saving.reported().await;
+    let kept = |report: &Value| (report["drives"][0]["name"].clone(), report["drives"][0]["kept-by"].clone(), report["drives"][0]["copies"].clone());
+    assert_eq!(kept(&now), (json!("personal"), json!("host"), json!(1)), "{now}");
+
+    let (job, _) = enrols.sync_drives(USER).await.expect("she syncs");
+    enrols.sync_await(USER, job, 120).await.expect("the pass ends");
+    let told = saving.reported().await;
+    assert_eq!(told["told"], changed, "{told}");
+    saving.env.client.app_message(&saving.app_id, "ask".into()).await.expect("it answers");
+    let now = saving.reported().await;
+    assert_eq!(kept(&now), (json!("personal"), json!("host"), json!(2)), "{now}");
+}
