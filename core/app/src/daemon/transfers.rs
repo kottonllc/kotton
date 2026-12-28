@@ -11,7 +11,7 @@
 //! An ask comes with the answer to an input ([`accept`]), and the bytes move in a task of their
 //! own ([`Transfer::run`]), which holds the table of running apps only while it tells the app.
 
-use super::apps::{tell, AppHost, OccupantHost, PersonalReach, PersonalTree, MAX_FILE_LISTING, MAX_FILE_READ};
+use super::apps::{in_the_tree, tell, AppHost, OccupantHost, PersonalReach, PersonalTree, MAX_FILE_LISTING, MAX_FILE_READ};
 use super::db::transfers_db;
 use super::started::{LiveInstances, Started};
 use kotton_schemas::{is_the_record_of_what_is_kept, CapabilityKind};
@@ -178,6 +178,8 @@ struct Asked {
     /// The window the input was on, which the dialog is over.
     surface: SurfaceHandle,
     person: String,
+    /// The id of the drive it was asked in, which every file of it is in.
+    drive: String,
     moves: Moves,
     db: Arc<SqlitePool>,
     /// Changes when the app's last window closes.
@@ -209,47 +211,51 @@ pub(crate) fn accept(
         return Ok(None);
     }
     let person = reach.person();
-    let granted = |kind, path: &str| path.len() <= reach.longest_path() && reach.allows(&kind, &in_the_tree(path));
-    let direction = match ask {
-        RunnerTransferAsk::SavingOut { .. } => TransferDirection::SavingOut,
-        RunnerTransferAsk::BringingIn { .. } => TransferDirection::BringingIn,
+    let (direction, number) = match ask {
+        RunnerTransferAsk::SavingOut { drive, .. } => (TransferDirection::SavingOut, drive),
+        RunnerTransferAsk::BringingIn { drive, .. } => (TransferDirection::BringingIn, drive),
+    };
+    // One this instance was not told of is granted nothing.
+    let drive = reach.drive(number);
+    let granted = |kind, path: &str| {
+        drive.as_deref().is_some_and(|drive| path.len() <= reach.longest_path(drive) && reach.allows(&kind, drive, &in_the_tree(path)))
     };
     let refused = match &ask {
         RunnerTransferAsk::SavingOut { .. } if !may_ask => {
             Some("An app may ask to save copies only when you click or press a key in its window.")
         }
-        RunnerTransferAsk::SavingOut { paths } if paths.is_empty() || paths.len() > MAX_FILE_LISTING => {
+        RunnerTransferAsk::SavingOut { paths, .. } if paths.is_empty() || paths.len() > MAX_FILE_LISTING => {
             Some("An app may ask to save between 1 and 1024 files at a time.")
         }
-        RunnerTransferAsk::SavingOut { paths } if !paths.iter().all(|path| granted(CapabilityKind::Read, path)) => {
+        RunnerTransferAsk::SavingOut { paths, .. } if !paths.iter().all(|path| granted(CapabilityKind::Read, path)) => {
             Some("This app has not been given every file it asked to save.")
         }
         RunnerTransferAsk::BringingIn { .. } if !may_ask => {
             Some("An app may ask to bring files in only when you click or press a key in its window.")
         }
-        RunnerTransferAsk::BringingIn { folder } if !granted(CapabilityKind::Write, folder) => {
+        RunnerTransferAsk::BringingIn { folder, .. } if !granted(CapabilityKind::Write, folder) => {
             Some("This app may not add files to the folder it asked to bring them into.")
         }
-        RunnerTransferAsk::BringingIn { folder } if is_the_record_of_what_is_kept(folder) => {
+        RunnerTransferAsk::BringingIn { folder, .. } if is_the_record_of_what_is_kept(folder) => {
             Some("Kotton keeps its own record in this folder, and no file is brought into it.")
         }
-        _ if host.personal_tree(person).is_none() => Some("Your files are not open on this device."),
+        _ if drive.as_deref().and_then(|drive| host.personal_tree(person, drive)).is_none() => Some("Your files are not open on this device."),
         _ => None,
     };
-    let asked = match (refused, db) {
-        (None, Some(db)) => {
+    let asked = match (refused, db, drive) {
+        (None, Some(db), Some(drive)) => {
             started.stands(direction, RunnerTransferState::Choosing);
             let moves = match ask {
-                RunnerTransferAsk::SavingOut { paths } => Moves::Out(paths),
-                RunnerTransferAsk::BringingIn { folder } => Moves::In(Landing {
+                RunnerTransferAsk::SavingOut { paths, .. } => Moves::Out(paths),
+                RunnerTransferAsk::BringingIn { folder, .. } => Moves::In(Landing {
                     folder: in_the_tree(&folder),
-                    longest_path: reach.longest_path(),
+                    longest_path: reach.longest_path(&drive),
                     limits: Default::default(),
                 }),
             };
-            Some(Asked { surface, person: person.to_owned(), moves, db: Arc::clone(db), closed: started.closed.subscribe() })
+            Some(Asked { surface, person: person.to_owned(), drive, moves, db: Arc::clone(db), closed: started.closed.subscribe() })
         }
-        (refused, _) => {
+        (refused, ..) => {
             let words = refused.unwrap_or("Your files are not open on this device.");
             tracing::warn!(app_id = %started.app_id(), "a transfer was refused: {words}");
             started.stands(direction, over_unpicked(Some(words)));
@@ -262,11 +268,6 @@ pub(crate) fn accept(
 fn over_unpicked(refused: Option<&str>) -> RunnerTransferState {
     let refused = refused.map(str::to_owned);
     RunnerTransferState::Over { outcome: RunnerTransferOutcome { refused, ..Default::default() } }
-}
-
-/// `path` as the store resolves it, which is what the grant is asked about.
-fn in_the_tree(path: &str) -> String {
-    format!("/{}", kotton_schemas::to_object_key(path))
 }
 
 impl Transfer {
@@ -419,7 +420,7 @@ impl Asked {
     }
 
     fn tree(&self, host: &dyn AppHost) -> Option<Arc<dyn PersonalTree>> {
-        host.personal_tree(&self.person)
+        host.personal_tree(&self.person, &self.drive)
     }
 
     /// Hold while one thing is done with the person's files, which is counted as a call of the app's
@@ -711,11 +712,16 @@ mod tests {
         RunnerTransfer { direction: TransferDirection::SavingOut, state }
     }
 
+    /// A second drive of the person's.
+    pub(super) const OWN: &str = "own-drive";
+
     /// The person's files, and a dialog: `picks` is what it answers, or `None` where it is never
     /// answered. A read of `waits_at` says it began, and waits to be let go.
     #[derive(Default)]
     pub(super) struct Desk {
         pub(super) files: Arc<Tree>,
+        /// What is in their drive [`OWN`].
+        pub(super) own: Arc<Tree>,
         pub(super) picks: Option<Result<Vec<PathBuf>, NotShown>>,
         /// How many more were picked that have no name that can be written.
         pub(super) dropped: u32,
@@ -905,8 +911,13 @@ mod tests {
 
     #[async_trait::async_trait]
     impl AppHost for Desk {
-        fn personal_tree(&self, _: &str) -> Option<Arc<dyn PersonalTree>> {
-            (!self.locked).then(|| Arc::new(Arc::clone(&self.files)) as _)
+        fn personal_tree(&self, _: &str, drive: &str) -> Option<Arc<dyn PersonalTree>> {
+            let files = match drive {
+                kotton_schemas::FIRST_DRIVE_ID => &self.files,
+                OWN => &self.own,
+                _ => return None,
+            };
+            (!self.locked).then(|| Arc::new(Arc::clone(files)) as _)
         }
         async fn surface_pick(&self, handle: SurfaceHandle, pick: ComputerPick, saving: Option<CopiesAsked>) -> Result<Picked, NotShown> {
             self.raised.lock().unwrap().push((handle, pick, saving));
@@ -1001,11 +1012,16 @@ mod tests {
         }
 
         fn ask(&self, desk: &Desk, may_ask: bool, paths: &[&str]) -> Option<Transfer> {
-            self.asks(desk, may_ask, RunnerTransferAsk::SavingOut { paths: paths.iter().map(|path| path.to_string()).collect() })
+            self.asks(desk, may_ask, RunnerTransferAsk::SavingOut { drive: 0, paths: paths.iter().map(|path| path.to_string()).collect() })
         }
 
         pub(super) fn asks(&self, desk: &Desk, may_ask: bool, ask: RunnerTransferAsk) -> Option<Transfer> {
             accept(desk, &self.started, Some(&self.reach), Some(&self.db), self.window, may_ask, ask).unwrap()
+        }
+
+        /// What the app is told of what it has open outside.
+        pub(super) fn told_outside(&self) -> Vec<kotton_wire::runner::RunnerOutsideFile> {
+            self.started.outside_status(&self.reach)
         }
 
         pub(super) async fn outcome(&self) -> RunnerTransferOutcome {
@@ -1048,7 +1064,7 @@ mod tests {
             let outcome = open.outcome().await;
             assert!(!outcome.picked && outcome.refused.is_some(), "{outcome:?}");
         }
-        let nobodys = RunnerTransferAsk::SavingOut { paths: vec!["/notes/a".into()] };
+        let nobodys = RunnerTransferAsk::SavingOut { drive: 0, paths: vec!["/notes/a".into()] };
         assert!(accept(&desk, &open.started, None, Some(&open.db), open.window, true, nobodys).is_err());
     }
 

@@ -1186,14 +1186,11 @@ async fn register_bundle(
     )))
 }
 
-/// What a bundle asks, as a list of apps says it: a drive by its name, and by no id.
+/// What a bundle asks, as each grant spells itself. The daemon says a drive by the name it has when
+/// it answers a list of apps.
 fn bundle_capabilities(manifest: &AppManifest) -> Vec<String> {
-    let first = kotton_schemas::NamedDrive {
-        id: kotton_schemas::FIRST_DRIVE_ID.to_owned(),
-        name: kotton_wire::ipc::FIRST_DRIVE_NAME.to_owned(),
-    };
     let asked = manifest.requested(&kotton_schemas::GrantDrive::first());
-    asked.iter().map(|g| g.named_string(std::slice::from_ref(&first))).collect()
+    asked.iter().map(|g| g.display_string()).collect()
 }
 
 async fn handle_rm(args: &[String], state: &mut ShellState) -> Result<CommandOutput> {
@@ -1576,12 +1573,12 @@ mod prompt_tests {
     }
 
     #[test]
-    fn a_bundle_is_registered_with_its_drives_by_name() {
+    fn a_bundle_is_registered_with_its_grants_as_they_are_spelled() {
         let manifest = AppManifest::from_toml(
             "[app]\nid = \"sh.kotton.b\"\nname = \"B\"\nversion = \"1.0.0\"\n[capabilities]\n\"files.read\" = [\"/notes\"]\n",
         )
         .unwrap();
-        assert_eq!(bundle_capabilities(&manifest), ["vfs.read:personal:/notes"]);
+        assert_eq!(bundle_capabilities(&manifest), ["vfs.read:first:/notes"]);
     }
 
     /// The columns a row takes, measured as the layout measures it.

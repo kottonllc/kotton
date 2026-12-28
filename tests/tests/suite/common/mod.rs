@@ -1208,6 +1208,7 @@ impl kotton_app::daemon::apps::AppHost for NullAppHost {
     fn personal_tree(
         &self,
         _: &str,
+        _: &str,
     ) -> Option<Arc<dyn kotton_app::daemon::apps::PersonalTree>> {
         None
     }

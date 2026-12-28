@@ -18,7 +18,10 @@
 //! An argument named as one of [`ACTS`] changes something, or lists what was deleted. Each is done
 //! once, at the launch, before anything is read or listed, in the order they were given and of the
 //! first directory, and `acts` in the launch's report says what each answered.
-
+//!
+//! `drives` in the report is what `drive` of each directory answers, in order: `null`, or the drive's
+//! name, its keeper's kind and name, and how many copies there are. An argument named `in` has the acts
+//! and the asks be of the directory on the whole of the drive it names, and not of the first.
 //!
 //! Each argument named `export` names files to save copies of, with a `|` between them, and each named
 //! `import` a folder to bring files into. Every one is
@@ -38,7 +41,7 @@ wit_bindgen::generate!({
 
 use std::cell::RefCell;
 
-use kotton::app::files::{preopens, transfer_status, Directory, PutBackAsk, TransferState};
+use kotton::app::files::{preopens, transfer_status, Directory, KeeperKind, PutBackAsk, TransferState};
 
 /// The arguments that change something, and `deleted`, which lists what was. `put-back` and
 /// `delete-now` name a deleted file by where it was, and the id is looked up; one that is not
@@ -161,9 +164,28 @@ fn or_null(words: Option<String>) -> String {
     words.map_or("null".to_string(), |words| format!("{words:?}"))
 }
 
+/// What `drive` of `directory` answers.
+fn drive(directory: &Directory) -> String {
+    let Some(facts) = directory.drive() else { return "null".to_string() };
+    let kept_by = match facts.kept_by {
+        KeeperKind::ThisDevice => "this-device",
+        KeeperKind::OwnComputer => "own-computer",
+        KeeperKind::Host => "host",
+    };
+    format!(r#"{{"name":{:?},"kept-by":{kept_by:?},"keeper":{},"copies":{}}}"#, facts.name, or_null(facts.keeper), facts.copies)
+}
+
+/// The directory that what is asked for once is asked of: the first, or the one that `in` names.
+fn asked_of<'a>(args: &[(String, String)], directories: &'a [Directory]) -> Option<&'a Directory> {
+    match args.iter().find(|(key, _)| key == "in") {
+        Some((_, name)) => directories.iter().find(|d| d.drive().is_some_and(|facts| facts.name == *name)),
+        None => directories.first(),
+    }
+}
+
 /// Ask for what each `export`, `import`, `open` and `close` of `args` names, and say what each answered.
 fn asked(args: &[(String, String)], directories: &[Directory]) -> Option<String> {
-    let first = directories.first()?;
+    let first = asked_of(args, directories)?;
     let ask = |(asked, names): &(String, String)| {
         let answer = match asked.as_str() {
             "export" => first.export_copy(&names.split('|').map(str::to_string).collect::<Vec<_>>()),
@@ -244,7 +266,9 @@ fn report(
         none if none.is_empty() => none,
         acts => format!(r#","acts":[{acts}]"#),
     };
-    let report = format!(r#"{{"directories":{},"reads":[{reads}]{lists}{acts}{asked}}}"#, directories.len());
+    let drives: Vec<String> = directories.iter().map(drive).collect();
+    let report =
+        format!(r#"{{"directories":{},"drives":[{}],"reads":[{reads}]{lists}{acts}{asked}}}"#, directories.len(), drives.join(","));
     commit(surface, &report)
 }
 
@@ -253,7 +277,7 @@ impl Guest for FilesProbe {
         let directories = preopens();
         let asked = args.iter().filter(|(asked, _)| ACTS.contains(&asked.as_str()));
         let acts: Vec<String> =
-            asked.filter_map(|(asked, name)| Some(act(directories.first()?, asked, name))).collect();
+            asked.filter_map(|(asked, name)| Some(act(asked_of(&args, &directories)?, asked, name))).collect();
         report(&first_surface, &args, &directories, &acts)?;
         LAUNCHED.set(Some(Launched { surface: first_surface, args, directories }));
         Ok(())

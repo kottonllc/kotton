@@ -1190,6 +1190,17 @@ pub(crate) async fn list_ephemeral_sessions(
     Ok(sessions)
 }
 
+/// What a guest's session was given, as its row holds it. It is of the first drive alone: one that
+/// names another drive, or all of them, does not read.
+fn session_grant(grant_json: &str) -> io::Result<GrantEnvelope> {
+    let grant: GrantEnvelope =
+        serde_json::from_str(grant_json).map_err(|e| io::Error::other(kotton_schemas::words_for_unread_grant(&e)))?;
+    if !grant.is_of_the_first_drive_alone() {
+        return Err(io::Error::other(kotton_wire::grant::OF_THE_FIRST_DRIVE_ALONE));
+    }
+    Ok(grant)
+}
+
 /// The session a row of `ephemeral_sessions` holds.
 fn ephemeral_session_of(row: &sqlx::sqlite::SqliteRow) -> io::Result<EphemeralSession> {
     let guest_did: String = row.get("guest_did");
@@ -1202,8 +1213,7 @@ fn ephemeral_session_of(row: &sqlx::sqlite::SqliteRow) -> io::Result<EphemeralSe
         guest_public_key: pk_bytes
             .try_into()
             .map_err(|_| io::Error::other("corrupt guest_pubkey in ephemeral_sessions"))?,
-        grant: serde_json::from_str::<GrantEnvelope>(&grant_json)
-            .map_err(|e| io::Error::other(kotton_schemas::words_for_unread_grant(&e)))?,
+        grant: session_grant(&grant_json)?,
         issued_at: row.get("issued_at"),
         revoked: revoked != 0,
         wrapped_deks: std::collections::HashMap::new(),
@@ -1248,7 +1258,7 @@ pub async fn find_ephemeral_session_by_guest_did(
                 id: row.get("id"),
                 guest_did: Did::parse(&guest_did_str).map_err(did_err)?,
                 guest_public_key: public_key,
-                grant: serde_json::from_str::<GrantEnvelope>(&grant_json).map_err(|e| io::Error::other(kotton_schemas::words_for_unread_grant(&e)))?,
+                grant: session_grant(&grant_json)?,
                 issued_at: row.get("issued_at"),
                 revoked: revoked != 0,
                 wrapped_deks: std::collections::HashMap::new(),
@@ -1380,7 +1390,7 @@ mod guest_sessions {
     use kotton_schemas::{CapabilityGrant, CapabilityKind, GrantDrive};
 
     /// **A stored session that does not read is ended, and the rest are answered**: it is in no
-    /// list, and one begun since is.
+    /// list, and one begun since is. One that names a drive beyond the first does not read.
     #[tokio::test]
     async fn a_session_that_does_not_read_is_ended_and_the_others_are_listed() {
         let dir = tempfile::tempdir().unwrap();
@@ -1404,7 +1414,14 @@ mod guest_sessions {
         let reads = serde_json::to_string(&grant).unwrap();
         let names_no_drive = reads.replace("\"drive\":{\"one\":\"first\"},", "");
         assert_ne!(reads, names_no_drive);
-        for (id, grant, at) in [("old", &names_no_drive, 1), ("new", &reads, 2)] {
+        let names_a_made_drive = reads.replace("{\"one\":\"first\"}", "{\"one\":\"d2\"}");
+        let names_all = reads.replace("{\"one\":\"first\"}", "\"all\"");
+        for named in [&names_a_made_drive, &names_all] {
+            assert!(!serde_json::from_str::<GrantEnvelope>(named).unwrap().is_of_the_first_drive_alone());
+        }
+        for (id, grant, at) in
+            [("old", &names_no_drive, 1), ("made", &names_a_made_drive, 1), ("all", &names_all, 1), ("new", &reads, 2)]
+        {
             insert_ephemeral_session(&db, id, "alice", guest, &[7; 32], grant, at).await.unwrap();
         }
 
@@ -1412,7 +1429,7 @@ mod guest_sessions {
             let listed = list_ephemeral_sessions(&db, "alice").await.unwrap();
             assert_eq!(listed.iter().map(|s| (s.id.as_str(), s.revoked)).collect::<Vec<_>>(), [("new", false)]);
         }
-        assert_eq!(list_revoked_session_ids(&db).await.unwrap(), HashSet::from(["old".to_owned()]));
+        assert_eq!(list_revoked_session_ids(&db).await.unwrap(), HashSet::from(["old", "made", "all"].map(str::to_owned)));
         let found = find_ephemeral_session_by_guest_did(&db, guest, "alice").await.unwrap();
         assert_eq!(found.expect("the one that reads").id, "new");
     }

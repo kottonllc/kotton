@@ -178,7 +178,8 @@ the clause *never weaken capability confinement*. An id is the name of one delet
 each of the person's devices; it opens nothing, and it is given only where the path is given too.
 
 An app built against the contract before these calls, or before those that follow, loads as it did: the host links a function by
-its name, and none that was there has changed. An app that imports one of them does not load in a
+its name, and none that was there has changed but `outside-status`: it gained a state, so an app that
+imports it is built again. An app that imports one of them does not load in a
 host built before it.
 
 ## What an app saves out
@@ -299,8 +300,8 @@ among them. What is not on the list is refused.
 answers from the daemon's memory, for each file the app asked for through that directory since it
 started, by the app's name for it beneath that directory, so files of one name in two directories are
 told apart. A file two directories hold is told by the one it was asked through. The answer is whether
-the person is being asked, it was not opened, it is open, it is closed, or it is closed and its copy
-could not be removed; how many saves came back; whether the version from before is in Trash; the name
+the person is being asked, it was not opened, it is open, it is open and a save is coming in, it is
+closed, or it is closed and its copy could not be removed; how many saves came back; whether the version from before is in Trash; the name
 an edit was saved under where the file had changed; and why the open or the last save did not go
 through. A file whose ask was refused, that the person declined, or that the computer has no program
 for is one that was not opened, with the reason: closed says only that an open ended and its copy is
@@ -330,7 +331,9 @@ moment in a way it refuses while a program has it open to write, and nothing is 
 that opens the copy to write in that moment is refused once. Where Windows does not open it for Kotton,
 for whatever reason, the two seconds hold, and Linux and macOS are not asked. So a save written in two
 goes, with the copy let go of for longer than a look between them, may come back as two. A program that
-saves by writing another file and renaming it over the copy is brought back the same. The first save
+saves by writing another file and renaming it over the copy is brought back the same. From the first look that sees the
+copy changed until what it has is in the file, `outside-status` says that a save is coming in, for as
+long as a program goes on saving, and it says nothing else of the copy. The first save
 keeps the file as it was before in Trash, and the later ones of that open keep nothing more.
 
 **A file that changed in Kotton meanwhile is not written over, and the edit is kept beside it.** A save
@@ -460,9 +463,28 @@ No two drives are under one name on this device, its own and a storage's alike; 
 the person's may keep one of its own under the same name. Names that render alike are one name:
 white space in a name is read as one space, and a character that is not seen is refused. No drive's
 name is empty, `*` or "All my drives", or holds `:/`. All of a drive kept here is here, so it takes
-no pin. An app's files are answered from `personal` alone: a grant to another drive reaches nothing
-yet, and a handle for each drive is not built. The daemon keeps that a person was asked what to call
-a drive of the device's own, so that they are asked once; nothing in the window asks it yet.
+no pin. The daemon keeps that a person was asked what to call a drive of the device's own, so that
+they are asked once; nothing in the window asks it yet.
+
+**An app is handed one directory for each drive it reaches and path it was given there.** Every call is of
+the drive of the directory it is made on, and no call names a drive: what was deleted, a transfer and an
+open outside are of that drive alone. A file the app was opened on comes first, and then the
+drives, `personal` and each of this device's own in the order they were made. A directory on the whole of
+a drive answers `drive`: its name, who keeps it (this device, a storage on a computer of the person's, or
+one a host runs), the keeper's name, and how many places hold all of it. A directory on less answers nothing. When a
+drive an app reaches is made or removed on this device, or one it holds the whole of is renamed or its
+facts change here, by something the person asked of this device, the app is sent
+`{"kind":"kotton:drives-changed","body":null}`, always those bytes, and asks for its directories again. It is
+sent when what was asked has ended: a drive made or moved, a storage or a device admitted, a sync. What a sync
+nobody asked for wrote or learnt is answered when the app next asks. A file an
+app is opened on is of `personal`: a launch names no drive.
+
+**A drive's id does not leave the daemon toward an app.** The runner is told each drive by a number of that one
+instance's, which means nothing after it, and a number it was not told is refused as a path that was not
+granted is. A list of apps says each drive by the name it has when the list is asked for.
+
+**A guest's session and an imported grant are of `personal` alone.** One that names another drive, or
+all of them, is refused in words, or ended where it was stored.
 
 **Taking a grant back closes the app that held it.** An app holds what it was opened with, so
 every instance of it that is open for the person ends, and its windows close, before
@@ -635,9 +657,15 @@ grants, where it was. Its first opening is then behind it, whatever was installe
 - The daemon answers a desk call only for the instance it started as the desk, and refuses it in
   words while that desk's person is not in. The same call
   from any other instance ends that instance, and a test holds it.
-- Not built: the daemon alone verifying an app's grants. The runner's process verifies them, so
-  it is sent the person's public keys and the grants they signed, and both carry the person's
-  identifier. The app inside it is told none of it.
+- The daemon alone verifies an app's grants. The runner is sent what comes of them: which
+  interfaces the app has and until when, and, when it asks, each path it reaches and the number of the
+  drive it is in. No grant, no key and no drive's id is in what it is sent. Nor, for an app that is not
+  the desk, is the person's identifier or the name they are kept under here: where the app's program is,
+  which it is sent, is in Kotton's own folder and in none of the person's. A test that searches those
+  bytes holds it. The desk's runner is sent the roots of what its person keeps, each with its members'
+  identifiers and where on this computer its files are.
+- The integration suite holds, through the real runner, that a file an app writes in a drive of one
+  device's own is in no directory of the same app on another device, and that the storage keeps nothing of it.
 - The runner's wire carries the calls the two worlds have and no other: it has no frame that
   makes an identity, unlocks one or suggests a passphrase. A frame naming anything else is
   refused where it is read.

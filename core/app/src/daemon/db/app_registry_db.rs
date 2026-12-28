@@ -5,6 +5,7 @@
 
 use super::{db_err, handler_registry_db, outside_db, role_db, transfers_db};
 use kotton_grant::daemon::db::{grant_db, schema_grants_db};
+use kotton_schemas::{CapabilityGrant, NamedDrive};
 use kotton_wire::ipc::InstalledApp;
 use kotton_wire::GrantEnvelope;
 use sqlx::{Row, SqlitePool};
@@ -171,10 +172,12 @@ pub async fn count_apps(db: &SqlitePool) -> io::Result<u32> {
     Ok(count as u32)
 }
 
-/// List all installed apps, ordered by `installed_at` descending.
-pub async fn list_apps(db: &Arc<SqlitePool>) -> io::Result<Vec<InstalledApp>> {
+/// List all installed apps, ordered by `installed_at` descending. What each holds is said with a
+/// drive by the name it has in `drives`, so by its name now and never by its id: the list is
+/// answered beyond this device.
+pub async fn list_apps(db: &Arc<SqlitePool>, drives: &[NamedDrive]) -> io::Result<Vec<InstalledApp>> {
     let rows = sqlx::query(
-        "SELECT app_id, name, version, capabilities, installed_at, bundle_path, dev \
+        "SELECT app_id, name, version, capabilities, approved_json, installed_at, bundle_path, dev \
          FROM app_registry ORDER BY installed_at DESC",
     )
     .fetch_all(db.as_ref())
@@ -184,8 +187,20 @@ pub async fn list_apps(db: &Arc<SqlitePool>) -> io::Result<Vec<InstalledApp>> {
     Ok(rows
         .into_iter()
         .map(|r| {
-            let caps_json: String = r.get("capabilities");
-            let caps: Vec<String> = serde_json::from_str(&caps_json).unwrap_or_default();
+            // The approval where there is one; a bundle has none, and what it asks is kept as the
+            // grants spell themselves.
+            let approved: String = r.get("approved_json");
+            let caps = match serde_json::from_str::<Vec<CapabilityGrant>>(&approved) {
+                Ok(held) => held.iter().map(|grant| grant.named_string(drives)).collect(),
+                Err(_) => serde_json::from_str::<Vec<String>>(&r.get::<String, _>("capabilities"))
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|spelled| match CapabilityGrant::from_display_string(&spelled) {
+                        Some(grant) => grant.named_string(drives),
+                        None => spelled,
+                    })
+                    .collect(),
+            };
             let dev_flag: i64 = r.try_get("dev").unwrap_or(0);
             InstalledApp {
                 app_id: r.get("app_id"),

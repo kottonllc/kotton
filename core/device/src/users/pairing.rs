@@ -743,6 +743,11 @@ pub(crate) const ENDED_WHEN_YOU_LEFT: &str =
     "This ceremony ended when your unlock on this device closed: it holds none of your keys now, and \
      proves nothing for you. Nothing more was handed over; unlock and start it again";
 
+/// Held by an admitting ceremony for as long as it runs, and let go of when it has ended: refused,
+/// abandoned, or done with everything it records here. The other half hears of that end where the
+/// stream does not say it, since a person may leave the stream after their yes.
+pub type CeremonyEnded = tokio::sync::oneshot::Sender<()>;
+
 /// Run `ceremony`, the task of a ceremony a person opened, until it ends or `ends` comes. Where
 /// they leave first, the ceremony is dropped with every key it held, before its stream is told
 /// so ([`ENDED_WHEN_YOU_LEFT`]); from then on it answers and proves nothing.
@@ -793,6 +798,7 @@ pub async fn handle_device_add(
     ttl_seconds: u64,
     port: u16,
     posture: Posture,
+    ended: CeremonyEnded,
 ) -> io::Result<mpsc::Receiver<UserResponse>> {
     let secrets = runtime.secrets();
     // This device announces its OWN name to the joiner; `--as`
@@ -883,6 +889,8 @@ pub async fn handle_device_add(
     // residency map the daemon holds, not a snapshot of it.
     let users: Arc<dyn crate::users::residency::Residency> = Arc::clone(&users);
     tokio::spawn(unless_they_leave(ends, tx.clone(), async move {
+        // Let go of when this task is done, however it ends.
+        let _ended = ended;
         // Hold the mDNS offer for the ceremony's lifetime; dropping it withdraws.
         let _mdns_offer = mdns_offer;
         if tx
@@ -1485,6 +1493,7 @@ pub async fn handle_device_admit(
     ttl_seconds: u64,
     posture: Posture,
     pinned: Option<PinnedVault>,
+    ended: CeremonyEnded,
 ) -> io::Result<mpsc::Receiver<UserResponse>> {
     use kotton_peer::pairing::{run_enroll_issuer_dialing, run_enroll_issuer_relayed};
 
@@ -1541,6 +1550,8 @@ pub async fn handle_device_admit(
 
     let (tx, rx) = mpsc::channel::<UserResponse>(16);
     tokio::spawn(unless_they_leave(ends, tx.clone(), async move {
+        // Let go of when this task is done, however it ends.
+        let _ended = ended;
         if tx.send(UserResponse::PairConnecting).await.is_err() {
             return;
         }
@@ -4047,6 +4058,7 @@ mod admit_tests {
                 120,
                 posture,
                 None,
+                tokio::sync::oneshot::channel().0,
             )
             .await;
             let Err(e) = refused else { panic!("{posture:?} was admitted by invite") };
@@ -4517,6 +4529,7 @@ mod ends_with_its_stream_tests {
             60,
             Posture::BlindStorage,
             None,
+            tokio::sync::oneshot::channel().0,
         )
         .await
         .expect("the admit starts");
@@ -4746,6 +4759,7 @@ mod refused_before_handing_tests {
             60,
             0,
             Posture::Full,
+            tokio::sync::oneshot::channel().0,
         )
         .await
         .expect("the add starts");
@@ -4812,6 +4826,7 @@ mod refused_before_handing_tests {
             60,
             0,
             Posture::Full,
+            tokio::sync::oneshot::channel().0,
         )
         .await
         .expect("the add starts")
@@ -4838,6 +4853,7 @@ mod refused_before_handing_tests {
                 60,
                 0,
                 Posture::Full,
+                tokio::sync::oneshot::channel().0,
             )
         };
         let failed = |answer: std::io::Result<_>| match answer {
@@ -4877,6 +4893,7 @@ mod refused_before_handing_tests {
             60,
             Posture::BlindStorage,
             None,
+            tokio::sync::oneshot::channel().0,
         )
         .await;
         let Err(unread) = admit else { panic!("the admit started with a log it could not read") };
@@ -4903,6 +4920,7 @@ mod refused_before_handing_tests {
             60,
             0,
             Posture::BlindStorage,
+            tokio::sync::oneshot::channel().0,
         )
         .await;
         let Err(refused) = add else { panic!("the add started with no log to hand") };
@@ -4934,6 +4952,7 @@ mod refused_before_handing_tests {
             60,
             Posture::BlindStorage,
             None,
+            tokio::sync::oneshot::channel().0,
         )
         .await;
         let Err(refused) = admit else { panic!("the admit started with no log to hand") };
@@ -5084,6 +5103,7 @@ mod refused_before_handing_tests {
             60,
             0,
             Posture::Full,
+            tokio::sync::oneshot::channel().0,
         )
         .await
         .expect("the add starts");
@@ -5179,6 +5199,7 @@ mod refused_before_handing_tests {
             60,
             Posture::BlindStorage,
             None,
+            tokio::sync::oneshot::channel().0,
         )
         .await
         .expect("the admit starts");

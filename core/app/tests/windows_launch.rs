@@ -216,7 +216,7 @@ impl AppHost for Host {
     fn keys_loaded(&self, _: &str) -> bool {
         true
     }
-    fn personal_tree(&self, _: &str) -> Option<Arc<dyn PersonalTree>> {
+    fn personal_tree(&self, _: &str, _: &str) -> Option<Arc<dyn PersonalTree>> {
         Some(self.files.clone())
     }
     async fn surface_open(&self, _: SurfaceHandle, _: &str, _: SurfaceSpec) {}
@@ -427,8 +427,8 @@ async fn a_one_op_runner_answers_and_one_past_its_deadline_is_killed() {
         panic!("a launch answers that the app is launched");
     };
     let report: Value = serde_json::from_slice(&patches.first().expect("the report")[1..]).expect("JSON");
-    // One op leaves no channel to ask on, so such an app is handed no folder.
-    assert_eq!(report, serde_json::json!({ "directories": 0, "reads": [] }));
+    // One op leaves no channel to ask on, so such an app is handed no folder, and there is no drive to say anything of.
+    assert_eq!(report, serde_json::json!({ "directories": 0, "drives": [], "reads": [] }));
 
     let late = late.expect_err("a launch past its deadline is refused").to_string();
     assert!(late.contains("exceeded its 1ms time budget and was killed"), "{late}\n{}", logged());

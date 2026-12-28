@@ -27,8 +27,8 @@
 //! loaded, and is called by name.
 //!
 //! It also provides [`handle_subscribe`] and [`handle_vfs_watch`].
-use super::app_host::app_host;
 use super::custody_window;
+use super::drives_told;
 use super::file_host::file_host;
 use super::handlers;
 use super::message_host::msg_host;
@@ -691,7 +691,8 @@ pub(super) async fn handle_request(
         Entry::Session(user) => Some(user),
         Entry::Sessionless => None,
     };
-    match session_user {
+    let drives = drives_told::before(ctx, &request, session_user.as_ref().map(SessionUser::as_str)).await;
+    let answered = match session_user {
         Some(session) if kind_of(&request).ends_with_its_session() => {
             let watched = session.clone();
             tokio::select! {
@@ -711,7 +712,11 @@ pub(super) async fn handle_request(
             }
         }
         session_user => answer_request(ctx, request, caller, conn_session, session_user).await,
+    };
+    if let Some(drives) = drives {
+        drives.tell(ctx.clone(), drives_told::pass_begun_by(&answered));
     }
+    answered
 }
 
 /// Returns once the session the gate passed has ended: read by the gate's own
@@ -1195,7 +1200,7 @@ async fn answer_request(
         sidecar_states,
         ipc_sessions,
         connected_peers,
-        surface_proxy,
+        surface_proxy: _,
         window_registry,
         file_reassembly,
         runner: _,
@@ -1217,16 +1222,7 @@ async fn answer_request(
         user_db_for_session(runtime, user_dbs, base, handed(handed_user)?).await
     };
     // What app lifecycle asks of this daemon, borrowed for one call.
-    let host = || {
-        app_host(
-            runtime,
-            surface_proxy,
-            &ctx.runner,
-            &ctx.shipped_apps,
-            users,
-            sync_engine.hand_over_signal(),
-        )
-    };
+    let host = || ctx.app_host();
     // Whose asking a person's lock is taken under: the gate's session, read again
     // once the lock is given (`custody_window::Asking`), or none.
     let asking = custody_window::Asking::of(session_user.as_ref(), sessions);
@@ -2615,7 +2611,7 @@ async fn answer_request(
                 live_instances.lock().await.keys().cloned().collect();
             let user_db =
                 session_db().await?;
-            kotton_app::daemon::apps::app_list(&user_db, &live_ids).await
+            kotton_app::daemon::apps::app_list(&user_db, &AppHost::drives(&host(), handed(&session_user)?.as_str()), &live_ids).await
         }
         UserRequest::AppRegisterBundle {
             app_id,
@@ -3623,7 +3619,7 @@ async fn answer_request(
 /// `user_id`'s resident store and record store, or the sentence saying
 /// which is missing — for the verbs over the person's drives and pins, which
 /// read and write both.
-fn resident_with_records(
+pub(super) fn resident_with_records(
     runtime: &kotton_device::DeviceRuntime,
     users: &crate::residency::UserRegistry,
     record_stores: &crate::residency::RecordStores,

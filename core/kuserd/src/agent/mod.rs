@@ -35,6 +35,7 @@ mod compositor;
 mod device_operator;
 pub mod custody_window;
 mod dispatch;
+mod drives_told;
 mod file_host;
 mod front_door;
 #[cfg(test)]
@@ -266,6 +267,24 @@ pub(super) struct AgentContext {
     pub(super) runner: PathBuf,
     /// The apps that ship with Kotton. See [`DeviceDaemon::shipped_apps`].
     pub(super) shipped_apps: PathBuf,
+}
+
+impl AgentContext {
+    /// What app lifecycle asks of this daemon, borrowed for one call.
+    pub(super) fn app_host(&self) -> app_host::DaemonAppHost<'_> {
+        app_host::DaemonAppHost {
+            events: self.runtime.event_bus(),
+            surface: &self.surface_proxy,
+            runner: &self.runner,
+            shipped_apps: &self.shipped_apps,
+            runtime: &self.runtime,
+            users: &self.users,
+            record_stores: &self.record_stores,
+            db: &self.db,
+            device_db: &self.device_db,
+            hand_overs: self.sync_engine.hand_over_signal(),
+        }
+    }
 }
 
 impl AgentContext {

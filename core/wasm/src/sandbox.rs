@@ -5,7 +5,7 @@
 //! component against it. What the linker holds is what the app can call:
 //!
 //! - `surface`, for every app;
-//! - `files` and `apps`, each when the person approved a grant for it;
+//! - `files` and `apps`, each when the daemon says the person approved a grant for it;
 //! - `layer-surface`, `identity`, `devices`, `roots` and `network`, when the daemon said
 //!   this instance is the desk. Being the desk is the person's designation. A manifest
 //!   cannot declare it and an approval cannot grant it.
@@ -25,12 +25,10 @@ mod tests;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use kotton_schemas::{
-    AppManifest, CapabilityKind, CapabilitySet, CapabilityShape, CapabilityTarget,
-};
+use kotton_schemas::{AppManifest, CapabilityShape};
 use kotton_wire::ipc::types::InputEventPayload;
 use kotton_wire::note::quoted_cut;
-use kotton_wire::runner::{LaunchRequest, RunnerOutsideAsk, RunnerRoots, RunnerTransferAsk, SurfacePatch};
+use kotton_wire::runner::{LaunchRequest, RunnerGiven, RunnerOutsideAsk, RunnerRoots, RunnerTransferAsk, SurfacePatch};
 use kotton_wire::SurfaceHandle;
 use wasmtime::component::{
     Component, HasSelf, Linker, Resource, ResourceTable, ResourceTableError,
@@ -41,7 +39,6 @@ use wasmtime_wasi::{WasiCtx, WasiCtxBuilder, WasiCtxView, WasiView};
 use crate::device_port::DevicePort;
 use crate::error::SandboxError;
 use crate::file_port::FilePort;
-use crate::grant_check::{GrantDenied, Grants};
 use crate::identity_port::IdentityPort;
 use crate::limits::{self, EpochTicker, Queue};
 use crate::network_port::NetworkPort;
@@ -104,7 +101,7 @@ struct AppState {
     app_id: String,
     /// The file shapes the manifest declares, which is where a handle gets its label.
     shapes: Vec<CapabilityShape>,
-    grants: Grants,
+    given: RunnerGiven,
     ports: Ports,
     surfaces: Surfaces,
     pending_patches: Queue<SurfacePatch>,
@@ -115,7 +112,7 @@ struct AppState {
 }
 
 impl AppState {
-    fn new(manifest: &AppManifest, grants: Grants, ports: Ports) -> Self {
+    fn new(manifest: &AppManifest, given: RunnerGiven, ports: Ports) -> Self {
         let mut table = ResourceTable::new();
         table.set_max_capacity(limits::HANDLES_MAX);
         Self {
@@ -129,7 +126,7 @@ impl AppState {
             limits: limits::store_limits(),
             app_id: manifest.app_id().to_owned(),
             shapes: manifest.vfs_shapes(),
-            grants,
+            given,
             ports,
             surfaces: Surfaces::default(),
             pending_patches: Queue::new(limits::PATCHES),
@@ -161,18 +158,16 @@ impl AppState {
         Ok(handles)
     }
 
-    /// Whether this app holds `(kind, target)` now.
-    fn granted(&self, kind: &CapabilityKind, target: &CapabilityTarget) -> Result<(), GrantDenied> {
+    /// Whether this app may open another now: by being the desk, which no grant says and no
+    /// manifest asks for, or by a grant that has not ended.
+    fn may_launch(&self) -> bool {
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs();
-        self.grants.check(
-            &self.app_id,
-            kind,
-            target,
-            i64::try_from(now).unwrap_or(i64::MAX),
-        )
+        let ended = |until: i64| i64::try_from(now).unwrap_or(i64::MAX) > until;
+        let granted = self.given.launches.is_some_and(|held| !held.until.is_some_and(ended));
+        self.ports.desk.is_some() || granted
     }
 }
 
@@ -203,23 +198,13 @@ struct DeclaredInterfaces {
     desk: bool,
 }
 
-impl From<&CapabilitySet> for DeclaredInterfaces {
-    /// From what the person approved. No approval says which app is the desk.
-    fn from(approved: &CapabilitySet) -> Self {
-        let mut given = Self::default();
-        for grant in approved.iter() {
-            match grant.target {
-                CapabilityTarget::Vfs { .. } => given.files = true,
-                CapabilityTarget::AppLaunch => given.apps = true,
-                // The contract has no interface for any other target.
-                _ => {}
-            }
-        }
-        given
-    }
-}
-
 impl DeclaredInterfaces {
+    /// What `given` says, for the desk or for an app.
+    fn of(given: RunnerGiven, desk: bool) -> Self {
+        // The desk opens apps by being the desk. `files` stays a grant's alone.
+        Self { files: given.files, apps: given.apps || desk, desk }
+    }
+
     fn add_to_linker(self, linker: &mut Linker<AppState>) -> wasmtime::Result<()> {
         use kotton::app;
         // Every app: one that cannot draw cannot run.
@@ -310,13 +295,8 @@ impl kotton::app::apps::Host for AppState {
         name: Option<String>,
         args: Vec<(String, String)>,
     ) -> Result<(), String> {
-        let held = match self.ports.desk {
-            // By being the desk, which no grant says and no manifest asks for.
-            Some(_) => Ok(()),
-            None => self.granted(&CapabilityKind::Use, &CapabilityTarget::AppLaunch),
-        };
-        if let Err(why) = held {
-            tracing::warn!(app_id = %self.app_id, %why, "a launch was refused");
+        if !self.may_launch() {
+            tracing::warn!(app_id = %self.app_id, "a launch was refused: no grant the app holds now is to open apps");
             return Err("permission denied: this app does not hold 'apps.launch'".to_string());
         }
         // An argument is counted with the room it takes, so that empty ones are not free.
@@ -345,31 +325,23 @@ pub struct WasmSandbox {
 
 impl WasmSandbox {
     /// Compile `component` and instantiate it with what it is given: `files` and `apps`
-    /// from what `grants` says the person approved, and the desk's interfaces, with `apps`,
-    /// from `ports`. The manifest names the app and its file shapes, and decides no reach.
+    /// from what the daemon says in `given`, and the desk's interfaces, with `apps`, from
+    /// `ports`. The manifest names the app and its file shapes, and decides no reach.
     ///
     /// `Err` where the component does not compile, or imports an interface it was not
     /// given.
     pub async fn load(
         manifest: &AppManifest,
-        grants: Grants,
+        given: RunnerGiven,
         ports: Ports,
         component: &[u8],
     ) -> Result<Self, SandboxError> {
         let engine = Engine::new(&limits::engine_config())?;
         let epoch = EpochTicker::spawn(&engine).map_err(wasmtime::Error::from)?;
-        let approved = DeclaredInterfaces::from(&grants.approved);
-        let desk = ports.desk.is_some();
-        let given = DeclaredInterfaces {
-            // The desk opens apps by being the desk. `files` stays a grant's alone.
-            apps: approved.apps || desk,
-            desk,
-            ..approved
-        };
-        let linker = linker_for(&engine, given)?;
+        let linker = linker_for(&engine, DeclaredInterfaces::of(given, ports.desk.is_some()))?;
         let component = Component::from_binary(&engine, component)?;
 
-        let mut store = Store::new(&engine, AppState::new(manifest, grants, ports));
+        let mut store = Store::new(&engine, AppState::new(manifest, given, ports));
         store.limiter(|state| &mut state.limits);
         // Instantiating can run the app's code, so it has a deadline as a call does.
         store.set_epoch_deadline(limits::call_deadline_ticks());

@@ -40,9 +40,9 @@ impl Lifetime {
 
 /// The variables that say who the person is: the name their own shell may set, and the
 /// identifier a daemon started for one person is told. The daemon starts every runner without
-/// them. An app that is not the desk is told nothing of the person; the runner's process still
-/// holds the public keys and signed grants of theirs that it verifies the app's grants with
-/// ([`RunnerInput::kel_keys`]).
+/// them. A runner is told nothing of the person: it is handed what the app was given and the
+/// numbers of the drives it reaches ([`RunnerInput`]), and the daemon keeps the signed grants and
+/// the keys it verifies them with.
 pub(crate) const NAMES_THE_PERSON: [&str; 2] = ["KOTTON_USER", "KOTTON_USER_DID"];
 
 fn not_started(runner: &Path, why: impl std::fmt::Display) -> io::Error {

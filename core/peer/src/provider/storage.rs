@@ -258,15 +258,15 @@ pub fn holding_key(device_did: &str) -> Option<kotton_crypto::ed25519::Verifying
 }
 
 /// The holding device a sentence names when this device has no name of its own
-/// for it: a device the vault names, by the string the vault said, since the
+/// for it: a device the storage names, by the string the vault said, since the
 /// vault's word is all this device has for it. A string that does not read as a
 /// `did:key` ([`holding_key`]) is said to be none. Either is printed as data, to
 /// a bounded length, by [`kotton_wire::note::quoted_cut`].
 pub fn another_holder(device_did: &str) -> String {
     let said = kotton_wire::note::quoted_cut(device_did);
     match holding_key(device_did) {
-        Some(_) => format!("a device the vault names {said}"),
-        None => format!("a device the vault names {said} (not a did:key)"),
+        Some(_) => format!("a device the storage names {said}"),
+        None => format!("a device the storage names {said} (not a did:key)"),
     }
 }
 
@@ -698,18 +698,18 @@ mod tests {
         let spelled = kotton_crypto::DidKeyMethod::spelled_otherwise(key.as_bytes()).to_string();
         let refused = kotton_crypto::DidKeyMethod::spelled_over(&[0; 32]).to_string();
         vec![
-            (did.clone(), format!("a device the vault names `{did}`")),
-            ("not a did".to_string(), "a device the vault names `not a did` (not a did:key)".to_string()),
-            (spelled.clone(), format!("a device the vault names `{spelled}` (not a did:key)")),
-            (refused.clone(), format!("a device the vault names `{refused}` (not a did:key)")),
+            (did.clone(), format!("a device the storage names `{did}`")),
+            ("not a did".to_string(), "a device the storage names `not a did` (not a did:key)".to_string()),
+            (spelled.clone(), format!("a device the storage names `{spelled}` (not a did:key)")),
+            (refused.clone(), format!("a device the storage names `{refused}` (not a did:key)")),
             (
                 "did:key:z`x\nmore".to_string(),
-                "a device the vault names `did:key:z\\u{60}x\\nmore` (not a did:key)".to_string(),
+                "a device the storage names `did:key:z\\u{60}x\\nmore` (not a did:key)".to_string(),
             ),
             (
                 format!("did:key:z{}", "x".repeat(kotton_wire::note::MAX_SAID_CHARS)),
                 format!(
-                    "a device the vault names `did:key:z{}` (cut: 9 more characters) (not a did:key)",
+                    "a device the storage names `did:key:z{}` (cut: 9 more characters) (not a did:key)",
                     "x".repeat(kotton_wire::note::MAX_SAID_CHARS - 9)
                 ),
             ),

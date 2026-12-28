@@ -13,7 +13,6 @@
 pub mod device_port;
 pub mod error;
 pub mod file_port;
-pub mod grant_check;
 pub mod host_channel;
 pub mod identity_port;
 mod limits;

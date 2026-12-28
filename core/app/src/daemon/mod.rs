@@ -23,6 +23,8 @@
 //! No table here is an app's own: an app is given no database and no folder.
 pub mod apps;
 pub mod db;
+/// What an app holds, of the envelopes and the approval recorded for it.
+pub(crate) mod grant_check;
 /// Which app handles which nsid. Its table moved here with the crate; the
 /// handler followed once it was the only thing left naming it from `kuserd`.
 pub mod handlers_registry;

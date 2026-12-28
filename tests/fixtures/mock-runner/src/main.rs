@@ -19,7 +19,7 @@
 //! | `window-nudge` | Launches like the default; on each message, asks for the window list and paints the message it was sent beside the list it was then told |
 //! | `window-nudge-reaches` | As `window-nudge`, and also answers each message by asking to launch `sh.kotton.editor` and to raise its own surface |
 //! | `panels`       | Asks for a top panel, a bottom panel and a window, then gives the window back |
-//! | `report-input` | Paints what the launch frame gave it: mount, designation, approvals, launch args, and the grants not revoked |
+//! | `report-input` | Paints what the launch frame gave it, designation, what its world has and launch args, and the paths of the person's files that the daemon answers it was granted |
 //! | `slow-end` | As the default, and answers `Terminate` only after ten seconds |
 //! | `ends-on-input` | As the default, and exits without an answer on its first `Input` |
 //! | `slow-start` | As the default, and answers `Launch` only after [`AS_LONG_AS_A_CALL`] |
@@ -45,7 +45,7 @@
 //!                    exits cleanly on EOF.
 
 use kotton_wire::runner::{
-    RunnerHostCall, RunnerHostReply, RunnerSurfaceVerb, SurfacePatch,
+    RunnerHostCall, RunnerHostReply, RunnerInstanceVerb, RunnerSurfaceVerb, SurfacePatch,
 };
 use kotton_wire::{RunnerInput, RunnerMessage, RunnerOp, RunnerOutput, SurfaceHandle, SurfaceRole};
 use std::io::{self, BufRead, Write};
@@ -143,6 +143,22 @@ fn respond(
                 message: "host reply with no call in flight".to_string(),
             },
         }),
+    }
+}
+
+/// Ask the daemon which of the person's paths this instance was granted, as an app's `preopens` does:
+/// none where it is for nobody, who has no files.
+fn granted_paths(out: &mut impl Write, lines: &mut impl Iterator<Item = io::Result<String>>, for_a_person: bool) -> Vec<String> {
+    if !for_a_person {
+        return vec![];
+    }
+    write_response(out, RunnerOutput::HostCall { call: RunnerHostCall::Instance { verb: RunnerInstanceVerb::Drives } });
+    let reply = lines.next().and_then(Result::ok).and_then(|line| serde_json::from_str::<RunnerMessage>(&line).ok());
+    match reply.map(|message| message.op) {
+        Some(RunnerOp::HostReply { reply: RunnerHostReply::FileDrives { drives } }) => {
+            drives.into_iter().flat_map(|drive| drive.granted).map(|granted| granted.path).collect()
+        }
+        other => panic!("the daemon did not answer what was granted: {other:?}"),
     }
 }
 
@@ -619,8 +635,8 @@ fn main() {
         }
         // **What the daemon handed this instance, said back.**
         //
-        // The one thing about a launch that no other frame reveals: the mount,
-        // the designation and the launch arguments are decided by the host, sent
+        // The one thing about a launch that no other frame reveals: the designation, what
+        // the app's world has and the launch arguments are decided by the host, sent
         // once in the init frame, and never mentioned again. A test that wants
         // to know whether the shell a person is looking at was given their data
         // has nowhere else to read it from — `UserResponse::AppLaunched` carries
@@ -637,12 +653,9 @@ fn main() {
             let report = serde_json::json!({
                 "for_a_person": input.as_ref().map(|i| i.for_a_person),
                 "occupant": input.as_ref().map(|i| i.occupant),
-                "approved": input.as_ref().map(|i| i.approved.len()),
+                "given": input.as_ref().map(|i| i.given),
                 "launch_args": launch_args,
-                "granted": input.as_ref().map(|i| {
-                    let standing = i.envelopes.iter().filter(|e| !i.revoked_ids.contains(&e.id));
-                    standing.flat_map(|e| e.grants.clone()).collect::<Vec<_>>()
-                }),
+                "granted": granted_paths(&mut out, &mut lines, input.as_ref().is_some_and(|i| i.for_a_person)),
             });
             let mut patch = vec![0x00u8];
             patch.extend_from_slice(report.to_string().as_bytes());

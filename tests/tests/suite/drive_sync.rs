@@ -724,8 +724,12 @@ pub(crate) async fn personal_tree(device: &RunningDevice, vault_key: &str) -> St
 
 /// Where the device records the drive `name`: each vault's key and the tree.
 pub(crate) async fn where_recorded(device: &RunningDevice, name: &str) -> Vec<(String, String)> {
-    device
-        .daemon
+    where_recorded_by(&device.daemon, name).await
+}
+
+/// [`where_recorded`], of the daemon itself.
+async fn where_recorded_by(daemon: &kuserd::DeviceDaemon, name: &str) -> Vec<(String, String)> {
+    daemon
         .drives(USER)
         .await
         .expect("the drive record")
@@ -1666,4 +1670,78 @@ async fn nothing_of_a_devices_own_drive_reaches_the_storage_or_another_device() 
     let own = store.own_drive(&desk).expect("open");
     assert_eq!(own.read_file("/own-before.txt").await.expect("read"), b"before the enrol");
     assert_eq!(own.read_file("/own-after.txt").await.expect("read"), b"after the enrol");
+}
+
+/// **What an app writes in a device's own drive is on no other device and in nothing a storage
+/// lists**, through the real runner: A and B each keep a storage and give one app every drive.
+/// On A the app has a directory for `personal` and one for A's own drive, and writes a file
+/// through each. After both sync, B's app has one directory, reads the shared file through it
+/// and not the other, and the storage keeps the trees it kept and nothing of that drive's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_an_app_writes_in_a_devices_own_drive_is_on_no_other_device() {
+    use crate::common::{InstallApprovingAll as _, TestEnv};
+    use serde_json::{json, Value};
+    init_crypto();
+    let (manifest, wasm) = crate::joined_device::the_files_probe();
+    let folder = "[capabilities]\n\"files.read\" = [\"/Notebook\"]\n";
+    assert!(manifest.contains(folder), "{manifest}");
+    let every = "[[capabilities]]\nid = \"all\"\ntype = \"vfs-tree\"\ndrives = \"all\"\n\
+                 access = [\"read\", \"write\"]\ndefault = \"/\"\n";
+    let manifest = manifest.replace(folder, every);
+    async fn report(client: &mut kotton::KottonClient, app: &str, args: &[(&str, &str)]) -> Value {
+        let args = args.iter().map(|(key, value)| (key.to_string(), value.to_string())).collect();
+        let launched = client.app_launch(app, args).await.expect("the probe launches");
+        let patch = launched.patches.first().expect("the probe commits its report as it launches");
+        serde_json::from_slice(&patch[1..]).expect("JSON after its format byte")
+    }
+
+    let vault = spawn_vault("vault").await;
+    let (a, b) = (TestEnv::spawn_with_real_runner().await, TestEnv::spawn_with_real_runner().await);
+    let mut client_a = connect_when_ready(&a.endpoint, "client A").await;
+    client_a.create_user(USER, crate::common::TEST_PASSPHRASE).await.expect("create_user on A");
+    let (client_a, first) = enrol_vault_from(client_a, "device-a", &vault, USER, "vault").await;
+    let client_b = connect_when_ready(&b.endpoint, "client B").await;
+    let (mut client_a, mut client_b, _node_b) =
+        enroll_streamed_as(client_a, client_b, USER, "device-a", "device-b", Posture::Full).await;
+    client_a.drive_create(USER, "Desk", Some(DrivePlace::Here)).await.expect("a drive of A's own");
+    synced(&mut client_a, "A").await;
+    synced(&mut client_b, "B").await;
+    let trees = trees_at(&vault);
+
+    let (app, _, _) = client_a.app_install_approving_all(USER, manifest.clone(), wasm.clone()).await.expect("on A");
+    client_b.app_install_approving_all(USER, manifest, wasm).await.expect("on B");
+    let on_a = report(&mut client_a, &app, &[("in", "Desk"), ("replace", "only-here.txt"), ("read", "only-here.txt")]).await;
+    let names = |report: &Value| -> Vec<Value> {
+        report["drives"].as_array().unwrap().iter().map(|d| d["name"].clone()).collect()
+    };
+    assert_eq!(names(&on_a), ["personal", "Desk"], "{on_a}");
+    let desk = &on_a["drives"][1];
+    assert_eq!((&desk["kept-by"], &desk["copies"]), (&json!("this-device"), &json!(1)), "{on_a}");
+    assert!(on_a["acts"][0].get("error").is_none(), "{on_a}");
+    let bytes = |report: &Value| -> Vec<Value> { report["reads"].as_array().unwrap().iter().map(|r| r["bytes"].clone()).collect() };
+    assert_eq!(bytes(&on_a), [Value::Null, json!(b"replaced")], "it is in the drive it was written through alone: {on_a}");
+    client_a.write_file(USER, "shared.txt", b"in the person's tree").await.expect("write on A");
+    synced(&mut client_a, "A").await;
+    synced(&mut client_b, "B").await;
+
+    let on_b = report(&mut client_b, &app, &[("read", "shared.txt"), ("read", "only-here.txt"), ("list", "")]).await;
+    assert_eq!(names(&on_b), ["personal"], "{on_b}");
+    assert_eq!(bytes(&on_b), [json!(b"in the person's tree"), Value::Null], "{on_b}");
+    let listed = on_b["lists"][0]["entries"].as_array().unwrap_or_else(|| panic!("{on_b}"));
+    assert!(listed.contains(&json!("shared.txt")) && !listed.contains(&json!("only-here.txt")), "{on_b}");
+
+    let kept = files_under(&a.base_dir.join("users").join(USER).join("drives"));
+    assert!(!kept.is_empty(), "A's own drive holds nothing to look for");
+    assert_eq!(trees_at(&vault), trees, "the storage was given a tree");
+    let at = where_recorded_by(&a.daemon, kotton_wire::ipc::FIRST_DRIVE_NAME).await;
+    assert_eq!(at.len(), 1, "{at:?}");
+    assert_eq!(at[0].0, first.pubkey_hex);
+    assert!(!sealed_in(&vault, &at[0].1).await.is_empty(), "the storage's tree holds nothing to look through");
+    for (who, at) in [("the storage", vault.base_path.clone()), ("B", b.base_dir.join("users").join(USER))] {
+        let held = files_under(&at);
+        assert!(!held.is_empty(), "{who} holds nothing to look through");
+        for (name, bytes) in &held {
+            assert!(!kept.iter().any(|(_, own)| own == bytes), "{who} holds {name}, a file of A's own drive");
+        }
+    }
 }
