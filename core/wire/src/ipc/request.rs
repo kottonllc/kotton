@@ -782,20 +782,6 @@ pub enum UserRequest {
         name: String,
         to: String,
     },
-    /// Whether to ask the person, now, what to call a drive of this device's own,
-    /// and the name to offer them. It is asked once for each person at a device:
-    /// the first of these that finds they have no such drive is told to ask, and
-    /// records that they were. Answered with `DriveNameQuestion`.
-    DriveNameAsk {
-        user_id: String,
-    },
-    /// What the person answered: the drive's name, and one is made here, or none,
-    /// and none is. Answered with `Drives`, the drive made, or `Ok`.
-    DriveNameAnswer {
-        user_id: String,
-        #[serde(default)]
-        name: Option<String>,
-    },
     /// `drive list`: every drive the person has on this device or at a storage:
     /// where each is kept, its size, which devices keep it whole. Each storage
     /// they keep drives on is asked for those; this device's own are read here.
@@ -2646,8 +2632,6 @@ impl UserRequest {
             Self::TenantDriveLetGo { user_id, .. } => Some(user_id),
             Self::DriveCreate { user_id, .. } => Some(user_id),
             Self::DriveRename { user_id, .. } => Some(user_id),
-            Self::DriveNameAsk { user_id } => Some(user_id),
-            Self::DriveNameAnswer { user_id, .. } => Some(user_id),
             Self::DriveList { user_id } => Some(user_id),
             Self::DriveShow { user_id, .. } => Some(user_id),
             Self::DriveMove { user_id, .. } => Some(user_id),
@@ -2946,8 +2930,6 @@ impl UserRequest {
             Self::TenantDriveLetGo { .. } => "TenantDriveLetGo",
             Self::DriveCreate { .. } => "DriveCreate",
             Self::DriveRename { .. } => "DriveRename",
-            Self::DriveNameAsk { .. } => "DriveNameAsk",
-            Self::DriveNameAnswer { .. } => "DriveNameAnswer",
             Self::DriveList { .. } => "DriveList",
             Self::DriveShow { .. } => "DriveShow",
             Self::DriveMove { .. } => "DriveMove",
@@ -3420,7 +3402,7 @@ impl UserRequest {
             // The drive's verbs (RFC 0003): `create` and `move` mint and
             // retire sealed trees at the person's vaults, and every one of the
             // four dials them under this device's key; said at the machine.
-            Self::DriveRename { .. } | Self::DriveNameAsk { .. } | Self::DriveNameAnswer { .. } => Local,
+            Self::DriveRename { .. } => Local,
             Self::DriveCreate { .. } | Self::DriveList { .. } | Self::DriveShow { .. } | Self::DriveMove { .. } => Local,
             // What this device keeps (RFC 0003, "What this device holds"), and
             // its status: said at the machine, of this device; `pin` keeps a
@@ -4648,8 +4630,6 @@ mod target_user_id_tests {
             UserRequest::TenantDriveLetGo { user_id: u(), holding: crate::ipc::Holding::Making, lease: crate::ipc::DriveLease([0; 16]) },
             UserRequest::DriveCreate { user_id: u(), name: s(), place: None },
             UserRequest::DriveRename { user_id: u(), name: s(), to: s() },
-            UserRequest::DriveNameAsk { user_id: u() },
-            UserRequest::DriveNameAnswer { user_id: u(), name: None },
             UserRequest::DriveList { user_id: u() },
             UserRequest::DriveShow { user_id: u(), name: s() },
             UserRequest::DriveMove { user_id: u(), name: s(), to: s(), from: None },
