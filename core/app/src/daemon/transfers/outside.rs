@@ -343,17 +343,23 @@ impl Opens {
     /// A folder for the copy of `opened`, to be named `name` there, or `None` where it is not to be
     /// opened any more: nothing is made for one that was stopped, nor once the daemon ends.
     fn folder(&self, opened: &Opened, name: &str) -> io::Result<Option<Folder>> {
-        // Held until the folder is there, as [`Self::begin`] holds it: an end is before this or after.
-        let open = self.open.lock().unwrap();
-        if open.0.is_none() || opened.is_stopped() {
+        let is_over = |open: &Which| open.0.is_none() || opened.is_stopped();
+        // Before `open`, and never after it. [`Self::end_all`] takes the run once `open` says that the
+        // daemon ends, so one begun here is seen by it.
+        let mut run = self.run.lock().unwrap();
+        if is_over(&self.open.lock().unwrap()) {
             return Ok(None);
         }
-        let base = self.base.as_ref().ok_or(io::ErrorKind::NotFound)?;
-        let mut run = self.run.lock().unwrap();
         let run = match &mut *run {
             Some(run) => run,
-            none => none.insert(Run::begin(base)?),
+            // Another daemon may hold this up, so `open` is free meanwhile: a lock asks for it.
+            none => none.insert(Run::begin(self.base.as_ref().ok_or(io::ErrorKind::NotFound)?)?),
         };
+        // Held until the folder is there, as [`Self::begin`] holds it: an end is before this or after.
+        let open = self.open.lock().unwrap();
+        if is_over(&open) {
+            return Ok(None);
+        }
         run.folder(name).map(Some)
     }
 }
@@ -1728,6 +1734,44 @@ mod tests {
             runs.await.unwrap();
         }
         assert_eq!((writing.holds(SLOW), writing.holds(&paths[7]), writing.copies()), (b"dear".to_vec(), b"dear".to_vec(), 0));
+    }
+
+    /// **The look keeps its bound while another daemon holds up the folder of copies**, and an open that was
+    /// ended meanwhile makes no folder of its own.
+    // One thread more than the three that wait where this does not hold, so that it is told and does not hang.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_last_look_waits_for_no_folder_that_is_held_up() {
+        let writing = Writing::where_they_say(Some(OutsideAnswer::Started)).await;
+        let all = writing.base.path().join(OUTSIDE);
+        std::fs::create_dir(&all).unwrap();
+        let gate = std::fs::File::create(all.join("lock")).unwrap();
+        gate.lock().unwrap();
+        let running = writing.asks(LETTER);
+        let waits = async {
+            while writing.opens.run.try_lock().is_ok() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(30), waits).await.expect("it comes to the folder");
+        let opens = Arc::clone(&writing.opens);
+        let looks = tokio::spawn(async move { opens.look_once_more(|_, _| true).await });
+        let looked = tokio::time::timeout(writing.opens.limits.last * 5, looks).await;
+        let opens = Arc::clone(&writing.opens);
+        let ends = tokio::spawn(async move { opens.end(|_, _| true).await });
+        let stopped = async {
+            while !writing.open.started.outside.lock().unwrap().0[0].is_stopped() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        let stopped = tokio::time::timeout(Duration::from_secs(5), stopped).await;
+        // Let go before anything is held to, so that a failure is told and not waited for.
+        drop(gate);
+        looked.expect("the look waited for the folder").unwrap();
+        stopped.expect("the end waited for the folder");
+        ends.await.unwrap();
+        running.await.unwrap();
+        assert_eq!((writing.copies(), writing.desk.cards.lock().unwrap().len()), (0, 0));
+        assert_eq!(writing.stands(|_| true).await.trouble.as_deref(), Some(STOPPED));
     }
 
     /// **A program that was not started leaves no copy, and the app is told**: where the start is answered

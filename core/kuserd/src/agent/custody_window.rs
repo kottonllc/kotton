@@ -736,7 +736,7 @@ async fn close_held(held: &mut PersonHeld, residence: Residence<'_>, end: End) -
     let closes = match end {
         // Asked without taking it: a read of the unlock state comes here with nothing due.
         End::Due(now) => custody.ending(now).iter().any(|ending| ending == user_id),
-        End::OnRequest => true,
+        End::OnRequest => custody.is_unlocked_for(user_id),
     };
     if closes {
         #[cfg(test)]
