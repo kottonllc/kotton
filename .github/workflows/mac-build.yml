@@ -11,9 +11,10 @@
 # This is a build and not a release: nothing is tested, signed or notarised. Each artifact is
 # one tar, because an artifact does not keep a file's executable bit and a tar does.
 #
-# `cargo xtask actions-check`, in `just lint`, does not admit this file: it refuses a workflow
-# with no pushed tag, a matrix outside suite.yml and a runner that is not Linux outside
-# windows.yml, because a macOS minute is billed at ten Linux ones.
+# `cargo xtask actions-check`, in `just lint`, admits this file by name, and macOS runners in
+# this file alone, because a macOS minute is billed at ten Linux ones: `workflow_dispatch` and
+# no other trigger, one job over exactly the two runners below, a ceiling on its minutes, a
+# read-only token, and the checkout and the upload as its only actions.
 #
 # The labels are the standard runners of one macOS version on both architectures. The database
 # links the system's CommonCrypto here, not OpenSSL (libsqlite3-sys, with no OPENSSL_DIR set),
