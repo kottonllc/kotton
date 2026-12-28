@@ -322,11 +322,16 @@ account on the computer can read them. Where it is goes to the compositor and to
 an app, a log or the store. The compositor starts the program, and is itself started with none of
 Kotton's environment variables but its own, which begin `KUID_`.
 
-**What is saved comes back once it has settled.** The daemon looks at the copy every half second. One
-that has changed and then stayed the same for two seconds is written to the file through the store's
-own door, as any app's write is, so it is sealed and synced as one. A program that saves by writing
-another file and renaming it over the copy is brought back the same. The first save keeps the
-file as it was before in Trash, and the later ones of that open keep nothing more.
+**What is saved comes back once it is whole.** The daemon looks at the copy every tenth of a second. One
+that has changed and then stayed the same for two seconds is written to the file through the store's own
+door, as any app's write is, so it is sealed and synced as one. On Windows, one that no program has open
+to write is written sooner: once it is the same at two looks. Windows is asked by opening the copy for a
+moment in a way it refuses while a program has it open to write, and nothing is read by it. A program
+that opens the copy to write in that moment is refused once. Where Windows does not open it for Kotton,
+for whatever reason, the two seconds hold, and Linux and macOS are not asked. So a save written in two
+goes, with the copy let go of for longer than a look between them, may come back as two. A program that
+saves by writing another file and renaming it over the copy is brought back the same. The first save
+keeps the file as it was before in Trash, and the later ones of that open keep nothing more.
 
 **A file that changed in Kotton meanwhile is not written over, and the edit is kept beside it.** A save
 goes only over the content the open last knew. Where the file holds something else, the save is put in the

@@ -28,6 +28,10 @@ const GATE: &str = "lock";
 /// The file in a daemon's folder that it holds a lock on for as long as it runs.
 pub(super) const HELD: &str = "held";
 
+/// What a test has [`Folder::has_no_writer`] answer. Where it says nothing, the system is asked.
+#[cfg(test)]
+pub(super) type NoWriter = std::sync::Arc<std::sync::Mutex<Option<Box<dyn FnMut() -> bool + Send>>>>;
+
 /// A daemon's own folder, held.
 pub(super) struct Run {
     at: PathBuf,
@@ -35,6 +39,8 @@ pub(super) struct Run {
     /// Whether a program holds every copy, as one may on Windows.
     #[cfg(test)]
     pub(super) in_use: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    #[cfg(test)]
+    pub(super) no_writer: NoWriter,
 }
 
 fn random_name() -> String {
@@ -84,6 +90,8 @@ impl Run {
             held,
             #[cfg(test)]
             in_use: Default::default(),
+            #[cfg(test)]
+            no_writer: Default::default(),
         })
     }
 
@@ -97,6 +105,8 @@ impl Run {
             gone: false,
             #[cfg(test)]
             in_use: std::sync::Arc::clone(&self.in_use),
+            #[cfg(test)]
+            no_writer: std::sync::Arc::clone(&self.no_writer),
         })
     }
 
@@ -148,6 +158,21 @@ pub(super) struct Folder {
     /// [`Run::in_use`].
     #[cfg(test)]
     in_use: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    #[cfg(test)]
+    no_writer: NoWriter,
+}
+
+/// Whether `copy` opens to a reader that shares it with no writer, which Windows refuses while a program
+/// has it open to write. It is let go of at once and nothing of it is read. A program that opens it to
+/// write in that moment is refused, so it is asked only of a copy that changed and is the same again.
+#[cfg(windows)]
+fn opens_beside_no_writer(copy: &Path) -> bool {
+    use std::os::windows::fs::OpenOptionsExt as _;
+    /// `FILE_SHARE_READ | FILE_SHARE_DELETE`: another may read it, rename it or put a file in its place.
+    const SHARED: u32 = 0x1 | 0x4;
+    /// `FILE_FLAG_OPEN_REPARSE_POINT`: what has the name, and never what a link there names.
+    const ITSELF: u32 = 0x0020_0000;
+    OpenOptions::new().read(true).share_mode(SHARED).custom_flags(ITSELF).open(copy).is_ok()
 }
 
 /// What a file on the computer is known by without reading it. A file written, or another given its
@@ -183,6 +208,24 @@ impl Folder {
         #[cfg(not(unix))]
         let file = 0;
         is.is_file().then(|| Stamp { size: is.len(), modified: is.modified().ok(), file })
+    }
+
+    /// Whether the system says that no program has the copy open to write. `false` where it does not say:
+    /// where it cannot be asked, and on every system but Windows.
+    pub(super) async fn has_no_writer(&self) -> bool {
+        #[cfg(test)]
+        if let Some(says) = &mut *self.no_writer.lock().unwrap() {
+            return says();
+        }
+        #[cfg(windows)]
+        {
+            let copy = self.copy();
+            tokio::task::spawn_blocking(move || opens_beside_no_writer(&copy)).await.unwrap_or(false)
+        }
+        #[cfg(not(windows))]
+        {
+            false
+        }
     }
 
     /// Remove it and all that is in it, or hand it back where it is still there.

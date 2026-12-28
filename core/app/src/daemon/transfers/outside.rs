@@ -46,6 +46,7 @@ use kotton_wire::runner::{
 };
 use kotton_wire::{OutsideAnswer, SurfaceHandle};
 use sqlx::SqlitePool;
+use std::future::Future;
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -77,8 +78,12 @@ const LAST_TRIES: usize = 5;
 #[derive(Clone, Copy)]
 struct Limits {
     look: Duration,
-    /// How long a copy is the same before it is read, so that a save is not read half written.
+    /// How long a copy that no program has open to write is the same before it is read.
+    whole: Duration,
+    /// How long any other copy is the same before it is read, so that a save is not read half written.
     settled: Duration,
+    /// How long after one look the next is, before the keys close and where the person is done.
+    relook: Duration,
     /// How long until a removal that failed is tried again.
     again: Duration,
     /// How long all of the files that close together are looked at once more before their keys do.
@@ -91,9 +96,33 @@ struct Limits {
 
 impl Default for Limits {
     fn default() -> Self {
-        let (look, settled, again) = (Duration::from_millis(500), Duration::from_secs(2), Duration::from_secs(5));
+        let (look, whole, relook) = (Duration::from_millis(100), Duration::from_millis(100), Duration::from_millis(500));
+        let (settled, again) = (Duration::from_secs(2), Duration::from_secs(5));
         let (last, start) = (Duration::from_secs(2), Duration::from_secs(10));
-        Self { look, settled, again, last, start, most: MAX_STREAMED_FILE_BYTES }
+        Self { look, whole, settled, relook, again, last, start, most: MAX_STREAMED_FILE_BYTES }
+    }
+}
+
+/// Why a copy that changed is taken as a save.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Taken {
+    /// It was the same for [`Limits::whole`], and no program has it open to write.
+    NoWriter,
+    /// It was the same for [`Limits::settled`], whoever has it open.
+    Settled,
+}
+
+impl Limits {
+    /// Whether a copy that has been the same for `same_for` is taken as a save. `has_no_writer` is asked
+    /// only where the answer turns on it.
+    async fn takes(&self, same_for: Duration, has_no_writer: impl Future<Output = bool>) -> Option<Taken> {
+        if same_for >= self.settled {
+            Some(Taken::Settled)
+        } else if same_for >= self.whole && has_no_writer.await {
+            Some(Taken::NoWriter)
+        } else {
+            None
+        }
     }
 }
 
@@ -835,19 +864,27 @@ impl Opening {
             if ends == Some(End::Over) {
                 return trouble;
             }
+            let mut taken = None;
             if ends.is_none() && asked.is_none() {
                 let now = folder.stamp().await.filter(|now| Some(*now) != known.read);
-                let settled = now.zip(seen).is_some_and(|(now, (was, since))| now == was && since.elapsed() >= limits.settled);
-                if !settled {
-                    seen = now.map(|now| (now, seen.filter(|(was, _)| *was == now).map_or_else(Instant::now, |(_, since)| since)));
-                    continue;
-                }
+                seen = now.map(|now| seen.filter(|(was, _)| *was == now).unwrap_or_else(|| (now, Instant::now())));
+                let Some((now, since)) = seen else { continue };
+                let Some(why) = limits.takes(since.elapsed(), folder.has_no_writer()).await else { continue };
+                taken = Some((why, now));
                 seen = None;
             }
             let (was_told, before) = (known.unsaved, self.opened().stands());
             let brought = match (ends, asked) {
                 (Some(_), _) => self.bring_the_last_back(host, folder, &mut known).await,
-                (None, None) => self.bring_back(host, folder, &mut known).await,
+                (None, None) => {
+                    // A program may begin to write just after it was asked whether one does.
+                    let only = taken.and_then(|(why, now)| (why == Taken::NoWriter).then_some(now));
+                    let brought = self.bring_back(host, folder, &mut known, only).await;
+                    if let Some((why, _)) = taken.filter(|_| self.opened().stands().saves > before.saves) {
+                        tracing::debug!(?why, "a copy that changed outside was taken as a save");
+                    }
+                    brought
+                }
                 (None, Some(asked)) => {
                     let brought = self.look_once_more(host, folder, &mut known).await;
                     looked = asked;
@@ -893,9 +930,9 @@ impl Opening {
         if now == known.read {
             return None;
         }
-        tokio::time::sleep(self.opens().limits.look).await;
+        tokio::time::sleep(self.opens().limits.relook).await;
         let brought = if now.is_some() && folder.stamp().await == now {
-            self.bring_back(host, folder, known).await
+            self.bring_back(host, folder, known, None).await
         } else {
             Err(NotBack::NotNow)
         };
@@ -912,13 +949,13 @@ impl Opening {
     async fn bring_the_last_back(&self, host: &dyn AppHost, folder: &Folder, known: &mut Known) -> Result<(), NotBack> {
         for _ in 1..LAST_TRIES {
             self.wait_for_a_save_under_way(folder).await;
-            match self.bring_back(host, folder, known).await {
+            match self.bring_back(host, folder, known, None).await {
                 Err(NotBack::NotNow) if !self.opened().is_over() => {}
                 brought => return brought,
             }
         }
         self.wait_for_a_save_under_way(folder).await;
-        self.bring_back(host, folder, known).await
+        self.bring_back(host, folder, known, None).await
     }
 
     /// Wait until the copy is there and is the same from one look to the next, for as long as a save
@@ -928,7 +965,7 @@ impl Opening {
         let began = Instant::now();
         let mut was = folder.stamp().await;
         while began.elapsed() < limits.settled && !self.opened().is_over() {
-            tokio::time::sleep(limits.look).await;
+            tokio::time::sleep(limits.relook).await;
             let now = folder.stamp().await;
             if now.is_some() && now == was {
                 return;
@@ -939,8 +976,9 @@ impl Opening {
 
     /// Write what the copy has now over the content this open last knew, and over no other: where other
     /// content is there it is put beside the file, and where the file is gone, in its place. Nothing is
-    /// written where the copy has the bytes it had, or is not there.
-    async fn bring_back(&self, host: &dyn AppHost, folder: &Folder, known: &mut Known) -> Result<(), NotBack> {
+    /// written where the copy has the bytes it had, or is not there, or is not the one `only` says once it
+    /// has been read.
+    async fn bring_back(&self, host: &dyn AppHost, folder: &Folder, known: &mut Known, only: Option<Stamp>) -> Result<(), NotBack> {
         let Some(stamp) = folder.stamp().await else { return Ok(()) };
         let copy = folder.copy();
         let source = reading(move || Source::open(&copy)).await.map_err(|_| NotBack::NotNow)?;
@@ -949,6 +987,9 @@ impl Opening {
             return Err(NotBack::For(TOO_LARGE_TO_BRING_BACK));
         }
         let (source, hash) = read_through(self.opened(), source, None).await?;
+        if only.is_some() && folder.stamp().await != only {
+            return Err(NotBack::NotNow);
+        }
         let brought = if hash == known.hash { Ok(()) } else { self.put(host, source, hash, known).await };
         // Whatever comes of it, these bytes are tried again only when the copy changes or the person is
         // done. Written meanwhile, it is read again once it has settled.
@@ -1085,7 +1126,9 @@ mod tests {
             let base = tempfile::tempdir().unwrap();
             let quick = Limits {
                 look: Duration::from_millis(10),
+                whole: Duration::from_millis(20),
                 settled: Duration::from_millis(60),
+                relook: Duration::from_millis(10),
                 again: Duration::from_millis(20),
                 last: Duration::from_millis(200),
                 start: Duration::from_secs(10),
@@ -1099,13 +1142,24 @@ mod tests {
 
         /// The same, with Kotton's own limits, and with the clock from here on moving only when nothing
         /// is left to do but wait.
-        async fn by_the_real_limits(mut self) -> Self {
-            let live = Arc::new(LiveInstances::with(Opens::under(self.base.path())));
+        async fn by_the_real_limits(self) -> Self {
+            let mut real = self.by(Limits::default()).await;
+            real.paused = true;
+            tokio::time::pause();
+            real
+        }
+
+        async fn by(mut self, limits: Limits) -> Self {
+            let live = Arc::new(LiveInstances::with(Opens { limits, ..Opens::under(self.base.path()) }));
             self.open = Open::among(live, &self.desk).await;
             self.opens = Arc::clone(&self.open.started.opens);
-            self.paused = true;
-            tokio::time::pause();
             self
+        }
+
+        /// Have `says` answer, from here on, whether no program has a copy open to write.
+        fn no_writer(&self, says: impl FnMut() -> bool + Send + 'static) {
+            let run = self.opens.run.lock().unwrap();
+            *run.as_ref().expect("a file is open").no_writer.lock().unwrap() = Some(Box::new(says));
         }
 
         fn asks(&self, path: &str) -> JoinHandle<()> {
@@ -1355,6 +1409,186 @@ mod tests {
         std::fs::write(&card.copy, &cut).unwrap();
         writing.saves(1).await;
         assert!(writing.holds("/notes/film.mov") == cut, "what came back is not the save");
+        writing.opens.end_all().await;
+        running.await.unwrap();
+    }
+
+    /// **A copy is taken as a save by one of two rules**, and the system is asked for a writer only where
+    /// the answer turns on it.
+    #[tokio::test]
+    async fn a_copy_is_taken_once_it_has_no_writer_or_has_settled() {
+        let limits = Limits::default();
+        let ms = Duration::from_millis;
+        assert_eq!((limits.look, limits.whole, limits.relook, limits.settled), (ms(100), ms(100), ms(500), ms(2000)), "the page says so");
+        for (same_for, has_no_writer, taken) in [
+            (0, None, None),
+            (99, None, None),
+            (100, Some(true), Some(Taken::NoWriter)),
+            (100, Some(false), None),
+            (1999, Some(true), Some(Taken::NoWriter)),
+            (1999, Some(false), None),
+            (2000, None, Some(Taken::Settled)),
+        ] {
+            let asked = async { has_no_writer.expect("it was asked for nothing") };
+            assert_eq!(limits.takes(ms(same_for), asked).await, taken, "{same_for} {has_no_writer:?}");
+        }
+    }
+
+    /// **A save is back within half a second where no program has the copy open to write**, and where one
+    /// has, or the system does not say, once the copy has been the same for two seconds.
+    #[tokio::test]
+    async fn a_save_with_no_writer_is_back_sooner_than_one_that_has_to_settle() {
+        for (has_no_writer, least, most) in [(true, 100, 300), (false, 2000, 2300)] {
+            let writing = Writing::where_they_say(Some(OutsideAnswer::Started)).await.by_the_real_limits().await;
+            let (running, card) = writing.opened(LETTER).await;
+            writing.no_writer(move || has_no_writer);
+            std::fs::write(&card.copy, "dear ana").unwrap();
+            let began = Instant::now();
+            writing.saves(1).await;
+            let took = began.elapsed();
+            assert!((Duration::from_millis(least)..Duration::from_millis(most)).contains(&took), "{has_no_writer}: it took {took:?}");
+            assert_eq!(writing.holds(LETTER), b"dear ana");
+            writing.opens.end_all().await;
+            running.await.unwrap();
+            // The next one's database is waited for by the clock.
+            tokio::time::resume();
+        }
+    }
+
+    /// **A program half way through writing is never taken as a save**: not while it has the copy open to
+    /// write, though it pauses for longer than a look, and not while the copy changes between two looks,
+    /// though nothing has it open at either. Once it is done the save is back, once and whole.
+    #[tokio::test]
+    async fn a_copy_that_is_half_written_is_not_taken() {
+        for (pause, has_it_open) in [(300, true), (100, true), (50, false)] {
+            let writing = Writing::where_they_say(Some(OutsideAnswer::Started)).await.by_the_real_limits().await;
+            let (running, card) = writing.opened(LETTER).await;
+            let open = Arc::new(AtomicBool::new(has_it_open));
+            let is_open = Arc::clone(&open);
+            writing.no_writer(move || !is_open.load(Ordering::Relaxed));
+            let mut written = b"dear ana".to_vec();
+            // For longer than a copy that is the same settles in.
+            for _ in 0..3000 / pause {
+                written.push(b'a');
+                std::fs::write(&card.copy, &written).unwrap();
+                tokio::time::sleep(Duration::from_millis(pause)).await;
+                assert_eq!(writing.holds(LETTER), b"dear", "it was taken half written, at pauses of {pause} ms");
+            }
+            open.store(false, Ordering::Relaxed);
+            let began = Instant::now();
+            writing.saves(1).await;
+            assert!(began.elapsed() < Duration::from_millis(300), "it took {:?}", began.elapsed());
+            assert_eq!(writing.holds(LETTER), written);
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            assert_eq!(writing.stands(|_| true).await.saves, 1);
+            writing.opens.end_all().await;
+            running.await.unwrap();
+            tokio::time::resume();
+        }
+    }
+
+    /// **A program that begins to write just after the system said that none does is not taken half
+    /// written either**: what is brought back is the copy that was the same at both looks, or nothing.
+    #[tokio::test]
+    async fn a_write_begun_just_after_the_question_is_not_taken() {
+        let writing = Writing::where_they_say(Some(OutsideAnswer::Started)).await.by_the_real_limits().await;
+        let (running, card) = writing.opened(LETTER).await;
+        let (copy, done) = (card.copy.clone(), Arc::new(AtomicBool::new(false)));
+        let (is_done, mut asked) = (Arc::clone(&done), false);
+        writing.no_writer(move || {
+            if !std::mem::replace(&mut asked, true) {
+                std::fs::write(&copy, "half").unwrap();
+                return true;
+            }
+            is_done.load(Ordering::Relaxed)
+        });
+        std::fs::write(&card.copy, "dear ana").unwrap();
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(writing.holds(LETTER), b"dear");
+        std::fs::write(&card.copy, "half and half").unwrap();
+        done.store(true, Ordering::Relaxed);
+        writing.saves(1).await;
+        assert_eq!(writing.holds(LETTER), b"half and half");
+        writing.opens.end_all().await;
+        running.await.unwrap();
+    }
+
+    /// **A save made by a new file given the copy's name is taken once**, and as soon as any other.
+    #[tokio::test]
+    async fn a_file_renamed_over_the_copy_is_taken_once() {
+        let writing = Writing::where_they_say(Some(OutsideAnswer::Started)).await.by_the_real_limits().await;
+        let (running, card) = writing.opened(LETTER).await;
+        writing.no_writer(|| true);
+        let (new, old) = (card.copy.with_file_name("new.tmp"), card.copy.with_file_name("old.tmp"));
+        std::fs::write(&new, "dear ana").unwrap();
+        // For a moment nothing has the name.
+        std::fs::rename(&card.copy, &old).unwrap();
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        assert_eq!(writing.holds(LETTER), b"dear");
+        std::fs::rename(&new, &card.copy).unwrap();
+        std::fs::remove_file(&old).unwrap();
+        let began = Instant::now();
+        writing.saves(1).await;
+        assert!(began.elapsed() < Duration::from_millis(300), "it took {:?}", began.elapsed());
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        assert_eq!((writing.stands(|_| true).await.saves, writing.holds(LETTER)), (1, b"dear ana".to_vec()));
+        assert_eq!(writing.kept(), [(LETTER.to_owned(), b"dear".to_vec())]);
+        writing.opens.end_all().await;
+        running.await.unwrap();
+    }
+
+    /// **The system says that no program has the copy open to write on Windows alone, and only where that is
+    /// so.** A reader is no writer, a copy that is not there has no answer, and the question leaves nothing
+    /// open.
+    #[tokio::test]
+    async fn the_system_is_asked_whether_a_program_has_the_copy_open_to_write() {
+        let base = tempfile::tempdir().unwrap();
+        let run = Run::begin(base.path()).unwrap();
+        let folder = run.folder("letter.pdf").unwrap();
+        assert!(!folder.has_no_writer().await, "there is no copy");
+        let writer = folder.create().unwrap();
+        assert!(!folder.has_no_writer().await, "one has it open to write");
+        drop(writer);
+        assert_eq!(folder.has_no_writer().await, cfg!(windows));
+        let reader = std::fs::File::open(folder.copy()).unwrap();
+        assert_eq!(folder.has_no_writer().await, cfg!(windows), "a reader is no writer");
+        drop(reader);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt as _;
+            // Opened so, it is shared with nobody, and is refused while anything has it open.
+            let alone = std::fs::OpenOptions::new().write(true).share_mode(0).open(folder.copy()).expect("the question left it open");
+            assert!(!folder.has_no_writer().await, "one has it open to write, for itself alone");
+            drop(alone);
+            assert!(folder.has_no_writer().await);
+        }
+    }
+
+    /// **By Windows' own answer, a copy that a program holds open to write is not taken however long it
+    /// pauses, and is once it is let go**, as is a file renamed over it. Nothing settles here, so no other
+    /// rule brings a save back.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn a_save_is_taken_once_windows_says_that_no_program_writes_it() {
+        let writing = Writing::where_they_say(Some(OutsideAnswer::Started)).await;
+        let limits = Limits { settled: Duration::from_secs(3600), ..writing.opens.limits };
+        let writing = writing.by(limits).await;
+        let (running, card) = writing.opened(LETTER).await;
+        let mut program = std::fs::File::create(&card.copy).unwrap();
+        program.write_all(b"dear ").unwrap();
+        a_while().await;
+        assert_eq!(writing.holds(LETTER), b"dear", "it was taken half written");
+        program.write_all(b"ana").unwrap();
+        drop(program);
+        writing.saves(1).await;
+        assert_eq!(writing.holds(LETTER), b"dear ana");
+
+        let new = card.copy.with_file_name("new.tmp");
+        std::fs::write(&new, "dear bo, at length").unwrap();
+        std::fs::rename(&new, &card.copy).unwrap();
+        writing.saves(2).await;
+        a_while().await;
+        assert_eq!((writing.stands(|_| true).await.saves, writing.holds(LETTER)), (2, b"dear bo, at length".to_vec()));
         writing.opens.end_all().await;
         running.await.unwrap();
     }
@@ -1639,6 +1873,10 @@ mod tests {
             while writing.desk.asked.lock().unwrap().len() < 2 || answer.is_some() && writing.desk.cards.lock().unwrap().len() < 2 {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
+            if answer.is_some() {
+                // So that no save comes back by itself before the end.
+                writing.no_writer(|| false);
+            }
             for card in writing.desk.cards.lock().unwrap().iter() {
                 std::fs::write(&card.copy, "a last save").unwrap();
             }
@@ -1686,6 +1924,8 @@ mod tests {
         for (before, quits) in [(1000, false), (0, false), (1000, true)] {
             let writing = Writing::where_they_say(Some(OutsideAnswer::Started)).await.by_the_real_limits().await;
             let (running, card) = writing.opened(LETTER).await;
+            // With a program that keeps it open to write, no save is back before it has settled.
+            writing.no_writer(|| false);
             std::fs::write(&card.copy, "a last save").unwrap();
             tokio::time::sleep(Duration::from_millis(before)).await;
             assert_eq!(writing.holds(LETTER), b"dear", "it came back by itself");
