@@ -533,6 +533,18 @@ pub struct RunnerOutsideAsk {
     pub path: String,
 }
 
+/// Which of Kotton's cards about a drive an app asked for while it answered an input, carried by
+/// [`RunnerOutput::InputHandled`] and by no other frame. It holds no text: what a drive is called is
+/// between the person and Kotton's card.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "card", rename_all = "snake_case")]
+pub enum RunnerDriveCardAsk {
+    /// The one a drive is made on. The daemon holds it to a grant that writes every drive.
+    NewDrive,
+    /// The one of this drive. The daemon holds it to a grant that writes the whole of it.
+    Settings { drive: u32 },
+}
+
 /// How a file asked to be opened outside stands: `files.outside-state` on the wire.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -1687,6 +1699,9 @@ pub enum RunnerOutput {
         /// answer may have both.
         #[serde(default)]
         outside: Option<RunnerOutsideAsk>,
+        /// The one card about a drive the app asked for, if it did.
+        #[serde(default)]
+        drive_card: Option<RunnerDriveCardAsk>,
     },
     /// `on-surface-error` completed (fire-and-forget; no patches expected).
     SurfaceErrorHandled,
@@ -1782,6 +1797,21 @@ mod outside_tests {
         }
     }
 
+    /// **The frame of an ask for a card about a drive holds which card and at most a drive's number**:
+    /// one with any text beside is read without it.
+    #[test]
+    fn a_card_ask_holds_a_kind_and_a_number_and_no_text() {
+        use RunnerDriveCardAsk::{NewDrive, Settings};
+        for (ask, wire) in [(NewDrive, json!({ "card": "new_drive" })), (Settings { drive: 3 }, json!({ "card": "settings", "drive": 3 }))] {
+            let answer = RunnerOutput::InputHandled { patches: vec![], launches: vec![], raises: vec![], transfer: None, outside: None, drive_card: Some(ask) };
+            assert_eq!(serde_json::to_value(answer).unwrap()["drive_card"], wire);
+            let mut named = wire;
+            named["name"] = json!("Letters");
+            assert_eq!(serde_json::from_value::<RunnerDriveCardAsk>(named).unwrap(), ask);
+        }
+        serde_json::from_value::<RunnerDriveCardAsk>(json!({ "card": "settings", "drive": "Letters" })).unwrap_err();
+    }
+
     /// The ask, the three verbs and their answers, as they are on the wire.
     #[test]
     fn what_is_asked_of_a_file_open_outside_crosses_as_written() {
@@ -1792,6 +1822,7 @@ mod outside_tests {
             raises: vec![],
             transfer: None,
             outside: Some(RunnerOutsideAsk { drive: 3, path: path() }),
+            drive_card: None,
         };
         assert_eq!(serde_json::to_value(asked).unwrap()["outside"], json!({ "drive": 3, "path": path() }));
         let instance = |verb| RunnerHostCall::Instance { verb };
@@ -1844,7 +1875,7 @@ mod frame_max_tests {
             (files(RunnerFileVerb::Kind { path: path() }), CALL_FRAME_MAX),
             (RunnerOutput::Launched { patches: vec![], launches: vec![], raises: vec![] }, ANSWER_FRAME_MAX),
             (RunnerOutput::MessageHandled { patches: vec![], launches: vec![], raises: vec![] }, ANSWER_FRAME_MAX),
-            (RunnerOutput::InputHandled { patches: vec![], launches: vec![], raises: vec![], transfer: None, outside: None }, ANSWER_FRAME_MAX),
+            (RunnerOutput::InputHandled { patches: vec![], launches: vec![], raises: vec![], transfer: None, outside: None, drive_card: None }, ANSWER_FRAME_MAX),
             (RunnerOutput::SurfaceErrorHandled, CALL_FRAME_MAX),
             (RunnerOutput::Error { message: "a".repeat(500) }, CALL_FRAME_MAX),
         ] {

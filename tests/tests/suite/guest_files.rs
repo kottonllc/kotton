@@ -19,6 +19,7 @@
 #[path = "../../../core/wasm/tests/guest/mod.rs"]
 #[allow(dead_code)] // Of the apps it makes, only one that acts on an input event is wanted here.
 mod guest;
+mod drive_card;
 
 use std::path::Path;
 use std::time::Duration;

@@ -29,6 +29,7 @@ use tempfile::TempPath;
 use tokio::sync::{watch, MutexGuard};
 
 mod bringing_in;
+pub mod drive_card;
 pub(crate) mod outside;
 use bringing_in::Landing;
 
@@ -124,17 +125,18 @@ impl Started {
 }
 
 /// What an app asked for in answer to one input, taken and not yet run. An open outside is not a
-/// transfer, so an answer may have both.
+/// transfer, and neither is a card about a drive, so an answer may have all three.
 #[derive(Default)]
 pub struct Asks {
     pub(crate) transfer: Option<Transfer>,
     pub(crate) outside: Option<outside::Ask>,
+    pub(crate) drive_card: Option<drive_card::Ask>,
 }
 
 impl Asks {
     /// Whether there is nothing to run.
     pub fn is_empty(&self) -> bool {
-        self.transfer.is_none() && self.outside.is_none()
+        self.transfer.is_none() && self.outside.is_none() && self.drive_card.is_none()
     }
 
     /// Run each, beside the other ([`Transfer::run`]).
@@ -149,7 +151,12 @@ impl Asks {
                 outside.run(host, live, occupant).await;
             }
         };
-        tokio::join!(transfer, outside);
+        let drive_card = async {
+            if let Some(card) = self.drive_card {
+                card.run(host, live, occupant).await;
+            }
+        };
+        tokio::join!(transfer, outside, drive_card);
     }
 }
 
@@ -737,6 +744,8 @@ mod tests {
         pub(super) asked: std::sync::Mutex<Vec<(SurfaceHandle, String)>>,
         /// Those the computer was asked to start a program for.
         pub(super) cards: std::sync::Mutex<Vec<Card>>,
+        /// Their drives, and the card about one.
+        pub(super) hand: drive_card::tests::Hand,
     }
 
     /// A card the person chose Open on, and the copy the computer was asked to open for it.
@@ -947,8 +956,32 @@ mod tests {
             }
             (self.opens != Some(OutsideAnswer::Open)).then_some(self.opens == Some(OutsideAnswer::Started))
         }
+        async fn drives(&self, _: &str) -> Vec<kotton_schemas::NamedDrive> {
+            self.hand.named()
+        }
+        async fn drive_facts(&self, _: &str, drive: &str) -> Option<kotton_wire::runner::RunnerDriveFacts> {
+            self.hand.facts(drive)
+        }
+        async fn surface_raise_drive_card(&self, over: SurfaceHandle, card: kotton_wire::DriveCard) -> Option<drive_card::Up> {
+            self.hand.raise(over, card)
+        }
+        async fn surface_drive_card_now(&self, id: u64, card: kotton_wire::DriveCard) {
+            self.hand.says(id, card)
+        }
+        async fn surface_withdraw_drive_card(&self, id: u64) {
+            self.hand.take_down(id)
+        }
+        async fn make_drive(&self, _: &str, name: &str) -> Result<(), kotton_wire::DriveNameRefusal> {
+            self.hand.make(name)
+        }
+        async fn rename_drive(&self, _: &str, drive: &str, name: &str) -> Result<String, kotton_wire::DriveNameRefusal> {
+            self.hand.rename(drive, name)
+        }
+        async fn drive_space(&self, _: &str, _: &str) -> Option<u64> {
+            self.hand.space().await
+        }
         fn keys_loaded(&self, _: &str) -> bool {
-            true
+            !self.hand.locked.load(std::sync::atomic::Ordering::Relaxed)
         }
         async fn surface_close(&self, _: SurfaceHandle) {}
         fn events(&self) -> &Arc<kotton_diag::service::EventBus> {

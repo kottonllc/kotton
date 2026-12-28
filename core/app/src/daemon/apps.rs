@@ -10,7 +10,7 @@ use super::db::{app_registry_db as ardb, handler_registry_db as hrdb, role_db};
 use super::grant_check::{self, Grants, Held};
 use super::runner_child::{Lifetime, RunnerChild, RunnerStdin, RunnerStdout};
 use super::started::{LiveInstances, OpenApps, Started};
-use super::transfers::{self, Asks, NotShown, Picked};
+use super::transfers::{self, drive_card, Asks, NotShown, Picked};
 use chrono::Utc;
 use hex;
 use kotton_diag::service::{Event, EventBus, EventCategory, EventLevel, EventScope};
@@ -29,7 +29,7 @@ use kotton_wire::runner::{
 };
 use kotton_wire::{GrantEnvelope, GrantLifetime};
 use kotton_wire::{RunnerInput, RunnerMessage, RunnerOp, RunnerOutput};
-use kotton_wire::{ComputerPick, CopiesAsked, OutsideAnswer, SurfaceHandle, SurfaceRole, MAX_SURFACES_PER_INSTANCE};
+use kotton_wire::{ComputerPick, CopiesAsked, DriveCard, DriveNameRefusal, OutsideAnswer, SurfaceHandle, SurfaceRole, MAX_SURFACES_PER_INSTANCE};
 use sqlx::SqlitePool;
 use std::future::Future;
 use std::io;
@@ -179,6 +179,45 @@ pub trait AppHost: Send + Sync {
     /// `copy` is a place on the computer: it goes to the compositor, to no app and to no log.
     async fn surface_start_outside(&self, card: u64, copy: String) -> Option<bool> {
         let _ = (card, copy);
+        None
+    }
+
+    /// Show `card`, about a drive, over the window `handle` is. `None` where none was shown, as from
+    /// every host with no compositor. Dropping what is answered moves nothing: an answer nobody waits
+    /// for is dropped.
+    async fn surface_raise_drive_card(&self, handle: SurfaceHandle, card: DriveCard) -> Option<drive_card::Up> {
+        let _ = (handle, card);
+        None
+    }
+
+    /// Have the card `id` say `card` from now.
+    async fn surface_drive_card_now(&self, id: u64, card: DriveCard) {
+        let _ = (id, card);
+    }
+
+    /// Take the card `id` down.
+    async fn surface_withdraw_drive_card(&self, id: u64) {
+        let _ = id;
+    }
+
+    /// Make a drive of this device's own for this person, called what they typed. A refusal is for
+    /// Kotton's card, and the log says why one [`DriveNameRefusal::Failed`].
+    async fn make_drive(&self, user_id: &str, name: &str) -> Result<(), DriveNameRefusal> {
+        let _ = (user_id, name);
+        Err(DriveNameRefusal::Failed)
+    }
+
+    /// Call this person's `drive`, the id of one of this device's own, what they typed, as
+    /// [`Self::make_drive`] makes one. What it is called now.
+    async fn rename_drive(&self, user_id: &str, drive: &str, name: &str) -> Result<String, DriveNameRefusal> {
+        let _ = (user_id, drive, name);
+        Err(DriveNameRefusal::Failed)
+    }
+
+    /// The bytes `drive`, the id of one of this device's own, takes on its disk. `None` where they
+    /// could not be measured, and the log says why. For Kotton's card, and for no app.
+    async fn drive_space(&self, user_id: &str, drive: &str) -> Option<u64> {
+        let _ = (user_id, drive);
         None
     }
 
@@ -608,6 +647,13 @@ impl PersonalReach {
     pub(crate) fn allows(&self, kind: &CapabilityKind, drive: &str, path: &str) -> bool {
         let target = CapabilityTarget::Vfs { drive: GrantDrive::One(drive.to_owned()), path: path.to_string() };
         self.held.allows(kind, &target, grant_check::now())
+    }
+
+    /// Whether a grant writes every drive of the person's, one made after it among them. A grant on
+    /// each drive there is now does not.
+    pub(crate) fn writes_every_drive(&self) -> bool {
+        let every = CapabilityTarget::Vfs { drive: GrantDrive::All, path: "/".to_owned() };
+        self.held.allows(&CapabilityKind::Write, &every, grant_check::now())
     }
 
     /// Whether a grant reaches something in `drive`.
@@ -3814,7 +3860,7 @@ pub async fn app_message(
 /// route it to.  Any element patches the app produces in its `on-input` handler
 /// are committed back to the compositor.
 ///
-/// A transfer, or a file to open outside, that the app asked for in answer is taken here and handed
+/// A transfer, a file to open outside or a card about a drive that the app asked for in answer is taken here and handed
 /// back, for the caller to run ([`Asks::run`]) on a task of its own: the person takes as long as they
 /// take to answer.
 #[allow(clippy::too_many_arguments)]
@@ -3848,7 +3894,7 @@ pub async fn app_input_event(
         return Ok((UserResponse::AppMessageDelivered { patches: vec![] }, Asks::default()));
     }
 
-    let may_ask = event.may_ask_for_a_transfer();
+    let (may_ask, may_ask_for_a_card) = (event.may_ask_for_a_transfer(), event.may_ask_for_a_drive_card());
     let op = op_frame(RunnerOp::Input { surface, event })?;
     // Take ownership; on any I/O error the instance is dropped (not re-inserted)
     // so a future launch respawns it.
@@ -3871,6 +3917,7 @@ pub async fn app_input_event(
             raises,
             transfer,
             outside,
+            drive_card,
         } => {
             let reach = instance.personal.as_ref();
             let transfer = match transfer {
@@ -3881,6 +3928,7 @@ pub async fn app_input_event(
                 Some(ask) => transfers::outside::accept(host, &started, reach, user_db, surface, may_ask, ask)?,
                 None => None,
             };
+            let drive_card = drive_card.and_then(|ask| drive_card::accept(host, &started, reach, surface, may_ask_for_a_card, ask));
             instances.insert(app_id.clone(), instance);
             for p in &patches {
                 host.surface_commit(p.surface, p.patch.clone()).await;
@@ -3915,7 +3963,7 @@ pub async fn app_input_event(
                     ),
                 }
             }
-            Ok((UserResponse::AppMessageDelivered { patches: bare_patches(&patches) }, Asks { transfer, outside }))
+            Ok((UserResponse::AppMessageDelivered { patches: bare_patches(&patches) }, Asks { transfer, outside, drive_card }))
         }
         RunnerOutput::Error { message } => Err(runner_failed("runner", &message)),
         _ => Err(io::Error::other("unexpected runner output for input op")),
@@ -3992,6 +4040,39 @@ pub enum DriveChange {
     Facts,
 }
 
+/// A person's drives by id, with what each is.
+pub type Drives = Vec<(String, Option<RunnerDriveFacts>)>;
+
+/// The drives of `person` as they are now, to be compared after an act that may change one
+/// ([`tell_drives_changed`]).
+pub async fn drives_now(host: &dyn AppHost, person: &str) -> Drives {
+    let mut drives = Vec::new();
+    for drive in host.drives(person).await {
+        let facts = host.drive_facts(person, &drive.id).await;
+        drives.push((drive.id, facts));
+    }
+    drives
+}
+
+/// What came to each drive that is not as it was.
+fn changes(before: &Drives, after: &Drives) -> Vec<(String, DriveChange)> {
+    let facts_in = |drives: &Drives, id: &str| drives.iter().find(|(drive, _)| drive == id).map(|(_, facts)| facts.clone());
+    let gone = before.iter().filter(|(id, _)| facts_in(after, id).is_none()).map(|(id, _)| (id.clone(), DriveChange::Is));
+    let changed = after.iter().filter_map(|(id, facts)| match facts_in(before, id) {
+        None => Some((id.clone(), DriveChange::Is)),
+        Some(were) => (were != *facts).then(|| (id.clone(), DriveChange::Facts)),
+    });
+    gone.chain(changed).collect()
+}
+
+/// Tell the running apps of `person`'s what of their drives is not as it was `before`
+/// ([`drives_now`]).
+pub async fn tell_drives_changed(host: &dyn AppHost, live_instances: &LiveInstances, person: &str, before: &Drives, occupant: Option<&dyn OccupantHost>) {
+    for (drive, change) in changes(before, &drives_now(host, person).await) {
+        app_drives_changed(host, live_instances, person, &drive, change, occupant).await;
+    }
+}
+
 /// Tell each running app of `person`'s that holds `drive`, an id, that its drives changed.
 ///
 /// **What is sent is [`kotton_wire::runner::DRIVES_CHANGED_FRAME`], a constant**, for the reason
@@ -4001,7 +4082,7 @@ pub enum DriveChange {
 /// the whole of it, so an app that holds a folder there is told of no change to that.
 ///
 /// An app that fails is ended, as at any word, and the others are told.
-pub async fn app_drives_changed(
+async fn app_drives_changed(
     host: &dyn AppHost,
     live_instances: &LiveInstances,
     person: &str,
@@ -7089,7 +7170,7 @@ desc    = "The folder this editor reads and saves files in."
         use kotton_wire::ipc::types::{InputEventPayload as Input, PasteOrigin, PointerAction};
         use kotton_wire::runner::{RunnerOutsideAsk, RunnerTransfer, RunnerTransferAsk, RunnerTransferState as State};
         let ask = RunnerTransferAsk::SavingOut { drive: 0, paths: vec!["/notes/a".to_owned()] };
-        let answer = RunnerOutput::InputHandled { patches: vec![], launches: vec![], raises: vec![], transfer: Some(ask), outside: Some(RunnerOutsideAsk { drive: 0, path: "/notes/a.pdf".to_owned() }) };
+        let answer = RunnerOutput::InputHandled { patches: vec![], launches: vec![], raises: vec![], transfer: Some(ask), outside: Some(RunnerOutsideAsk { drive: 0, path: "/notes/a.pdf".to_owned() }), drive_card: None };
         let answer = serde_json::to_string(&answer).unwrap();
         let db = Arc::new(SqlitePool::connect("sqlite::memory:").await.unwrap());
         let tmp = tempfile::tempdir().unwrap();
@@ -7131,6 +7212,61 @@ desc    = "The folder this editor reads and saves files in."
                 }
                 other => panic!("{what}: {other:?}"),
             }
+        }
+    }
+
+    /// Whether an app that writes every drive has its ask for a new one taken in answer to `event`,
+    /// where its runner sends that ask to every input.
+    #[cfg(unix)]
+    async fn is_a_card_asked_for_at(event: kotton_wire::ipc::types::InputEventPayload) -> bool {
+        let ask = Some(kotton_wire::runner::RunnerDriveCardAsk::NewDrive);
+        let answer = RunnerOutput::InputHandled { patches: vec![], launches: vec![], raises: vec![], transfer: None, outside: None, drive_card: ask };
+        let answer = serde_json::to_string(&answer).unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let mut instance = launched_for_ana(an_instance_running(&format!("read -r op; echo '{answer}'; exec sleep 600")));
+        instance.personal = Some(PersonalReach::granting("ana", vec![CapabilityGrant::vfs(CapabilityKind::Write, GrantDrive::All, "/")]));
+        let live = Arc::new(LiveInstances::default());
+        live.lock().await.insert(EDITOR.to_owned(), instance);
+        let host = a_host_with(None);
+        let sent = app_input_event(&host, None, tmp.path(), live, EDITOR.to_owned(), SurfaceHandle::mint(), event, Some("ana".to_owned()), None);
+        !sent.await.unwrap().1.is_empty()
+    }
+
+    #[cfg(unix)]
+    fn a_key(key: &str, pressed: bool) -> kotton_wire::ipc::types::InputEventPayload {
+        kotton_wire::ipc::types::InputEventPayload::Key { key: key.into(), pressed, shift: false, ctrl: false, alt: false }
+    }
+
+    /// **An ask for a card about a drive is taken at a click, a pointer release, Enter and Space**, read
+    /// off the input this process sent, and at nothing else whatever the runner says.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_ask_for_a_new_drive_outside_a_click_draws_nothing() {
+        use kotton_wire::ipc::types::{InputEventPayload as Input, PasteOrigin, PointerAction};
+        let pointer = |action| Input::Pointer { x: 0.0, y: 0.0, button_pressed: true, action };
+        let dom = |kind: &str| Input::Dom { element_id: 1, event_type: kind.to_owned(), x: 0.0, y: 0.0, value: None };
+        for event in [dom("click"), pointer(PointerAction::Up), a_key("Enter", true), a_key(" ", true), a_key(" ", false)] {
+            let what = format!("{event:?}");
+            assert!(is_a_card_asked_for_at(event).await, "{what}");
+        }
+        for event in [
+            pointer(PointerAction::Down),
+            pointer(PointerAction::Move),
+            dom("input"),
+            Input::Paste { text: "a".into(), origin: PasteOrigin::HostClipboard },
+            Input::Resize { width: 1, height: 1 },
+            Input::CloseRequest,
+        ] {
+            let what = format!("{event:?}");
+            assert!(!is_a_card_asked_for_at(event).await, "{what}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_card_ask_on_a_letter_key_draws_nothing() {
+        for other in ["a", "Escape", "Tab", "ArrowDown", "Backspace", ""] {
+            assert!(!is_a_card_asked_for_at(a_key(other, true)).await, "{other:?}");
         }
     }
 
@@ -8234,6 +8370,20 @@ desc    = "The folder this editor reads and saves files in."
             let heard = std::fs::read_to_string(&heard).unwrap_or_default();
             assert_eq!(heard.contains("kotton:drives-changed"), told, "case {n}: {heard}");
         }
+    }
+
+    /// A drive made and one gone are each a drive more or less, one called or kept otherwise is
+    /// not, and one that is as it was is nothing.
+    #[test]
+    fn what_differs_is_what_is_told() {
+        let desk = |name: &str, copies: u32| {
+            Some(RunnerDriveFacts { name: name.into(), kept_by: kotton_wire::runner::RunnerKeeperKind::ThisDevice, keeper: None, copies })
+        };
+        let before = vec![("first".to_owned(), desk("personal", 1)), ("a".to_owned(), desk("Desk", 1)), ("b".to_owned(), None)];
+        assert_eq!(changes(&before, &before), []);
+        let after = vec![("first".to_owned(), desk("personal", 2)), ("a".to_owned(), desk("Desk", 1)), ("c".to_owned(), desk("New", 1))];
+        let told = [("b", DriveChange::Is), ("first", DriveChange::Facts), ("c", DriveChange::Is)];
+        assert_eq!(changes(&before, &after), told.map(|(id, change)| (id.to_owned(), change)));
     }
 
     /// **An app is told when its drives change**, in one constant line: one made or removed where it

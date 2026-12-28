@@ -182,6 +182,10 @@ interface files {
     /// again.
     drive: func() -> option<drive-facts>;
 
+    /// Ask Kotton to show its own card for this handle's drive. Served as `ask-new-drive`
+    /// is, for a handle that writes the whole of a drive this device keeps.
+    ask-drive-settings: func() -> result<_, string>;
+
     /// Read at most `length` bytes of a file, from `offset`.
     ///
     /// Fewer than `length` come back only at the end of the file, and none at or
@@ -302,6 +306,14 @@ interface files {
     /// It is of all of the app's directories together, whichever is asked, and names no file.
     outside-cut-short: func() -> bool;
   }
+
+  /// Ask Kotton to show its own card for making a drive. The app gives nothing: the person
+  /// types the name on Kotton's card. `ok` says only that the ask was taken here. Nothing
+  /// tells the app whether a card was shown or how it ended; `kotton:drives-changed` says
+  /// when a drive it holds is made. Served only in answer to a click, a pointer release, or
+  /// Enter or Space in this app's window, once in a call, to an app that holds every drive to
+  /// write.
+  ask-new-drive: func() -> result<_, string>;
 
   /// How this app's one transfer stands, or `none` where it has asked for none. `over` is
   /// answered until the next ask.

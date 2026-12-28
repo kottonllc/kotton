@@ -380,6 +380,29 @@ remove because a program holds it is said as one that could not be removed, and 
 goes. At its start, before it serves anyone, a daemon removes every copy an earlier one left, and reads
 none of them.
 
+## The card a drive is made or renamed on
+
+**An app asks for the card and gives Kotton nothing.** `ask-new-drive` asks for the card a drive is
+made on, and `ask-drive-settings` of a directory for the card of its drive. The person types the name
+on the compositor's card, over the app's window, and the daemon acts on it for the person the app was
+started for: it makes the drive `drive create <name> --here` makes, or renames the drive it resolved
+when it took the ask. The app is not told whether a card was shown, what was typed or how it ended. It
+is sent `kotton:drives-changed` after, as every app that holds the drive is. This holds the clause
+*never weaken capability confinement*.
+
+**An ask is taken in answer to a click, a pointer release, or Enter or Space**, once in a call. A new
+drive may be asked for by an app that writes every drive, and a drive's settings by one that writes the
+whole of a drive this device keeps alone. The daemon holds each from what it knows itself, and any
+other ask draws nothing.
+
+**The card is raised, said again and withdrawn by its id** (`DriveCardRaise`, `DriveCardNow`,
+`DriveCardWithdraw`), and answered (`DriveCardAnswered`) with a name, as often as the person gives one,
+or that it closed or was not shown. The compositor is told a drive's name and never its id. A name that
+is refused makes nothing, and the card says which of four kinds it was: taken, too long, not usable, or
+failed. The settings card is up before the space the drive takes is measured, and is told the number
+after; no app is told it. A name that comes once the app's window has closed or the person has locked
+makes nothing.
+
 ## Before unlock
 
 **Until a person is unlocked, no app runs.** The welcome, making an identity and unlocking are
@@ -625,6 +648,9 @@ grants, where it was. Its first opening is then behind it, whatever was installe
   access its parent gives it and no narrower one. None of this has been run on Windows or macOS, with the
   real compositor or with a real program. The compositor in `kotton-compositor` has to follow
   `OutsideRaise` without a place, `Open` and `OutsideStart` before the two open a file together.
+- A drive is made and renamed on a card an app asks for, through a real daemon and the real runner, with
+  a test playing the compositor. The two cards are not drawn yet: `kotton-compositor` has to follow
+  `DriveCardRaise`, `DriveCardNow` and `DriveCardWithdraw`. No card is there for a drive a host keeps.
 - Not built for a file open outside: choosing which program opens it;
   taking away the card of an ask that ended while it was up, whose answer then moves nothing; and opening a
   file from a mounted drive. An open standing on a grant that ends by time or by count is not ended by that

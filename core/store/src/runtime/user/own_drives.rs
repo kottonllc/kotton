@@ -350,6 +350,39 @@ impl UserStore {
         Ok(PersonTree::own(self, Arc::clone(store)))
     }
 
+    /// The bytes the drive of this device's own whose id is `id` takes on this
+    /// device: the length of every file under its directory, which is all of the
+    /// drive that is here, with what is deleted and still kept and what is kept of
+    /// earlier versions. No file is opened. It blocks for as long as the listing
+    /// takes.
+    pub fn own_drive_space(&self, id: &str) -> Result<u64> {
+        let dir = {
+            let held = self.own_drives.read().unwrap();
+            let open = held.as_ref().map_err(|why| anyhow!("{why}"))?;
+            open.iter().find(|drive| drive.recorded.id == id).ok_or_else(no_such_drive)?.recorded.dir.clone()
+        };
+        let top = self.base_dir().join(DIR).join(dir);
+        let mut bytes = 0;
+        let mut left = vec![(top, true)];
+        while let Some((dir, is_top)) = left.pop() {
+            let entries = match std::fs::read_dir(dir) {
+                // Upkeep may remove a directory or a file while this goes on.
+                Err(e) if !is_top && e.kind() == std::io::ErrorKind::NotFound => continue,
+                entries => entries?,
+            };
+            for entry in entries {
+                let entry = entry?;
+                match entry.metadata() {
+                    Ok(found) if found.is_dir() => left.push((entry.path(), false)),
+                    Ok(found) => bytes += found.len(),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(e.into()),
+                }
+            }
+        }
+        Ok(bytes)
+    }
+
     /// Call the drive of this device's own whose id is `id` by `name` from now
     /// on, in the record before this answers. Its id and its store stay.
     pub fn rename_own_drive(&self, id: &str, name: &str) -> Result<()> {
@@ -837,6 +870,28 @@ mod tests {
         let renamed = OwnDrive { name: "Study".into(), ..desk };
         assert_eq!(store.own_drives().unwrap(), std::slice::from_ref(&renamed));
         assert_eq!(load(temp.path(), keys()).await.unwrap().own_drives().unwrap(), [renamed, shed]);
+    }
+
+    /// **The space a drive takes is every byte that rests in its folder**, packed, loose, deleted and
+    /// kept, and no other drive's.
+    #[tokio::test]
+    async fn a_drives_space_is_the_bytes_that_rest_in_its_folder() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = made(temp.path());
+        let [desk, shed] = ["Desk", "Shed"].map(|name| store.make_own_drive(name, &SHELVES).unwrap().id);
+        let rests = |id: &str| everything(&dir_of(&store, id)).into_values().flatten().map(|bytes| bytes.len() as u64).sum::<u64>();
+        let empty = store.own_drive_space(&desk).unwrap();
+        assert_eq!(empty, rests(&desk));
+        let tree = store.own_drive(&desk).unwrap();
+        tree.write_file("/a/big", &[7; 100_000]).await.unwrap();
+        pack(&tree).await;
+        tree.write_file("/a/b/loose", b"beside it").await.unwrap();
+        tree.delete_file("/a/big").await.unwrap();
+        store.own_drive(&shed).unwrap().write_file("/other", &[7; 50_000]).await.unwrap();
+        let used = store.own_drive_space(&desk).unwrap();
+        assert_eq!(used, rests(&desk));
+        assert!(used >= empty + 100_000, "what is in Trash was not counted: {used}");
+        assert!(store.own_drive_space("none").is_err());
     }
 
     /// A record that does not open is said, and is not written over by a make;

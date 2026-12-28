@@ -284,6 +284,57 @@ pub enum KuidRequest {
     /// begin again with the daemon, and a compositor lives no longer than its daemon does. The
     /// compositor passes `path` to the call that starts the program, and reads and logs none of it.
     OutsideStart { id: u64, path: SecretText },
+    /// Show `card`, the compositor's own, over the window `handle`: a drive is made on it, or one is
+    /// shown and renamed.
+    ///
+    /// Answered by [`CompositorEvent::DriveCardAnswered`] with the same `id`, as often as the person
+    /// gives a name and however long they take. It names no app and no drive's id: which drive the
+    /// card is about the daemon holds, by the card's `id`.
+    DriveCardRaise { id: u64, handle: SurfaceHandle, card: DriveCard },
+    /// What the card `id` says from now: a name it sent was refused, a rename was done, or its space
+    /// was measured. What is typed on it stays. For a card no longer up it is nothing.
+    DriveCardNow { id: u64, card: DriveCard },
+    /// Take the card `id` down: what it asked for is done, or what asked has ended. For one no longer
+    /// up it is nothing.
+    DriveCardWithdraw { id: u64 },
+}
+
+/// What a card about a drive says ([`KuidRequest::DriveCardRaise`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DriveCard {
+    /// A new drive, which the person names on the card. `refused` is why the name before made none.
+    New { refused: Option<DriveNameRefusal> },
+    /// A drive this device keeps and nothing else does.
+    OneComputer {
+        name: SecretText,
+        /// The bytes it takes on this device's disk, or `None` until they are measured.
+        space_used: Option<u64>,
+        /// Why the name before did not become this drive's.
+        refused: Option<DriveNameRefusal>,
+    },
+}
+
+/// Why a name given on a card did not become a drive's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DriveNameRefusal {
+    /// A drive the person is shown has it.
+    Taken,
+    TooLong,
+    /// It is no name a drive may have.
+    NotUsable,
+    /// The name is a good one and the act failed. The daemon's log says why.
+    Failed,
+}
+
+/// What the person did on a card about a drive.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DriveCardAnswer {
+    /// The name they gave: for a new drive, or for this one. The card stays up.
+    Named(SecretText),
+    /// Cancel, Done or Escape. The card is down.
+    Closed,
+    /// No card was shown, or it went with its window.
+    NotShown,
 }
 
 /// Which program the person is asked about by a [`KuidRequest::OutsideRaise`], for its
@@ -574,6 +625,9 @@ pub enum CompositorEvent {
     },
     /// What became of `id`. Nothing of the program is said: not its name, not whether it is running.
     OutsideAnswered { id: u64, answer: OutsideAnswer },
+    /// What the person did on the card `id`, about a drive. A name goes to the daemon and no further:
+    /// neither process logs one. One whose `id` the daemon does not wait on is dropped unread.
+    DriveCardAnswered { id: u64, answer: DriveCardAnswer },
 }
 
 impl CompositorEvent {
@@ -588,6 +642,7 @@ impl CompositorEvent {
             Self::PromptAnswered { .. } => "PromptAnswered",
             Self::Picked { .. } => "Picked",
             Self::OutsideAnswered { .. } => "OutsideAnswered",
+            Self::DriveCardAnswered { .. } => "DriveCardAnswered",
         }
     }
 }
@@ -637,6 +692,9 @@ impl KuidRequest {
             Self::PickRaise { .. } => "PickRaise",
             Self::OutsideRaise { .. } => "OutsideRaise",
             Self::OutsideStart { .. } => "OutsideStart",
+            Self::DriveCardRaise { .. } => "DriveCardRaise",
+            Self::DriveCardNow { .. } => "DriveCardNow",
+            Self::DriveCardWithdraw { .. } => "DriveCardWithdraw",
         }
     }
 }
@@ -985,6 +1043,62 @@ mod tests {
             let wire = serde_json::json!({ "Event": { "OutsideAnswered": { "id": 7, "answer": wire } } });
             assert_eq!(framed, wire);
             let FromCompositor::Event(CompositorEvent::OutsideAnswered { id: 7, answer: back }) = serde_json::from_value(wire).unwrap() else {
+                panic!("the answer did not arrive as itself")
+            };
+            assert_eq!(back, answer);
+        }
+    }
+
+    /// The card about a drive, what it says from then, and its answers, as they are on the wire.
+    /// **No `{:?}` of any of them prints a name.**
+    #[test]
+    fn a_drive_card_does_not_print_the_name() {
+        let handle = crate::surface::SurfaceHandle::from_uuid(uuid::Uuid::nil());
+        let name = || SecretText::new("Letters");
+        let new = |refused| DriveCard::New { refused };
+        let one = |space_used, refused| DriveCard::OneComputer { name: name(), space_used, refused };
+        for (card, wire) in [
+            (new(None), serde_json::json!({ "New": { "refused": null } })),
+            (new(Some(DriveNameRefusal::Taken)), serde_json::json!({ "New": { "refused": "Taken" } })),
+            (new(Some(DriveNameRefusal::TooLong)), serde_json::json!({ "New": { "refused": "TooLong" } })),
+            (one(None, None), serde_json::json!({ "OneComputer": { "name": "Letters", "space_used": null, "refused": null } })),
+            (
+                one(Some(7), Some(DriveNameRefusal::NotUsable)),
+                serde_json::json!({ "OneComputer": { "name": "Letters", "space_used": 7, "refused": "NotUsable" } }),
+            ),
+            (
+                one(Some(7), Some(DriveNameRefusal::Failed)),
+                serde_json::json!({ "OneComputer": { "name": "Letters", "space_used": 7, "refused": "Failed" } }),
+            ),
+        ] {
+            let raise = KuidRequest::DriveCardRaise { id: 7, handle, card: card.clone() };
+            let now = KuidRequest::DriveCardNow { id: 7, card: card.clone() };
+            for (request, wire) in [
+                (raise, serde_json::json!({ "DriveCardRaise": { "id": 7, "handle": "00000000-0000-0000-0000-000000000000", "card": wire } })),
+                (now, serde_json::json!({ "DriveCardNow": { "id": 7, "card": wire } })),
+            ] {
+                let printed = format!("{request:?}");
+                assert!(!printed.contains("Letters"), "{printed}");
+                assert_eq!(serde_json::to_value(request).unwrap(), wire);
+                match serde_json::from_value(wire).unwrap() {
+                    KuidRequest::DriveCardRaise { id: 7, card: back, .. } | KuidRequest::DriveCardNow { id: 7, card: back } => assert_eq!(back, card),
+                    other => panic!("it did not arrive as itself: {}", other.variant_name()),
+                }
+            }
+        }
+        let withdraw = serde_json::to_value(KuidRequest::DriveCardWithdraw { id: 7 }).unwrap();
+        assert_eq!(withdraw, serde_json::json!({ "DriveCardWithdraw": { "id": 7 } }));
+        for (answer, wire) in [
+            (DriveCardAnswer::Named(name()), serde_json::json!({ "Named": "Letters" })),
+            (DriveCardAnswer::Closed, serde_json::json!("Closed")),
+            (DriveCardAnswer::NotShown, serde_json::json!("NotShown")),
+        ] {
+            let event = FromCompositor::Event(CompositorEvent::DriveCardAnswered { id: 7, answer: answer.clone() });
+            let printed = format!("{event:?}");
+            assert!(!printed.contains("Letters"), "{printed}");
+            let wire = serde_json::json!({ "Event": { "DriveCardAnswered": { "id": 7, "answer": wire } } });
+            assert_eq!(serde_json::to_value(event).unwrap(), wire);
+            let FromCompositor::Event(CompositorEvent::DriveCardAnswered { id: 7, answer: back }) = serde_json::from_value(wire).unwrap() else {
                 panic!("the answer did not arrive as itself")
             };
             assert_eq!(back, answer);
