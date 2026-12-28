@@ -8,11 +8,10 @@ mod guest;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Mutex;
 
-use ed25519_dalek::SigningKey;
-use kotton_schemas::{CallDirection, CapabilityGrant, GrantDrive, MediaDevice, MessageDirection, SchemaId};
+use kotton_schemas::{CapabilityGrant, CapabilityKind, CapabilityTarget, GrantDrive};
 use kotton_wire::runner::{
-    RootsUnread, RunnerAdmittedBrowser, RunnerDeletedEntry, RunnerDirEntry, RunnerHostReply,
-    RunnerIdentity,
+    RootsUnread, RunnerAdmittedBrowser, RunnerDeletedEntry, RunnerDirEntry, RunnerDrive, RunnerDriveFacts,
+    RunnerGrantedPath, RunnerHostReply, RunnerIdentity, RunnerKeeperKind, RunnerLaunches,
     RunnerKeeping, RunnerOperatedRelay, RunnerPairedDevice, RunnerPathKind, RunnerPutBackAsk, RunnerRelay,
     RunnerLeftOut, RunnerOutsideAsk, RunnerOutsideFile, RunnerOutsideState, RunnerResidency, RunnerRoot, RunnerRootMember, RunnerRootTarget, RunnerThisDevice,
     RunnerTransfer, RunnerTransferOutcome, RunnerTransferState, RunnerVault,
@@ -23,13 +22,12 @@ use wasmtime::component::Resource;
 
 use super::files::DirHandle;
 use super::kotton::app::apps::Host as _;
-use super::kotton::app::files::{Host as _, HostDirectory, LeftOutReason, OutsideState, PutBackAsk, TransferState};
+use super::kotton::app::files::{DirEntry, Host as _, HostDirectory, KeeperKind, LeftOutReason, OutsideState, PutBackAsk, TransferState};
 use super::kotton::app::roots::{Host as _, HostRoot, Keeping, Residency};
 use super::kotton::app::surface::{Host as _, HostSurface, Size};
 use super::*;
 use kotton_wire::runner::{LeftOutReason as Why, TransferDirection as Direction};
 use crate::file_port::{DeletedPage, Page, StdioFilePort};
-use crate::grant_check::tests::envelope;
 use crate::host_channel::test_daemon::answering;
 use crate::limits::{
     COPIES, HANDLES_MAX, LAUNCHES, LISTING_MAX, PATCHES, PATH_MAX, RAISES, READ_MAX,
@@ -61,30 +59,43 @@ fn both(path: &str) -> Vec<CapabilityGrant> {
     ]
 }
 
-fn approved(grants: Vec<CapabilityGrant>) -> Grants {
-    Grants {
-        approved: CapabilitySet::new(grants),
-        ..Grants::default()
-    }
+/// The number the daemon tells the instance its drive by, where a test has one drive.
+const DRIVE: u32 = 7;
+/// And the number of another.
+const OTHER: u32 = 8;
+
+/// What the daemon makes of an app's grants: what it sends the runner, and what it answers when
+/// it is asked for the app's drives.
+#[derive(Default)]
+struct Grants {
+    given: RunnerGiven,
+    drives: Vec<RunnerDrive>,
 }
 
-/// Every kind of grant there is, on something.
+/// `grants`, each on the one drive a test has.
+fn approved(grants: Vec<CapabilityGrant>) -> Grants {
+    let mut granted: Vec<RunnerGrantedPath> = Vec::new();
+    let mut given = RunnerGiven::default();
+    for grant in grants {
+        let CapabilityTarget::Vfs { path, .. } = grant.target else {
+            assert_eq!(grant.target, CapabilityTarget::AppLaunch);
+            (given.apps, given.launches) = (true, Some(RunnerLaunches { until: None }));
+            continue;
+        };
+        given.files = true;
+        if granted.iter().all(|held| held.path != path) {
+            granted.push(RunnerGrantedPath { path: path.clone(), readable: false, writable: false });
+        }
+        let held = granted.iter_mut().find(|held| held.path == path).unwrap();
+        held.readable |= grant.kind == CapabilityKind::Read;
+        held.writable |= grant.kind == CapabilityKind::Write;
+    }
+    Grants { given, drives: vec![RunnerDrive { number: DRIVE, granted }] }
+}
+
+/// All the daemon can say that the person approved.
 fn everything() -> Vec<CapabilityGrant> {
-    let mut all = both("/");
-    all.extend([
-        launch_grant(),
-        CapabilityGrant::schema(
-            CapabilityKind::Read,
-            SchemaId::from_static("did:key:z6MkiDN8JjmwvSCGfrmH9YdvBuJxVGyyEWBvECCp3cfDgCMB/notes"),
-        ),
-        CapabilityGrant::media(MediaDevice::Camera),
-        CapabilityGrant::call(CallDirection::Initiate),
-        CapabilityGrant::messages(MessageDirection::Send),
-        CapabilityGrant::org_invite("r"),
-        CapabilityGrant::root_member("r"),
-        CapabilityGrant::action(CapabilityTarget::Infer),
-    ]);
-    all
+    [both("/"), vec![launch_grant()]].concat()
 }
 
 /// The desk's daemon: it answers nothing, for the tests that are about what is linked.
@@ -144,7 +155,7 @@ fn a_desk() -> Ports {
 }
 
 async fn load(component: &[u8], grants: Grants, ports: Ports) -> Result<WasmSandbox, String> {
-    WasmSandbox::load(&manifest(""), grants, ports, component)
+    WasmSandbox::load(&manifest(""), grants.given, ports, component)
         .await
         .map_err(|e| format!("{e:?}"))
 }
@@ -234,36 +245,23 @@ async fn a_declaration_the_person_did_not_approve_gives_nothing() {
     let asks = manifest("[capabilities]\n\"files.read\" = [\"/notes\"]\n\"apps.launch\" = []\n");
     assert_eq!(asks.requested(&GrantDrive::first()).len(), 2);
     let files = importing("files", "preopens", 1);
-    let loaded = WasmSandbox::load(&asks, Grants::default(), Ports::default(), &files).await;
+    let loaded = WasmSandbox::load(&asks, RunnerGiven::default(), Ports::default(), &files).await;
     assert!(loaded.is_err());
     let given = WasmSandbox::load(
         &asks,
-        approved(asks.requested(&GrantDrive::first())),
+        approved(asks.requested(&GrantDrive::first())).given,
         Ports::default(),
         &files,
     );
     given.await.unwrap();
 }
 
-/// No grant there is, alone or with the rest, says that an app is the desk.
+/// All that a grant can give says nothing of the desk.
 #[test]
 fn no_grant_makes_an_app_the_desk() {
-    let all = everything();
-    assert_eq!(
-        DeclaredInterfaces::from(&CapabilitySet::new(all.clone())),
-        DeclaredInterfaces {
-            files: true,
-            apps: true,
-            desk: false
-        }
-    );
-    for grant in all {
-        let named = grant.display_string();
-        assert!(
-            !DeclaredInterfaces::from(&CapabilitySet::new(vec![grant])).desk,
-            "{named}"
-        );
-    }
+    let all = approved(everything()).given;
+    let given = DeclaredInterfaces { files: true, apps: true, desk: false };
+    assert_eq!(DeclaredInterfaces::of(all, false), given);
 }
 
 /// The host answers every function of each world, in the types the contract gives it: an
@@ -302,6 +300,7 @@ async fn an_app_built_before_a_files_call_was_added_loads() {
         "close-outside",
         "outside-status",
         "outside-cut-short",
+        "drive",
     ];
     let mut grants = both("/notes");
     grants.push(launch_grant());
@@ -355,7 +354,8 @@ async fn a_component_that_imports_a_socket_is_not_instantiated() {
 
 // ── What a file handle reaches ───────────────────────────────────────────────
 
-/// The person's tree in memory, and every path that was asked of it.
+/// The person's drives in memory, and every path that was asked of them. A path in a drive that
+/// is not [`DRIVE`] begins with its number here.
 #[derive(Default)]
 struct Tree {
     files: Mutex<BTreeMap<String, Vec<u8>>>,
@@ -372,6 +372,10 @@ struct Tree {
     outside: Mutex<Vec<RunnerOutsideFile>>,
     /// Whether it says, at the next ask, that an open was cut short.
     cut_short: Mutex<bool>,
+    /// The drives it says the instance reaches.
+    drives: Mutex<Vec<RunnerDrive>>,
+    /// Who it says keeps every drive.
+    kept_by: Option<RunnerKeeperKind>,
 }
 
 impl Tree {
@@ -387,8 +391,9 @@ impl Tree {
     }
 
     /// Note `verb` and read `path` as the store reads it, by its own rule.
-    fn at(&self, verb: &str, path: &str) -> String {
-        let path = format!("/{}", kotton_schemas::to_object_key(path));
+    fn at(&self, verb: &str, drive: u32, path: &str) -> String {
+        let of = if drive == DRIVE { String::new() } else { format!("#{drive}") };
+        let path = format!("{of}/{}", kotton_schemas::to_object_key(path));
         self.asked.lock().unwrap().push(format!("{verb} {path}"));
         path
     }
@@ -400,8 +405,16 @@ impl Tree {
 
 #[async_trait::async_trait]
 impl FilePort for Tree {
-    async fn read(&self, path: String, offset: u64, length: u32) -> Result<Vec<u8>, String> {
-        let path = self.at("read", &path);
+    async fn drives(&self) -> Result<Vec<RunnerDrive>, String> {
+        Ok(self.drives.lock().unwrap().clone())
+    }
+    async fn facts(&self, drive: u32) -> Result<RunnerDriveFacts, String> {
+        self.asked.lock().unwrap().push(format!("drive #{drive}"));
+        let kept_by = self.kept_by.ok_or("not known now")?;
+        Ok(RunnerDriveFacts { name: format!("drive {drive}"), kept_by, keeper: Some("laptop".into()), copies: 2 })
+    }
+    async fn read(&self, drive: u32, path: String, offset: u64, length: u32) -> Result<Vec<u8>, String> {
+        let path = self.at("read", drive, &path);
         // The path is in the store's words for a file it does not have.
         let files = self.files.lock().unwrap();
         let file = files.get(&path).ok_or(format!("no object at {path}"))?;
@@ -409,18 +422,18 @@ impl FilePort for Tree {
         let to = (from + length as usize).min(file.len());
         Ok(file[from..to].to_vec())
     }
-    async fn write(&self, path: String, data: Vec<u8>) -> Result<(), String> {
-        let path = self.at("write", &path);
+    async fn write(&self, drive: u32, path: String, data: Vec<u8>) -> Result<(), String> {
+        let path = self.at("write", drive, &path);
         self.files.lock().unwrap().insert(path, data);
         Ok(())
     }
-    async fn replace(&self, path: String, data: Vec<u8>) -> Result<(), String> {
-        let path = self.at("replace", &path);
+    async fn replace(&self, drive: u32, path: String, data: Vec<u8>) -> Result<(), String> {
+        let path = self.at("replace", drive, &path);
         self.files.lock().unwrap().insert(path, data);
         Ok(())
     }
-    async fn delete_dir(&self, path: String) -> Result<(), String> {
-        let beneath = format!("{}/", self.at("delete-dir", &path));
+    async fn delete_dir(&self, drive: u32, path: String) -> Result<(), String> {
+        let beneath = format!("{}/", self.at("delete-dir", drive, &path));
         let mut files = self.files.lock().unwrap();
         let before = files.len();
         files.retain(|file, _| !file.starts_with(&beneath));
@@ -429,8 +442,8 @@ impl FilePort for Tree {
         }
         Ok(())
     }
-    async fn list_deleted(&self, after: Option<String>, limit: u32) -> Result<DeletedPage, String> {
-        self.asked.lock().unwrap().push("list-deleted".into());
+    async fn list_deleted(&self, drive: u32, after: Option<String>, limit: u32) -> Result<DeletedPage, String> {
+        self.asked.lock().unwrap().push(format!("list-deleted #{drive}"));
         let deleted = self.deleted.lock().unwrap();
         let from = match after {
             None => 0,
@@ -455,9 +468,9 @@ impl FilePort for Tree {
         self.told.lock().unwrap().push(told);
         Ok(self.transfer.lock().unwrap().clone())
     }
-    async fn close_outside(&self, path: String) -> Result<(), String> {
-        let path = self.at("close-outside", &path);
-        match self.outside.lock().unwrap().iter_mut().find(|file| file.path == path && file.is_open()) {
+    async fn close_outside(&self, drive: u32, path: String) -> Result<(), String> {
+        let path = self.at("close-outside", drive, &path);
+        match self.outside.lock().unwrap().iter_mut().find(|file| file.drive == drive && file.path == path && file.is_open()) {
             Some(file) => file.state = RunnerOutsideState::Closed,
             None => return Err("not open outside".into()),
         }
@@ -469,8 +482,8 @@ impl FilePort for Tree {
     async fn outside_cut_short(&self) -> Result<bool, String> {
         Ok(std::mem::take(&mut *self.cut_short.lock().unwrap()))
     }
-    async fn put_back(&self, asks: Vec<RunnerPutBackAsk>) -> Result<Vec<String>, String> {
-        self.asked.lock().unwrap().push("put-back".into());
+    async fn put_back(&self, drive: u32, asks: Vec<RunnerPutBackAsk>) -> Result<Vec<String>, String> {
+        self.asked.lock().unwrap().push(format!("put-back #{drive}"));
         let mut deleted = self.deleted.lock().unwrap();
         let mut files = self.files.lock().unwrap();
         let mut left = Vec::new();
@@ -494,13 +507,13 @@ impl FilePort for Tree {
         }
         Ok(left)
     }
-    async fn delete_now(&self, ids: Vec<String>) -> Result<(), String> {
-        self.asked.lock().unwrap().push(format!("delete-now {}", ids.join(" ")));
+    async fn delete_now(&self, drive: u32, ids: Vec<String>) -> Result<(), String> {
+        self.asked.lock().unwrap().push(format!("delete-now #{drive} {}", ids.join(" ")));
         self.deleted.lock().unwrap().retain(|d| !ids.contains(&d.0));
         Ok(())
     }
-    async fn delete(&self, path: String) -> Result<(), String> {
-        let path = self.at("delete", &path);
+    async fn delete(&self, drive: u32, path: String) -> Result<(), String> {
+        let path = self.at("delete", drive, &path);
         self.files
             .lock()
             .unwrap()
@@ -508,17 +521,17 @@ impl FilePort for Tree {
             .map(|_| ())
             .ok_or("not found".into())
     }
-    async fn create_dir(&self, path: String) -> Result<(), String> {
-        let path = self.at("create-dir", &path);
+    async fn create_dir(&self, drive: u32, path: String) -> Result<(), String> {
+        let path = self.at("create-dir", drive, &path);
         let taken = self.files.lock().unwrap().contains_key(&path);
         if taken || !self.folders.lock().unwrap().insert(path) {
             return Err("already exists".into());
         }
         Ok(())
     }
-    async fn list(&self, path: String, after: Option<String>, limit: u32) -> Result<Page, String> {
-        let path = self.at("list", &path);
-        let beneath = if path == "/" {
+    async fn list(&self, drive: u32, path: String, after: Option<String>, limit: u32) -> Result<Page, String> {
+        let path = self.at("list", drive, &path);
+        let beneath = if path.ends_with('/') {
             path
         } else {
             format!("{path}/")
@@ -549,8 +562,8 @@ impl FilePort for Tree {
         let more = entries.len() < found;
         Ok(Page { entries, more })
     }
-    async fn kind(&self, path: String) -> Result<Option<RunnerPathKind>, String> {
-        let path = self.at("kind", &path);
+    async fn kind(&self, drive: u32, path: String) -> Result<Option<RunnerPathKind>, String> {
+        let path = self.at("kind", drive, &path);
         let files = self.files.lock().unwrap();
         Ok(match files.contains_key(&path) {
             true => Some(RunnerPathKind::File),
@@ -565,9 +578,10 @@ impl FilePort for Tree {
 /// An app declaring `capabilities`, holding `grants`, over `tree`.
 fn over(tree: &Arc<Tree>, capabilities: &str, grants: Grants) -> AppState {
     let files: Arc<dyn FilePort> = Arc::clone(tree) as _;
+    *tree.drives.lock().unwrap() = grants.drives;
     AppState::new(
         &manifest(capabilities),
-        grants,
+        grants.given,
         Ports {
             files: Some(files),
             ..Ports::default()
@@ -593,17 +607,118 @@ async fn the_one(state: &mut AppState) -> Resource<DirHandle> {
     handles.remove(0)
 }
 
-/// The files behind the port are one drive's, so a grant to another makes no handle on them, and
-/// one to every drive makes one.
+/// `paths`, held to read and to write, in the drive the daemon calls `number`.
+fn whole(number: u32, paths: &[&str]) -> RunnerDrive {
+    let held = |path: &&str| RunnerGrantedPath { path: path.to_string(), readable: true, writable: true };
+    RunnerDrive { number, granted: paths.iter().map(held).collect() }
+}
+
+fn in_drives(drives: Vec<RunnerDrive>) -> Grants {
+    Grants { given: RunnerGiven { files: true, ..Default::default() }, drives }
+}
+
+/// **An app has one handle for each drive, in the order the daemon tells them, and each acts on its
+/// own drive and on no other**: one name through two handles is two files, and a file made through
+/// one is not in the other.
 #[tokio::test]
-async fn a_grant_to_another_drive_makes_no_handle() {
-    let tree = notes_and_secrets();
-    let read = |drive| CapabilityGrant::vfs(CapabilityKind::Read, drive, "/notes");
-    let other = read(GrantDrive::One("another".into()));
-    assert!(over(&tree, "", approved(vec![other.clone()])).preopens().await.unwrap().is_empty());
-    let mut state = over(&tree, "", approved(vec![other, read(GrantDrive::All), read(GrantDrive::first())]));
-    let dir = the_one(&mut state).await;
-    assert_eq!(rooted(&state, &dir), ("/notes".to_owned(), None));
+async fn preopens_orders_drives_by_when_they_came() {
+    let tree = Tree::holding(&[("/a.md", "first"), ("#8/a.md", "other"), ("#8/picked.md", "picked")]);
+    let mut state = over(&tree, "", in_drives(vec![whole(DRIVE, &["/"]), whole(OTHER, &["/", "/picked.md"])]));
+    let handles = state.preopens().await.unwrap();
+    let at: Vec<_> = handles.iter().map(|h| state.table.get(h).unwrap().drive_and_root()).collect();
+    assert_eq!(at, [(OTHER, "/"), (DRIVE, "/"), (OTHER, "/")], "the file it was opened on, and then the drives");
+    assert_eq!(state.label(lent(&handles[0])).await, "picked.md");
+    let (first, other) = (&handles[1], &handles[2]);
+    assert_eq!(state.read(lent(first), "a.md".into(), 0, 99).await.unwrap(), b"first");
+    assert_eq!(state.read(lent(other), "a.md".into(), 0, 99).await.unwrap(), b"other");
+    state.write(lent(other), "new.md".into(), b"new".to_vec()).await.unwrap();
+    let listed = |entries: Vec<DirEntry>| entries.into_iter().map(|e| e.name).collect::<Vec<_>>();
+    assert_eq!(listed(state.list_entries(lent(first), "".into(), None, 9).await.unwrap()), ["a.md"]);
+    assert_eq!(listed(state.list_entries(lent(other), "".into(), None, 9).await.unwrap()), ["a.md", "new.md", "picked.md"]);
+
+    tree.asked.lock().unwrap().clear();
+    state.replace_file(lent(other), "a.md".into(), vec![]).await.unwrap();
+    state.create_dir(lent(other), "trip".into()).await.unwrap();
+    state.delete_file(lent(other), "a.md".into()).await.unwrap();
+    let _ = state.delete_dir(lent(other), "trip".into()).await;
+    state.list_deleted(lent(other), None, 9).await.unwrap();
+    state.put_back(lent(other), vec![]).await.unwrap();
+    state.delete_now(lent(other), vec!["1".into()]).await.unwrap();
+    let asked = [
+        "replace #8/a.md", "create-dir #8/trip", "delete #8/a.md", "delete-dir #8/trip", "list-deleted #8", "put-back #8", "delete-now #8 1",
+    ];
+    assert_eq!(*tree.asked.lock().unwrap(), asked);
+    assert_eq!(tree.files.lock().unwrap()["/a.md"], b"first");
+
+    state.copies.may_be_asked_for = true;
+    state.import_into(lent(other), "trip".into()).await.unwrap();
+    assert_eq!(state.copies.take_the_ask(), Some(RunnerTransferAsk::BringingIn { drive: OTHER, folder: "/trip".into() }));
+    state.export_copy(lent(other), vec!["new.md".into()]).await.unwrap();
+    assert_eq!(state.copies.take_the_ask(), Some(RunnerTransferAsk::SavingOut { drive: OTHER, paths: vec!["/new.md".into()] }));
+}
+
+/// A drive made while the app runs is there the next time it asks.
+#[tokio::test]
+async fn a_drive_made_since_is_among_them_when_asked_again() {
+    let tree = Tree::holding(&[]);
+    let mut state = over(&tree, "", in_drives(vec![whole(DRIVE, &["/"])]));
+    assert_eq!(state.preopens().await.unwrap().len(), 1);
+    tree.drives.lock().unwrap().push(whole(OTHER, &["/"]));
+    assert_eq!(state.preopens().await.unwrap().len(), 2);
+}
+
+/// **One path open outside in two drives is two files**, each told by the handle on its drive and
+/// closed through it.
+#[tokio::test]
+async fn the_same_path_open_outside_in_two_drives_is_two_files() {
+    let tree = Tree::holding(&[("/a.txt", "first"), ("#8/a.txt", "other")]);
+    let mut state = over(&tree, "", in_drives(vec![whole(DRIVE, &["/"]), whole(OTHER, &["/"])]));
+    let handles = state.preopens().await.unwrap();
+    state.copies.may_be_asked_for = true;
+    for (handle, drive) in [(&handles[0], DRIVE), (&handles[1], OTHER)] {
+        state.open_outside(lent(handle), "a.txt".into()).await.unwrap();
+        assert_eq!(state.outside.take_the_ask(), Some(RunnerOutsideAsk { drive, path: "/a.txt".into() }));
+        tree.outside.lock().unwrap().push(RunnerOutsideFile { drive, ..outside("/a.txt", RunnerOutsideState::Open) });
+    }
+    tree.outside.lock().unwrap()[1].saves = 3;
+    state.close_outside(lent(&handles[0]), "a.txt".into()).await.unwrap();
+    let mut told = Vec::new();
+    for handle in &handles {
+        let files = state.outside_status(lent(handle)).await;
+        told.push(files.into_iter().map(|file| (file.path, file.state, file.saves)).collect::<Vec<_>>());
+    }
+    let row = |state, saves| vec![("a.txt".to_string(), state, saves)];
+    assert_eq!(told, [row(OutsideState::Closed, 0), row(OutsideState::Open, 3)]);
+}
+
+/// **A handle on less than the whole of a drive says nothing of the drive, and the daemon is not
+/// asked**, and one on the whole of it says what the daemon does, or nothing where that is not known.
+#[tokio::test]
+async fn a_folder_handle_answers_no_facts() {
+    let mut tree = Tree::holding(&[("/one.md", "x")]);
+    let grants = || in_drives(vec![whole(DRIVE, &["/", "/notes", "/one.md"])]);
+    let mut state = over(&tree, "", grants());
+    let handles = state.preopens().await.unwrap();
+    tree.asked.lock().unwrap().clear();
+    for handle in handles.iter().filter(|h| rooted(&state, h) != ("/".into(), None)).map(lent).collect::<Vec<_>>() {
+        assert!(state.drive(handle).await.is_none());
+    }
+    assert!(tree.asked.lock().unwrap().is_empty());
+    let on_the_whole = handles.iter().find(|h| rooted(&state, h) == ("/".into(), None)).unwrap();
+    assert!(state.drive(lent(on_the_whole)).await.is_none(), "the daemon could not say");
+    drop(state);
+
+    for (says, told) in [
+        (RunnerKeeperKind::ThisDevice, KeeperKind::ThisDevice),
+        (RunnerKeeperKind::OwnComputer, KeeperKind::OwnComputer),
+        (RunnerKeeperKind::Host, KeeperKind::Host),
+    ] {
+        Arc::get_mut(&mut tree).unwrap().kept_by = Some(says);
+        let mut state = over(&tree, "", in_drives(vec![whole(DRIVE, &["/"])]));
+        let dir = the_one(&mut state).await;
+        let facts = state.drive(dir).await.unwrap();
+        assert_eq!((facts.name.as_str(), facts.kept_by, facts.keeper.as_deref(), facts.copies), ("drive 7", told, Some("laptop"), 2));
+    }
 }
 
 fn rooted(state: &AppState, dir: &Resource<DirHandle>) -> (String, Option<String>) {
@@ -615,15 +730,7 @@ fn rooted(state: &AppState, dir: &Resource<DirHandle>) -> (String, Option<String
 #[tokio::test]
 async fn an_app_is_handed_the_directory_it_was_granted() {
     let tree = notes_and_secrets();
-    let signed = envelope(&SigningKey::from_bytes(&[7; 32]), "e", APP, both("/notes"));
-    let mut state = over(
-        &tree,
-        "",
-        Grants {
-            envelopes: vec![signed],
-            ..Grants::default()
-        },
-    );
+    let mut state = over(&tree, "", approved(both("/notes")));
     let dir = the_one(&mut state).await;
     assert_eq!(rooted(&state, &dir), ("/notes".into(), None));
     assert!(state.writable(lent(&dir)).await);
@@ -681,7 +788,7 @@ async fn copies_are_asked_for_in_answer_to_the_person_and_one_ask_at_a_time() {
     state.export_copy(lent(&dir), names).await.unwrap();
     state.export_copy(lent(&dir), ok()).await.unwrap_err();
     let paths = ["/notes/ok.txt", "/notes/secrets/key.pem"].map(String::from).to_vec();
-    assert_eq!(state.copies.take_the_ask(), Some(RunnerTransferAsk::SavingOut { paths }));
+    assert_eq!(state.copies.take_the_ask(), Some(RunnerTransferAsk::SavingOut { drive: DRIVE, paths }));
     assert!(state.copies.take_the_ask().is_none(), "one ask went twice");
     assert_eq!(std::mem::take(&mut *tree.told.lock().unwrap()), [false; 3], "an ask is not the app being told");
     state.transfer_status().await.expect("one is over");
@@ -709,7 +816,7 @@ async fn files_are_brought_into_a_folder_beneath_a_handle_that_writes() {
         state.import_into(lent(&dir), folder.into()).await.unwrap();
         state.import_into(lent(&dir), folder.into()).await.unwrap_err();
         state.export_copy(lent(&dir), vec!["ok.txt".into()]).await.unwrap_err();
-        assert_eq!(state.copies.take_the_ask(), Some(RunnerTransferAsk::BringingIn { folder: beneath.into() }));
+        assert_eq!(state.copies.take_the_ask(), Some(RunnerTransferAsk::BringingIn { drive: DRIVE, folder: beneath.into() }));
     }
 
     for (granted, kind) in [("/notes", CapabilityKind::Read), ("/notes/ok.txt", CapabilityKind::Write)] {
@@ -762,7 +869,7 @@ async fn a_file_left_out_is_named_as_the_app_named_it() {
 
 /// A file open outside at `path`, as the daemon tells of it.
 fn outside(path: &str, state: RunnerOutsideState) -> RunnerOutsideFile {
-    RunnerOutsideFile { path: path.into(), state, saves: 0, kept_before: false, beside: None, trouble: None }
+    RunnerOutsideFile { drive: DRIVE, path: path.into(), state, saves: 0, kept_before: false, beside: None, trouble: None }
 }
 
 /// **An app asks for a file to be opened outside through a handle that writes, in answer to a click
@@ -793,7 +900,7 @@ async fn a_file_is_asked_for_outside_in_answer_to_the_person_and_once_in_a_call(
         state.open_outside(lent(&dir), name.into()).await.unwrap();
         state.open_outside(lent(&dir), "other.txt".into()).await.unwrap_err();
         state.export_copy(lent(&dir), vec!["ok.txt".into()]).await.unwrap();
-        assert_eq!(state.outside.take_the_ask(), Some(RunnerOutsideAsk { path: path.into() }));
+        assert_eq!(state.outside.take_the_ask(), Some(RunnerOutsideAsk { drive: DRIVE, path: path.into() }));
         assert!(state.outside.take_the_ask().is_none(), "one ask went twice");
         state.copies.take_the_ask().expect("the copies are asked for beside it");
     }
@@ -999,21 +1106,12 @@ async fn without_a_grant_that_holds_there_is_no_handle() {
         .unwrap()
         .is_empty());
 
-    let mut for_nobody = AppState::new(&manifest(asks), approved(both("/notes")), Ports::default());
+    let mut for_nobody = AppState::new(&manifest(asks), approved(both("/notes")).given, Ports::default());
     assert!(for_nobody.preopens().await.unwrap().is_empty());
 
-    let signed = envelope(&SigningKey::from_bytes(&[7; 32]), "e", APP, both("/notes"));
-    let revoked_ids = ["e".to_string()].into();
-    let revoked = Grants {
-        envelopes: vec![signed],
-        revoked_ids,
-        ..approved(both("/notes"))
-    };
-    assert!(over(&tree, asks, revoked)
-        .preopens()
-        .await
-        .unwrap()
-        .is_empty());
+    // Approved once and held no more: the interface is there, and nothing behind it.
+    let taken_back = Grants { drives: vec![], ..approved(both("/notes")) };
+    assert!(over(&tree, asks, taken_back).preopens().await.unwrap().is_empty());
     assert!(
         tree.asked.lock().unwrap().is_empty(),
         "the store was asked about a path nobody granted"
@@ -1248,7 +1346,7 @@ fn back(id: &str, other_name: Option<&str>) -> PutBackAsk {
     PutBackAsk { id: id.into(), other_name: other_name.map(Into::into) }
 }
 
-/// **What was deleted is answered to a handle on the whole tree, and to no other.** Every other is refused in the same words whether or not anything was deleted, and
+/// **What was deleted is answered to a handle on the whole of a drive, and to no other.** Every other is refused in the same words whether or not anything was deleted, and
 /// whatever it asks, and the daemon is not asked.
 #[tokio::test]
 async fn only_a_handle_on_the_whole_tree_reaches_what_was_deleted() {
@@ -1488,6 +1586,13 @@ async fn the_longest_name_is_paged_past_in_a_nested_folder() {
     assert_eq!(listed.err().unwrap(), limits::over_path());
 }
 
+/// An app that holds a handle on `/notes` over `port`, which answers every call alike.
+fn holding_a_handle(port: Arc<dyn FilePort>) -> (AppState, Resource<DirHandle>) {
+    let mut state = AppState::new(&manifest(""), RunnerGiven::default(), Ports::default());
+    let handle = state.hand_over(vec![DirHandle::on(port, DRIVE, "/notes")]).unwrap().remove(0);
+    (state, handle)
+}
+
 /// **The daemon's refusal past a bound reaches the app as it came**, and only words that
 /// start as the contract says one does, up to a length.
 #[tokio::test]
@@ -1504,12 +1609,7 @@ async fn a_refusal_of_the_daemons_past_a_bound_is_told_to_the_app() {
         let port = StdioFilePort::new(answering(RunnerHostReply::FileFailed {
             message: message.clone(),
         }));
-        let ports = Ports {
-            files: Some(Arc::new(port)),
-            ..Ports::default()
-        };
-        let mut state = AppState::new(&manifest(""), approved(both("/notes")), ports);
-        let dir = the_one(&mut state).await;
+        let (mut state, dir) = holding_a_handle(Arc::new(port));
         let why = state.read(lent(&dir), "a".into(), 0, 1).await.unwrap_err();
         let hidden = "files.read 'a': the host could not do this";
         assert_eq!(why, if told { message.as_str() } else { hidden });
@@ -1577,29 +1677,14 @@ async fn no_answer_tells_an_app_the_path_its_handle_is_at() {
 
 // ── Launching another app ────────────────────────────────────────────────────
 
-/// A launch is queued as it was asked for, under a grant that holds, and refused with
-/// nothing queued under none. Revoking the grant's envelope is enough to refuse it.
+/// A launch is queued as it was asked for while a grant to open apps holds, and refused with
+/// nothing queued under none and once the grant has ended, though `interface apps` is there.
 #[tokio::test]
 async fn a_launch_is_queued_only_under_a_grant_that_holds() {
-    let signed = || {
-        envelope(
-            &SigningKey::from_bytes(&[9; 32]),
-            "e",
-            APP,
-            vec![launch_grant()],
-        )
-    };
-    let holding = || Grants {
-        envelopes: vec![signed()],
-        ..Grants::default()
-    };
-    let revoked = Grants {
-        revoked_ids: ["e".to_string()].into(),
-        ..holding()
-    };
+    let until = |until| RunnerGiven { apps: true, launches: Some(RunnerLaunches { until }), ..Default::default() };
     let asks = "[capabilities]\n\"apps.launch\" = []\n";
-    for grants in [Grants::default(), revoked] {
-        let mut state = AppState::new(&manifest(asks), grants, Ports::default());
+    for given in [RunnerGiven { apps: true, ..Default::default() }, until(Some(1))] {
+        let mut state = AppState::new(&manifest(asks), given, Ports::default());
         let plain = state.launch("sh.kotton.files".into(), None).await;
         let with_args = state
             .launch_with_args("sh.kotton.files".into(), None, vec![])
@@ -1608,8 +1693,9 @@ async fn a_launch_is_queued_only_under_a_grant_that_holds() {
         assert!(with_args.unwrap_err().contains("apps.launch"));
         assert!(state.pending_launches.is_empty());
     }
+    assert!(AppState::new(&manifest(asks), until(Some(i64::MAX)), Ports::default()).may_launch());
 
-    let mut state = AppState::new(&manifest(asks), holding(), Ports::default());
+    let mut state = AppState::new(&manifest(asks), until(None), Ports::default());
     state
         .launch("sh.kotton.files".into(), Some("Files".into()))
         .await
@@ -1637,7 +1723,7 @@ async fn a_launch_is_queued_only_under_a_grant_that_holds() {
 /// it was granted nothing, and its launch is queued as it was asked for.
 #[tokio::test]
 async fn the_desk_launches_with_no_grant() {
-    let mut state = AppState::new(&manifest(""), Grants::default(), a_desk());
+    let mut state = AppState::new(&manifest(""), RunnerGiven::default(), a_desk());
     state.launch("sh.kotton.files".into(), None).await.unwrap();
     assert_eq!(state.pending_launches[0].app_nsid, "sh.kotton.files");
 }
@@ -1696,7 +1782,7 @@ fn drawing() -> (AppState, Arc<Glass>) {
         ..a_desk()
     };
     (
-        AppState::new(&manifest(""), Grants::default(), ports),
+        AppState::new(&manifest(""), RunnerGiven::default(), ports),
         glass,
     )
 }
@@ -1855,7 +1941,7 @@ async fn an_app_that_answers_its_launch_with_an_error_did_not_launch() {
 /// daemon's sentence for why.
 #[tokio::test]
 async fn roots_that_were_not_read_are_not_an_empty_list() {
-    let state = |roots| AppState::new(&manifest(""), Grants::default(), desk(roots));
+    let state = |roots| AppState::new(&manifest(""), RunnerGiven::default(), desk(roots));
     assert!(state(RunnerRoots::Read(vec![]))
         .list_roots()
         .await
@@ -1899,7 +1985,7 @@ async fn a_root_says_what_the_daemon_read_of_it() {
     };
     let mut state = AppState::new(
         &manifest(""),
-        Grants::default(),
+        RunnerGiven::default(),
         desk(RunnerRoots::Read(vec![root])),
     );
     let rep = state.list_roots().await.unwrap()[0].rep();
@@ -1930,8 +2016,8 @@ async fn a_root_says_what_the_daemon_read_of_it() {
 /// held, the app may ask again.
 #[tokio::test]
 async fn a_call_past_a_queues_cap_is_told_so() {
-    let grants = approved(vec![launch_grant()]);
-    let mut state = AppState::new(&manifest(""), grants, Ports::default());
+    let given = approved(vec![launch_grant()]).given;
+    let mut state = AppState::new(&manifest(""), given, Ports::default());
     let rep = state.hold(SurfaceHandle::mint()).unwrap().rep();
     let held = || Resource::new_borrow(rep);
     let named = |why: String, cap: usize, what: &str| {
@@ -2067,7 +2153,7 @@ async fn an_app_holds_up_to_its_cap_of_handles() {
         surfaces: Some(Arc::clone(&glass) as _),
         ..desk(RunnerRoots::Read(vec![root("a"), root("b")]))
     };
-    let mut state = AppState::new(&manifest(""), Grants::default(), ports);
+    let mut state = AppState::new(&manifest(""), RunnerGiven::default(), ports);
     let mut last = None;
     for _ in 0..HANDLES_MAX / 2 {
         last = state.list_roots().await.unwrap().pop();
@@ -2105,8 +2191,10 @@ async fn an_app_that_never_drops_a_directory_is_stopped_at_the_cap() {
         r#"(import "kotton:app/files" "preopens" (func $preopens (param i32)))"#,
         "(loop $again (call $preopens (global.get $ret)) (br $again))",
     );
+    let tree = notes_and_secrets();
+    *tree.drives.lock().unwrap() = approved(both("/notes")).drives;
     let ports = Ports {
-        files: Some(notes_and_secrets() as _),
+        files: Some(tree as _),
         ..Ports::default()
     };
     let mut sandbox = load(&app, approved(both("/notes")), ports).await.unwrap();
@@ -2122,12 +2210,7 @@ async fn an_app_that_never_drops_a_directory_is_stopped_at_the_cap() {
 #[tokio::test]
 async fn a_write_over_one_frame_is_refused_by_name() {
     let port = StdioFilePort::new(answering(RunnerHostReply::FileKind { kind: None }));
-    let ports = Ports {
-        files: Some(Arc::new(port)),
-        ..Ports::default()
-    };
-    let mut state = AppState::new(&manifest(""), approved(both("/notes")), ports);
-    let dir = the_one(&mut state).await;
+    let (mut state, dir) = holding_a_handle(Arc::new(port));
     let why = state
         .write(lent(&dir), "a.bin".into(), vec![0; 48 * 1024 * 1024])
         .await

@@ -138,6 +138,12 @@ impl<'a> PersonTree<'a> {
         }
     }
 
+    /// A packing pass over this tree's store on this device ([`crate::runtime::pack_mount`]).
+    pub async fn pack(&self) -> Result<()> {
+        let kept = if self.own.is_some() { "a drive of this device's own" } else { kotton_common::LOCAL_MOUNT };
+        crate::runtime::pack_mount(&*self.store()?, kept).await.map(drop)
+    }
+
     /// Write a file whole at `path`, over whatever is there.
     pub async fn write_file(&self, path: &str, data: &[u8]) -> Result<()> {
         self.door(path).fs().write(path, data).await

@@ -34,7 +34,7 @@
 //! The wire format is the same in both cases — the expansion is additive.
 
 use crate::did::Did;
-use kotton_schemas::CapabilityGrant;
+use kotton_schemas::{CapabilityGrant, CapabilityTarget, GrantDrive};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -47,7 +47,7 @@ pub const APP_GRANT_TAG: &[u8; 19] = b"kotton-app-grant-v1";
 /// literal cannot be reviewed: `now + 365 * 24 * 3600` was the only lifetime
 /// any app grant had, it was invisible in the type, and nothing re-issued it —
 /// so every installed app was one year from losing every capability with a
-/// `GrantDenied::Expired` (raised in `kotton-wasm`'s `grant_check`) that looks
+/// `GrantDenied::Expired` (raised in `kotton-app`'s `grant_check`) that looks
 /// exactly like a capability it never held.
 ///
 /// # The four the consent standard needs
@@ -236,7 +236,24 @@ pub struct GrantEnvelope {
     pub log_event: Option<String>,
 }
 
+/// What a person is told of a permission another party holds that names a drive of theirs beyond
+/// the first.
+pub const OF_THE_FIRST_DRIVE_ALONE: &str =
+    "a permission given to a guest or by another party reaches files in your personal drive alone, \
+     and this one names another drive, or all of them, so it is not used";
+
 impl GrantEnvelope {
+    /// Whether every file grant here is of the first drive, by its own name. A drive a person
+    /// makes, and "all my drives", are reached by their own apps on their own devices alone, so a
+    /// guest's session or an imported envelope that names one is refused
+    /// ([`OF_THE_FIRST_DRIVE_ALONE`]).
+    pub fn is_of_the_first_drive_alone(&self) -> bool {
+        self.grants.iter().all(|grant| match &grant.target {
+            CapabilityTarget::Vfs { drive, .. } => *drive == GrantDrive::first(),
+            _ => true,
+        })
+    }
+
     /// What a device signs of a grant to an app: [`APP_GRANT_TAG`], one zero byte, the 32 bytes
     /// of `event`, and the canonical form.
     ///

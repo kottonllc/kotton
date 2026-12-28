@@ -16,10 +16,9 @@
 
 use std::sync::Arc;
 
-use kotton_schemas::{AppManifest, CapabilitySet};
+use kotton_schemas::AppManifest;
 use kotton_wasm::device_port::StdioDevicePort;
 use kotton_wasm::file_port::{FilePort, StdioFilePort};
-use kotton_wasm::grant_check::Grants;
 use kotton_wasm::host_channel::{answer_frame, ChannelError, RunnerChannel};
 use kotton_wasm::identity_port::StdioIdentityPort;
 use kotton_wasm::network_port::StdioNetworkPort;
@@ -150,12 +149,7 @@ async fn start(input: RunnerInput, ports: Ports) -> Result<(WasmSandbox, RunnerO
     let RunnerInput {
         manifest_toml,
         wasm_path,
-        envelopes,
-        approved,
-        revoked_ids,
-        trusted_issuers,
-        kel_keys,
-        own_device_key,
+        given,
         for_a_person: _,
         occupant: _,
         roots: _,
@@ -165,15 +159,7 @@ async fn start(input: RunnerInput, ports: Ports) -> Result<(WasmSandbox, RunnerO
     let component = tokio::fs::read(&wasm_path)
         .await
         .map_err(|e| format!("read {wasm_path}: {e}"))?;
-    let grants = Grants {
-        envelopes,
-        approved: CapabilitySet::new(approved),
-        revoked_ids: revoked_ids.into_iter().collect(),
-        trusted_issuers: trusted_issuers.into_iter().collect(),
-        kel_keys: kel_keys.into_iter().collect(),
-        own_device_key,
-    };
-    let sandbox = WasmSandbox::load(&manifest, grants, ports, &component)
+    let sandbox = WasmSandbox::load(&manifest, given, ports, &component)
         .await
         .map_err(|e| format!("load: {e}"))?;
     Ok((sandbox, op))

@@ -46,14 +46,15 @@ pub async fn trust_list(pool: &SqlitePool) -> io::Result<UserResponse> {
 /// Validation steps:
 /// 1. Deserialise the JSON.
 /// 2. Reject self-signed envelopes (`issuer_did == subject_did`).
-/// 3. Verify that `issuer_did` is in the trusted-issuer registry.
-/// 4. Verify the Ed25519 signature.
-/// 5. Reject envelopes whose ID is in a revocation list — the caller's own
+/// 3. Reject a file grant that names a drive beyond the first, or all of them.
+/// 4. Verify that `issuer_did` is in the trusted-issuer registry.
+/// 5. Verify the Ed25519 signature.
+/// 6. Reject envelopes whose ID is in a revocation list — the caller's own
 ///    (`pool`, per-user since RFC-0063 stage 3b-iii) **or** the machine-wide one
 ///    (`org_revocations`), where an earlier build recorded an org's revocation of a
 ///    member's envelope. Nothing here writes that list now; it is kept and read because
 ///    a revocation recorded there is the org's statement, and an import must honor it.
-/// 6. Store in `imported_grant_envelopes`.
+/// 7. Store in `imported_grant_envelopes`.
 pub async fn grant_import(
     pool: &SqlitePool,
     org_revocations: &SqlitePool,
@@ -77,7 +78,13 @@ pub async fn grant_import(
         });
     }
 
-    // Step 3: trusted-issuer check.
+    // Step 3: the first drive alone. A drive the person made, and all of them, are for their own
+    // apps on their own devices.
+    if !envelope.is_of_the_first_drive_alone() {
+        return Ok(UserResponse::Error { message: kotton_wire::grant::OF_THE_FIRST_DRIVE_ALONE.to_owned() });
+    }
+
+    // Step 4: trusted-issuer check.
     let issuer = envelope.issuer_did.to_string();
     if !grant_db::is_trusted_issuer(pool, &issuer).await? {
         return Ok(UserResponse::Error {
@@ -88,7 +95,7 @@ pub async fn grant_import(
         });
     }
 
-    // Step 4: signature verification.
+    // Step 5: signature verification.
     if !verify_envelope_signature(&envelope) {
         return Ok(UserResponse::Error {
             message: format!(
@@ -98,7 +105,7 @@ pub async fn grant_import(
         });
     }
 
-    // Step 5: revocation check — a revoked envelope must never be imported,
+    // Step 6: revocation check — a revoked envelope must never be imported,
     // whether the caller revoked it themselves or its issuing org did.
     if grant_db::is_revoked(pool, &envelope.id).await?
         || grant_db::is_revoked(org_revocations, &envelope.id).await?
@@ -108,7 +115,7 @@ pub async fn grant_import(
         });
     }
 
-    // Step 6: store.
+    // Step 7: store.
     let envelope_id = envelope.id.clone();
     grant_db::store_imported_envelope(pool, &envelope).await?;
 
@@ -238,6 +245,34 @@ mod signature_tests {
                 );
             } else {
                 assert!(matches!(&answer, UserResponse::GrantImported { envelope_id } if *envelope_id == e.id), "{answer:?}");
+            }
+        }
+    }
+
+    /// **An imported envelope names the first drive and no other**: one that names a drive the
+    /// person made, or all of them, is refused in words and stored nowhere, whoever signed it.
+    #[tokio::test]
+    async fn an_envelope_that_names_another_drive_is_not_imported() {
+        use kotton_schemas::{CapabilityGrant, CapabilityKind, GrantDrive};
+        let issuer = SigningKey::from_bytes(&[1; 32]);
+        for (drives, taken) in [
+            (vec![GrantDrive::first()], true),
+            (vec![GrantDrive::One("d2".into())], false),
+            (vec![GrantDrive::All], false),
+            (vec![GrantDrive::first(), GrantDrive::One("d2".into())], false),
+        ] {
+            let mut e = envelope(DidKeyMethod::from_public_key(&kotton_crypto::ed25519::verifying_key(&issuer)));
+            e.grants = drives.iter().map(|d| CapabilityGrant::vfs(CapabilityKind::Read, d.clone(), "/notes")).collect();
+            e.issuer_signature = URL_SAFE_NO_PAD.encode(issuer.sign(e.canonical_json().unwrap().as_bytes()).to_bytes());
+            let (pool, machine) = (lists().await, lists().await);
+            trust_add(&pool, e.issuer_did.to_string()).await.unwrap();
+            let answer = grant_import(&pool, &machine, serde_json::to_string(&e).unwrap()).await.unwrap();
+            let kept: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM imported_grant_envelopes").fetch_one(&pool).await.unwrap();
+            assert_eq!(kept, i64::from(taken), "{drives:?}");
+            match answer {
+                UserResponse::GrantImported { .. } => assert!(taken, "{drives:?}"),
+                UserResponse::Error { message } => assert_eq!((message.as_str(), taken), (kotton_wire::grant::OF_THE_FIRST_DRIVE_ALONE, false)),
+                other => panic!("{other:?}"),
             }
         }
     }

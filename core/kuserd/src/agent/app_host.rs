@@ -18,7 +18,8 @@ use kotton_app::daemon::apps::{first_drive, AppHost, MAX_FILE_PATH};
 use kotton_app::daemon::transfers::{NotShown, Picked};
 use kotton_schemas::{is_the_record_of_what_is_kept, NamedDrive};
 use kotton_diag::service::EventBus;
-use kotton_wire::runner::{RootsUnread, RunnerRoot};
+use kotton_schemas::FIRST_DRIVE_ID;
+use kotton_wire::runner::{RootsUnread, RunnerDriveFacts, RunnerKeeperKind, RunnerRoot};
 use kotton_wire::GrantEnvelope;
 use std::path::Path;
 use std::sync::Arc;
@@ -45,6 +46,12 @@ pub struct DaemonAppHost<'a> {
     /// *Protected Until First User Authentication*. The roots index is sealed
     /// before it travels.
     pub users: &'a crate::residency::UserRegistry,
+    /// Their open records, where each device's word that it keeps a drive whole is.
+    pub record_stores: &'a crate::residency::RecordStores,
+    /// The device's record of whose drives are kept at which storage.
+    pub db: &'a Arc<sqlx::SqlitePool>,
+    /// What this device is called.
+    pub device_db: &'a Arc<sqlx::SqlitePool>,
     /// What the person's tree may tell the sync engine: that a hand-over landed
     /// in their Inbox, so the next loop packs it into the log rather than the
     /// next scheduled pass.
@@ -193,24 +200,81 @@ impl AppHost for DaemonAppHost<'_> {
             .is_some_and(|store| store.sealing_keys().is_some())
     }
 
-    /// This person's own files, answered by the store their unlock loaded —
-    /// the same `UserStore` a `kotton fs write` writes through, so a file an
-    /// app writes is sealed, blinded and packable exactly as that one is, and
-    /// never rests in the clear in the sealed store's own directory.
+    /// The tree of one drive of this person's, answered by the store their unlock loaded: the
+    /// same `UserStore` a `kotton fs write` writes through, so a file an app writes is sealed,
+    /// blinded and packable exactly as that one is, and never rests in the clear in the sealed
+    /// store's own directory.
     ///
     /// `None` where the store is not loaded: the keys that open it arrive with
     /// an unlock, and a device that has not been unlocked has nothing to answer
-    /// a file from.
-    fn personal_tree(
-        &self,
-        user_id: &str,
-    ) -> Option<Arc<dyn kotton_app::daemon::apps::PersonalTree>> {
+    /// a file from. `None` too for an id that names no drive of theirs here. A drive whose
+    /// store did not open is there, and each verb on it says why.
+    fn personal_tree(&self, user_id: &str, drive: &str) -> Option<Arc<dyn kotton_app::daemon::apps::PersonalTree>> {
         let store = self.users.get(user_id)?;
+        let drive = match drive {
+            FIRST_DRIVE_ID => None,
+            id => Some(store.own_drives().ok()?.into_iter().find(|own| own.id == id)?.id),
+        };
         Some(Arc::new(DaemonPersonalTree {
             store,
+            drive,
             user_id: user_id.to_string(),
             hand_overs: self.hand_overs.clone(),
             opens_at_most: OPENED_FOR_A_READ,
+        }))
+    }
+
+    async fn drive_facts(&self, user_id: &str, drive: &str) -> Option<RunnerDriveFacts> {
+        let store = self.users.get(user_id)?;
+        let named = drives_of(Some(&store)).into_iter().find(|named| named.id == drive)?;
+        let kept = match named.id.as_str() {
+            FIRST_DRIVE_ID => self.first_drive_is_kept(user_id, &store).await,
+            _ => Ok(None),
+        };
+        let (kept_by, keeper, copies) = match kept {
+            Ok(Some(kept)) => kept,
+            Ok(None) => {
+                let name = kotton_device::config::ops::resolve_device_name(self.device_db).await;
+                (RunnerKeeperKind::ThisDevice, Some(name), kotton_store::runtime::user::own_drives::OwnDrive::COPIES)
+            }
+            Err(why) => {
+                tracing::warn!(%user_id, "who keeps a drive could not be read here, so an app that asked was not told: {why}");
+                return None;
+            }
+        };
+        let keeper = keeper.filter(|name| !name.trim().is_empty());
+        Some(RunnerDriveFacts { name: named.name, kept_by, keeper, copies })
+    }
+}
+
+impl DaemonAppHost<'_> {
+    /// The storage that keeps this person's first drive, whose it is and what it is called, and how
+    /// many places hold all of the drive: it, and each device that keeps the drive whole. `None`
+    /// where no storage does. All of it out of this device's own records.
+    async fn first_drive_is_kept(
+        &self,
+        user_id: &str,
+        store: &kotton_store::runtime::user::UserStore,
+    ) -> Result<Option<(RunnerKeeperKind, Option<String>, u32)>, String> {
+        let firsts = kotton_peer::daemon::drives::firsts(self.db, user_id).await.map_err(|e| e.to_string())?;
+        if firsts.is_empty() {
+            return Ok(None);
+        }
+        let Some(at) = kotton_peer::daemon::drives::first(self.db, user_id).await.map_err(|e| e.to_string())? else {
+            return Err("two storages say they keep it, and its person has not chosen".to_string());
+        };
+        let (_, records) = super::dispatch::resident_with_records(self.runtime, self.users, self.record_stores, user_id)?;
+        let me = self.runtime.device_public_key(user_id);
+        let read = kotton_device::users::pins::Read::now(&self.runtime.schema_registry, &records, store, self.db, user_id, me.as_ref());
+        let whole = read.await.map_err(|e| e.to_string())?.whole_on(at.id.as_deref()).len();
+        let copies = u32::try_from(whole).unwrap_or(u32::MAX).saturating_add(1);
+        let theirs = super::operator::held(store).map_err(|e| format!("{e:#}"))?.into_iter().find_map(|kept| match kept.operates {
+            kotton_peer::operator::Operates::Vault { vault, .. } if vault == at.vault_key => Some(kept.name),
+            _ => None,
+        });
+        Ok(Some(match theirs {
+            Some(name) => (RunnerKeeperKind::OwnComputer, Some(name), copies),
+            None => (RunnerKeeperKind::Host, Some(at.node.id), copies),
         }))
     }
 }
@@ -264,18 +328,21 @@ fn roots_of(
     Ok(runner_roots(&set, store.base_dir(), own_aid))
 }
 
-/// A person's own tree, over their loaded store.
+/// The tree of one drive of a person's, over their loaded store.
 ///
-/// Every verb is one `UserStore` call and nothing else: the path is routed by
-/// the person's own mount table like any other path, resolved beneath
+/// Every verb is one [`PersonTree`](kotton_store::runtime::user::files::PersonTree) call and
+/// nothing else: the path is resolved beneath
 /// `PERSON_TREE_ROOT` — so nothing of this daemon's own, the membership set or
 /// the read marks, is a path here — sealed under their key, blinded, and
 /// packed by the next pass. Errors are the store's own words.
 ///
-/// One verb does one thing more: a write into Inbox tells the sync engine a
-/// hand-over landed ([`is_a_hand_over`]).
+/// One verb does one thing more: a write into the Inbox of the tree in `data` tells the sync
+/// engine a hand-over landed ([`is_a_hand_over`]). A drive of the device's own is in no pass, so
+/// nothing in one tells the engine anything.
 struct DaemonPersonalTree {
     store: Arc<kotton_store::runtime::user::UserStore>,
+    /// Which drive of this device's own, by its id, or `None` for the tree in `data`.
+    drive: Option<String>,
     /// Whose tree this is — the person the hand-over signal names.
     user_id: String,
     hand_overs: kotton_sync::engine::HandOverSignal,
@@ -363,7 +430,7 @@ impl kotton_app::daemon::apps::PersonalTree for DaemonPersonalTree {
         if is_the_record_of_what_is_kept(path) {
             return Err("not found".to_string());
         }
-        if let Some(size) = self.store.opened_whole(path).await.map_err(|e| format!("{e:#}"))? {
+        if let Some(size) = self.tree()?.opened_whole(path).await.map_err(|e| format!("{e:#}"))? {
             if size > self.opens_at_most {
                 return Err(format!(
                     "over the limit: a file not yet packed is opened whole for each read of it, and one of more than \
@@ -372,7 +439,7 @@ impl kotton_app::daemon::apps::PersonalTree for DaemonPersonalTree {
                 ));
             }
         }
-        let read = self.store.read_file_range(path, offset, length.into()).await;
+        let read = self.tree()?.read_file_range(path, offset, length.into()).await;
         read.map(|(bytes, _total)| bytes).map_err(|e| format!("{e:#}"))
     }
 
@@ -384,8 +451,8 @@ impl kotton_app::daemon::apps::PersonalTree for DaemonPersonalTree {
         if is_the_record_of_what_is_kept(path) {
             return Err(THE_RECORD_IS_KOTTONS.to_string());
         }
-        self.store.write_file(path, data).await.map_err(|e| format!("{e:#}"))?;
-        if is_a_hand_over(path) {
+        self.tree()?.write_file(path, data).await.map_err(|e| format!("{e:#}"))?;
+        if self.is_a_hand_over(path) {
             self.hand_overs.landed(&self.user_id);
         }
         Ok(())
@@ -396,8 +463,8 @@ impl kotton_app::daemon::apps::PersonalTree for DaemonPersonalTree {
         if is_the_record_of_what_is_kept(path) {
             return Err(THE_RECORD_IS_KOTTONS.to_string());
         }
-        let written = self.store.write_new_file(path, data).await.map_err(|e| format!("{e:#}"))?;
-        if written && is_a_hand_over(path) {
+        let written = self.tree()?.write_new_file(path, data).await.map_err(|e| format!("{e:#}"))?;
+        if written && self.is_a_hand_over(path) {
             self.hand_overs.landed(&self.user_id);
         }
         Ok(written)
@@ -409,10 +476,10 @@ impl kotton_app::daemon::apps::PersonalTree for DaemonPersonalTree {
         if is_the_record_of_what_is_kept(path) {
             return Err(THE_RECORD_IS_KOTTONS.to_string());
         }
-        let Some(sink) = self.store.begin_new_file_write(path).await.map_err(|e| format!("{e:#}"))? else {
+        let Some(sink) = self.tree()?.begin_new_file_write(path).await.map_err(|e| format!("{e:#}"))? else {
             return Ok(None);
         };
-        let hand_over = is_a_hand_over(path).then(|| (self.hand_overs.clone(), self.user_id.clone()));
+        let hand_over = self.is_a_hand_over(path).then(|| (self.hand_overs.clone(), self.user_id.clone()));
         Ok(Some(Box::new(StreamedWrite { sink, hand_over })))
     }
 
@@ -420,17 +487,14 @@ impl kotton_app::daemon::apps::PersonalTree for DaemonPersonalTree {
         if is_the_record_of_what_is_kept(path) {
             return Ok(None);
         }
-        self.store.content_id(path).await.map_err(|e| format!("{e:#}"))
+        self.tree()?.content_id(path).await.map_err(|e| format!("{e:#}"))
     }
 
-    /// A packing pass over this device's own store, which is the one that keeps files loose. A pass
+    /// A packing pass over the drive's store on this device, which is the one that keeps files loose. A pass
     /// runs beside a write, a delete and another pass, so this waits on no mount's lock, as a delete
     /// that packs first does not.
     async fn pack(&self) -> Result<(), String> {
-        let Some(local) = self.store.get_remote(kotton_common::LOCAL_MOUNT) else {
-            return Ok(());
-        };
-        kotton_store::runtime::pack_mount(&*local, kotton_common::LOCAL_MOUNT).await.map(drop).map_err(|e| format!("{e:#}"))
+        self.tree()?.pack().await.map_err(|e| format!("{e:#}"))
     }
 
     /// [`Self::write`] that keeps what it replaces, and the same signal.
@@ -438,8 +502,8 @@ impl kotton_app::daemon::apps::PersonalTree for DaemonPersonalTree {
         if is_the_record_of_what_is_kept(path) {
             return Err(THE_RECORD_IS_KOTTONS.to_string());
         }
-        self.store.replace_file(path, data).await.map_err(|e| format!("{e:#}"))?;
-        if is_a_hand_over(path) {
+        self.tree()?.replace_file(path, data).await.map_err(|e| format!("{e:#}"))?;
+        if self.is_a_hand_over(path) {
             self.hand_overs.landed(&self.user_id);
         }
         Ok(())
@@ -453,26 +517,26 @@ impl kotton_app::daemon::apps::PersonalTree for DaemonPersonalTree {
         if is_the_record_of_what_is_kept(path) {
             return Err("not found".to_string());
         }
-        match self.store.path_kind(path).await {
+        match self.tree()?.path_kind(path).await {
             Ok(Some(PathKind::File)) => {}
             Ok(_) => return Err("not found".to_string()),
             Err(e) => return Err(format!("{e:#}")),
         }
-        self.store.delete_file(path).await.map_err(|e| format!("{e:#}"))
+        self.tree()?.delete_file(path).await.map_err(|e| format!("{e:#}"))
     }
 
     async fn delete_dir(&self, path: &str) -> Result<(), String> {
         if is_the_record_of_what_is_kept(path) {
             return Err("not found".to_string());
         }
-        self.store.delete_dir(path).await.map_err(|e| format!("{e:#}"))
+        self.tree()?.delete_dir(path).await.map_err(|e| format!("{e:#}"))
     }
 
     async fn create_dir(&self, path: &str) -> Result<(), String> {
         if is_the_record_of_what_is_kept(path) {
             return Err(THE_RECORD_IS_KOTTONS.to_string());
         }
-        self.store.create_dir(path).await.map_err(|e| format!("{e:#}"))
+        self.tree()?.create_dir(path).await.map_err(|e| format!("{e:#}"))
     }
 
     async fn list(
@@ -485,7 +549,7 @@ impl kotton_app::daemon::apps::PersonalTree for DaemonPersonalTree {
             return Ok(vec![]);
         }
         // One more than is asked for, since the record's folder may be among them.
-        let page = self.store.list_children_page(path, after, limit.saturating_add(1)).await;
+        let page = self.tree()?.list_children_page(path, after, limit.saturating_add(1)).await;
         let mut page = page.map_err(|e| format!("{e:#}"))?;
         page.retain(|child| !is_the_record_of_what_is_kept(&format!("{path}/{}", child.name)));
         page.truncate(limit);
@@ -506,7 +570,7 @@ impl kotton_app::daemon::apps::PersonalTree for DaemonPersonalTree {
         if is_the_record_of_what_is_kept(path) {
             return Ok(None);
         }
-        Ok(match self.store.path_kind(path).await.map_err(|e| format!("{e:#}"))? {
+        Ok(match self.tree()?.path_kind(path).await.map_err(|e| format!("{e:#}"))? {
             Some(PathKind::File) => Some(RunnerPathKind::File),
             Some(PathKind::Dir) => Some(RunnerPathKind::Dir),
             None => None,
@@ -517,12 +581,12 @@ impl kotton_app::daemon::apps::PersonalTree for DaemonPersonalTree {
         if is_the_record_of_what_is_kept(path) {
             return Err("not found".to_string());
         }
-        self.store.file_stamp(path).await.map(Some).map_err(|e| format!("{e:#}"))
+        self.tree()?.file_stamp(path).await.map(Some).map_err(|e| format!("{e:#}"))
     }
 
     /// Without what was deleted from the record of what is kept, which to an app is not there.
     async fn deleted(&self) -> Result<Vec<kotton_wire::runner::RunnerDeletedEntry>, String> {
-        let mut files = self.store.deleted_files().await.map_err(|e| format!("{e:#}"))?;
+        let mut files = self.tree()?.deleted_files().await.map_err(|e| format!("{e:#}"))?;
         files.retain(|file| !is_the_record_of_what_is_kept(&file.path));
         Ok(files
             .into_iter()
@@ -559,7 +623,7 @@ impl kotton_app::daemon::apps::PersonalTree for DaemonPersonalTree {
         }
         let mut left: std::collections::HashSet<String> = match back.is_empty() {
             true => Default::default(),
-            false => self.store.put_back(&back).await.map_err(|e| format!("{e:#}"))?.into_iter().collect(),
+            false => self.tree()?.put_back(&back).await.map_err(|e| format!("{e:#}"))?.into_iter().collect(),
         };
         left.extend(asks.iter().filter(|ask| !places.contains_key(&ask.id)).map(|ask| ask.id.clone()));
         // In the order asked, each once.
@@ -573,11 +637,22 @@ impl kotton_app::daemon::apps::PersonalTree for DaemonPersonalTree {
         if kept.is_empty() {
             return Ok(());
         }
-        self.store.delete_now(&kept).await.map_err(|e| format!("{e:#}"))
+        self.tree()?.delete_now(&kept).await.map_err(|e| format!("{e:#}"))
     }
 }
 
 impl DaemonPersonalTree {
+    fn tree(&self) -> Result<kotton_store::runtime::user::files::PersonTree<'_>, String> {
+        match &self.drive {
+            Some(id) => self.store.own_drive(id).map_err(|why| format!("{why:#}")),
+            None => Ok(self.store.tree_in_data()),
+        }
+    }
+
+    fn is_a_hand_over(&self, path: &str) -> bool {
+        self.drive.is_none() && is_a_hand_over(path)
+    }
+
     /// Where each deleted file that an app is shown was, by its id.
     async fn places_of_deleted(&self) -> Result<std::collections::HashMap<String, String>, String> {
         use kotton_app::daemon::apps::PersonalTree as _;
@@ -714,26 +789,6 @@ fn runner_roots(
             name: root.name,
         })
         .collect()
-}
-
-/// Build a host for one dispatch arm.
-pub fn app_host<'a>(
-    runtime: &'a kotton_device::DeviceRuntime,
-    surface: &'a Arc<SurfaceProxy>,
-    runner: &'a Path,
-    shipped_apps: &'a Path,
-    users: &'a crate::residency::UserRegistry,
-    hand_overs: kotton_sync::engine::HandOverSignal,
-) -> DaemonAppHost<'a> {
-    DaemonAppHost {
-        events: runtime.event_bus(),
-        surface,
-        runner,
-        shipped_apps,
-        runtime,
-        users,
-        hand_overs,
-    }
 }
 
 #[cfg(test)]
@@ -1560,6 +1615,218 @@ mod tests {
         assert_eq!(named(Some(&store(UserKeys::new(None)))), [first]);
     }
 
+    /// `one` over another drive of the same person's.
+    fn over(one: &super::DaemonPersonalTree, drive: &str) -> super::DaemonPersonalTree {
+        super::DaemonPersonalTree {
+            store: std::sync::Arc::clone(&one.store),
+            drive: Some(drive.to_owned()),
+            user_id: one.user_id.clone(),
+            hand_overs: one.hand_overs.clone(),
+            opens_at_most: one.opens_at_most,
+        }
+    }
+
+    /// A person's tree in `data` and the tree of a drive of their device's own, over one store, and
+    /// the engine a hand-over is told to.
+    async fn two_drives() -> (
+        [tempfile::TempDir; 2],
+        std::sync::Arc<kotton_sync::engine::SyncEngine>,
+        super::DaemonPersonalTree,
+        super::DaemonPersonalTree,
+    ) {
+        let temp = tempfile::tempdir().unwrap();
+        let shelves = kotton_store::LocalShelves(kotton_fs::OsFilesystem);
+        let keys = UserKeys::new(Some([7u8; 32]));
+        let store = UserStore::create("alice", "did:key:z6MkAliceDevice", temp.path().join("alice"), keys, &shelves).unwrap();
+        let desk = store.make_own_drive("Desk", &shelves).unwrap().id;
+        let (engine_dir, engine, data) = a_tree_with_its_engine(store).await;
+        let own = over(&data, &desk);
+        ([temp, engine_dir], engine, data, own)
+    }
+
+    /// **What is deleted in one drive is listed through that drive alone**, and so is every file in it.
+    #[tokio::test]
+    async fn what_is_deleted_in_one_drive_is_listed_through_that_drive_alone() {
+        use kotton_app::daemon::apps::PersonalTree as _;
+        let (_dirs, _engine, data, own) = two_drives().await;
+        own.write("/a.md", b"in the own drive").await.unwrap();
+        assert_eq!((data.kind("/a.md").await, data.list("/", None, 9).await.unwrap().len()), (Ok(None), 0));
+        own.delete("/a.md").await.unwrap();
+        let names = |files: Vec<kotton_wire::runner::RunnerDeletedEntry>| files.into_iter().map(|file| file.name).collect::<Vec<_>>();
+        assert_eq!(names(own.deleted().await.unwrap()), ["a.md"]);
+        assert_eq!(names(data.deleted().await.unwrap()), Vec::<String>::new());
+    }
+
+    /// **An id from one drive puts nothing back and lets nothing go through another**: it is answered as
+    /// one no longer kept, and the file stays where it was.
+    #[tokio::test]
+    async fn put_back_with_another_drives_id_leaves_it() {
+        use kotton_app::daemon::apps::PersonalTree as _;
+        let (_dirs, _engine, data, own) = two_drives().await;
+        own.write("/a.md", b"kept").await.unwrap();
+        own.delete("/a.md").await.unwrap();
+        let id = own.deleted().await.unwrap().remove(0).id;
+        let ask = [kotton_wire::runner::RunnerPutBackAsk { id: id.clone(), other_name: None }];
+        assert_eq!(data.put_back(&ask).await.unwrap(), std::slice::from_ref(&id));
+        data.delete_now(std::slice::from_ref(&id)).await.unwrap();
+        assert_eq!((data.kind("/a.md").await, own.kind("/a.md").await), (Ok(None), Ok(None)));
+        assert_eq!(own.put_back(&ask).await.unwrap(), Vec::<String>::new());
+        assert_eq!(own.read("/a.md", 0, 9).await.unwrap(), b"kept");
+    }
+
+    /// **A write into the Inbox of a drive of the device's own tells the engine nothing**, by each verb
+    /// that writes. The same writes in `data` tell it.
+    #[tokio::test]
+    async fn a_write_to_inbox_in_an_own_drive_signals_nothing() {
+        use kotton_app::daemon::apps::PersonalTree as _;
+        let (_dirs, engine, data, own) = two_drives().await;
+        own.write("/Inbox/a", b"a").await.unwrap();
+        assert!(own.write_new("/Inbox/b", b"b").await.unwrap());
+        own.replace("/Inbox/a", b"c").await.unwrap();
+        let mut sink = own.begin_write("/Inbox/d").await.unwrap().expect("nothing is there");
+        sink.push(b"d").await.unwrap();
+        assert!(sink.commit().await.unwrap());
+        own.pack().await.unwrap();
+        assert!(!engine.hand_over_waiting("alice"), "a write in the device's own drive told the engine");
+        data.write("/Inbox/a", b"a").await.unwrap();
+        assert!(engine.hand_over_waiting("alice"));
+    }
+
+    /// A daemon's host for a person made on it, with what it lends one: the records a drive's facts are
+    /// read from.
+    struct Facts {
+        dir: tempfile::TempDir,
+        runtime: std::sync::Arc<kotton_device::DeviceRuntime>,
+        store: std::sync::Arc<UserStore>,
+        users: crate::residency::UserRegistry,
+        record_stores: crate::residency::RecordStores,
+        db: std::sync::Arc<sqlx::SqlitePool>,
+        device_db: std::sync::Arc<sqlx::SqlitePool>,
+        surface: std::sync::Arc<crate::surface_proxy::SurfaceProxy>,
+        engine: std::sync::Arc<kotton_sync::engine::SyncEngine>,
+    }
+
+    /// The key of the storage in these cases.
+    const STORAGE: u8 = 9;
+
+    impl Facts {
+        async fn of_alice() -> Self {
+            use kotton_device::users::DeviceUsers as _;
+            use std::sync::Arc;
+            let dir = tempfile::tempdir().unwrap();
+            let secrets: Arc<dyn kotton_sys::secret::SecretsStore + Send + Sync> = Arc::new(kotton_secret::MemorySecrets::new());
+            let config = kotton_device::config::RuntimeConfig::default();
+            let runtime = Arc::new(kotton_device::DeviceRuntime::new_with_secrets(dir.path().to_owned(), config, secrets).await.unwrap());
+            let (_, store) = runtime.create_user("alice", "canyon-orbit-velvet-fish-hospital").await.unwrap();
+            let db = Arc::new(kotton_record::open_sqlite(&dir.path().join("agent.db")).await.unwrap());
+            kotton_device::db::MIGRATOR.run(db.as_ref()).await.unwrap();
+            let device_db = Arc::new(kotton_device::db::open_device_db(dir.path(), &db).await.unwrap());
+            let users = crate::residency::UserRegistry::new();
+            users.install_for_a_case("alice".into(), Arc::clone(&store));
+            let record_stores = crate::residency::RecordStores::new();
+            let dbs = Arc::new(std::sync::RwLock::new(std::collections::HashMap::new()));
+            let resources =
+                crate::residency::DaemonUserResources::new(users.clone(), record_stores.clone(), dbs, Arc::clone(&runtime), None);
+            let engine = kotton_sync::engine::SyncEngine::new(Arc::clone(&db), Arc::clone(&runtime), resources);
+            let surface = Arc::new(crate::surface_proxy::SurfaceProxy::new());
+            Self { dir, runtime, store, users, record_stores, db, device_db, surface, engine }
+        }
+
+        async fn of(&self, drive: &str) -> Option<super::RunnerDriveFacts> {
+            use super::AppHost as _;
+            let host = super::DaemonAppHost {
+                events: self.runtime.event_bus(),
+                surface: &self.surface,
+                runner: self.dir.path(),
+                shipped_apps: self.dir.path(),
+                runtime: &self.runtime,
+                users: &self.users,
+                record_stores: &self.record_stores,
+                db: &self.db,
+                device_db: &self.device_db,
+                hand_overs: self.engine.hand_over_signal(),
+            };
+            host.drive_facts("alice", drive).await
+        }
+
+        /// Alice's first drive is at a storage she calls `label`.
+        async fn a_storage_keeps_the_first(&self, label: &str) {
+            use kotton_peer::daemon::{db, drives};
+            let key = ed25519_dalek::SigningKey::from_bytes(&[STORAGE; 32]).verifying_key().to_bytes();
+            let named = kotton_crypto::ed25519::VerifyingKey::from_bytes(&key).unwrap();
+            db::insert_paired_node(&self.db, label, "alice", &named, "[]", 0, None).await.unwrap();
+            drives::record(&self.db, "alice", &key).await.unwrap();
+            let listed = drives::Listed {
+                tree: kotton_wire::ipc::MadeDrive([1; 16]).tree(),
+                name: "personal".into(),
+                id: kotton_schemas::FIRST_DRIVE_ID.into(),
+            };
+            drives::reconcile(&self.db, "alice", &key, &[listed]).await.unwrap();
+        }
+    }
+
+    /// **The facts say each of the three keepers**: this device by its name, a storage the person runs by
+    /// the name they gave it, and any other by the label they know it by. A drive of the device's own
+    /// is kept by this device wherever the first one is, and an id that is no drive's has none.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_facts_say_each_of_the_three_keepers() {
+        use kotton_wire::runner::RunnerKeeperKind::{Host, OwnComputer, ThisDevice};
+        let alice = Facts::of_alice().await;
+        let here = kotton_device::config::ops::resolve_device_name(&alice.device_db).await;
+        let desk = alice.store.make_own_drive("Desk", &kotton_store::LocalShelves(kotton_fs::OsFilesystem)).unwrap().id;
+        let said = |facts: Option<super::RunnerDriveFacts>| facts.map(|facts| (facts.name, facts.kept_by, facts.keeper, facts.copies));
+        let first = kotton_schemas::FIRST_DRIVE_ID;
+        let own = Some(("Desk".to_owned(), ThisDevice, Some(here.clone()), 1));
+        assert_eq!(said(alice.of(first).await), Some(("personal".to_owned(), ThisDevice, Some(here), 1)));
+        assert_eq!(said(alice.of(&desk).await), own);
+        assert_eq!(said(alice.of("no-drive").await), None);
+
+        alice.a_storage_keeps_the_first("attic").await;
+        assert_eq!(said(alice.of(first).await), Some(("personal".to_owned(), Host, Some("attic".to_owned()), 1)));
+
+        let vault = ed25519_dalek::SigningKey::from_bytes(&[STORAGE; 32]).verifying_key().to_bytes();
+        let credential = kotton_peer::operator::OperatorCredential {
+            name: "shed".into(),
+            key: ed25519_dalek::SigningKey::from_bytes(&[1; 32]),
+            operates: kotton_peer::operator::Operates::Vault { vault, addr: Some(([127, 0, 0, 1], 7).into()) },
+        };
+        crate::agent::operator::keep_credentials(&alice.store, &[credential]).unwrap();
+        assert_eq!(said(alice.of(first).await), Some(("personal".to_owned(), OwnComputer, Some("shed".to_owned()), 1)));
+        assert_eq!(said(alice.of(&desk).await), own);
+    }
+
+    /// **The copies are the keeper and each device that keeps the drive whole**, once each.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn copies_counts_the_keeper_and_each_whole_device() {
+        use kotton_peer::membership::Membership as _;
+        let alice = Facts::of_alice().await;
+        alice.a_storage_keeps_the_first("attic").await;
+        let copies = || async { alice.of(kotton_schemas::FIRST_DRIVE_ID).await.expect("it is said").copies };
+        assert_eq!(copies().await, 1);
+
+        let did = |key: &kotton_crypto::ed25519::VerifyingKey| kotton_crypto::DidKeyMethod::from_public_key(key).to_string();
+        let laptop = kotton_crypto::ed25519::verifying_key(&ed25519_dalek::SigningKey::from_bytes(&[2; 32]));
+        let here = alice.runtime.device_public_key("alice").expect("her device key reads here");
+        let records = alice.record_stores.get_or_open(alice.runtime.base_dir(), "alice", alice.runtime.secrets()).unwrap();
+        for (at, key) in [&here, &laptop].into_iter().enumerate() {
+            let member = kotton_schemas::membership::Member {
+                did: did(key),
+                public_key: *key.as_bytes(),
+                role: kotton_schemas::membership::Role::OwnDevice,
+                admitted_by: kotton_schemas::membership::Ceremony::DeviceEnroll,
+                added_at: "2026-11-21T00:00:00Z".to_string(),
+                posture: Some(kotton_schemas::membership::Posture::Full),
+                label: Some(format!("device {at}")),
+                reach: None,
+            };
+            alice.store.write_member(&member).await.unwrap();
+            for _twice in 0..2 {
+                kotton_device::users::pins::claim(&alice.runtime.schema_registry, &records, &[], &did(key)).await.unwrap();
+            }
+            assert_eq!(copies().await, 2 + at as u32);
+        }
+    }
+
     /// **An app's read or listing of a mount that cannot bound what it costs is refused**, and the
     /// device's own store beside it answers. What such a mount is asked for, which is nothing, is
     /// held where a paired device's store is.
@@ -1653,6 +1920,7 @@ mod tests {
         let tree = super::DaemonPersonalTree {
             user_id: store.user_id().to_string(),
             store,
+            drive: None,
             hand_overs: engine.hand_over_signal(),
             opens_at_most: super::OPENED_FOR_A_READ,
         };

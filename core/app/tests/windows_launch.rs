@@ -216,7 +216,7 @@ impl AppHost for Host {
     fn keys_loaded(&self, _: &str) -> bool {
         true
     }
-    fn personal_tree(&self, _: &str) -> Option<Arc<dyn PersonalTree>> {
+    fn personal_tree(&self, _: &str, _: &str) -> Option<Arc<dyn PersonalTree>> {
         Some(self.files.clone())
     }
     async fn surface_open(&self, _: SurfaceHandle, _: &str, _: SurfaceSpec) {}

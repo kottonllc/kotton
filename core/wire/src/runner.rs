@@ -40,56 +40,42 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::GrantEnvelope;
+/// What the daemon gives an instance beside the one interface every app has, from what the person
+/// approved. The manifest is not asked: what it declares is a request.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RunnerGiven {
+    /// `interface files`: the person approved a grant to files. What of theirs it reaches now is
+    /// asked, since a grant may end and leave the interface.
+    pub files: bool,
+    /// `interface apps`: the person approved that it opens apps.
+    pub apps: bool,
+    /// Whether it may open another app, and until when. `None` is that it may not.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launches: Option<RunnerLaunches>,
+}
+
+/// That an instance may open other apps.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RunnerLaunches {
+    /// The last second it may, since the Unix epoch, or `None` where what grants it does not end.
+    pub until: Option<i64>,
+}
 
 /// Input JSON sent to the `kotton-runner` subprocess via stdin on startup.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RunnerInput {
     pub manifest_toml: String,
     pub wasm_path: String,
-    pub envelopes: Vec<GrantEnvelope>,
-    /// What the user approved at install, structured.
+    /// What this instance's world has beside `surface`, and whether it may open other apps.
     ///
-    /// **This, not `manifest_toml`, is what the guest may hold.** The manifest
-    /// travels too — the sandbox needs the app's identity, kind and role — but
-    /// until 2026-08-30 the sandbox also built its capability set *and its
-    /// component linker* from `manifest.capabilities`, so an app approved for
-    /// nothing still ran with everything it declared
-    /// (`TASK-the-approval-is-signed-but-not-enforced`).
+    /// The daemon reads the grants, checks each and sends what comes of them. No grant is here,
+    /// so neither is what only a grant says: who the person is, the key that signed it, and the
+    /// id of the drive it is on. Which of the person's drives the instance reaches it asks
+    /// ([`RunnerInstanceVerb::Drives`]), and is told each by a number.
     ///
-    /// Distinct from `envelopes`, which is the signed attestation and only
-    /// exists where the person's device key signed one. This is the
-    /// decision, which exists either way — bundled apps have it and have no
-    /// envelope.
-    ///
-    /// `#[serde(default)]` so a runner binary from before this field existed
-    /// still parses. The default is the empty set, which grants nothing: the
-    /// safe direction, and the one that makes a version skew visible as an app
-    /// that cannot reach its data rather than one that quietly can.
+    /// Absent, it gives nothing.
     #[serde(default)]
-    pub approved: Vec<kotton_schemas::CapabilityGrant>,
-    pub revoked_ids: Vec<String>,
-    pub trusted_issuers: Vec<String>,
-    /// Resolved `did:kel` issuer keys (AID → current authoritative key) for grant
-    /// signature verification (RFC-0038 8c). The daemon replays the local KEL to
-    /// populate own-identity; a `did:kel` issuer absent from this map fails closed.
-    /// Empty for a legacy `did:key` user (whose key is carried in the DID itself).
-    ///
-    /// The runner verifies the app's grants with these, so its process holds the
-    /// person's identifier here, and in each grant they signed (`envelopes`),
-    /// whichever app it runs. The app is not told it. That the daemon alone verifies
-    /// them, and sends neither, is not built.
-    #[serde(default)]
-    pub kel_keys: Vec<(String, [u8; 32])>,
-    /// The person's identifier and the public half of their device key on this device, where it
-    /// reads now: the key that signs their grants to apps here
-    /// ([`GrantEnvelope::app_grant_message`]), believed for grants they issued to themselves
-    /// and for nothing else.
-    ///
-    /// It stops in the runner's host side, as `kel_keys` does: no interface an app imports
-    /// answers it.
-    #[serde(default)]
-    pub own_device_key: Option<(String, [u8; 32])>,
+    pub given: RunnerGiven,
     /// Whether this instance was started for a person, so that the daemon has files
     /// of theirs to answer its `files` calls from. It does not say which person: the
     /// daemon keeps that beside the instance. `false` for the shell shown before
@@ -348,16 +334,26 @@ pub enum RunnerHostCall {
     /// **Not occupant-only.** Any app may hold a `files` handle; which paths it
     /// may name is its grant, and the daemon answers every frame against its
     /// own record of that grant rather than trusting the path on the frame.
-    Files { verb: RunnerFileVerb },
+    ///
+    /// `drive` is the number [`RunnerInstanceVerb::Drives`] told this instance the drive by. It
+    /// names nothing to another instance, and one this instance was not told is refused. It is
+    /// written after the verb, whose name [`RunnerOutput::frame_max_of`] reads at the frame's
+    /// beginning.
+    Files { verb: RunnerFileVerb, drive: u32 },
+    /// What the instance holds of the person's files and how what it asked for stands, which is
+    /// of no one drive.
+    Instance { verb: RunnerInstanceVerb },
 }
 
 // A call the host has no import for is named, never printed: the daemon says
 // which variant the guest raised and nothing of what it held.
-variant_names!(RunnerHostCall { Auth, Devices, Surface, Network, Files });
+variant_names!(RunnerHostCall { Auth, Devices, Surface, Network, Files, Instance });
 
 /// The `files` verbs, mirroring `resource directory` in `interface files`.
 ///
-/// Every `path` is an **absolute path in the person's tree** (`/notes/a.md`):
+/// Each is asked of one drive ([`RunnerHostCall::Files`]).
+///
+/// Every `path` is an **absolute path in that drive's tree** (`/notes/a.md`):
 /// the sandbox has already resolved the guest's relative name under the handle
 /// it holds, so the handle's root is inside the string. The daemon checks the
 /// string against the instance's grant again before it touches the store — the
@@ -408,7 +404,7 @@ pub enum RunnerFileVerb {
     /// At most `limit` of the files deleted and still kept, newest first: those
     /// after the one whose id is `after`, or from the first. This verb and the
     /// two below name no path. This one is answered for a grant to read the
-    /// whole tree, and they for one to read and to write it, and for no other.
+    /// whole drive, and they for one to read and to write it, and for no other.
     ListDeleted { after: Option<String>, limit: u32 },
     /// Put deleted files back, each at its place or under another name in the
     /// folder it was deleted from. Answered by [`RunnerHostReply::FilesLeft`].
@@ -417,13 +413,25 @@ pub enum RunnerFileVerb {
     /// Let go of deleted files now, for good. An id no longer kept is passed
     /// over. Capped as [`Self::PutBack`] is.
     DeleteNow { ids: Vec<String> },
+    /// The person is done with this file, which is open outside. Write authority, as the ask to open
+    /// it is held to ([`RunnerOutsideAsk`]). `not open outside` where it is not.
+    CloseOutside { path: String },
+    /// What the drive is, answered by [`RunnerHostReply::FileDrive`] for a grant on the whole of it
+    /// and for no other.
+    Drive,
+}
+
+/// What an instance asks of itself, for the person's files.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "verb", rename_all = "snake_case")]
+pub enum RunnerInstanceVerb {
+    /// The drives a grant of the instance's reaches now, and what of each, answered by
+    /// [`RunnerHostReply::FileDrives`].
+    Drives,
     /// How this instance's transfer stands. It names no path and is answered from memory, by
     /// [`RunnerHostReply::FileTransfer`]. `told` is whether the app is told the answer: a transfer
     /// that was cut short is recorded until it has been.
     TransferStatus { told: bool },
-    /// The person is done with this file, which is open outside. Write authority, as the ask to open
-    /// it is held to ([`RunnerOutsideAsk`]). `not open outside` where it is not.
-    CloseOutside { path: String },
     /// The files this instance asked to open outside, through whichever of its directories: the
     /// sandbox host tells each through the one it was asked through. It names no path and is answered
     /// from memory, by [`RunnerHostReply::FilesOutside`].
@@ -439,12 +447,12 @@ pub enum RunnerFileVerb {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "direction", rename_all = "snake_case")]
 pub enum RunnerTransferAsk {
-    /// Save copies of these files, absolute in the person's tree, into a folder of the computer's
+    /// Save copies of these files, absolute in the drive's tree, into a folder of the computer's
     /// that the person picks. The daemon holds each path to the grant, and a cap on how many.
-    SavingOut { paths: Vec<String> },
+    SavingOut { drive: u32, paths: Vec<String> },
     /// Copy files of the computer's that the person picks into this folder, absolute in the
-    /// person's tree. The daemon holds it to the grant.
-    BringingIn { folder: String },
+    /// drive's tree. The daemon holds it to the grant.
+    BringingIn { drive: u32, folder: String },
 }
 
 /// Which way a transfer goes.
@@ -520,7 +528,8 @@ impl RunnerTransfer {
 /// input, carried by [`RunnerOutput::InputHandled`] and by no other frame.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RunnerOutsideAsk {
-    /// Absolute in the person's tree. The daemon holds it to a grant that writes.
+    pub drive: u32,
+    /// Absolute in the drive's tree. The daemon holds it to a grant that writes.
     pub path: String,
 }
 
@@ -544,7 +553,8 @@ pub enum RunnerOutsideState {
 /// copy is is not here.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RunnerOutsideFile {
-    /// In the person's tree, as the runner asked for it. The sandbox host tells the app its own name
+    pub drive: u32,
+    /// In the drive's tree, as the runner asked for it. The sandbox host tells the app its own name
     /// for it.
     pub path: String,
     pub state: RunnerOutsideState,
@@ -590,6 +600,43 @@ pub fn is_opened_outside(path: &str) -> bool {
     let name = path.rsplit('/').next().unwrap_or_default();
     name.rsplit_once('.')
         .is_some_and(|(stem, kind)| !stem.is_empty() && OUTSIDE_KINDS.iter().any(|one| one.eq_ignore_ascii_case(kind)))
+}
+
+/// A drive an instance reaches, and what of it.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RunnerDrive {
+    /// What this instance names it by, for as long as the instance runs.
+    pub number: u32,
+    /// Each path granted, once.
+    pub granted: Vec<RunnerGrantedPath>,
+}
+
+/// A path an instance was granted, absolute in its drive's tree.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RunnerGrantedPath {
+    pub path: String,
+    pub readable: bool,
+    pub writable: bool,
+}
+
+/// Who keeps a drive: `files.keeper-kind` on the wire.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum RunnerKeeperKind {
+    ThisDevice,
+    /// A storage on a computer the person runs.
+    OwnComputer,
+    /// A storage a host runs.
+    Host,
+}
+
+/// What a drive is: `files.drive-facts` on the wire. Its id is not here.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RunnerDriveFacts {
+    pub name: String,
+    pub kept_by: RunnerKeeperKind,
+    pub keeper: Option<String>,
+    pub copies: u32,
 }
 
 /// One file to put back: `files.put-back-ask` on the wire.
@@ -841,6 +888,13 @@ pub const OUTSIDE_CHANGED_FRAME_KIND: &str = "kotton:outside-changed";
 /// constant, for the reasons [`TRANSFER_CHANGED_FRAME`] is one.
 pub const OUTSIDE_CHANGED_FRAME: &str = r#"{"kind":"kotton:outside-changed","body":null}"#;
 
+/// The word to an app that a drive it holds was made, renamed or removed, or is kept otherwise.
+pub const DRIVES_CHANGED_FRAME_KIND: &str = "kotton:drives-changed";
+
+/// The whole word: the app asks `preopens` again, and is told there what it holds. A constant, for
+/// the reasons [`TRANSFER_CHANGED_FRAME`] is one.
+pub const DRIVES_CHANGED_FRAME: &str = r#"{"kind":"kotton:drives-changed","body":null}"#;
+
 #[cfg(test)]
 mod pairing_frame_tests {
     use super::*;
@@ -918,6 +972,16 @@ mod pairing_frame_tests {
         }
         let frame = serde_json::to_string(&HostFrame::new(OUTSIDE_CHANGED_FRAME_KIND, ())).unwrap();
         assert_eq!(frame, OUTSIDE_CHANGED_FRAME);
+    }
+
+    /// The frame for a change of an app's drives says no drive and no count.
+    #[test]
+    fn the_drives_frame_is_a_kind_and_nothing() {
+        for other in [PAIRING_FRAME_KIND, JOINING_FRAME_KIND, WINDOWS_CHANGED_FRAME_KIND, TRANSFER_CHANGED_FRAME_KIND, OUTSIDE_CHANGED_FRAME_KIND] {
+            assert_ne!(DRIVES_CHANGED_FRAME_KIND, other);
+        }
+        let frame = serde_json::to_string(&HostFrame::new(DRIVES_CHANGED_FRAME_KIND, ())).unwrap();
+        assert_eq!(frame, DRIVES_CHANGED_FRAME);
     }
 
     /// And every joining state the daemon writes is the shape the guest reads.
@@ -1434,14 +1498,19 @@ pub enum RunnerHostReply {
     FilesLeft { ids: Vec<String> },
     /// What a path names, answering [`RunnerFileVerb::Kind`]; `None` is nothing.
     FileKind { kind: Option<RunnerPathKind> },
-    /// The instance's transfer, answering [`RunnerFileVerb::TransferStatus`]; `None` where it has
+    /// The instance's transfer, answering [`RunnerInstanceVerb::TransferStatus`]; `None` where it has
     /// asked for none.
     FileTransfer { transfer: Option<RunnerTransfer> },
     /// The files the instance asked to open outside, in the order it asked, answering
-    /// [`RunnerFileVerb::OutsideStatus`]. At most [`OUTSIDE_TOLD_MAX`].
+    /// [`RunnerInstanceVerb::OutsideStatus`]. At most [`OUTSIDE_TOLD_MAX`].
     FilesOutside { files: Vec<RunnerOutsideFile> },
-    /// Whether an open was cut short, answering [`RunnerFileVerb::OutsideCutShort`]. Nothing of which.
+    /// Whether an open was cut short, answering [`RunnerInstanceVerb::OutsideCutShort`]. Nothing of which.
     FilesOutsideCutShort { cut_short: bool },
+    /// The drives this instance reaches, in the order each came to this device, answering
+    /// [`RunnerInstanceVerb::Drives`].
+    FileDrives { drives: Vec<RunnerDrive> },
+    /// What a drive is, answering [`RunnerFileVerb::Drive`].
+    FileDrive { facts: RunnerDriveFacts },
     /// A `files` verb was refused or failed; the message is shown to the guest.
     FileFailed { message: String },
     /// The daemon minted and opened a surface; this is its handle.
@@ -1503,7 +1572,7 @@ variant_names!(RunnerHostReply {
     AuthIdentityRead, AuthDisplayNameSet,
     AuthFailed, Devices, Browsers, DeviceFailed, NetworkRelay, NetworkVaults, NetworkDevice,
     NetworkOperatedRelays, NetworkFailed, FileContent, FileDone, FileEntries, FileDeleted, FilesLeft, FileKind,
-    FileTransfer, FilesOutside, FilesOutsideCutShort, FileFailed, SurfaceCreated, SurfaceReleased, SurfaceResized, SurfaceTitled, SurfaceFailed,
+    FileTransfer, FilesOutside, FilesOutsideCutShort, FileDrives, FileDrive, FileFailed, SurfaceCreated, SurfaceReleased, SurfaceResized, SurfaceTitled, SurfaceFailed,
     SurfaceWindows, SurfaceRaised,
 });
 
@@ -1655,7 +1724,7 @@ impl RunnerOutput {
     pub fn frame_max(&self) -> usize {
         match self {
             Self::HostCall {
-                call: RunnerHostCall::Files { verb: RunnerFileVerb::Write { .. } | RunnerFileVerb::Replace { .. } },
+                call: RunnerHostCall::Files { verb: RunnerFileVerb::Write { .. } | RunnerFileVerb::Replace { .. }, .. },
             } => WRITE_FRAME_MAX,
             Self::Launched { .. } | Self::MessageHandled { .. } | Self::InputHandled { .. } => ANSWER_FRAME_MAX,
             Self::SurfaceErrorHandled | Self::HostCall { .. } | Self::Error { .. } => CALL_FRAME_MAX,
@@ -1715,16 +1784,20 @@ mod outside_tests {
             launches: vec![],
             raises: vec![],
             transfer: None,
-            outside: Some(RunnerOutsideAsk { path: path() }),
+            outside: Some(RunnerOutsideAsk { drive: 3, path: path() }),
         };
-        assert_eq!(serde_json::to_value(asked).unwrap()["outside"], json!({ "path": path() }));
-        for (verb, wire) in [
-            (RunnerFileVerb::CloseOutside { path: path() }, json!({ "verb": "close_outside", "path": path() })),
-            (RunnerFileVerb::OutsideStatus, json!({ "verb": "outside_status" })),
-            (RunnerFileVerb::OutsideCutShort, json!({ "verb": "outside_cut_short" })),
+        assert_eq!(serde_json::to_value(asked).unwrap()["outside"], json!({ "drive": 3, "path": path() }));
+        let instance = |verb| RunnerHostCall::Instance { verb };
+        for (call, wire) in [
+            (
+                RunnerHostCall::Files { verb: RunnerFileVerb::CloseOutside { path: path() }, drive: 3 },
+                json!({ "call": "files", "drive": 3, "verb": { "verb": "close_outside", "path": path() } }),
+            ),
+            (instance(RunnerInstanceVerb::OutsideStatus), json!({ "call": "instance", "verb": { "verb": "outside_status" } })),
+            (instance(RunnerInstanceVerb::OutsideCutShort), json!({ "call": "instance", "verb": { "verb": "outside_cut_short" } })),
         ] {
-            assert_eq!(serde_json::to_value(&verb).unwrap(), wire);
-            assert_eq!(serde_json::from_value::<RunnerFileVerb>(wire).unwrap(), verb);
+            assert_eq!(serde_json::to_value(&call).unwrap(), wire);
+            assert_eq!(serde_json::from_value::<RunnerHostCall>(wire).unwrap(), call);
         }
         let cut_short = serde_json::to_value(RunnerHostReply::FilesOutsideCutShort { cut_short: true }).unwrap();
         assert_eq!(cut_short, json!({ "reply": "files_outside_cut_short", "cut_short": true }));
@@ -1735,9 +1808,9 @@ mod outside_tests {
             (RunnerOutsideState::Closed, "closed"),
             (RunnerOutsideState::NotRemoved, "not_removed"),
         ] {
-            let file = RunnerOutsideFile { path: path(), state, saves: 2, kept_before: true, beside: Some("a (2).docx".into()), trouble: None };
+            let file = RunnerOutsideFile { drive: 3, path: path(), state, saves: 2, kept_before: true, beside: Some("a (2).docx".into()), trouble: None };
             let wire = json!({
-                "path": path(), "state": wire, "saves": 2, "kept_before": true, "beside": "a (2).docx", "trouble": null,
+                "drive": 3, "path": path(), "state": wire, "saves": 2, "kept_before": true, "beside": "a (2).docx", "trouble": null,
             });
             assert_eq!(serde_json::to_value(&file).unwrap(), wire);
             assert_eq!(serde_json::from_value::<RunnerOutsideFile>(wire).unwrap(), file);
@@ -1753,7 +1826,7 @@ mod frame_max_tests {
     /// runner writes.
     #[test]
     fn the_cap_of_a_frame_is_in_its_first_bytes() {
-        let files = |verb| RunnerOutput::HostCall { call: RunnerHostCall::Files { verb } };
+        let files = |verb| RunnerOutput::HostCall { call: RunnerHostCall::Files { verb, drive: u32::MAX } };
         let path = || "write".to_owned();
         for (output, max) in [
             (files(RunnerFileVerb::Write { path: path(), data: vec![7; 500] }), WRITE_FRAME_MAX),
@@ -1790,7 +1863,8 @@ mod what_a_world_has_tests {
         };
         let verb = |name: &str, verb: serde_json::Value| call(serde_json::json!({ "call": name, "verb": verb }));
         verb("devices", serde_json::json!({ "verb": "list_devices" })).expect("the desk's own call decodes");
-        verb("files", serde_json::json!({ "verb": "kind", "path": "/a" })).expect("a files call decodes");
+        call(serde_json::json!({ "call": "files", "drive": 0, "verb": { "verb": "kind", "path": "/a" } })).expect("a files call decodes");
+        assert!(verb("files", serde_json::json!({ "verb": "kind", "path": "/a" })).is_err(), "a files call that names no drive decodes");
 
         for (name, body) in [
             ("infer", serde_json::json!({ "verb": "models" })),
@@ -1803,7 +1877,6 @@ mod what_a_world_has_tests {
             ("grants", serde_json::json!({ "verb": "opens_files" })),
             ("devices", serde_json::json!({ "verb": "revoke_device", "did": "d" })),
             ("devices", serde_json::json!({ "verb": "revoke_browser", "name": "n" })),
-            ("files", serde_json::json!({ "verb": "logged", "path": "/a" })),
         ] {
             assert!(verb(name, body.clone()).is_err(), "`{name}` {body} decodes");
         }
@@ -1813,6 +1886,7 @@ mod what_a_world_has_tests {
             serde_json::json!({ "call": "quarantine_read_own", "key": "k" }),
             serde_json::json!({ "call": "quarantine_list_own", "prefix": "p" }),
             serde_json::json!({ "call": "kept", "nsid": "n" }),
+            serde_json::json!({ "call": "files", "drive": 0, "verb": { "verb": "logged", "path": "/a" } }),
         ] {
             assert!(call(body.clone()).is_err(), "{body} decodes");
         }
@@ -1841,6 +1915,7 @@ mod file_frame_tests {
                 path: "/notes/a.md".to_string(),
                 data: data.clone(),
             },
+            drive: 0,
         };
         let json = serde_json::to_string(&call).unwrap();
         let v: serde_json::Value = serde_json::from_str(&json).unwrap();

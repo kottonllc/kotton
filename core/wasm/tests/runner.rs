@@ -6,10 +6,10 @@ mod guest;
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 
-use kotton_schemas::{CapabilityGrant, CapabilityKind};
 use kotton_wire::ipc::types::InputEventPayload;
 use kotton_wire::runner::{
-    RunnerFileVerb, RunnerHostCall, RunnerHostReply, RunnerMessage, RunnerNetworkVerb,
+    RunnerDrive, RunnerFileVerb, RunnerGrantedPath, RunnerHostCall, RunnerHostReply,
+    RunnerInstanceVerb, RunnerMessage, RunnerNetworkVerb,
     RunnerPathKind, RunnerRoots, RunnerThisDevice,
 };
 use kotton_wire::{RunnerInput, RunnerOp, RunnerOutput, SurfaceHandle};
@@ -53,12 +53,7 @@ fn init(component: &[u8]) -> (RunnerInput, tempfile::TempDir) {
         manifest_toml: "[app]\nid = \"sh.kotton.test-app\"\nname = \"Test\"\nversion = \"0.1.0\"\n"
             .into(),
         wasm_path: wasm.to_str().unwrap().into(),
-        envelopes: vec![],
-        approved: vec![],
-        revoked_ids: vec![],
-        trusted_issuers: vec![],
-        kel_keys: vec![],
-        own_device_key: None,
+        given: Default::default(),
         for_a_person: false,
         occupant: false,
         roots: None,
@@ -193,8 +188,15 @@ impl Drop for Runner {
 
 /// Read on `/notes`, for a person.
 fn may_read_notes(input: &mut RunnerInput) {
-    input.approved = vec![CapabilityGrant::vfs(CapabilityKind::Read, kotton_schemas::GrantDrive::first(), "/notes")];
+    input.given.files = true;
     input.for_a_person = true;
+}
+
+/// Answer the runner's ask for the app's drives: `/notes` in one, to read.
+fn tell_of_one_drive(runner: &mut Runner, number: u32) {
+    assert_eq!(runner.call(), RunnerHostCall::Instance { verb: RunnerInstanceVerb::Drives });
+    let granted = vec![RunnerGrantedPath { path: "/notes".into(), readable: true, writable: false }];
+    runner.reply(RunnerHostReply::FileDrives { drives: vec![RunnerDrive { number, granted }] });
 }
 
 #[test]
@@ -373,10 +375,11 @@ fn a_frame_over_the_cap_ends_the_runner() {
 fn a_file_is_read_by_asking_the_daemon() {
     let mut runner = Runner::launched(&reads_a_file(), &[], may_read_notes);
     runner.message("!read");
+    tell_of_one_drive(&mut runner, 5);
     let kind = RunnerFileVerb::Kind {
         path: "/notes".into(),
     };
-    assert_eq!(runner.call(), RunnerHostCall::Files { verb: kind });
+    assert_eq!(runner.call(), RunnerHostCall::Files { verb: kind, drive: 5 });
     runner.reply(RunnerHostReply::FileKind {
         kind: Some(RunnerPathKind::Dir),
     });
@@ -385,11 +388,44 @@ fn a_file_is_read_by_asking_the_daemon() {
         offset: 7,
         length: 64,
     };
-    assert_eq!(runner.call(), RunnerHostCall::Files { verb: read });
+    assert_eq!(runner.call(), RunnerHostCall::Files { verb: read, drive: 5 });
     runner.reply(RunnerHostReply::FileContent {
         data: b"what I wrote".to_vec(),
     });
     assert_eq!(runner.said(), b"what I wrote");
+}
+
+/// **An app given one drive is handed one directory and has no way to name another**: a handle
+/// it was not given is none of the app's, so to use one ends the app where it stands and asks
+/// the daemon for nothing.
+#[test]
+fn a_one_drive_app_is_handed_one_directory_and_cannot_name_another() {
+    let app = guest::app(
+        r#"(import "kotton:app/files" "preopens" (func $preopens (param i32)))
+           (import "kotton:app/files" "[method]directory.read" (func $read (param i32 i32 i32 i64 i32 i32)))
+           (data (i32.const 96) "today.md")"#,
+        // Commits how many directories it was handed, or for `!next` reads through the number
+        // after its one directory's.
+        r#"(call $preopens (global.get $ret))
+           (if (i32.eq (local.get $len) (i32.const 5))
+             (then (call $read (i32.add (i32.load (i32.load (global.get $ret))) (i32.const 1))
+               (i32.const 96) (i32.const 8) (i64.const 0) (i32.const 64) (global.get $ret))))
+           (i32.store8 (i32.const 40) (i32.load offset=4 (global.get $ret)))
+           (call $say (i32.const 40) (i32.const 1))"#,
+    );
+    let mut runner = Runner::launched(&app, &[], may_read_notes);
+    runner.message("!");
+    tell_of_one_drive(&mut runner, 5);
+    assert_eq!(runner.call(), RunnerHostCall::Files { verb: RunnerFileVerb::Kind { path: "/notes".into() }, drive: 5 });
+    runner.reply(RunnerHostReply::FileKind { kind: Some(RunnerPathKind::Dir) });
+    assert_eq!(runner.said(), [1]);
+
+    runner.message("!next");
+    tell_of_one_drive(&mut runner, 5);
+    runner.call();
+    runner.reply(RunnerHostReply::FileKind { kind: Some(RunnerPathKind::Dir) });
+    let refused = runner.error();
+    assert!(refused.contains("while executing"), "it ended for another reason: {refused}");
 }
 
 /// A reply that answers another call reaches the app as an error that holds none of it.
@@ -397,6 +433,7 @@ fn a_file_is_read_by_asking_the_daemon() {
 fn an_app_is_not_shown_a_reply_to_another_call() {
     let mut runner = Runner::launched(&reads_a_file(), &[], may_read_notes);
     runner.message("!read");
+    tell_of_one_drive(&mut runner, 5);
     runner.call();
     runner.reply(RunnerHostReply::FileKind { kind: None });
     runner.call();

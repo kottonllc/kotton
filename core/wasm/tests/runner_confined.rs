@@ -47,12 +47,7 @@ fn loads_an_app_and_answers(on_the_image: impl FnOnce(&Path) -> Profile) {
         manifest_toml: "[app]\nid = \"sh.kotton.test-app\"\nname = \"Test\"\nversion = \"0.1.0\"\n"
             .into(),
         wasm_path: wasm.to_str().unwrap().into(),
-        envelopes: vec![],
-        approved: vec![],
-        revoked_ids: vec![],
-        trusted_issuers: vec![],
-        kel_keys: vec![],
-        own_device_key: None,
+        given: Default::default(),
         for_a_person: false,
         occupant: false,
         roots: None,

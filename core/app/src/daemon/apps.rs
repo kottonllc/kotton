@@ -7,6 +7,7 @@
 //! `{base}/apps/{app_id}/app.wasm`.
 
 use super::db::{app_registry_db as ardb, handler_registry_db as hrdb, role_db};
+use super::grant_check::{self, Grants, Held};
 use super::runner_child::{Lifetime, RunnerChild, RunnerStdin, RunnerStdout};
 use super::started::{LiveInstances, OpenApps, Started};
 use super::transfers::{self, Asks, NotShown, Picked};
@@ -15,15 +16,16 @@ use hex;
 use kotton_diag::service::{Event, EventBus, EventCategory, EventLevel, EventScope};
 use kotton_grant::daemon::db::grant_db;
 use kotton_schemas::{
-    AppKind, AppManifest, ApprovedCapabilities, CapabilityGrant, CapabilityKind, CapabilityTarget, GrantDrive, NamedDrive,
+    AppKind, AppManifest, ApprovedCapabilities, CapabilityGrant, CapabilityKind, CapabilitySet, CapabilityTarget, GrantDrive,
+    NamedDrive,
 };
 use kotton_wire::did::Did;
 use kotton_wire::ipc::{unasked, UserResponse};
 use kotton_wire::note::quoted_cut;
 use kotton_wire::runner::{
     FRAME_HEAD, RootsUnread, RunnerAdmittedBrowser, RunnerAuthError, RunnerAuthVerb, RunnerDeletedEntry, RunnerDeviceVerb,
-    RunnerDirEntry, RunnerFileVerb, RunnerHostCall, RunnerHostReply, RunnerIdentity, RunnerNetworkVerb, RunnerPairedDevice,
-    RunnerPathKind, RunnerPutBackAsk, RunnerRelay, RunnerRoot, RunnerRoots, RunnerSurfaceVerb, RunnerThisDevice, RunnerVault,
+    RunnerDirEntry, RunnerDrive, RunnerDriveFacts, RunnerFileVerb, RunnerGrantedPath, RunnerHostCall, RunnerHostReply,
+    RunnerIdentity, RunnerInstanceVerb, RunnerNetworkVerb, RunnerPairedDevice, RunnerPathKind, RunnerPutBackAsk, RunnerRelay, RunnerRoot, RunnerRoots, RunnerSurfaceVerb, RunnerThisDevice, RunnerVault,
 };
 use kotton_wire::{GrantEnvelope, GrantLifetime};
 use kotton_wire::{RunnerInput, RunnerMessage, RunnerOp, RunnerOutput};
@@ -64,7 +66,7 @@ pub trait AppHost: Send + Sync {
     fn sign_app_grant(&self, user_id: &str, envelope: GrantEnvelope) -> io::Result<GrantEnvelope>;
 
     /// The public half of the key [`Self::sign_app_grant`] signs under, where it reads now. It
-    /// goes to the runner's host side, which checks grants by it, and to no app.
+    /// checks the person's grants to apps ([`grant_check`]), and goes to no runner and no app.
     fn device_public_key(&self, user_id: &str) -> Option<[u8; 32]>;
 
     /// Open a surface the daemon has just minted. Best-effort: a node with no
@@ -228,20 +230,32 @@ pub trait AppHost: Send + Sync {
     /// what would delete the question by making the claim a keyed handle.
     fn keys_loaded(&self, user_id: &str) -> bool;
 
-    /// This person's own files, as the sealed store keeps them (RFC-0070) —
-    /// what every `files` handle a guest holds is answered from
+    /// One drive of this person's, by its id, as the sealed store keeps it (RFC-0070) —
+    /// what every `files` handle a guest holds on that drive is answered from
     /// (`TASK-a-file-an-app-writes-rests-in-the-clear-in-the-sealed-stores-own-directory`).
     ///
     /// **On the host for the reason [`Self::user_roots`] is**: `core/app` may
     /// not reach the object store, and the store's keys are only in the daemon
     /// that unlocked it. `None` is a person whose store is not open on this
     /// device, or a host with no store at all — a guest asking then is told its
-    /// files are not open here, never handed a directory to write around them.
-    fn personal_tree(&self, user_id: &str) -> Option<Arc<dyn PersonalTree>>;
+    /// files are not open here, never handed a directory to write around them. So
+    /// is an id that is no drive's of theirs here.
+    ///
+    /// [`kotton_schemas::FIRST_DRIVE_ID`] is always the tree in `data`, whatever else carries
+    /// that id.
+    fn personal_tree(&self, user_id: &str, drive: &str) -> Option<Arc<dyn PersonalTree>>;
+
+    /// What a drive of this person's is, by its id: its name, who keeps it and how many places hold
+    /// all of it. `None` where that cannot be said now. Nothing is dialled for it.
+    async fn drive_facts(&self, user_id: &str, drive: &str) -> Option<RunnerDriveFacts> {
+        let _ = (user_id, drive);
+        None
+    }
 
     /// The person's drives on this device that a grant can name, by the names they know them
-    /// by. The first is offered to an app that asks for one. Every person has the first drive,
-    /// the tree [`Self::personal_tree`] answers, and a host that keeps more for them says so.
+    /// by, in the order each came to this device. The first is offered to an app that asks for one.
+    /// Every person has the first drive, and a host that keeps more for them says so. Each has a
+    /// tree here ([`Self::personal_tree`]).
     fn drives(&self, user_id: &str) -> Vec<NamedDrive> {
         let _ = user_id;
         vec![first_drive()]
@@ -479,7 +493,7 @@ async fn service_host_call(
             };
             return Ok(reply);
         }
-        other @ (RunnerHostCall::Surface { .. } | RunnerHostCall::Files { .. }) => {
+        other @ (RunnerHostCall::Surface { .. } | RunnerHostCall::Files { .. } | RunnerHostCall::Instance { .. }) => {
             return Err(io::Error::other(format!(
                 "a call answered where its instance is reached the occupant's host: {}",
                 unasked(&other)
@@ -499,109 +513,117 @@ async fn service_host_call(
     Ok(reply)
 }
 
-/// What a running instance may do in its person's tree, as the daemon recorded
-/// it at spawn: whose tree, and the `files` grants the instance was launched
-/// with.
+/// What a running instance may do in its person's drives, as the daemon recorded
+/// it at spawn: whose drives, and the `files` grants the instance holds.
 ///
-/// **The daemon's own copy of the grant, not the runner's word.** A `files`
-/// frame names an absolute path the sandbox resolved under a handle it minted
-/// from a verified grant — but the frame comes from the process that runs
-/// untrusted code, and a runner that sent a path outside its handles would be
-/// a runner that had escaped its sandbox. Until this frame existed the kernel
-/// profile was the backstop, and it granted the whole of the person's tree to
-/// every runner that had one. The runner no longer reaches the tree at all, so
-/// this is where the reach is bounded now, and it is bounded by the grant:
-/// the same targets, from the same launch input, that the sandbox mints its
-/// handles from (`granted_vfs_roots` in `kotton-wasm`).
+/// **The daemon's own record of the grant, not the runner's word.** A `files`
+/// frame names a drive by a number and an absolute path the sandbox resolved
+/// under a handle — but the frame comes from the process that runs
+/// untrusted code, so every frame is held to this, the drive and the path.
+///
+/// **The number is this instance's and no one else's.** The instance is told a drive's number when it
+/// asks for its drives ([`Self::drives`]), and the drive's id goes nowhere from here. A number
+/// it was never told names nothing.
 pub(crate) struct PersonalReach {
-    /// Whose tree.
+    /// Whose drives.
     user_id: String,
-    /// The `files` grants this instance holds: from its envelopes when it has
-    /// any — the ones issued to this app, not revoked, not expired at launch —
-    /// and from the recorded approval when it has none, which is the sandbox's
-    /// precedence exactly. Checked with [`CapabilitySet::allows`], the same
-    /// predicate the sandbox's check and every other VFS door here use.
-    granted: kotton_schemas::CapabilitySet,
+    /// The `files` grants this instance holds, each checked whole ([`grant_check`]).
+    held: Held,
+    /// The ids of the drives it was told of, each at the number it was told it by. It only grows.
+    told: std::sync::Mutex<Vec<String>>,
+}
+
+/// `path` as the store resolves it, which is what a grant is asked about.
+pub(crate) fn in_the_tree(path: &str) -> String {
+    format!("/{}", kotton_schemas::to_object_key(path))
 }
 
 impl PersonalReach {
-    /// The reach an instance of `app_id` launched with `input` holds, or `None`
-    /// for an instance launched for nobody.
-    pub(crate) fn of(app_id: &str, user_id: Option<&str>, input: &RunnerInput) -> Option<Self> {
-        if !input.for_a_person {
-            return None;
-        }
-        let user_id = user_id?.to_string();
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_secs() as i64)
-            .unwrap_or(0);
-        let grants: Vec<CapabilityGrant> = if input.envelopes.is_empty() {
-            input.approved.clone()
-        } else {
-            input
-                .envelopes
-                .iter()
-                .filter(|e| e.app_id.as_deref() == Some(app_id))
-                .filter(|e| !input.revoked_ids.contains(&e.id))
-                .filter(|e| e.expires_at.is_none_or(|t| t > now))
-                .flat_map(|e| e.grants.iter().cloned())
-                .collect()
-        };
-        let grants = grants
-            .into_iter()
-            // The tree a frame is answered from is the person's first drive, so what this
-            // instance holds of another drive reaches nothing here.
-            .filter(|g| matches!(&g.target, CapabilityTarget::Vfs { drive, .. } if drive.covers(&GrantDrive::first())))
-            .collect();
-        Some(Self {
-            user_id,
-            granted: kotton_schemas::CapabilitySet::new(grants),
-        })
+    /// The reach an instance started for `user_id` with `held` has, or `None` for one
+    /// started for nobody.
+    pub(crate) fn of(user_id: Option<&str>, held: Held) -> Option<Self> {
+        Some(Self { user_id: user_id?.to_owned(), held: held.of_files(), told: Default::default() })
     }
 
-    /// `grants` in the tree of `user_id`.
+    /// `grants` in the drives of `user_id`, where the first drive has been told as 0.
     #[cfg(test)]
     pub(crate) fn granting(user_id: &str, grants: Vec<CapabilityGrant>) -> Self {
-        Self { user_id: user_id.to_owned(), granted: kotton_schemas::CapabilitySet::new(grants) }
+        let reach = Self::of(Some(user_id), grants.into()).unwrap();
+        assert_eq!(reach.number_of(kotton_schemas::FIRST_DRIVE_ID), 0);
+        reach
     }
 
-    /// Whose tree.
+    /// Whose drives.
     pub(crate) fn person(&self) -> &str {
         &self.user_id
     }
 
-    pub(crate) fn allows(&self, kind: &CapabilityKind, path: &str) -> bool {
-        self.granted.allows(
-            kind,
-            &kotton_schemas::CapabilityTarget::Vfs {
-                drive: GrantDrive::first(),
-                path: path.to_string(),
-            },
-        )
+    /// What this instance names `drive` by.
+    pub(crate) fn number_of(&self, drive: &str) -> u32 {
+        let mut told = self.told.lock().unwrap();
+        let at = told.iter().position(|id| id == drive).unwrap_or_else(|| {
+            told.push(drive.to_owned());
+            told.len() - 1
+        });
+        u32::try_from(at).unwrap_or(u32::MAX)
     }
 
-    /// Whether `path`, as the store will resolve it, is one of the paths granted, and not one
-    /// inside it.
-    fn is_granted_itself(&self, path: &str) -> bool {
-        self.granted.grants_slice().iter().any(|grant| match &grant.target {
-            CapabilityTarget::Vfs { path: granted, .. } => format!("/{}", kotton_schemas::to_object_key(granted)) == path,
-            _ => false,
-        })
+    /// The id of the drive this instance was told of as `number`.
+    pub(crate) fn drive(&self, number: u32) -> Option<String> {
+        self.told.lock().unwrap().get(usize::try_from(number).ok()?).cloned()
     }
 
-    /// The most bytes a path on a frame of this instance's may be: [`MAX_FILE_PATH`], the
-    /// app's, beneath the longest path it was granted. The root is not the app's to count,
-    /// so a path is refused at one length whatever folder the person chose.
-    pub(crate) fn longest_path(&self) -> usize {
-        let root = |grant: &CapabilityGrant| match &grant.target {
-            CapabilityTarget::Vfs { path, .. } => match kotton_schemas::to_object_key(path).len() {
-                0 => "/".len(),
-                key => "/".len() + key + "/".len(),
-            },
-            _ => 0,
+    /// Those of `drives` that a grant of this instance's reaches now, and what of each.
+    pub(crate) fn drives(&self, drives: &[NamedDrive]) -> Vec<RunnerDrive> {
+        let reached = |drive: &NamedDrive| {
+            let mut granted: Vec<RunnerGrantedPath> = Vec::new();
+            for path in self.paths_in(&drive.id) {
+                if granted.iter().any(|held| held.path == path) {
+                    continue;
+                }
+                let held = |kind| self.allows(&kind, &drive.id, &path);
+                let (readable, writable) = (held(CapabilityKind::Read), held(CapabilityKind::Write));
+                if readable || writable {
+                    granted.push(RunnerGrantedPath { path, readable, writable });
+                }
+            }
+            (!granted.is_empty()).then(|| RunnerDrive { number: self.number_of(&drive.id), granted })
         };
-        self.granted.grants_slice().iter().map(root).max().unwrap_or(0) + MAX_FILE_PATH
+        drives.iter().filter_map(reached).collect()
+    }
+
+    /// The paths granted in `drive`, each as the store resolves it.
+    fn paths_in(&self, drive: &str) -> Vec<String> {
+        let asked = GrantDrive::One(drive.to_owned());
+        let path_of = |grant: &CapabilityGrant| match &grant.target {
+            CapabilityTarget::Vfs { drive, path } if drive.covers(&asked) => Some(in_the_tree(path)),
+            _ => None,
+        };
+        self.held.at(grant_check::now()).filter_map(path_of).collect()
+    }
+
+    pub(crate) fn allows(&self, kind: &CapabilityKind, drive: &str, path: &str) -> bool {
+        let target = CapabilityTarget::Vfs { drive: GrantDrive::One(drive.to_owned()), path: path.to_string() };
+        self.held.allows(kind, &target, grant_check::now())
+    }
+
+    /// Whether a grant reaches something in `drive`.
+    fn reaches(&self, drive: &str) -> bool {
+        !self.paths_in(drive).is_empty()
+    }
+
+    /// Whether `path`, as the store will resolve it, is one of the paths granted in `drive`, and not
+    /// one inside it.
+    fn is_granted_itself(&self, drive: &str, path: &str) -> bool {
+        self.paths_in(drive).iter().any(|granted| granted == path)
+    }
+
+    /// The most bytes a path in `drive` on a frame of this instance's may be: [`MAX_FILE_PATH`], the
+    /// app's, beneath the longest path it was granted there. The root is not the app's to count,
+    /// so a path is refused at one length whatever folder the person chose.
+    pub(crate) fn longest_path(&self, drive: &str) -> usize {
+        let beneath = |root: &String| if root == "/" { root.len() } else { root.len() + "/".len() };
+        self.paths_in(drive).iter().map(beneath).max().unwrap_or(0) + MAX_FILE_PATH
     }
 }
 
@@ -635,8 +657,39 @@ fn listing<T: serde::Serialize>(
     Ok(reply(entries, fit < found))
 }
 
-/// Answer one `files` verb for a running instance, from its person's sealed
-/// tree (`TASK-a-file-an-app-writes-rests-in-the-clear-in-the-sealed-stores-own-directory`).
+/// What answers a `files` call that the grant allows.
+#[async_trait::async_trait]
+pub(crate) trait FilesOf: Sync {
+    /// The tree of `drive`, an id ([`AppHost::personal_tree`]).
+    fn tree(&self, person: &str, drive: &str) -> Option<Arc<dyn PersonalTree>>;
+    /// What `drive` is ([`AppHost::drive_facts`]).
+    async fn facts(&self, person: &str, drive: &str) -> Option<RunnerDriveFacts>;
+    /// Say that the person is done with a file. Whether this app has it open outside
+    /// ([`Started::done_outside`]).
+    fn done_outside(&self, drive: &str, path: &str) -> bool;
+}
+
+/// The drives as `host` has them, for the app `started` is a start of.
+struct FilesAt<'a> {
+    host: &'a dyn AppHost,
+    started: &'a Started,
+}
+
+#[async_trait::async_trait]
+impl FilesOf for FilesAt<'_> {
+    fn tree(&self, person: &str, drive: &str) -> Option<Arc<dyn PersonalTree>> {
+        self.host.personal_tree(person, drive)
+    }
+    async fn facts(&self, person: &str, drive: &str) -> Option<RunnerDriveFacts> {
+        self.host.drive_facts(person, drive).await
+    }
+    fn done_outside(&self, drive: &str, path: &str) -> bool {
+        self.started.done_outside(drive, path)
+    }
+}
+
+/// Answer one `files` verb for a running instance, from a drive of its person's in the sealed
+/// store (`TASK-a-file-an-app-writes-rests-in-the-clear-in-the-sealed-stores-own-directory`).
 ///
 /// **Serviced where the instance is**, like the surface verbs: whose tree and
 /// which grant are facts about the instance ([`PersonalReach`]), not about the
@@ -655,21 +708,27 @@ fn listing<T: serde::Serialize>(
 ///   call it could not have been asked for — a bug in the confinement
 ///   boundary, which fails loudly rather than being serviced.
 ///
-/// `tree` is how a person's tree is found — [`AppHost::personal_tree`] in the
-/// daemon — passed as a lookup so a test can hand one in without a host. `done_outside` says that the
-/// person is done with a file, and answers whether this app has it open outside
-/// ([`Started::done_outside`]).
+/// `number` is what the frame names the drive by. One this instance was not told is
+/// answered `permission denied`, as a path outside the grant is.
+///
+/// `files` is where a person's drives are found ([`FilesOf`]), so that a test can hand one in
+/// without a host.
 pub(crate) async fn service_files_call(
     verb: RunnerFileVerb,
+    number: u32,
     reach: Option<&PersonalReach>,
-    tree: &(dyn Fn(&str) -> Option<Arc<dyn PersonalTree>> + Sync),
-    done_outside: &(dyn Fn(&str) -> bool + Sync),
+    files: &dyn FilesOf,
 ) -> io::Result<RunnerHostReply> {
     let Some(reach) = reach else {
         return Err(io::Error::other(
             "an instance launched for nobody raised a files call; its runner holds no file \
              port, so it emitted a frame it could not have been asked for",
         ));
+    };
+    let refused = |message: String| Ok(RunnerHostReply::FileFailed { message });
+    let Some(drive) = reach.drive(number) else {
+        tracing::warn!(number, "a files call named a drive this instance was not told of; refused");
+        return refused("permission denied: this app was not given that drive".to_string());
     };
     let (path, kinds): (&str, &[CapabilityKind]) = match &verb {
         RunnerFileVerb::Read { path, .. } | RunnerFileVerb::List { path, .. } => (path, &[CapabilityKind::Read]),
@@ -682,16 +741,14 @@ pub(crate) async fn service_files_call(
         // Asked once per grant target to shape a handle, and a target granted
         // write alone is still a handle.
         RunnerFileVerb::Kind { path } => (path, &[CapabilityKind::Read, CapabilityKind::Write]),
+        // Of the whole of a drive and nothing less, so a grant on a folder says nothing of it.
+        RunnerFileVerb::Drive => ("/", &[CapabilityKind::Read, CapabilityKind::Write]),
         // What was deleted is in no folder, so a grant on one does not reach it.
         RunnerFileVerb::ListDeleted { .. } => ("/", &[CapabilityKind::Read]),
-        RunnerFileVerb::TransferStatus { .. } | RunnerFileVerb::OutsideStatus | RunnerFileVerb::OutsideCutShort => {
-            return Err(io::Error::other("how an ask stands is answered from the start it is of, and this is not that"))
-        }
         RunnerFileVerb::PutBack { .. } | RunnerFileVerb::DeleteNow { .. } => {
             ("/", &[CapabilityKind::Read, CapabilityKind::Write])
         }
     };
-    let refused = |message: String| Ok(RunnerHostReply::FileFailed { message });
     fn other_names(asks: &[RunnerPutBackAsk]) -> impl Iterator<Item = &String> {
         asks.iter().filter_map(|ask| ask.other_name.as_ref())
     }
@@ -717,7 +774,7 @@ pub(crate) async fn service_files_call(
         RunnerFileVerb::PutBack { asks } if other_names(asks).any(|name| name.len() > MAX_FILE_PATH) => {
             Some(format!("a path may be {MAX_FILE_PATH} bytes"))
         }
-        _ if path.len() > reach.longest_path() => Some(format!("a path may be {MAX_FILE_PATH} bytes")),
+        _ if path.len() > reach.longest_path(&drive) => Some(format!("a path may be {MAX_FILE_PATH} bytes")),
         _ => None,
     };
     if let Some(over) = over {
@@ -738,10 +795,10 @@ pub(crate) async fn service_files_call(
     // the records being reachable, and they are not
     // (`TASK-a-file-an-app-writes-rests-in-the-clear-in-the-sealed-stores-own-directory`,
     // the assessor's forged member).
-    let path = format!("/{}", kotton_schemas::to_object_key(path));
-    let allowed = |kind| reach.allows(kind, &path);
+    let path = in_the_tree(path);
+    let allowed = |kind| reach.allows(kind, &drive, &path);
     let covered = match &verb {
-        RunnerFileVerb::Kind { .. } => kinds.iter().any(allowed),
+        RunnerFileVerb::Kind { .. } | RunnerFileVerb::Drive => kinds.iter().any(allowed),
         _ => kinds.iter().all(allowed),
     };
     if !covered {
@@ -752,10 +809,16 @@ pub(crate) async fn service_files_call(
         return refused(format!("permission denied: {path} is outside this app's grant"));
     }
     // What was granted is the folder, for the person to delete, and not a folder in it.
-    if matches!(verb, RunnerFileVerb::DeleteDir { .. }) && reach.is_granted_itself(&path) {
+    if matches!(verb, RunnerFileVerb::DeleteDir { .. }) && reach.is_granted_itself(&drive, &path) {
         return refused(format!("permission denied: {path} is itself what this app was granted"));
     }
-    let Some(tree) = tree(&reach.user_id) else {
+    if verb == RunnerFileVerb::Drive {
+        return Ok(match files.facts(&reach.user_id, &drive).await {
+            Some(facts) => RunnerHostReply::FileDrive { facts },
+            None => RunnerHostReply::FileFailed { message: "what this drive is cannot be said now".to_string() },
+        });
+    }
+    let Some(tree) = files.tree(&reach.user_id, &drive) else {
         return refused("this person's files are not open on this device".to_string());
     };
     let done = |answer| match answer {
@@ -805,9 +868,9 @@ pub(crate) async fn service_files_call(
         },
         RunnerFileVerb::DeleteNow { ids } => done(tree.delete_now(&ids).await),
         // Closed after this is answered: the last save may be long in coming back, and every app would wait.
-        RunnerFileVerb::CloseOutside { .. } if done_outside(&path) => RunnerHostReply::FileDone,
+        RunnerFileVerb::CloseOutside { .. } if files.done_outside(&drive, &path) => RunnerHostReply::FileDone,
         RunnerFileVerb::CloseOutside { .. } => return refused("not open outside".to_string()),
-        RunnerFileVerb::TransferStatus { .. } | RunnerFileVerb::OutsideStatus | RunnerFileVerb::OutsideCutShort => unreachable!("answered above"),
+        RunnerFileVerb::Drive => unreachable!("answered above"),
     })
 }
 
@@ -943,8 +1006,8 @@ fn installed_and_ships(app_id: &str) -> io::Error {
     ))
 }
 
-/// What the envelopes issued to `app_id` grant: each that names it and is not revoked. The
-/// sandbox and the daemon check each envelope whole when it is used.
+/// What the envelopes issued to `app_id` grant: each that names it and is not revoked. Each
+/// envelope is checked whole when the app is started ([`grant_check`]).
 async fn standing_grants(user_db: &Arc<SqlitePool>, app_id: &str) -> io::Result<Vec<CapabilityGrant>> {
     let (envelopes, taken_back) = envelopes_of(user_db, app_id).await?;
     let stands = |e: &GrantEnvelope| e.app_id.as_deref() == Some(app_id) && !taken_back.contains(&e.id);
@@ -1065,10 +1128,9 @@ pub struct LongLivedInstance {
     /// Whether this instance was launched for a person, so that its `files` calls
     /// have a tree to be answered from (`RunnerInput::for_a_person`).
     pub for_a_person: bool,
-    /// Whose tree this instance's `files` calls are answered from, and the
-    /// grant they are checked against — `None` for an instance launched for
-    /// nobody. Recorded at spawn from the same input the runner was sent; see
-    /// [`PersonalReach`].
+    /// Whose drives this instance's `files` calls are answered from, and the
+    /// grants they are checked against — `None` for an instance launched for
+    /// nobody. See [`PersonalReach`].
     pub(crate) personal: Option<PersonalReach>,
     /// The windows this instance has been **shown**, in the order it was shown them
     /// (RFC-0087 stage 3b).
@@ -2032,16 +2094,10 @@ pub async fn app_install(
     // against the manifest beside it, so they are recorded once it is there.
     fs::write(&manifest_path, manifest_toml.as_bytes()).await?;
 
-    // Capability strings for display. These describe what the app **holds** —
-    // the approved set — not what it asked for. `manifest.toml` is written to
-    // disk beside the binary and remains the record of the request. A list of apps answers
-    // them to a person's browser too, so a drive is said by its name and never by its id.
-    let drives = open.host.drives(user_id);
-    let caps: Vec<String> = approved
-        .grants()
-        .iter()
-        .map(|g| g.named_string(&drives))
-        .collect();
+    // What the app **holds**, as each grant spells itself — the approved set, not what it asked
+    // for. `manifest.toml` is written to disk beside the binary and remains the record of the
+    // request. A list of apps says a drive by its name when it answers ([`app_list`]).
+    let caps: Vec<String> = approved.grants().iter().map(|g| g.display_string()).collect();
     let caps_json = serde_json::to_string(&caps)
         .map_err(|e| io::Error::other(format!("capability serialization: {e}")))?;
 
@@ -2273,12 +2329,36 @@ fn own_kel_keys(base: &Path, user_id: Option<&str>) -> Vec<(String, [u8; 32])> {
     }
 }
 
-/// The person's identifier and their device key here, for the runner to check their grants to
-/// apps by ([`RunnerInput::own_device_key`]). `None` for nobody, and where their key does not
+/// The person's identifier and their device key here, to check their grants to apps by
+/// ([`Grants::own_device_key`]). `None` for nobody, and where their key does not
 /// read now or no log names them.
 fn own_device_key(host: &dyn AppHost, base: &Path, user_id: Option<&str>) -> Option<(String, [u8; 32])> {
     let uid = user_id?;
     Some((user_root_did(base, uid)?.to_string(), host.device_public_key(uid)?))
+}
+
+/// What `app_id` holds for `user_id` now, and what its world has of it. `revoked_ids` are those of
+/// `envelopes` that were taken back or are spent.
+async fn what_it_holds(
+    host: &dyn AppHost,
+    user_db: &SqlitePool,
+    base: &Path,
+    user_id: Option<&str>,
+    app_id: &str,
+    approved: Vec<CapabilityGrant>,
+    (envelopes, revoked_ids): (Vec<GrantEnvelope>, std::collections::HashSet<String>),
+) -> (Held, kotton_wire::runner::RunnerGiven) {
+    let grants = Grants {
+        envelopes,
+        approved: CapabilitySet::new(approved),
+        revoked_ids,
+        trusted_issuers: grant_db::list_trusted_issuers(user_db).await.unwrap_or_default().into_iter().collect(),
+        kel_keys: own_kel_keys(base, user_id).into_iter().collect(),
+        own_device_key: own_device_key(host, base, user_id),
+    };
+    let held = grants.held(app_id, grant_check::now());
+    let given = grants.given(&held);
+    (held, given)
 }
 
 /// Build a self-issued `GrantEnvelope` for `app_id`, and have the host sign it.
@@ -2288,8 +2368,8 @@ fn own_device_key(host: &dyn AppHost, base: &Path, user_id: Option<&str>) -> Opt
 ///
 /// The lifetime is a parameter rather than a literal because an install
 /// envelope is signed once and **never re-issued**. A TTL on a grant nothing
-/// renews is not a security control, it is a fuse: when it burns, `grant_check`
-/// returns `GrantDenied::Expired` and every capability the app declared stops
+/// renews is not a security control, it is a fuse: when it burns, [`grant_check`]
+/// counts it for nothing and every capability the app declared stops
 /// working, with an error indistinguishable to the app from one it never held.
 ///
 /// The fourth call site is [`hand_over_picked_file`], which is not an install:
@@ -2351,6 +2431,9 @@ pub fn build_signed_envelope(
 /// [`hand_over_picked_file`] and the rewrite it does on its way out, and the
 /// drops in [`prepare_launch`] where a launch has nothing to hand a file to.
 const PICKED_FILE_ARG: &str = "path";
+/// The launch argument beside it that names the drive the file is in, by the drive's name. It
+/// reaches no app.
+const PICKED_DRIVE_ARG: &str = "drive";
 /// The launch argument carrying the one sentence a pre-auth screen shows
 /// about why it is the screen being shown ([`KEYS_NOT_LOADED_NOTICE`]).
 /// Host-authored, like `mode`.
@@ -2407,6 +2490,13 @@ pub const NOTICE_ARG: &str = "notice";
 /// [`guest_launch_args`] drops a key it will not take: the launch is the
 /// person's, and a list that asked wrongly does not cost them their editor.
 ///
+/// # Which drive
+///
+/// `drive`, beside `path`, is the name of the drive the file is in, and without it the file is in the
+/// first. It is the host's to read and reaches no app, whatever comes of it. A name that is no drive's
+/// of this person's here hands nothing over, and says no more than a file that is not there does: which
+/// drives there are is not said to whoever asked.
+///
 /// Returns the VFS path that was handed over, for the log; `None` when nothing
 /// was minted.
 async fn hand_over_picked_file(
@@ -2416,10 +2506,9 @@ async fn hand_over_picked_file(
     user_id: &str,
     app_id: &str,
     launch_args: &mut Vec<(String, String)>,
-    // The person's own tree, which is where their files are: the sealed store,
-    // as the host answers it. `None` hands nothing over.
-    tree: Option<&dyn PersonalTree>,
 ) -> Option<String> {
+    let named = launch_args.iter().find(|(k, _)| k == PICKED_DRIVE_ARG).map(|(_, name)| name.clone());
+    launch_args.retain(|(k, _)| k != PICKED_DRIVE_ARG);
     // Every `path` but the first goes before the first is looked at: the rest
     // of this function rewrites or drops one pair, and a second left standing
     // would reach the app as the person's own path.
@@ -2456,25 +2545,27 @@ async fn hand_over_picked_file(
     // and it pops nothing at the root. It asked the disk under `data/` until
     // 2026-09-24, which could only see a file that rested there in the clear
     // (`TASK-a-file-an-app-writes-rests-in-the-clear-in-the-sealed-stores-own-directory`).
+    let drive = match named {
+        None => Some(kotton_schemas::FIRST_DRIVE_ID.to_owned()),
+        Some(name) => host.drives(user_id).into_iter().find(|drive| drive.name == name).map(|drive| drive.id),
+    };
+    let tree = drive.as_deref().and_then(|drive| host.personal_tree(user_id, drive));
     let is_a_file = match tree {
         Some(tree) => matches!(tree.kind(&vfs_path).await, Ok(Some(RunnerPathKind::File))),
         None => false,
     };
-    match is_a_file {
-        true => {}
-        false => {
-            tracing::warn!(
-                %app_id,
-                "apps.launch: `{vfs_path}` is not a file of this person's, so nothing was handed over"
-            );
-            drop_it(launch_args);
-            return None;
-        }
-    }
+    let Some(drive) = drive.filter(|_| is_a_file).map(GrantDrive::One) else {
+        tracing::warn!(
+            %app_id,
+            "apps.launch: `{vfs_path}` is not a file of this person's, so nothing was handed over"
+        );
+        drop_it(launch_args);
+        return None;
+    };
 
     let grants = vec![
-        CapabilityGrant::vfs(CapabilityKind::Read, GrantDrive::first(), vfs_path.clone()),
-        CapabilityGrant::vfs(CapabilityKind::Write, GrantDrive::first(), vfs_path.clone()),
+        CapabilityGrant::vfs(CapabilityKind::Read, drive.clone(), vfs_path.clone()),
+        CapabilityGrant::vfs(CapabilityKind::Write, drive, vfs_path.clone()),
     ];
     let Some(envelope) = build_signed_envelope(
         host,
@@ -2608,12 +2699,14 @@ pub async fn app_uninstall(
     Ok(UserResponse::AppUninstalled)
 }
 
-/// List all installed WASM apps.
+/// List all installed WASM apps, each with what it holds and the drives by the names in `drives`:
+/// the person's own, as [`AppHost::drives`] answers them now.
 pub async fn app_list(
     user_db: &Arc<SqlitePool>,
+    drives: &[NamedDrive],
     live_ids: &std::collections::HashSet<String>,
 ) -> io::Result<UserResponse> {
-    let mut apps = ardb::list_apps(user_db).await?;
+    let mut apps = ardb::list_apps(user_db, drives).await?;
     for app in &mut apps {
         app.running = live_ids.contains(&app.app_id);
     }
@@ -2772,6 +2865,7 @@ async fn launch_instance(
             title,
             kind,
             input,
+            held,
             user_id,
             launch_args,
             as_of,
@@ -2792,6 +2886,7 @@ async fn launch_instance(
                 title,
                 kind,
                 *input,
+                held,
                 user_id,
                 occupant,
                 launch_args,
@@ -2833,9 +2928,11 @@ enum PreparedLaunch {
         // Boxed because it is most of the variant's size, and the other
         // variant is a small answer.
         input: Box<RunnerInput>,
+        /// What the app holds, which its calls are checked against and its runner is not sent.
+        held: Held,
         user_id: Option<String>,
         launch_args: Vec<(String, String)>,
-        /// [`LiveInstances::taken_back`], as it was before the grants in `input` were read.
+        /// [`LiveInstances::taken_back`], as it was before what is `held` was read.
         as_of: u64,
         /// The database that records a transfer of the app's under way, for an app that has a
         /// person's files.
@@ -2879,7 +2976,7 @@ async fn prepare_launch(
     // branch below drops for the same reason.
     if body.wasm_path.is_empty() {
         let mut launch_args = launch_args;
-        launch_args.retain(|(k, _)| k != PICKED_FILE_ARG);
+        launch_args.retain(|(k, _)| k != PICKED_FILE_ARG && k != PICKED_DRIVE_ARG);
         let _ = host.events().publish(
             Event::with_payload(
                 EventCategory::WASM,
@@ -2945,7 +3042,6 @@ async fn prepare_launch(
     // mutable list and not two.
     let mut launch_args = launch_args;
     if let Some(uid) = user_id.as_deref() {
-        let tree = host.personal_tree(uid);
         hand_over_picked_file(
             host,
             user_db,
@@ -2953,13 +3049,12 @@ async fn prepare_launch(
             uid,
             &app_id,
             &mut launch_args,
-            tree.as_deref(),
         )
         .await;
     } else {
         // No identity, no VFS, nothing to hand over — and a `path` left in the
         // list would be a name with no grant behind it.
-        launch_args.retain(|(k, _)| k != PICKED_FILE_ARG);
+        launch_args.retain(|(k, _)| k != PICKED_FILE_ARG && k != PICKED_DRIVE_ARG);
     }
 
     // Load grant enforcement snapshots from the daemon DB.
@@ -2980,12 +3075,7 @@ async fn prepare_launch(
         }
         set
     };
-    let trusted_issuers: std::collections::HashSet<String> =
-        grant_db::list_trusted_issuers(user_db)
-            .await
-            .unwrap_or_default()
-            .into_iter()
-            .collect();
+    let (held, given) = what_it_holds(host, user_db, base, user_id.as_deref(), &app_id, approved, (envelopes, revoked_ids)).await;
 
     // **No app is told who the person is**: neither their name nor their identifier is a
     // launch argument. Where the launch was for a person whose keys are not loaded, the app
@@ -2998,12 +3088,7 @@ async fn prepare_launch(
     let input = RunnerInput {
         manifest_toml,
         wasm_path: body.wasm_path,
-        envelopes,
-        approved: approved.clone(),
-        revoked_ids: revoked_ids.into_iter().collect(),
-        trusted_issuers: trusted_issuers.into_iter().collect(),
-        kel_keys: own_kel_keys(base, user_id.as_deref()),
-        own_device_key: own_device_key(host, base, user_id.as_deref()),
+        given,
         for_a_person: user_id.is_some(),
         // `kotton:app/roots`, and the calls that say who the person is, are in the desk's
         // world and in no other ([`launch_desk`]).
@@ -3024,6 +3109,7 @@ async fn prepare_launch(
         title: manifest.app.name.clone(),
         kind: manifest.kind,
         input: Box::new(input),
+        held,
         transfers: user_id.is_some().then(|| Arc::clone(user_db)),
         user_id,
         launch_args,
@@ -3087,12 +3173,7 @@ async fn prepare_desk(
     let input = RunnerInput {
         manifest_toml,
         wasm_path: wasm_path.to_string_lossy().into_owned(),
-        envelopes: vec![],
-        approved: vec![],
-        revoked_ids: vec![],
-        trusted_issuers: vec![],
-        kel_keys: vec![],
-        own_device_key: None,
+        given: Default::default(),
         for_a_person: true,
         // `Some`, always: the interface is the world's promise, and a store that cannot
         // list the roots says why in it.
@@ -3108,6 +3189,7 @@ async fn prepare_desk(
         title: manifest.app.name.clone(),
         kind: manifest.kind,
         input: Box::new(input),
+        held: Held::default(),
         user_id: Some(user_id.to_owned()),
         launch_args: vec![],
         as_of,
@@ -3137,6 +3219,7 @@ async fn spawn_and_present(
     title: String,
     kind: AppKind,
     input: RunnerInput,
+    held: Held,
     user_id: Option<String>,
     occupant: Option<&dyn OccupantHost>,
     launch_args: Vec<(String, String)>,
@@ -3216,7 +3299,7 @@ async fn spawn_and_present(
             started,
             &title,
             input,
-            user_id.as_deref(),
+            PersonalReach::of(user_id.as_deref(), held),
             occupant,
         )
         .await
@@ -3395,9 +3478,9 @@ fn guest_launch_args(
             tracing::warn!(key = %k, "apps.launch: dropping a host-authored launch argument");
             continue;
         }
-        if k == PICKED_FILE_ARG && !from_the_desk {
+        if (k == PICKED_FILE_ARG || k == PICKED_DRIVE_ARG) && !from_the_desk {
             tracing::warn!(
-                "apps.launch: dropping a `path` from a guest that is not the desk; \
+                "apps.launch: dropping the file named by a guest that is not the desk; \
                  only the surface the person picks a file in may hand one over"
             );
             continue;
@@ -3491,12 +3574,7 @@ pub async fn app_message(
         // of openings is not used: a message counts as none.
         counted_of(user_db, &app_id, &envelopes).await?;
     }
-    let trusted_issuers: std::collections::HashSet<String> =
-        grant_db::list_trusted_issuers(user_db)
-            .await
-            .unwrap_or_default()
-            .into_iter()
-            .collect();
+    let (held, given) = what_it_holds(host, user_db, base, user_id.as_deref(), &app_id, approved, (envelopes, revoked_ids)).await;
 
     // ── Long-lived mode ───────────────────────────────────────────────────────
     if manifest.kind == AppKind::LongLived {
@@ -3513,14 +3591,9 @@ pub async fn app_message(
         // directly and we skip the redundant second send below.
         if !instances.contains_key(&app_id) {
             let init_input = RunnerInput {
-                approved: approved.clone(),
                 manifest_toml: manifest_toml.clone(),
                 wasm_path: wasm_path.clone(),
-                envelopes: envelopes.clone(),
-                revoked_ids: revoked_ids.clone().into_iter().collect(),
-                trusted_issuers: trusted_issuers.clone().into_iter().collect(),
-                kel_keys: own_kel_keys(base, user_id.as_deref()),
-                own_device_key: own_device_key(host, base, user_id.as_deref()),
+                given,
                 for_a_person: user_id.is_some(),
                 roots: None,
                 occupant: false,
@@ -3538,7 +3611,7 @@ pub async fn app_message(
                 &started,
                 &title,
                 init_input,
-                user_id.as_deref(),
+                PersonalReach::of(user_id.as_deref(), held),
                 None,
             )
             .await;
@@ -3636,12 +3709,7 @@ pub async fn app_message(
     let input = RunnerInput {
         manifest_toml,
         wasm_path,
-        envelopes,
-        approved: approved.clone(),
-        revoked_ids: revoked_ids.into_iter().collect(),
-        trusted_issuers: trusted_issuers.into_iter().collect(),
-        kel_keys: own_kel_keys(base, user_id.as_deref()),
-        own_device_key: own_device_key(host, base, user_id.as_deref()),
+        given,
         for_a_person: user_id.is_some(),
         roots: None,
         occupant: false,
@@ -3911,6 +3979,48 @@ pub(crate) async fn tell(
     say(host, &mut instances, started.app_id(), frame, occupant).await
 }
 
+/// What came to a drive of a person's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DriveChange {
+    /// It was made or removed.
+    Is,
+    /// It is called or kept otherwise: its name, its keeper or how many places hold all of it.
+    Facts,
+}
+
+/// Tell each running app of `person`'s that holds `drive`, an id, that its drives changed.
+///
+/// **What is sent is [`kotton_wire::runner::DRIVES_CHANGED_FRAME`], a constant**, for the reason
+/// [`app_windows_changed`] sends one: it says *now*, and not which drive. So it is said to an app
+/// that can then learn something by asking, and to no other. A drive made or removed is a handle
+/// more or less to any app with a grant that reaches it. What a drive is, is told by a handle on
+/// the whole of it, so an app that holds a folder there is told of no change to that.
+///
+/// An app that fails is ended, as at any word, and the others are told.
+pub async fn app_drives_changed(
+    host: &dyn AppHost,
+    live_instances: &LiveInstances,
+    person: &str,
+    drive: &str,
+    change: DriveChange,
+    occupant: Option<&dyn OccupantHost>,
+) {
+    let mut instances = live_instances.lock().await;
+    let is_told = |instance: &LongLivedInstance| {
+        let whole = |reach: &PersonalReach| [CapabilityKind::Read, CapabilityKind::Write].iter().any(|kind| reach.allows(kind, drive, "/"));
+        instance.personal.as_ref().filter(|reach| reach.person() == person).is_some_and(|reach| match change {
+            DriveChange::Is => reach.reaches(drive),
+            DriveChange::Facts => whole(reach),
+        })
+    };
+    let told: Vec<String> = instances.iter().filter(|(_, instance)| is_told(instance)).map(|(app_id, _)| app_id.clone()).collect();
+    for app_id in told {
+        if let Err(e) = say(host, &mut instances, &app_id, kotton_wire::runner::DRIVES_CHANGED_FRAME, occupant).await {
+            tracing::warn!(%app_id, error = %e, "an app was not told that its drives changed");
+        }
+    }
+}
+
 /// Deliver `word`, the daemon's own, to the running `app_id`, and serve the patches it answers
 /// with and nothing else.
 async fn say(
@@ -4030,7 +4140,8 @@ async fn spawn_long_lived_runner(
     // this instance opens, at launch and afterwards.
     title: &str,
     init_input: RunnerInput,
-    user_id: Option<&str>,
+    // What its file calls are checked against, or `None` for one started for nobody.
+    personal: Option<PersonalReach>,
     occupant: Option<&dyn OccupantHost>,
 ) -> io::Result<(LongLivedInstance, RunnerOutput)> {
     if !matches!(init_input.op, RunnerOp::Launch { .. }) {
@@ -4073,10 +4184,7 @@ async fn spawn_long_lived_runner(
         // so *does this screen have the person's files* is answered from what
         // the guest actually holds rather than from a guess about who it is.
         for_a_person: init_input.for_a_person,
-        // The grant this instance's file calls are checked against, from the
-        // input the runner was just sent — so the daemon and the sandbox mint
-        // from one snapshot.
-        personal: PersonalReach::of(started.app_id(), user_id, &init_input),
+        personal,
         windows_shown: Vec::new(),
     };
 
@@ -4202,28 +4310,33 @@ async fn drain_until_result(
                 }
                 reply
             }
-            // From memory, and holding nothing a transfer that is reading holds.
-            RunnerHostCall::Files { verb: RunnerFileVerb::TransferStatus { told } } if instance.personal.is_some() => {
-                RunnerHostReply::FileTransfer { transfer: started.transfer_status(told).await }
-            }
-            RunnerHostCall::Files { verb: RunnerFileVerb::OutsideStatus } if instance.personal.is_some() => {
-                RunnerHostReply::FilesOutside { files: started.outside_status() }
-            }
-            RunnerHostCall::Files { verb: RunnerFileVerb::OutsideCutShort } if instance.personal.is_some() => {
-                RunnerHostReply::FilesOutsideCutShort { cut_short: started.outside_cut_short().await }
+            RunnerHostCall::Instance { verb } => {
+                let Some(reach) = &instance.personal else {
+                    return Err(io::Error::other(
+                        "an instance launched for nobody asked what it holds of a person's files; its runner holds no \
+                         file port, so it emitted a frame it could not have been asked for",
+                    ));
+                };
+                match verb {
+                    RunnerInstanceVerb::Drives => {
+                        RunnerHostReply::FileDrives { drives: reach.drives(&host.drives(reach.person())) }
+                    }
+                    // From memory, and holding nothing a transfer that is reading holds.
+                    RunnerInstanceVerb::TransferStatus { told } => {
+                        RunnerHostReply::FileTransfer { transfer: started.transfer_status(told).await }
+                    }
+                    RunnerInstanceVerb::OutsideStatus => RunnerHostReply::FilesOutside { files: started.outside_status(reach) },
+                    RunnerInstanceVerb::OutsideCutShort => {
+                        RunnerHostReply::FilesOutsideCutShort { cut_short: started.outside_cut_short().await }
+                    }
+                }
             }
             // The person's files: whose they are and what the grant covers are
             // the instance's, so they are answered here for the reason the
             // surface verbs are.
-            RunnerHostCall::Files { verb } => {
+            RunnerHostCall::Files { verb, drive } => {
                 let _answering = started.answering().await?;
-                service_files_call(
-                    verb,
-                    instance.personal.as_ref(),
-                    &|uid| host.personal_tree(uid),
-                    &|path| started.done_outside(path),
-                )
-                .await?
+                service_files_call(verb, drive, instance.personal.as_ref(), &FilesAt { host, started: &started }).await?
             }
             call => service_host_call(call, desk).await?,
         };
@@ -4251,7 +4364,7 @@ fn failure_of(call: &RunnerHostCall) -> fn(String) -> RunnerHostReply {
         RunnerHostCall::Devices { .. } => |message| Reply::DeviceFailed { message },
         RunnerHostCall::Surface { .. } => |message| Reply::SurfaceFailed { message },
         RunnerHostCall::Network { .. } => |message| Reply::NetworkFailed { message },
-        RunnerHostCall::Files { .. } => |message| Reply::FileFailed { message },
+        RunnerHostCall::Files { .. } | RunnerHostCall::Instance { .. } => |message| Reply::FileFailed { message },
     }
 }
 
@@ -4828,7 +4941,7 @@ mod host_call_tests {
             true
         }
         /// No store behind this double, so no person's tree either.
-        fn personal_tree(&self, _: &str) -> Option<Arc<dyn PersonalTree>> {
+        fn personal_tree(&self, _: &str, _: &str) -> Option<Arc<dyn PersonalTree>> {
             None
         }
         async fn surface_open(&self, _: SurfaceHandle, _: &str, _: kotton_wire::SurfaceSpec) {}
@@ -5346,7 +5459,7 @@ mod host_call_tests {
             true
         }
         /// No store behind this double, so no person's tree either.
-        fn personal_tree(&self, _: &str) -> Option<Arc<dyn PersonalTree>> {
+        fn personal_tree(&self, _: &str, _: &str) -> Option<Arc<dyn PersonalTree>> {
             None
         }
         async fn surface_open(
@@ -5761,6 +5874,8 @@ mod desk_tests {
         runner: PathBuf,
         shipped_apps: PathBuf,
         tree: Option<Arc<dyn PersonalTree>>,
+        /// A drive of the person's beside the first, and its tree.
+        own: Option<(NamedDrive, Arc<dyn PersonalTree>)>,
         keys_loaded: bool,
         surfaces: std::sync::Mutex<Vec<SurfaceCall>>,
     }
@@ -5809,9 +5924,15 @@ mod desk_tests {
         fn keys_loaded(&self, _: &str) -> bool {
             self.keys_loaded
         }
-        /// The person's tree when the test seeded one, and none otherwise.
-        fn personal_tree(&self, _: &str) -> Option<Arc<dyn PersonalTree>> {
-            self.tree.clone()
+        /// The tree of a drive when the test seeded one, and none otherwise.
+        fn personal_tree(&self, _: &str, drive: &str) -> Option<Arc<dyn PersonalTree>> {
+            match &self.own {
+                Some((own, tree)) if own.id == drive => Some(Arc::clone(tree)),
+                _ => self.tree.clone().filter(|_| drive == kotton_schemas::FIRST_DRIVE_ID),
+            }
+        }
+        fn drives(&self, _: &str) -> Vec<NamedDrive> {
+            [first_drive()].into_iter().chain(self.own.iter().map(|(own, _)| own.clone())).collect()
         }
         async fn surface_open(
             &self,
@@ -5875,6 +5996,7 @@ mod desk_tests {
             runner: base.join("no-runner-is-spawned"),
             shipped_apps: base.join("beside/apps"),
             tree: None,
+            own: None,
             keys_loaded,
             surfaces: Default::default(),
         }
@@ -5935,7 +6057,7 @@ mod desk_tests {
         app_id: &str,
         user_id: Option<&str>,
         keys_loaded: bool,
-    ) -> (RunnerInput, Vec<(String, String)>) {
+    ) -> (Sent, Vec<(String, String)>) {
         sent_on_an_ask(base, db, app_id, user_id, keys_loaded, AskedBy::Terminal).await
     }
 
@@ -5947,7 +6069,7 @@ mod desk_tests {
         user_id: Option<&str>,
         keys_loaded: bool,
         asked_by: AskedBy<'_>,
-    ) -> (RunnerInput, Vec<(String, String)>) {
+    ) -> (Sent, Vec<(String, String)>) {
         let host = a_host(base, keys_loaded);
         let body = AppBody::to_open(db, host.shipped_apps(), app_id, false).await.expect("it opens");
         let prepared = prepare_launch(
@@ -5963,14 +6085,28 @@ mod desk_tests {
         )
         .await
         .expect("the launch is prepared");
-        let PreparedLaunch::Run { input, launch_args, .. } = prepared else {
+        let PreparedLaunch::Run { input, launch_args, held, .. } = prepared else {
             panic!("{app_id} has a body, so its launch is a runner and not a bare event");
         };
         let RunnerOp::Launch { launch_args: told, .. } = &input.op else {
             panic!("a launch is a launch op");
         };
         assert_eq!(told, &launch_args, "the runner and the presenter are told the same list");
-        (*input, launch_args)
+        (Sent { input: *input, held: held.at(grant_check::now()).cloned().collect() }, launch_args)
+    }
+
+    /// What a runner was sent for a launch, and beside it what this process says the app holds.
+    #[derive(Debug)]
+    struct Sent {
+        input: RunnerInput,
+        held: Vec<CapabilityGrant>,
+    }
+
+    impl std::ops::Deref for Sent {
+        type Target = RunnerInput;
+        fn deref(&self) -> &RunnerInput {
+            &self.input
+        }
     }
 
     /// **The desk is the program beside the daemon**, in the desk's world, granted nothing
@@ -5985,12 +6121,12 @@ mod desk_tests {
         let prepared = prepare_desk(&a_host(base.path(), true), base.path(), beside.path(), &LiveInstances::default(), OWNER)
             .await
             .expect("the desk is prepared");
-        let PreparedLaunch::Run { input, user_id, .. } = prepared else {
+        let PreparedLaunch::Run { input, user_id, held, .. } = prepared else {
             panic!("the desk is a runner");
         };
         assert_eq!(Path::new(&input.wasm_path), beside.path().join("app.wasm"));
         assert!(input.occupant && input.roots.is_some(), "the desk's world, whole");
-        assert!(input.approved.is_empty() && input.envelopes.is_empty(), "the desk was granted something");
+        assert_eq!((input.given, held.at(grant_check::now()).count()), (Default::default(), 0), "the desk was granted something");
         assert_eq!(user_id.as_deref(), Some(OWNER));
         let sent = serde_json::to_string(&input).unwrap();
         for word in [OWNER, did.as_str()] {
@@ -6054,15 +6190,14 @@ mod desk_tests {
 
     /// **No app is told who the person is.** Launched for a person with their keys loaded and
     /// an identifier on this device, an app is handed no name and no identifier: no key, and
-    /// no argument that holds one. Nothing else its runner is sent holds the person's id
-    /// either, `kel_keys`, `own_device_key` and `envelopes` excepted, which the runner's process
-    /// still holds: it verifies grants with the first two and the grants are the third.
+    /// no argument that holds one. Nothing else its runner is sent holds the person's id or a key
+    /// of theirs either.
     #[tokio::test]
     async fn no_app_is_handed_the_persons_name_or_identifier() {
         let (tmp, db) = two_apps_installed().await;
         let did = a_chain_for_the_person(tmp.path());
         for app in [DESKS_ID, EDITOR] {
-            let (mut sent, told) = sent_on_launch(tmp.path(), &db, app, Some(OWNER), true).await;
+            let (sent, told) = sent_on_launch(tmp.path(), &db, app, Some(OWNER), true).await;
             for word in ["display_name", "did", did.as_str(), OWNER] {
                 assert!(
                     !told.iter().any(|(k, v)| k == word || v.contains(word)),
@@ -6070,12 +6205,7 @@ mod desk_tests {
                 );
             }
             assert!(sent.for_a_person, "the runner is told that it is for a person, and not which");
-            // Excepted: the runner verifies the app's grants with the person's public keys, and
-            // both name their identifier.
-            sent.kel_keys.clear();
-            sent.own_device_key = None;
-            sent.envelopes.clear();
-            let sent = serde_json::to_string(&sent).unwrap();
+            let sent = serde_json::to_string(&*sent).unwrap();
             for word in [OWNER, did.as_str()] {
                 assert!(!sent.contains(word), "{app}'s runner was sent `{word}`: {sent}");
             }
@@ -6203,6 +6333,11 @@ mod desk_tests {
         }
     }
 
+    /// A host whose person's first drive is the tree [`a_person_with_files`] seeds at `base`.
+    fn a_host_of(base: &Path) -> LaunchHost {
+        LaunchHost { tree: Some(Arc::new(SeededTree(base.to_path_buf()))), ..a_host(base, true) }
+    }
+
     /// **No tree, no hand-off.** A person whose store is not open on this
     /// device has nothing the daemon can say is a file of theirs, so nothing
     /// is minted — the answer the mint gave when it read the disk and found
@@ -6213,7 +6348,7 @@ mod desk_tests {
         let db = grant_tables().await;
         let mut args = vec![("path".to_owned(), "/photos/trip-notes.md".to_owned())];
         assert!(
-            hand_over_picked_file(&a_host(tmp.path(), true), &db, tmp.path(), OWNER, EDITOR, &mut args, None)
+            hand_over_picked_file(&a_host(tmp.path(), true), &db, tmp.path(), OWNER, EDITOR, &mut args)
                 .await
                 .is_none()
         );
@@ -6304,7 +6439,7 @@ desc    = "The folder this editor reads and saves files in."
             ("theme".to_owned(), "light".to_owned()),
         ];
 
-        let handed = hand_over_picked_file(&a_host(tmp.path(), true), &db, tmp.path(), OWNER, EDITOR, &mut args, Some(&SeededTree(tmp.path().to_path_buf())))
+        let handed = hand_over_picked_file(&a_host_of(tmp.path()), &db, tmp.path(), OWNER, EDITOR, &mut args)
             .await
             .expect("the person picked a file of theirs, so it is handed over");
         assert_eq!(handed, "/photos/trip-notes.md");
@@ -6414,7 +6549,7 @@ desc    = "The folder this editor reads and saves files in."
         ] {
             let mut args = vec![("path".to_owned(), asked.to_owned())];
             let handed =
-                hand_over_picked_file(&a_host(tmp.path(), true), &db, tmp.path(), OWNER, EDITOR, &mut args, Some(&SeededTree(tmp.path().to_path_buf()))).await;
+                hand_over_picked_file(&a_host_of(tmp.path()), &db, tmp.path(), OWNER, EDITOR, &mut args).await;
             assert!(handed.is_none(), "`{asked}` was handed over");
             assert!(
                 args.is_empty(),
@@ -6428,6 +6563,55 @@ desc    = "The folder this editor reads and saves files in."
                 .is_empty(),
             "a refused hand-off still minted something"
         );
+    }
+
+    /// A drive of the person's beside their first, called *Desk*, holding what
+    /// [`a_person_with_files`] seeds at `base`.
+    fn a_desk_drive(base: &Path) -> Option<(NamedDrive, Arc<dyn PersonalTree>)> {
+        let own = NamedDrive { id: OWN_DRIVE.into(), name: "Desk".into() };
+        Some((own, Arc::new(SeededTree(base.to_path_buf()))))
+    }
+
+    /// The id of [`a_desk_drive`].
+    const OWN_DRIVE: &str = "0d2f1c4b5a697887";
+
+    /// **The file handed over is the one in the drive that was named**, and the grant is on that drive
+    /// alone: the same path in the first stays out of reach. The app is told the file's name and no
+    /// drive's.
+    #[tokio::test]
+    async fn a_picked_file_is_granted_in_the_drive_it_was_picked_in() {
+        let tmp = a_person_with_files("trip-notes.md");
+        let db = grant_tables().await;
+        let host = LaunchHost { own: a_desk_drive(tmp.path()), ..a_host(tmp.path(), true) };
+        let mut args = vec![pair("drive", "Desk"), pair("path", "/photos/trip-notes.md")];
+        let handed = hand_over_picked_file(&host, &db, tmp.path(), OWNER, EDITOR, &mut args).await;
+        assert_eq!(handed.as_deref(), Some("/photos/trip-notes.md"));
+        assert_eq!(args, [pair("path", "trip-notes.md")]);
+        let envelope = grant_db::get_envelopes_for_app(&db, EDITOR).await.unwrap().remove(0);
+        let reach = PersonalReach::granting(OWNER, envelope.grants);
+        let reads = |drive| reach.allows(&CapabilityKind::Read, drive, "/photos/trip-notes.md");
+        assert!(reads(OWN_DRIVE) && !reads(kotton_schemas::FIRST_DRIVE_ID));
+    }
+
+    /// **The name of no drive and the name of a drive the asker does not hold are answered alike.** An
+    /// app that asks for a launch has both dropped before anything is looked for, and the desk's ask on
+    /// a drive that is not there hands over nothing, as its ask for a file that is not there does.
+    #[tokio::test]
+    async fn an_unknown_drive_name_and_one_not_held_are_answered_alike() {
+        let tmp = a_person_with_files("trip-notes.md");
+        let db = grant_tables().await;
+        let host = LaunchHost { own: a_desk_drive(tmp.path()), ..a_host_of(tmp.path()) };
+        let asked = |drive: &str| vec![pair("drive", drive), pair("path", "/photos/trip-notes.md"), pair("theme", "light")];
+        let apps = |drive| guest_launch_args(None, asked(drive), false);
+        assert_eq!((apps("Desk"), apps("Nowhere")), (vec![pair("theme", "light")], vec![pair("theme", "light")]));
+        assert_eq!(guest_launch_args(None, asked("Desk"), true), asked("Desk"));
+
+        for (drive, path) in [("Nowhere", "/photos/trip-notes.md"), (OWN_DRIVE, "/photos/trip-notes.md"), ("Desk", "/photos/gone.md")] {
+            let mut args = vec![pair("drive", drive), pair("path", path)];
+            assert_eq!(hand_over_picked_file(&host, &db, tmp.path(), OWNER, EDITOR, &mut args).await, None, "{drive}");
+            assert!(args.is_empty(), "{args:?}");
+        }
+        assert!(grant_db::get_envelopes_for_app(&db, EDITOR).await.unwrap().is_empty());
     }
 
     /// A launch carrying no `path` mints nothing and changes nothing.
@@ -6444,7 +6628,7 @@ desc    = "The folder this editor reads and saves files in."
         let mut args = vec![("theme".to_owned(), "light".to_owned())];
 
         assert!(
-            hand_over_picked_file(&a_host(tmp.path(), true), &db, tmp.path(), OWNER, EDITOR, &mut args, Some(&SeededTree(tmp.path().to_path_buf())))
+            hand_over_picked_file(&a_host_of(tmp.path()), &db, tmp.path(), OWNER, EDITOR, &mut args)
                 .await
                 .is_none()
         );
@@ -6470,6 +6654,7 @@ desc    = "The folder this editor reads and saves files in."
             runner: tmp.join("no-runner-is-spawned"),
             shipped_apps: tmp.join("beside/apps"),
             tree: Some(Arc::new(SeededTree(tmp.to_path_buf()))),
+            own: None,
             keys_loaded: true,
             surfaces: Default::default(),
         };
@@ -6547,7 +6732,7 @@ desc    = "The folder this editor reads and saves files in."
         let (tmp, db) = the_editor_installed().await;
         let launch = |args| launch_for_the_person(tmp.path(), &db, EDITOR, args, Arc::new(EventBus::with_default_capacity()));
         let granted = |prepared: PreparedLaunch| match prepared {
-            PreparedLaunch::Run { input, .. } => serde_json::to_string(&input.envelopes).unwrap(),
+            PreparedLaunch::Run { held, .. } => serde_json::to_string(&held.at(grant_check::now()).collect::<Vec<_>>()).unwrap(),
             PreparedLaunch::Answered(_) => panic!("the editor has a body, so its launch is a runner"),
         };
 
@@ -6577,7 +6762,7 @@ desc    = "The folder this editor reads and saves files in."
             pair("path", "/photos/receipts.md"),
             pair("theme", "light"),
         ];
-        let handed = hand_over_picked_file(&a_host(tmp.path(), true), &db, tmp.path(), OWNER, EDITOR, &mut args, Some(&SeededTree(tmp.path().to_path_buf())))
+        let handed = hand_over_picked_file(&a_host_of(tmp.path()), &db, tmp.path(), OWNER, EDITOR, &mut args)
             .await;
         assert!(handed.is_none(), "{handed:?} was handed over");
         assert_eq!(args, vec![pair("theme", "light")], "a `path` stayed with no grant behind it");
@@ -6701,6 +6886,7 @@ desc    = "The folder this editor reads and saves files in."
             runner: tmp.path().join("no-runner-is-spawned"),
             shipped_apps: tmp.path().join("beside/apps"),
             tree: None,
+            own: None,
             keys_loaded: true,
             surfaces: Default::default(),
         };
@@ -6889,8 +7075,8 @@ desc    = "The folder this editor reads and saves files in."
     async fn a_runner_that_asks_for_a_transfer_at_every_input_is_served_at_the_persons_own() {
         use kotton_wire::ipc::types::{InputEventPayload as Input, PasteOrigin, PointerAction};
         use kotton_wire::runner::{RunnerOutsideAsk, RunnerTransfer, RunnerTransferAsk, RunnerTransferState as State};
-        let ask = RunnerTransferAsk::SavingOut { paths: vec!["/notes/a".to_owned()] };
-        let answer = RunnerOutput::InputHandled { patches: vec![], launches: vec![], raises: vec![], transfer: Some(ask), outside: Some(RunnerOutsideAsk { path: "/notes/a.pdf".to_owned() }) };
+        let ask = RunnerTransferAsk::SavingOut { drive: 0, paths: vec!["/notes/a".to_owned()] };
+        let answer = RunnerOutput::InputHandled { patches: vec![], launches: vec![], raises: vec![], transfer: Some(ask), outside: Some(RunnerOutsideAsk { drive: 0, path: "/notes/a.pdf".to_owned() }) };
         let answer = serde_json::to_string(&answer).unwrap();
         let db = Arc::new(SqlitePool::connect("sqlite::memory:").await.unwrap());
         let tmp = tempfile::tempdir().unwrap();
@@ -6921,7 +7107,7 @@ desc    = "The folder this editor reads and saves files in."
                 app_input_event(&host, Some(&db), tmp.path(), live, EDITOR.to_owned(), window, event, Some("ana".to_owned()), None);
             let (_, asks) = sent.await.unwrap();
             assert!(asks.outside.is_some(), "{what}: the app is told either way");
-            let [file] = &started.outside_status()[..] else { panic!("{what}: one file was asked for") };
+            let [file] = &started.outside_status(&PersonalReach::granting("ana", vec![]))[..] else { panic!("{what}: one file was asked for") };
             let refused = file.trouble.as_ref().is_some_and(|words| words.contains("only when you click or press a key"));
             assert_eq!(refused, !served, "{what}: {file:?}");
             assert!(asks.transfer.is_some_and(|transfer| transfer.raises_a_dialog() == served), "{what}");
@@ -7024,16 +7210,14 @@ desc    = "The folder this editor reads and saves files in."
         let heard = tmp.path().join("heard");
         let line = |output: &RunnerOutput| serde_json::to_string(output).unwrap();
         let verb = RunnerFileVerb::Read { path: "/a".into(), offset: 0, length: 1 };
-        let asks = line(&RunnerOutput::HostCall { call: RunnerHostCall::Files { verb } });
+        let asks = line(&RunnerOutput::HostCall { call: RunnerHostCall::Files { verb, drive: 0 } });
         let mut instance = an_instance_running(&format!(
             "echo '{asks}'; head -n 1 > '{}'; echo '{}'; exec sleep 600",
             heard.display(),
             line(&RunnerOutput::SurfaceErrorHandled)
         ));
-        instance.personal = Some(PersonalReach {
-            user_id: OWNER.to_owned(),
-            granted: kotton_schemas::CapabilitySet::new(vec![CapabilityGrant::vfs(CapabilityKind::Read, GrantDrive::first(), "/")]),
-        });
+        let grants = vec![CapabilityGrant::vfs(CapabilityKind::Read, GrantDrive::first(), "/")];
+        instance.personal = Some(PersonalReach::granting(OWNER, grants));
         let host = a_host_with(Some(Arc::new(TooMuch(MAX_RUNNER_STDIN))));
         let ended = drain_until_result(&mut instance, &host, None).await.expect("the op goes on");
         assert!(matches!(ended, RunnerOutput::SurfaceErrorHandled));
@@ -7088,8 +7272,7 @@ desc    = "The folder this editor reads and saves files in."
     /// `instance`, as one launched for a person.
     #[cfg(unix)]
     fn launched_for_ana(mut instance: LongLivedInstance) -> LongLivedInstance {
-        let granted = kotton_schemas::CapabilitySet::default();
-        instance.personal = Some(PersonalReach { user_id: "ana".to_owned(), granted });
+        instance.personal = Some(PersonalReach::granting("ana", vec![]));
         instance.started = Started::new(EDITOR, Some("ana"));
         instance
     }
@@ -7372,11 +7555,10 @@ desc    = "The folder this editor reads and saves files in."
     #[tokio::test]
     async fn a_taking_back_answers_after_the_file_call_under_way() {
         let verb = RunnerFileVerb::Read { path: "/a".to_owned(), offset: 0, length: 1 };
-        let asks = serde_json::to_string(&RunnerOutput::HostCall { call: RunnerHostCall::Files { verb } }).unwrap();
+        let asks = serde_json::to_string(&RunnerOutput::HostCall { call: RunnerHostCall::Files { verb, drive: 0 } }).unwrap();
         let mut instance = launched_for_ana(an_instance_running(&format!("echo '{asks}'; echo '{asks}'; exec sleep 600")));
         let grants = vec![CapabilityGrant::vfs(CapabilityKind::Read, GrantDrive::first(), "/")];
-        instance.personal =
-            Some(PersonalReach { user_id: "ana".to_owned(), granted: kotton_schemas::CapabilitySet::new(grants) });
+        instance.personal = Some(PersonalReach::granting("ana", grants));
         let live = Arc::new(LiveInstances::default());
         instance.started = live.start(&a_host_with(None), EDITOR, Some("ana"), 0).unwrap();
         let tree = Arc::new(Waits::default());
@@ -7407,6 +7589,7 @@ desc    = "The folder this editor reads and saves files in."
             runner: PathBuf::from("no-runner-is-spawned"),
             shipped_apps: PathBuf::from("no-app-ships"),
             tree,
+            own: None,
             keys_loaded: true,
             surfaces: Default::default(),
         }
@@ -7513,24 +7696,12 @@ desc    = "The folder this editor reads and saves files in."
         (rows, grants)
     }
 
-    /// What the ledger reaches when it is launched for the person, from what is recorded.
-    async fn reach_of_the_ledger(db: &Arc<SqlitePool>) -> PersonalReach {
+    /// What the ledger reaches when it is launched for the person at `base`, from what is recorded.
+    async fn reach_of_the_ledger(db: &Arc<SqlitePool>, base: &Path) -> PersonalReach {
         let envelopes = grant_db::get_envelopes_for_app(db, LEDGER).await.unwrap();
-        let run = RunnerInput {
-            manifest_toml: String::new(),
-            wasm_path: String::new(),
-            envelopes,
-            approved: approved_for(db, LEDGER).await.unwrap(),
-            revoked_ids: vec![],
-            trusted_issuers: vec![],
-            kel_keys: vec![],
-            own_device_key: None,
-            for_a_person: true,
-            occupant: false,
-            roots: None,
-            op: RunnerOp::Message { msg: String::new() },
-        };
-        PersonalReach::of(LEDGER, Some(OWNER), &run).unwrap()
+        let approved = approved_for(db, LEDGER).await.unwrap();
+        let (held, _) = what_it_holds(&a_host(base, true), db, base, Some(OWNER), LEDGER, approved, (envelopes, Default::default())).await;
+        PersonalReach::of(Some(OWNER), held).unwrap()
     }
 
     /// **An install for a person whose key does not read is refused, and writes nothing**: over no
@@ -7634,9 +7805,9 @@ desc    = "The folder this editor reads and saves files in."
         assert_eq!((rows.len(), rows[0].1.as_str()), (1, "2.0.0"));
         assert_eq!(std::fs::read(wasm_path_for(tmp.path(), LEDGER)).unwrap(), b"two");
         assert_eq!(grants.len(), 1, "the update's grant and no other: {grants:?}");
-        let reach = reach_of_the_ledger(&db).await;
-        assert!(reach.allows(&CapabilityKind::Read, "/journal/a.md"));
-        assert!(!reach.allows(&CapabilityKind::Read, "/notes/a.md"), "the update reaches what it was not approved for");
+        let reach = reach_of_the_ledger(&db, tmp.path()).await;
+        assert!(reach.allows(&CapabilityKind::Read, kotton_schemas::FIRST_DRIVE_ID, "/journal/a.md"));
+        assert!(!reach.allows(&CapabilityKind::Read, kotton_schemas::FIRST_DRIVE_ID, "/notes/a.md"), "the update reaches what it was not approved for");
     }
 
     /// **An update that stops part-way leaves an app that reaches nothing**: its row is not
@@ -7658,14 +7829,14 @@ desc    = "The folder this editor reads and saves files in."
         assert_eq!((rows.len(), rows[0].1.as_str(), rows[0].4.as_str()), (1, "1.0.0", ""), "no approval is recorded");
         assert_eq!(grants, vec![]);
         assert_eq!(ardb::get_bindings(&db, LEDGER).await.unwrap(), None);
-        let reach = reach_of_the_ledger(&db).await;
+        let reach = reach_of_the_ledger(&db, tmp.path()).await;
         for path in ["/notes/a.md", "/journal/a.md"] {
-            assert!(!reach.allows(&CapabilityKind::Read, path), "{path} is reached");
+            assert!(!reach.allows(&CapabilityKind::Read, kotton_schemas::FIRST_DRIVE_ID, path), "{path} is reached");
         }
 
         sqlx::query("DROP TRIGGER full").execute(db.as_ref()).await.unwrap();
         update().await.expect("the update asked for again");
-        assert!(reach_of_the_ledger(&db).await.allows(&CapabilityKind::Read, "/journal/a.md"));
+        assert!(reach_of_the_ledger(&db, tmp.path()).await.allows(&CapabilityKind::Read, kotton_schemas::FIRST_DRIVE_ID, "/journal/a.md"));
     }
 
     /// Register `at` as the ledger's bundle.
@@ -7870,8 +8041,9 @@ desc    = "The folder this editor reads and saves files in."
 
         let (sent, _) = sent_on_launch(tmp.path(), &db, LEDGER, Some(OWNER), true).await;
         assert_eq!(Path::new(&sent.wasm_path), dir.join("app.wasm"));
-        assert_eq!((said(sent.approved), sent.envelopes.len(), sent.occupant), (reads("/notes"), 1, false));
-        assert_eq!((sent.envelopes[0].app_id.as_deref(), sent.envelopes[0].expires_at), (Some(LEDGER), None));
+        assert_eq!((said(sent.held.clone()), sent.occupant), (reads("/notes"), false));
+        let envelope = grant_db::get_envelopes_for_app(&db, LEDGER).await.unwrap().remove(0);
+        assert_eq!((envelope.app_id.as_deref(), envelope.expires_at), (Some(LEDGER), None));
         assert_eq!(held().await, Some(reads("/notes")));
         let given = recorded(&db).await;
         assert_eq!((given.0.len(), given.1.len()), (0, 1), "one grant, and nothing installed");
@@ -7881,14 +8053,14 @@ desc    = "The folder this editor reads and saves files in."
         for at in ["/journal", "/diary"] {
             give_at(tmp.path(), &db, at, a_device()).await.expect("it is given");
             let (sent, _) = sent_on_launch(tmp.path(), &db, LEDGER, Some(OWNER), true).await;
-            assert_eq!((said(sent.approved), sent.envelopes.len()), (reads(at), 1));
+            assert_eq!(said(sent.held), reads(at));
             assert_eq!(held().await, Some(reads(at)));
 
             let envelope = grant_db::get_envelopes_for_app(&db, LEDGER).await.unwrap().remove(0);
             grant_db::revoke_envelope(&db, &envelope.id).await.unwrap();
             let before = recorded(&db).await;
             let (sent, _) = sent_on_launch(tmp.path(), &db, LEDGER, Some(OWNER), true).await;
-            assert!(sent.approved.is_empty() && sent.revoked_ids == [envelope.id], "{sent:?}");
+            assert!(sent.held.is_empty() && grant_db::is_revoked(&db, &envelope.id).await.unwrap(), "{sent:?}");
             assert_eq!((recorded(&db).await, held().await), (before, Some(vec![])), "what was taken back was given again");
         }
     }
@@ -7903,7 +8075,7 @@ desc    = "The folder this editor reads and saves files in."
         let envelope = grant_db::get_envelopes_for_app(&db, LEDGER).await.unwrap().remove(0);
         grant_db::revoke_envelope(&db, &envelope.id).await.unwrap();
         let (sent, _) = sent_on_launch(tmp.path(), &db, LEDGER, Some(OWNER), true).await;
-        assert!(sent.approved.is_empty() && sent.envelopes.len() == 1, "{sent:?}");
+        assert!(sent.held.is_empty(), "{sent:?}");
     }
 
     /// **What was taken back stays taken back whatever was installed under the id since**: given,
@@ -7913,8 +8085,9 @@ desc    = "The folder this editor reads and saves files in."
         let (tmp, db) = a_person_and_their_database().await;
         the_ledger_ships(tmp.path());
         let (sent, _) = sent_on_launch(tmp.path(), &db, LEDGER, Some(OWNER), true).await;
-        assert_eq!((sent.approved.len(), sent.envelopes.len()), (1, 1), "the first opening gives");
-        grant_db::revoke_envelope(&db, &sent.envelopes[0].id).await.unwrap();
+        assert_eq!(sent.held.len(), 1, "the first opening gives");
+        let envelope = grant_db::get_envelopes_for_app(&db, LEDGER).await.unwrap().remove(0);
+        grant_db::revoke_envelope(&db, &envelope.id).await.unwrap();
 
         std::fs::remove_dir_all(tmp.path().join("beside")).unwrap();
         install_at(tmp.path(), &db, ledger("1.0.0", b"one", None), b"one", "/notes").await.expect("installed");
@@ -7922,7 +8095,7 @@ desc    = "The folder this editor reads and saves files in."
         the_ledger_ships(tmp.path());
 
         let (sent, _) = sent_on_launch(tmp.path(), &db, LEDGER, Some(OWNER), true).await;
-        assert!(sent.approved.is_empty() && sent.envelopes.is_empty(), "{sent:?}");
+        assert!(sent.held.is_empty(), "{sent:?}");
         assert_eq!(recorded(&db).await, (vec![], vec![]), "what was taken back was given again");
     }
 
@@ -7938,13 +8111,91 @@ desc    = "The folder this editor reads and saves files in."
         let (tmp, db) = a_person_and_their_database().await;
         std::fs::write(the_ledger_ships(tmp.path()).join("manifest.toml"), asks_for_all_drives()).unwrap();
         let (sent, _) = sent_on_launch(tmp.path(), &db, LEDGER, Some(OWNER), true).await;
-        let held = kotton_schemas::CapabilitySet::new(sent.envelopes[0].grants.clone());
+        let held = kotton_schemas::CapabilitySet::new(sent.held);
         let later = CapabilityTarget::Vfs { drive: GrantDrive::One("made-later".into()), path: "/a".into() };
         assert!(held.allows(&CapabilityKind::Read, &later) && !held.allows(&CapabilityKind::Write, &later), "{held:?}");
 
-        grant_db::revoke_envelope(&db, &sent.envelopes[0].id).await.unwrap();
+        let envelope = grant_db::get_envelopes_for_app(&db, LEDGER).await.unwrap().remove(0);
+        grant_db::revoke_envelope(&db, &envelope.id).await.unwrap();
         let (sent, _) = sent_on_launch(tmp.path(), &db, LEDGER, Some(OWNER), true).await;
-        assert!(sent.approved.is_empty() && sent.envelopes.len() == 1, "what was taken back was given again: {sent:?}");
+        assert!(sent.held.is_empty(), "what was taken back was given again: {sent:?}");
+    }
+
+    /// **No drive's id is in what a runner is sent, or in what any call of its is answered**: the
+    /// bytes are searched. The app holds every drive, one of the device's own among them.
+    #[tokio::test]
+    async fn no_frame_and_no_runner_input_carries_a_drive_id() {
+        let (tmp, db) = a_person_and_their_database().await;
+        a_chain_for_the_person(tmp.path());
+        std::fs::write(the_ledger_ships(tmp.path()).join("manifest.toml"), asks_for_all_drives()).unwrap();
+        // The first drive's id is a word, so it is looked for as the grant spells it.
+        let names_one = |bytes: &str| bytes.contains(OWN_DRIVE) || bytes.contains("\"first\"") || bytes.contains("envelope");
+        let (sent, _) = sent_on_launch(tmp.path(), &db, LEDGER, Some(OWNER), true).await;
+        let held = serde_json::to_string(&sent.held).unwrap();
+        assert!(held.contains("\"all\""), "the premise: it holds every drive: {held}");
+        let input = serde_json::to_string(&*sent).unwrap();
+        assert!(!names_one(&input) && !input.contains("\"all\""), "{input}");
+
+        let grants = [CapabilityKind::Read, CapabilityKind::Write]
+            .into_iter()
+            .flat_map(|kind| [GrantDrive::first(), GrantDrive::One(OWN_DRIVE.into())].map(|drive| CapabilityGrant::vfs(kind.clone(), drive, "/")));
+        let reach = PersonalReach::of(Some(OWNER), grants.collect::<Vec<_>>().into()).unwrap();
+        let host = LaunchHost { own: a_desk_drive(tmp.path()), ..a_host_of(tmp.path()) };
+        let drives = reach.drives(&host.drives(OWNER));
+        assert_eq!(drives.iter().map(|drive| drive.number).collect::<Vec<_>>(), [0, 1]);
+        let mut replies = vec![RunnerHostReply::FileDrives { drives }];
+        let started = Started::new(LEDGER, Some(OWNER));
+        for drive in [0, 1, 2] {
+            let kind = RunnerFileVerb::Kind { path: "/photos".into() };
+            for verb in [RunnerFileVerb::Drive, kind, RunnerFileVerb::CloseOutside { path: "/photos/a".into() }] {
+                replies.push(service_files_call(verb, drive, Some(&reach), &FilesAt { host: &host, started: &started }).await.unwrap());
+            }
+        }
+        for reply in replies {
+            let frame = runner_frame(&RunnerMessage { op: RunnerOp::HostReply { reply } }).unwrap().unwrap();
+            let frame = String::from_utf8(frame).unwrap();
+            assert!(!names_one(&frame), "{frame}");
+        }
+    }
+
+    /// **An app is told when its drives change**, in one constant line: one made or removed where it
+    /// holds something there, and what one is where it holds the whole. An app that holds nothing there,
+    /// and another person's, are told nothing.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_app_is_told_when_its_drives_change() {
+        use DriveChange::{Facts, Is};
+        let tmp = tempfile::tempdir().unwrap();
+        let done = serde_json::to_string(&RunnerOutput::MessageHandled { patches: vec![], launches: vec![], raises: vec![] }).unwrap();
+        let on = |drive, path| CapabilityGrant::vfs(CapabilityKind::Read, drive, path);
+        let own = || GrantDrive::One(OWN_DRIVE.into());
+        for (n, (person, grant, change, told)) in [
+            ("ana", on(GrantDrive::All, "/"), Is, true),
+            ("ana", on(GrantDrive::All, "/"), Facts, true),
+            ("ana", on(own(), "/"), Facts, true),
+            ("ana", on(own(), "/notes"), Is, true),
+            ("ana", on(own(), "/notes"), Facts, false),
+            ("ana", on(GrantDrive::first(), "/"), Is, false),
+            ("ben", on(GrantDrive::All, "/"), Is, false),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let heard = tmp.path().join(n.to_string());
+            let mut instance = an_instance_running(&format!("head -n 1 > '{}'; echo '{done}'; exec sleep 600", heard.display()));
+            instance.personal = Some(PersonalReach::granting(person, vec![grant]));
+            let live = Arc::new(LiveInstances::default());
+            live.lock().await.insert(EDITOR.to_owned(), instance);
+            app_drives_changed(&a_host_with(None), &live, "ana", OWN_DRIVE, change, None).await;
+            let heard = std::fs::read_to_string(&heard).unwrap_or_default();
+            if !told {
+                assert_eq!(heard, "", "case {n}");
+                continue;
+            }
+            let RunnerOp::Message { msg } = serde_json::from_str::<RunnerMessage>(&heard).unwrap().op else { panic!("{heard}") };
+            assert_eq!(msg, r#"{"kind":"kotton:drives-changed","body":null}"#, "case {n}");
+            assert!(live.lock().await.contains_key(EDITOR), "it goes on");
+        }
     }
 
     /// **An app a person installs is offered one drive**, the first of theirs, and holds the one
@@ -7983,8 +8234,33 @@ desc    = "The folder this editor reads and saves files in."
         let installed = install_at(tmp.path(), &db, ledger("1.0.0", b"one", None), b"one", "/notes").await.expect("installed");
         let UserResponse::AppInstalled { capabilities, .. } = installed else { panic!("{installed:?}") };
         assert_eq!(capabilities, ["vfs.read:first:/notes"], "the receipt, on this device, reads back as the grant");
-        let listed = ardb::list_apps(&db).await.unwrap();
+        let listed = ardb::list_apps(&db, &[first_drive()]).await.unwrap();
         assert_eq!(listed[0].capabilities, ["vfs.read:personal:/notes"]);
+    }
+
+    /// **A list of apps says each drive by the name it has now**, for an app and for a bundle: a
+    /// drive renamed since is said by its new name, and one no longer held by no name and no id.
+    #[tokio::test]
+    async fn a_list_of_apps_says_a_drive_by_the_name_it_has_now() {
+        let (_tmp, db) = a_person_and_their_database().await;
+        let read = CapabilityGrant::vfs(CapabilityKind::Read, GrantDrive::One("d2-its-id".into()), "/trips");
+        let approved = serde_json::to_string(&[&read]).unwrap();
+        let spelled = serde_json::to_string(&[read.display_string()]).unwrap();
+        ardb::insert_app(&db, LEDGER, "Ledger", "1", "[]", "/x", "t", "", &approved, None).await.unwrap();
+        ardb::insert_bundle_app(&db, "com.example.bundle", "Bundle", "1", &spelled, "/b", "t", false).await.unwrap();
+        for (names, said) in [
+            (vec!["Photos"], "vfs.read:Photos:/trips"),
+            (vec!["Travels"], "vfs.read:Travels:/trips"),
+            (vec![], "vfs.read:a drive with no name here:/trips"),
+        ] {
+            let own = names.iter().map(|name| NamedDrive { id: "d2-its-id".into(), name: (*name).into() });
+            let drives: Vec<_> = [first_drive()].into_iter().chain(own).collect();
+            let UserResponse::AppList { apps } = app_list(&db, &drives, &Default::default()).await.unwrap() else { panic!() };
+            assert_eq!(apps.len(), 2);
+            for app in apps {
+                assert_eq!(app.capabilities, [said], "{}", app.app_id);
+            }
+        }
     }
 
     /// **A manifest that names a path twice asks for it once.**
@@ -7997,34 +8273,24 @@ desc    = "The folder this editor reads and saves files in."
         );
         std::fs::write(the_ledger_ships(tmp.path()).join("manifest.toml"), twice).unwrap();
         let (sent, _) = sent_on_launch(tmp.path(), &db, LEDGER, Some(OWNER), true).await;
-        assert_eq!(sent.envelopes[0].grants.len(), 1, "{sent:?}");
+        assert_eq!(sent.held.len(), 1, "{sent:?}");
     }
 
-    /// **What an app holds of one drive reaches no other's files.** The tree a frame is answered
-    /// from is the first drive's.
+    /// **What an app holds of one drive reaches no other's files**, and what it holds of every drive
+    /// reaches each.
     #[test]
     fn a_grant_to_another_drive_reaches_nothing_in_the_first() {
-        let reach = |drive: GrantDrive| {
-            let run = RunnerInput {
-                manifest_toml: String::new(),
-                wasm_path: String::new(),
-                envelopes: vec![],
-                approved: vec![CapabilityGrant::vfs(CapabilityKind::Read, drive, "/")],
-                revoked_ids: vec![],
-                trusted_issuers: vec![],
-                kel_keys: vec![],
-                own_device_key: None,
-                for_a_person: true,
-                occupant: false,
-                roots: None,
-                op: RunnerOp::Message { msg: String::new() },
-            };
-            let reach = PersonalReach::of(LEDGER, Some(OWNER), &run).unwrap();
-            (reach.allows(&CapabilityKind::Read, "/notes"), reach.is_granted_itself("/"))
+        let reach = |held: GrantDrive, drive: &str| {
+            let reach = PersonalReach::granting(OWNER, vec![CapabilityGrant::vfs(CapabilityKind::Read, held, "/")]);
+            (reach.allows(&CapabilityKind::Read, drive, "/notes"), reach.is_granted_itself(drive, "/"), reach.longest_path(drive) > MAX_FILE_PATH)
         };
-        assert_eq!(reach(GrantDrive::first()), (true, true));
-        assert_eq!(reach(GrantDrive::All), (true, true));
-        assert_eq!(reach(GrantDrive::One("d2".into())), (false, false));
+        let first = kotton_schemas::FIRST_DRIVE_ID;
+        assert_eq!(reach(GrantDrive::first(), first), (true, true, true));
+        assert_eq!(reach(GrantDrive::first(), "d2"), (false, false, false));
+        assert_eq!(reach(GrantDrive::One("d2".into()), first), (false, false, false));
+        for drive in [first, "d2"] {
+            assert_eq!(reach(GrantDrive::All, drive), (true, true, true));
+        }
     }
 
     /// **An app whose stored grant names no drive does not open, and is told why**, whatever its
@@ -8136,13 +8402,13 @@ desc    = "The folder this editor reads and saves files in."
             assert_eq!(recorded(&db).await, (vec![], vec![]), "an app's ask gave something");
             assert!(!ardb::shipped_was_given(&db, LEDGER).await.unwrap(), "an app's ask counted as the first");
             let (sent, _) = sent_on_an_ask(tmp.path(), &db, LEDGER, Some(OWNER), true, AskedBy::App(&app)).await;
-            assert!(sent.approved.is_empty() && sent.envelopes.is_empty(), "{sent:?}");
+            assert!(sent.held.is_empty(), "{sent:?}");
 
             let _no_runner = ask_for(LEDGER, &host, at, &live, vec![], OWNER, the_person).await;
             let given = recorded(&db).await;
             assert_eq!(given.1.len(), 1, "the person's ask gave nothing");
             let (sent, _) = sent_on_an_ask(tmp.path(), &db, LEDGER, Some(OWNER), true, AskedBy::App(&app)).await;
-            assert_eq!((sent.approved.len(), sent.envelopes.len()), (1, 1), "it opens with what it holds");
+            assert_eq!(sent.held.len(), 1, "it opens with what it holds");
             assert_eq!(recorded(&db).await, given);
         }
     }
@@ -8222,7 +8488,7 @@ desc    = "The folder this editor reads and saves files in."
         }
         sqlx::query("DROP TRIGGER stuck").execute(db.as_ref()).await.unwrap();
         let (sent, _) = sent_on_launch(tmp.path(), &db, LEDGER, Some(OWNER), true).await;
-        assert_eq!((sent.approved.len(), sent.envelopes.len()), (1, 1), "a refused opening counted as the first");
+        assert_eq!(sent.held.len(), 1, "a refused opening counted as the first");
     }
 
     /// **Opening gives nothing to an app a person installed, and nothing for a person whose keys
@@ -8234,7 +8500,7 @@ desc    = "The folder this editor reads and saves files in."
         let none = open.of(OWNER);
         the_ledger_ships(tmp.path());
         let (sent, _) = sent_on_launch(tmp.path(), &db, LEDGER, Some(OWNER), false).await;
-        assert!(sent.approved.is_empty() && sent.envelopes.is_empty() && !sent.for_a_person, "{sent:?}");
+        assert!(sent.held.is_empty() && !sent.for_a_person, "{sent:?}");
         assert_eq!(recorded(&db).await, (vec![], vec![]));
 
         std::fs::remove_dir_all(tmp.path().join("beside")).unwrap();
@@ -8243,7 +8509,7 @@ desc    = "The folder this editor reads and saves files in."
         app_install(&none, &db, tmp.path(), &beside, OWNER, manifest, b"one".to_vec(), None, nothing).await.expect("installed");
         let before = recorded(&db).await;
         let (sent, _) = sent_on_launch(tmp.path(), &db, LEDGER, Some(OWNER), true).await;
-        assert!(sent.approved.is_empty() && sent.envelopes.iter().all(|e| e.grants.is_empty()), "{sent:?}");
+        assert!(sent.held.is_empty(), "{sent:?}");
         assert_eq!(recorded(&db).await, before, "opening an installed app gave it something");
     }
 
@@ -8330,9 +8596,9 @@ desc    = "The folder this editor reads and saves files in."
         uninstall(&db, tmp.path()).await.expect("uninstalled");
         let (sent, _) = sent_on_launch(tmp.path(), &db, LEDGER, Some(OWNER), true).await;
         assert_eq!(PathBuf::from(&sent.wasm_path), dir.join("app.wasm"));
-        let held: Vec<_> = sent.approved.iter().map(|g| g.display_string()).collect();
+        let held: Vec<_> = sent.held.iter().map(|g| g.display_string()).collect();
         let asks = CapabilityGrant::vfs(CapabilityKind::Read, GrantDrive::first(), "/notes").display_string();
-        assert_eq!((held, sent.envelopes.len()), (vec![asks], 1), "the installed one's grants outlived it");
+        assert_eq!(held, [asks], "the installed one's grants outlived it");
         let before = recorded(&db).await;
 
         let app = install_at(tmp.path(), &db, manifest, b"installed", "/notes").await.unwrap_err();
@@ -8611,12 +8877,7 @@ mod unconfinable_runner_tests {
         let input = RunnerInput {
             manifest_toml: String::new(),
             wasm_path: dir.path().join("app.wasm").to_string_lossy().into_owned(),
-            envelopes: vec![],
-            approved: vec![],
-            revoked_ids: vec![],
-            trusted_issuers: vec![],
-            kel_keys: vec![],
-            own_device_key: None,
+            given: Default::default(),
             for_a_person: false,
             occupant: false,
             roots: None,
@@ -8651,8 +8912,10 @@ mod files_call_tests {
         runner_frame, service_files_call, PersonalReach, PersonalTree, MAX_FILE_LISTING, MAX_FILE_PATH, MAX_FILE_READ,
     };
     use kotton_schemas::{CapabilityGrant, CapabilityKind, GrantDrive};
+    use crate::daemon::apps::FilesOf;
+    use crate::daemon::grant_check::{self, Grants};
     use kotton_wire::runner::{
-        RunnerDeletedEntry, RunnerDirEntry, RunnerFileVerb, RunnerHostReply, RunnerInput, RunnerMessage, RunnerOp, RunnerPathKind,
+        RunnerDeletedEntry, RunnerDirEntry, RunnerFileVerb, RunnerHostReply, RunnerDriveFacts, RunnerMessage, RunnerOp, RunnerPathKind,
         RunnerPutBackAsk,
     };
     use kotton_wire::GrantEnvelope;
@@ -8725,51 +8988,48 @@ mod files_call_tests {
         }
     }
 
-    fn input(approved: Vec<CapabilityGrant>, envelopes: Vec<GrantEnvelope>) -> RunnerInput {
-        RunnerInput {
-            manifest_toml: String::new(),
-            wasm_path: String::new(),
-            envelopes,
-            approved,
-            revoked_ids: vec![],
-            trusted_issuers: vec![],
-            kel_keys: vec![],
-            own_device_key: None,
-            for_a_person: true,
-            occupant: false,
-            roots: None,
-            op: RunnerOp::Message { msg: String::new() },
+    /// What an app granted `grants` reaches.
+    fn granted(grants: Vec<CapabilityGrant>) -> PersonalReach {
+        PersonalReach::granting("owner", grants)
+    }
+
+    /// The person's drives: the first, and [`OWN`].
+    struct Drives(Arc<Spy>, Arc<Spy>);
+
+    /// The id of the drive beside the first.
+    const OWN: &str = "own-drive";
+
+    #[async_trait::async_trait]
+    impl FilesOf for Drives {
+        fn tree(&self, _: &str, drive: &str) -> Option<Arc<dyn PersonalTree>> {
+            match drive {
+                kotton_schemas::FIRST_DRIVE_ID => Some(Arc::clone(&self.0) as _),
+                OWN => Some(Arc::clone(&self.1) as _),
+                _ => None,
+            }
+        }
+        async fn facts(&self, _: &str, drive: &str) -> Option<RunnerDriveFacts> {
+            let name = if drive == OWN { "Desk" } else { "personal" };
+            Some(RunnerDriveFacts { name: name.into(), kept_by: kotton_wire::runner::RunnerKeeperKind::ThisDevice, keeper: None, copies: 1 })
+        }
+        fn done_outside(&self, _: &str, _: &str) -> bool {
+            false
         }
     }
 
-    fn envelope(id: &str, app: Option<&str>, grants: Vec<CapabilityGrant>) -> GrantEnvelope {
-        GrantEnvelope {
-            id: id.to_string(),
-            issuer_did: kotton_wire::did::Did::parse("did:key:z6MkIssuer").unwrap(),
-            subject_did: kotton_wire::did::Did::parse("did:key:z6MkIssuer").unwrap(),
-            node_did: None,
-            grants,
-            issued_at: 0,
-            expires_at: None,
-            app_id: app.map(str::to_string),
-            issuer_signature: String::new(),
-            log_event: None,
-        }
-    }
-
+    /// Ask `verb` of the first drive, whose tree is `spy`.
     async fn ask(
         verb: RunnerFileVerb,
         reach: Option<&PersonalReach>,
         spy: &Arc<Spy>,
     ) -> std::io::Result<RunnerHostReply> {
-        let tree = Arc::clone(spy) as Arc<dyn PersonalTree>;
-        service_files_call(verb, reach, &move |_| Some(Arc::clone(&tree)), &|_| false).await
+        service_files_call(verb, 0, reach, &Drives(Arc::clone(spy), Arc::default())).await
     }
 
     /// What an app granted reading and writing on `path` reaches.
     fn both(path: &str) -> PersonalReach {
         let grants = [CapabilityKind::Read, CapabilityKind::Write].map(|kind| CapabilityGrant::vfs(kind, GrantDrive::first(), path));
-        PersonalReach::of(APP, Some("owner"), &input(grants.into(), vec![])).unwrap()
+        granted(grants.into())
     }
 
     /// `answer` is a refusal that names `cap`.
@@ -8930,18 +9190,10 @@ mod files_call_tests {
     /// answered `permission denied` without the store hearing of it.
     #[tokio::test]
     async fn a_files_call_reaches_the_tree_only_inside_the_instances_grant() {
-        let reach = PersonalReach::of(
-            APP,
-            Some("owner"),
-            &input(
-                vec![
+        let reach = granted(vec![
                     CapabilityGrant::vfs(CapabilityKind::Read, GrantDrive::first(), "/documents"),
                     CapabilityGrant::vfs(CapabilityKind::Write, GrantDrive::first(), "/documents"),
-                ],
-                vec![],
-            ),
-        )
-        .expect("an instance launched for a person has a reach");
+                ]);
         let spy = Arc::new(Spy::default());
 
         let wrote = ask(
@@ -8991,12 +9243,7 @@ mod files_call_tests {
     /// that stays inside is handed on canonicalised.
     #[tokio::test]
     async fn a_folder_is_made_only_inside_the_instances_grant() {
-        let reach = PersonalReach::of(
-            APP,
-            Some("owner"),
-            &input(vec![CapabilityGrant::vfs(CapabilityKind::Write, GrantDrive::first(), "/documents")], vec![]),
-        )
-        .unwrap();
+        let reach = granted(vec![CapabilityGrant::vfs(CapabilityKind::Write, GrantDrive::first(), "/documents")]);
         let spy = Arc::new(Spy::default());
         let made = ask(
             RunnerFileVerb::CreateDir { path: "/documents/./trip/../trip".into() },
@@ -9059,17 +9306,13 @@ mod files_call_tests {
     }
 
     /// A file that is not open outside is closed by nobody, and one the grant does not cover is refused
-    /// first, in other words. How the files asked for stand is no question for the tree.
+    /// first, in other words.
     #[tokio::test]
     async fn a_file_that_is_not_open_outside_is_not_closed() {
         let spy = Arc::new(Spy::default());
         for (path, why) in [("/documents/a.pdf", "not open outside"), ("/documents/../photos/a.pdf", "permission denied: ")] {
             let answer = ask(RunnerFileVerb::CloseOutside { path: path.into() }, Some(&both("/documents")), &spy).await.unwrap();
             assert!(matches!(&answer, RunnerHostReply::FileFailed { message } if message.starts_with(why)), "{answer:?}");
-        }
-        for verb in [RunnerFileVerb::OutsideStatus, RunnerFileVerb::OutsideCutShort] {
-            assert!(ask(verb.clone(), Some(&both("/")), &spy).await.is_err());
-            assert!(ask(verb, None, &spy).await.is_err());
         }
         assert!(spy.asked.lock().unwrap().is_empty(), "the tree was asked");
     }
@@ -9078,12 +9321,7 @@ mod files_call_tests {
     /// a write or delete through it is refused before the tree hears of it.
     #[tokio::test]
     async fn a_read_grant_does_not_write() {
-        let reach = PersonalReach::of(
-            APP,
-            Some("owner"),
-            &input(vec![CapabilityGrant::vfs(CapabilityKind::Read, GrantDrive::first(), "/")], vec![]),
-        )
-        .unwrap();
+        let reach = granted(vec![CapabilityGrant::vfs(CapabilityKind::Read, GrantDrive::first(), "/")]);
         let spy = Arc::new(Spy::default());
         let listed = ask(RunnerFileVerb::List { path: "/".into(), after: None, limit: 9 }, Some(&reach), &spy).await.unwrap();
         assert_eq!(listed, RunnerHostReply::FileEntries { entries: vec![], more: false });
@@ -9127,7 +9365,6 @@ mod files_call_tests {
     /// and the tree is not asked.
     #[tokio::test]
     async fn what_was_deleted_is_answered_for_a_grant_on_the_whole_tree_alone() {
-        let granted = |grants| PersonalReach::of(APP, Some("owner"), &input(grants, vec![])).unwrap();
         let on = |kind, path| CapabilityGrant::vfs(kind, GrantDrive::first(), path);
         let kept = || Arc::new(Spy { deleted: vec![deleted("del-1", "notes/a.md".into())], ..Spy::default() });
         for grants in [
@@ -9141,7 +9378,7 @@ mod files_call_tests {
             let reach = granted(grants.clone());
             for verb in of_what_was_deleted() {
                 let lists = matches!(verb, RunnerFileVerb::ListDeleted { .. });
-                if lists && reach.allows(&CapabilityKind::Read, "/") {
+                if lists && reach.allows(&CapabilityKind::Read, kotton_schemas::FIRST_DRIVE_ID, "/") {
                     let answer = ask(verb, Some(&reach), &kept()).await.unwrap();
                     assert!(matches!(answer, RunnerHostReply::FileDeleted { .. }), "{grants:?}: {answer:?}");
                     continue;
@@ -9242,27 +9479,31 @@ mod files_call_tests {
     /// nothing, and the approval is not consulted beside them.
     #[tokio::test]
     async fn the_reach_is_the_envelopes_this_app_holds_and_not_the_approval() {
-        let mut expired = envelope(
-            "expired",
-            Some(APP),
-            vec![CapabilityGrant::vfs(CapabilityKind::Read, GrantDrive::first(), "/old")],
-        );
-        expired.expires_at = Some(1);
-        let mut run = input(
-            vec![CapabilityGrant::vfs(CapabilityKind::Read, GrantDrive::first(), "/approved-only")],
-            vec![
-                envelope("mine", Some(APP), vec![CapabilityGrant::vfs(CapabilityKind::Read, GrantDrive::first(), "/notes")]),
-                envelope("theirs", Some("sh.kotton.other"), vec![CapabilityGrant::vfs(CapabilityKind::Read, GrantDrive::first(), "/photos")]),
-                envelope("unbound", None, vec![CapabilityGrant::vfs(CapabilityKind::Read, GrantDrive::first(), "/legacy")]),
-                envelope("revoked", Some(APP), vec![CapabilityGrant::vfs(CapabilityKind::Read, GrantDrive::first(), "/gone")]),
-                expired,
+        let key = ed25519_dalek::SigningKey::from_bytes(&[7; 32]);
+        let reads = |path| vec![CapabilityGrant::vfs(CapabilityKind::Read, GrantDrive::first(), path)];
+        let signed = |id, app: Option<&str>, path, expires_at| {
+            let mut envelope = grant_check::tests::envelope(&key, id, APP, reads(path));
+            (envelope.app_id, envelope.expires_at) = (app.map(str::to_string), expires_at);
+            grant_check::tests::sign(&mut envelope, &key);
+            envelope
+        };
+        let grants = Grants {
+            envelopes: vec![
+                signed("mine", Some(APP), "/notes", None),
+                signed("theirs", Some("sh.kotton.other"), "/photos", None),
+                signed("unbound", None, "/legacy", None),
+                signed("revoked", Some(APP), "/gone", None),
+                GrantEnvelope { issuer_signature: String::new(), ..signed("unsigned", Some(APP), "/unsigned", None) },
+                signed("expired", Some(APP), "/old", Some(1)),
             ],
-        );
-        run.revoked_ids = vec!["revoked".to_string()];
-        let reach = PersonalReach::of(APP, Some("owner"), &run).unwrap();
-        assert!(reach.allows(&CapabilityKind::Read, "/notes/a.md"));
-        for denied in ["/photos/a", "/legacy/a", "/gone/a", "/old/a", "/approved-only/a"] {
-            assert!(!reach.allows(&CapabilityKind::Read, denied), "{denied} was reachable");
+            approved: kotton_schemas::CapabilitySet::new(reads("/approved-only")),
+            revoked_ids: ["revoked".to_string()].into(),
+            ..Default::default()
+        };
+        let reach = PersonalReach::of(Some("owner"), grants.held(APP, grant_check::now())).unwrap();
+        assert!(reach.allows(&CapabilityKind::Read, kotton_schemas::FIRST_DRIVE_ID, "/notes/a.md"));
+        for denied in ["/photos/a", "/legacy/a", "/gone/a", "/old/a", "/unsigned/a", "/approved-only/a"] {
+            assert!(!reach.allows(&CapabilityKind::Read, kotton_schemas::FIRST_DRIVE_ID, denied), "{denied} was reachable");
         }
     }
 
@@ -9283,12 +9524,7 @@ mod files_call_tests {
     #[tokio::test]
     async fn a_schema_grant_alone_reaches_no_file() {
         let nsid = kotton_schemas::SchemaId::from_static(kotton_common::namespace::NSID_GOVERNANCE_RECORD);
-        let reach = PersonalReach::of(
-            "sh.kotton.records",
-            Some("owner"),
-            &input(vec![CapabilityGrant::schema(CapabilityKind::Read, nsid)], vec![]),
-        )
-        .expect("an instance launched for a person has a reach");
+        let reach = granted(vec![CapabilityGrant::schema(CapabilityKind::Read, nsid)]);
         let spy = Arc::new(Spy::default());
         for verb in [
             RunnerFileVerb::List { path: "/".into(), after: None, limit: 9 },
@@ -9314,9 +9550,8 @@ mod files_call_tests {
     /// been asked for — and there is no person's tree to answer it from.
     #[tokio::test]
     async fn a_files_call_from_an_instance_for_nobody_is_a_fault() {
-        let mut nobody = input(vec![CapabilityGrant::vfs(CapabilityKind::Read, GrantDrive::first(), "/")], vec![]);
-        nobody.for_a_person = false;
-        assert!(PersonalReach::of(APP, None, &nobody).is_none());
+        let reads = vec![CapabilityGrant::vfs(CapabilityKind::Read, GrantDrive::first(), "/")];
+        assert!(PersonalReach::of(None, reads.into()).is_none());
         let spy = Arc::new(Spy::default());
         assert!(ask(RunnerFileVerb::Read { path: "/a".into(), offset: 0, length: 99 }, None, &spy).await.is_err());
         assert!(spy.asked.lock().unwrap().is_empty());
@@ -9325,15 +9560,71 @@ mod files_call_tests {
     /// **A person whose store is not open is told so**, not handed anything.
     #[tokio::test]
     async fn a_files_call_with_no_tree_open_is_answered_not_serviced() {
-        let reach = PersonalReach::of(
-            APP,
-            Some("owner"),
-            &input(vec![CapabilityGrant::vfs(CapabilityKind::Read, GrantDrive::first(), "/")], vec![]),
-        )
-        .unwrap();
-        let answer = service_files_call(RunnerFileVerb::Read { path: "/a".into(), offset: 0, length: 99 }, Some(&reach), &|_| None, &|_| false)
-            .await
-            .unwrap();
-        assert!(matches!(answer, RunnerHostReply::FileFailed { .. }), "{answer:?}");
+        let reach = granted(vec![CapabilityGrant::vfs(CapabilityKind::Read, GrantDrive::All, "/")]);
+        let gone = reach.number_of("gone");
+        let read = RunnerFileVerb::Read { path: "/a".into(), offset: 0, length: 99 };
+        let answer = service_files_call(read, gone, Some(&reach), &Drives(Arc::default(), Arc::default())).await.unwrap();
+        let RunnerHostReply::FileFailed { message } = answer else { panic!("{answer:?}") };
+        assert_eq!(message, "this person's files are not open on this device");
+    }
+
+    /// Every verb there is, asked of `path` where it names one.
+    fn every_verb(path: &str) -> Vec<RunnerFileVerb> {
+        let path = || path.to_owned();
+        let mut verbs = vec![
+            RunnerFileVerb::Read { path: path(), offset: 0, length: 9 },
+            RunnerFileVerb::Write { path: path(), data: vec![] },
+            RunnerFileVerb::Replace { path: path(), data: vec![] },
+            RunnerFileVerb::Delete { path: path() },
+            RunnerFileVerb::DeleteDir { path: path() },
+            RunnerFileVerb::CreateDir { path: path() },
+            RunnerFileVerb::List { path: path(), after: None, limit: 9 },
+            RunnerFileVerb::Kind { path: path() },
+            RunnerFileVerb::CloseOutside { path: path() },
+            RunnerFileVerb::Drive,
+        ];
+        verbs.extend(of_what_was_deleted());
+        verbs
+    }
+
+    /// **A number the instance was not told is refused, whatever it holds**, and so is one it was told
+    /// of a drive it holds nothing in. The tree of neither drive is asked.
+    #[tokio::test]
+    async fn a_frame_for_a_drive_the_instance_was_not_given_is_refused() {
+        let both_in = |drive: GrantDrive| {
+            granted([CapabilityKind::Read, CapabilityKind::Write].map(|kind| CapabilityGrant::vfs(kind, drive.clone(), "/")).into())
+        };
+        let (every, first) = (both_in(GrantDrive::All), both_in(GrantDrive::first()));
+        let told = first.number_of(OWN);
+        for (reach, number) in [(&every, 1), (&every, u32::MAX), (&first, told)] {
+            let drives = Drives(Arc::default(), Arc::default());
+            for verb in every_verb("/a") {
+                let answer = service_files_call(verb.clone(), number, Some(reach), &drives).await.unwrap();
+                let refused = matches!(&answer, RunnerHostReply::FileFailed { message } if message.starts_with("permission denied"));
+                assert!(refused, "{number} {verb:?}: {answer:?}");
+            }
+            assert!(drives.0.asked.lock().unwrap().is_empty() && drives.1.asked.lock().unwrap().is_empty());
+        }
+    }
+
+    /// **A verb acts on the drive it names and on no other**, and what a drive is, is told by a grant
+    /// on the whole of it alone.
+    #[tokio::test]
+    async fn a_verb_reaches_the_drive_it_names_alone() {
+        let every = granted([CapabilityKind::Read, CapabilityKind::Write].map(|kind| CapabilityGrant::vfs(kind, GrantDrive::All, "/")).into());
+        let own = every.number_of(OWN);
+        let drives = Drives(Arc::default(), Arc::default());
+        for verb in every_verb("/a") {
+            service_files_call(verb, own, Some(&every), &drives).await.unwrap();
+        }
+        assert!(drives.0.asked.lock().unwrap().is_empty() && !drives.1.asked.lock().unwrap().is_empty());
+
+        let facts = |answer| match answer {
+            RunnerHostReply::FileDrive { facts } => Some(facts.name),
+            _ => None,
+        };
+        assert_eq!(facts(service_files_call(RunnerFileVerb::Drive, own, Some(&every), &drives).await.unwrap()), Some("Desk".into()));
+        let answer = service_files_call(RunnerFileVerb::Drive, 0, Some(&both("/notes")), &drives).await.unwrap();
+        assert!(matches!(&answer, RunnerHostReply::FileFailed { message } if message.starts_with("permission denied")), "{answer:?}");
     }
 }

@@ -21,15 +21,10 @@ fn mock_runner() -> Command {
 /// Build a minimal [`RunnerInput`] with a Launch op.
 fn launch_input() -> RunnerInput {
     RunnerInput {
-        approved: Vec::new(),
         manifest_toml: "[app]\nid = \"sh.kotton.test\"\nname = \"Test\"\nversion = \"0.1.0\"\n"
             .to_string(),
         wasm_path: "/tmp/test.wasm".to_string(),
-        envelopes: vec![],
-        revoked_ids: vec![],
-        trusted_issuers: vec![],
-        kel_keys: vec![],
-        own_device_key: None,
+        given: Default::default(),
         for_a_person: false,
         // No roots: `kotton:app/roots` is the occupant's alone (RFC-0071 R11).
         roots: None,
@@ -48,15 +43,10 @@ fn launch_input() -> RunnerInput {
 /// Build a minimal [`RunnerInput`] with a Message op.
 fn message_input(msg: impl Into<String>) -> RunnerInput {
     RunnerInput {
-        approved: Vec::new(),
         manifest_toml: "[app]\nid = \"sh.kotton.test\"\nname = \"Test\"\nversion = \"0.1.0\"\n"
             .to_string(),
         wasm_path: "/tmp/test.wasm".to_string(),
-        envelopes: vec![],
-        revoked_ids: vec![],
-        trusted_issuers: vec![],
-        kel_keys: vec![],
-        own_device_key: None,
+        given: Default::default(),
         for_a_person: false,
         // No roots: `kotton:app/roots` is the occupant's alone (RFC-0071 R11).
         roots: None,

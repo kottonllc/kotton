@@ -84,6 +84,7 @@ fn measure_write(output: &mut RunnerOutput, most: usize) -> Result<(), ChannelEr
                     RunnerHostCall::Files {
                         verb:
                             RunnerFileVerb::Write { data, .. } | RunnerFileVerb::Replace { data, .. },
+                        ..
                     },
             } => Some(data),
             _ => None,
@@ -426,7 +427,7 @@ mod tests {
         let replace = |data| RunnerFileVerb::Replace { path: path(), data };
         let verbs = [0, 1, 2, 3, 4, 3000].map(|len| vec![0xff; len]);
         for verb in verbs.iter().cloned().map(write).chain(verbs.iter().cloned().map(replace)) {
-            let call = RunnerHostCall::Files { verb };
+            let call = RunnerHostCall::Files { verb, drive: 1 };
             let whole = encode(&RunnerOutput::HostCall { call: call.clone() }, WRITE_FRAME_MAX).unwrap();
             let mut output = RunnerOutput::HostCall { call: call.clone() };
             measure_write(&mut output, whole.len()).unwrap();
@@ -462,8 +463,8 @@ mod tests {
             patches: vec![patch; PATCHES.count],
             launches: vec![launch; LAUNCHES.count],
             raises: vec![surface; RAISES.count],
-            transfer: Some(RunnerTransferAsk::SavingOut { paths: vec![path; COPIES.count] }),
-            outside: Some(RunnerOutsideAsk { path: "\u{1}".repeat(2 * crate::limits::PATH_MAX) }),
+            transfer: Some(RunnerTransferAsk::SavingOut { drive: u32::MAX, paths: vec![path; COPIES.count] }),
+            outside: Some(RunnerOutsideAsk { drive: u32::MAX, path: "\u{1}".repeat(2 * crate::limits::PATH_MAX) }),
         })
         .unwrap();
         assert!(full.starts_with(br#"{"result":"input_handled""#));
@@ -495,7 +496,7 @@ mod tests {
         };
         let read = RunnerFileVerb::Read { path: "a".repeat(CALL_FRAME_MAX), offset: 0, length: 1 };
         for (verb, cap) in [(write, WRITE_FRAME_MAX), (read, CALL_FRAME_MAX)] {
-            let err = channel.round_trip(RunnerHostCall::Files { verb }).await.unwrap_err();
+            let err = channel.round_trip(RunnerHostCall::Files { verb, drive: 1 }).await.unwrap_err();
             assert!(err.starts_with("over the limit: ") && err.contains(&cap.to_string()), "{err}");
         }
         channel.round_trip(call()).await.unwrap();
@@ -578,12 +579,7 @@ mod tests {
         let init = RunnerInput {
             manifest_toml: "[app]".into(),
             wasm_path: "/tmp/app.wasm".into(),
-            envelopes: vec![],
-            approved: vec![],
-            revoked_ids: vec![],
-            trusted_issuers: vec![],
-            kel_keys: vec![],
-            own_device_key: None,
+            given: Default::default(),
             for_a_person: false,
             occupant: true,
             roots: None,

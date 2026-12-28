@@ -407,7 +407,7 @@ pub async fn follow(
     let listed = match ask(client, VaultPeerRequest::TenantDrives { user_id: user_id.to_string() }).await? {
         UserResponse::TenantDrivesResult { drives } => drives,
         UserResponse::Error { message } | UserResponse::NotPairedAs { message, .. } => return Err(io::Error::other(vault_answered(&message))),
-        other => return Err(io::Error::other(format!("the vault answered {} to TenantDrives", unasked(&other)))),
+        other => return Err(io::Error::other(format!("the storage answered {} to TenantDrives", unasked(&other)))),
     };
     let recorded: Vec<(String, String, Option<String>)> = record::all(db, user_id)
         .await?
@@ -449,7 +449,7 @@ async fn seal_with_id(store: &UserStore, user_id: &str, client: &KottonPeerObjec
             Ok(())
         }
         UserResponse::Error { message } | UserResponse::NotPairedAs { message, .. } => Err(io::Error::other(vault_answered(&message))),
-        other => Err(io::Error::other(format!("the vault answered {} to TenantDriveName", unasked(&other)))),
+        other => Err(io::Error::other(format!("the storage answered {} to TenantDriveName", unasked(&other)))),
     }
 }
 
@@ -501,21 +501,21 @@ fn read_listing(
 /// device's around it: the vault's text printed as data, to a bounded length
 /// ([`quoted_cut`]; how another node's text is printed).
 fn vault_answered(message: &str) -> String {
-    format!("the vault answered: {}", quoted_cut(message))
+    format!("the storage answered: {}", quoted_cut(message))
 }
 
 async fn ask(client: &KottonPeerObjectStorage, request: VaultPeerRequest) -> io::Result<UserResponse> {
     tokio::time::timeout(EACH_VAULT, client.send_to_vault(&request))
         .await
-        .map_err(|_| io::Error::other("the vault did not answer in time"))?
+        .map_err(|_| io::Error::other("the storage did not answer in time"))?
         .map_err(|e| io::Error::other(e.to_string()))
 }
 
 async fn dial(runtime: &DeviceRuntime, node: &PairedNode, user_id: &str) -> io::Result<KottonPeerObjectStorage> {
     tokio::time::timeout(EACH_VAULT, runtime.dialer().connect(node.clone(), user_id))
         .await
-        .map_err(|_| io::Error::other(format!("the vault '{}' did not answer in time", node.id)))?
-        .map_err(|e| io::Error::other(format!("the vault '{}' did not answer: {e}", node.id)))
+        .map_err(|_| io::Error::other(format!("the storage '{}' did not answer in time", node.id)))?
+        .map_err(|e| io::Error::other(format!("the storage '{}' did not answer: {e}", node.id)))
 }
 
 /// How often a lease this device holds is renewed while it holds it
@@ -618,7 +618,7 @@ async fn renew_lease(client: &KottonPeerObjectStorage, user_id: &str, holding: H
             Err(format!("{} holds it now, for {for_secs}s more", named_in(names, &device_did)))
         }
         UserResponse::Error { message } | UserResponse::NotPairedAs { message, .. } => Err(vault_answered(&message)),
-        other => Err(format!("the vault answered {}", unasked(&other))),
+        other => Err(format!("the storage answered {}", unasked(&other))),
     }
 }
 
@@ -658,8 +658,8 @@ impl Leased {
         match ask(&client, asked).await? {
             UserResponse::DriveHold { lease, .. } => Ok(Ok(Self::holding(client, names, user_id, holding, lease))),
             UserResponse::DriveHeld { device_did, for_secs } => Ok(Err(HeldBy { device_did, for_secs })),
-            UserResponse::Error { message } | UserResponse::NotPairedAs { message, .. } => Err(io::Error::other(format!("the vault '{}' gave no lease: {}", node.id, quoted_cut(&message)))),
-            other => Err(io::Error::other(format!("the vault '{}' answered {} to TenantDriveHold", node.id, unasked(&other)))),
+            UserResponse::Error { message } | UserResponse::NotPairedAs { message, .. } => Err(io::Error::other(format!("the storage '{}' gave no lease: {}", node.id, quoted_cut(&message)))),
+            other => Err(io::Error::other(format!("the storage '{}' answered {} to TenantDriveHold", node.id, unasked(&other)))),
         }
     }
 
@@ -769,7 +769,7 @@ async fn follow_every_vault(runtime: &DeviceRuntime, store: &UserStore, db: &Arc
         match followed {
             Ok(copies) => seen.copies.extend(copies),
             Err(e) => {
-                tracing::warn!(user_id, vault = %vault.node.id, error = %e, "a vault's drives were not listed");
+                tracing::warn!(user_id, vault = %vault.node.id, error = %e, "a storage's drives were not listed");
                 seen.unanswered.push(vault.node.id.clone());
             }
         }
@@ -1135,7 +1135,7 @@ async fn create_holding(
         .await?
         .into_iter()
         .find(|d| d.vault_key == vault.vault_key && d.tree == tree)
-        .ok_or_else(|| io::Error::other("the vault made the drive but did not list it"))?;
+        .ok_or_else(|| io::Error::other("the storage made the drive but did not list it"))?;
     // The device that creates a drive keeps it whole until told otherwise
     // (the protocol's storage model), and says so by a whole-keeper claim in
     // the drive — once a device keeps a tree of a made drive at all, which
@@ -1213,24 +1213,24 @@ async fn make_first_holding(
         .await?
         .into_iter()
         .find(|v| v.vault_key == *vault_key)
-        .ok_or_else(|| io::Error::other("the vault just enrolled is not recorded"))?;
+        .ok_or_else(|| io::Error::other("the storage just enrolled is not recorded"))?;
     let client = dial(runtime, &vault.node, user_id).await?;
     let drive = MadeDrive(rand::random());
     let tree = drive.tree();
     let sealed_name = SealedName { name: FIRST_DRIVE_NAME.to_string(), id: FIRST_DRIVE_ID.to_string() }.seal(store, &tree, true)?;
     match ask(&client, VaultPeerRequest::TenantDriveMake { user_id: user_id.to_string(), drive, sealed_name }).await? {
         UserResponse::DriveHold { lease, .. } => holds.keep(&Leased::holding(client.clone(), &device_names(runtime, store, user_id).await, user_id, Holding::Drive(drive), lease)),
-        UserResponse::Error { message } | UserResponse::NotPairedAs { message, .. } => return Err(io::Error::other(format!("the vault '{}' refused it: {}", vault.node.id, quoted_cut(&message)))),
-        other => return Err(io::Error::other(format!("the vault '{}' answered {}", vault.node.id, unasked(&other)))),
+        UserResponse::Error { message } | UserResponse::NotPairedAs { message, .. } => return Err(io::Error::other(format!("the storage '{}' refused it: {}", vault.node.id, quoted_cut(&message)))),
+        other => return Err(io::Error::other(format!("the storage '{}' answered {}", vault.node.id, unasked(&other)))),
     }
     follow(store, db, user_id, vault_key, &client).await?;
     let made = record::all(db, user_id)
         .await?
         .into_iter()
         .find(|d| d.vault_key == *vault_key && d.tree == tree)
-        .ok_or_else(|| io::Error::other("the vault made the drive but did not list it"))?;
+        .ok_or_else(|| io::Error::other("the storage made the drive but did not list it"))?;
     made_here(db, user_id, &made).await?;
-    tracing::info!(user_id, vault = %vault.node.id, "made the first drive at the first vault");
+    tracing::info!(user_id, vault = %vault.node.id, "made the first drive at the first storage");
     Ok(MadeFirst::Made)
 }
 
@@ -1395,7 +1395,7 @@ impl VaultEnd for PeerEnd {
                 Err(format!("{holder} holds the drive there, for {for_secs}s more"))
             }
             UserResponse::Error { message } | UserResponse::NotPairedAs { message, .. } => Err(vault_answered(&message)),
-            other => Err(format!("the vault answered {}", unasked(&other))),
+            other => Err(format!("the storage answered {}", unasked(&other))),
         }
     }
     async fn renew(&self) -> Result<(), String> {
@@ -1419,7 +1419,7 @@ impl VaultEnd for PeerEnd {
 /// best-effort: the vault's answer to the retire is the one that counts.
 pub async fn retire(end: &dyn VaultEnd, user_id: &str, drive: MadeDrive) -> Result<(), String> {
     if let Err(e) = end.renew().await {
-        tracing::debug!(user_id, error = %e, "a lease was not renewed before a retire; the vault decides");
+        tracing::debug!(user_id, error = %e, "a lease was not renewed before a retire; the storage decides");
     }
     let lease = end.lease();
     let ask = || end.tell(VaultPeerRequest::TenantDriveRetire { user_id: user_id.to_string(), drive, lease });
@@ -1487,7 +1487,7 @@ fn admit_listing(listed: Vec<(String, u64)>) -> (Vec<(StorageKey, u64)>, Vec<Not
         match StorageKey::parse(&key) {
             Ok(key) => admitted.push((key, size)),
             Err(not) => {
-                tracing::warn!("drive move: the vault the drive leaves listed a key: {}; nothing is read or written under it", refused_key(&not));
+                tracing::warn!("drive move: the storage the drive leaves listed a key: {}; nothing is read or written under it", refused_key(&not));
                 refused.push(not);
             }
         }
@@ -1576,13 +1576,13 @@ pub async fn carry_and_settle(
         // What the other vault lists is compared with what was sent, as it
         // spelled it: a key that was not sent, canonical or not, fails it.
         let mut wanted: Vec<(String, u64)> = wanted.into_iter().map(|(k, size)| (k.as_str().to_string(), size)).collect();
-        let mut landed = to.objects().await.map_err(|e| format!("the other vault could not list what it took: {e}"))?;
+        let mut landed = to.objects().await.map_err(|e| format!("the other storage could not list what it took: {e}"))?;
         wanted.sort();
         landed.sort();
         if wanted != landed {
             let missing = wanted.iter().filter(|w| !landed.contains(w)).count();
             return Err(format!(
-                "the other vault does not list {missing} of the {} objects at the size they were sent",
+                "the other storage does not list {missing} of the {} objects at the size they were sent",
                 wanted.len()
             ));
         }
@@ -1593,7 +1593,7 @@ pub async fn carry_and_settle(
         to.renew().await.map_err(|e| format!("this device's hold on the copy was lost: {e}"))?;
         to.tell(VaultPeerRequest::TenantDriveName { user_id: user_id.to_string(), drive: to_id, sealed_name: finished_name })
             .await
-            .map_err(|e| format!("the other vault did not name the drive: {e}"))
+            .map_err(|e| format!("the other storage did not name the drive: {e}"))
     }
     .await;
     let carried = if let Err(why) = carried {
@@ -1856,7 +1856,7 @@ async fn move_holding(
             Twice::OwnMoveElsewhere(to) => {
                 return refused(format!(
                     "drive move: this device's move of '{name}' to '{}' has not finished, and '{name}' is on both \
-                     vaults until it does: run `drive move {name} --to {}` first",
+                     storages until it does: run `drive move {name} --to {}` first",
                     label(&to),
                     label(&to)
                 ))
@@ -1936,7 +1936,7 @@ async fn move_holding(
             }
             let sizes = Seen { copies: vec![keep.clone()], unanswered: vec![] }.sizes();
             let moved = record::all(db, user_id).await?.into_iter().find(|d| d.vault_key == keep.vault_key && d.tree == keep.tree);
-            let moved = moved.ok_or_else(|| io::Error::other("the drive's copy at the vault was not recorded"))?;
+            let moved = moved.ok_or_else(|| io::Error::other("the drive's copy at the storage was not recorded"))?;
             let keys_refused = settled.refused.len();
             tracing::info!(user_id, to = %dest.node.id, keys_refused, "finished an interrupted drive move");
             let keys_refused = u32::try_from(keys_refused).unwrap_or(u32::MAX);
@@ -1948,7 +1948,7 @@ async fn move_holding(
         return refused(format!("drive move: '{name}' is kept under {}, which is no drive's tree", source.tree));
     };
     let Some(source_vault) = vaults.iter().find(|v| v.vault_key == source.vault_key).cloned() else {
-        return refused(format!("drive move: the vault '{name}' is on is not one this device reaches"));
+        return refused(format!("drive move: the storage '{name}' is on is not one this device reaches"));
     };
 
     // The drive is held where it is before it is listed, and to its retire
@@ -2061,7 +2061,7 @@ async fn move_holding(
     for (vault, end) in [(&source_vault, &from_end), (&dest, &to_end)] {
         match follow(store, db, user_id, &vault.vault_key, &end.0).await {
             Ok(copies) => sizes.extend(Seen { copies, unanswered: vec![] }.sizes()),
-            Err(e) => tracing::warn!(user_id, vault = %vault.node.id, error = %e, "a vault was not followed after a move"),
+            Err(e) => tracing::warn!(user_id, vault = %vault.node.id, error = %e, "a storage was not followed after a move"),
         }
     }
     refollow(runtime, store, db, user_id, &vaults, &retire_after, &dest).await;
@@ -2110,7 +2110,7 @@ async fn move_holding(
         .await?
         .into_iter()
         .find(|d| d.vault_key == dest.vault_key && d.tree == to_tree)
-        .ok_or_else(|| io::Error::other("the drive was moved but the vault it moved to did not list it"))?;
+        .ok_or_else(|| io::Error::other("the drive was moved but the storage it moved to did not list it"))?;
     tracing::info!(user_id, from = %src, to = %dst, keys_refused = not_carried.len(), "moved a drive");
     let keys_refused = u32::try_from(not_carried.len()).unwrap_or(u32::MAX);
     Ok(UserResponse::DriveMoved { drives: vec![describe(&moved, &sizes, &pins)], keys_refused })
@@ -2158,7 +2158,7 @@ async fn settle_copies(
             continue;
         };
         let Some(vault) = vaults.iter().find(|v| v.vault_key == copy.vault_key) else {
-            left.push(format!("a vault '{name}' is also on is not one this device reaches"));
+            left.push(format!("a storage '{name}' is also on is not one this device reaches"));
             continue;
         };
         let held = match Leased::take(runtime, &names, &vault.node, user_id, Holding::Drive(id)).await {
@@ -2222,7 +2222,7 @@ async fn refollow(
         let Some(vault) = vaults.iter().find(|v| v.vault_key == key) else { continue };
         if let Ok(client) = dial(runtime, &vault.node, user_id).await {
             if let Err(e) = follow(store, db, user_id, &key, &client).await {
-                tracing::warn!(user_id, vault = %vault.node.id, error = %e, "a vault was not followed after a move");
+                tracing::warn!(user_id, vault = %vault.node.id, error = %e, "a storage was not followed after a move");
             }
         }
     }
@@ -2260,21 +2260,21 @@ mod tests {
         assert_eq!(named_in(&names, &phone_did), "`my \\u{60}phone\\u{60}\\n`");
         let unnamed = kotton_crypto::ed25519::verifying_key(&ed25519_dalek::SigningKey::from_bytes(&[4; 32]));
         let unnamed = kotton_crypto::DidKeyMethod::from_public_key(&unnamed).to_string();
-        assert_eq!(named_in(&names, &unnamed), format!("a device the vault names `{unnamed}`"));
+        assert_eq!(named_in(&names, &unnamed), format!("a device the storage names `{unnamed}`"));
         let spelled = kotton_crypto::DidKeyMethod::spelled_otherwise(laptop.as_bytes()).to_string();
-        assert_eq!(named_in(&names, &spelled), format!("a device the vault names `{spelled}` (not a did:key)"));
+        assert_eq!(named_in(&names, &spelled), format!("a device the storage names `{spelled}` (not a did:key)"));
         let refused = kotton_crypto::DidKeyMethod::spelled_over(&[0; 32]).to_string();
-        assert_eq!(named_in(&names, &refused), format!("a device the vault names `{refused}` (not a did:key)"));
-        assert_eq!(named_in(&names, "not a did"), "a device the vault names `not a did` (not a did:key)");
+        assert_eq!(named_in(&names, &refused), format!("a device the storage names `{refused}` (not a did:key)"));
+        assert_eq!(named_in(&names, "not a did"), "a device the storage names `not a did` (not a did:key)");
         assert_eq!(
             named_in(&names, "did:key:z`x\nmore"),
-            "a device the vault names `did:key:z\\u{60}x\\nmore` (not a did:key)"
+            "a device the storage names `did:key:z\\u{60}x\\nmore` (not a did:key)"
         );
         let long = format!("did:key:z{}", "x".repeat(kotton_wire::note::MAX_SAID_CHARS));
         assert_eq!(
             named_in(&names, &long),
             format!(
-                "a device the vault names `did:key:z{}` (cut: 9 more characters) (not a did:key)",
+                "a device the storage names `did:key:z{}` (cut: 9 more characters) (not a did:key)",
                 "x".repeat(kotton_wire::note::MAX_SAID_CHARS - 9)
             )
         );
@@ -2349,10 +2349,10 @@ mod tests {
     #[tokio::test]
     async fn a_vaults_error_is_printed_as_data_and_to_the_bound() {
         for (verb, said) in each_said(UserResponse::Error { message: "no `drive`\nhere".to_string() }).await {
-            assert_eq!(said, "the vault answered: `no \\u{60}drive\\u{60}\\nhere`", "{verb}");
+            assert_eq!(said, "the storage answered: `no \\u{60}drive\\u{60}\\nhere`", "{verb}");
         }
         let long = "x".repeat(kotton_wire::note::MAX_SAID_CHARS + 5);
-        let want = format!("the vault answered: `{}` (cut: 5 more characters)", "x".repeat(kotton_wire::note::MAX_SAID_CHARS));
+        let want = format!("the storage answered: `{}` (cut: 5 more characters)", "x".repeat(kotton_wire::note::MAX_SAID_CHARS));
         for (verb, said) in each_said(UserResponse::Error { message: long }).await {
             assert_eq!(said, want, "{verb}");
         }
@@ -2365,10 +2365,10 @@ mod tests {
     async fn a_vaults_refusal_is_printed_as_data_and_to_the_bound() {
         use kotton_wire::ipc::NotPairedAsKind;
         let long = "x".repeat(kotton_wire::note::MAX_SAID_CHARS + 5);
-        let cut = format!("the vault answered: `{}` (cut: 5 more characters)", "x".repeat(kotton_wire::note::MAX_SAID_CHARS));
+        let cut = format!("the storage answered: `{}` (cut: 5 more characters)", "x".repeat(kotton_wire::note::MAX_SAID_CHARS));
         for kind in [NotPairedAsKind::AsAnother, NotPairedAsKind::Unsaid] {
             for (verb, said) in each_said(UserResponse::NotPairedAs { kind, message: "no `drive`\nhere".to_string() }).await {
-                assert_eq!(said, "the vault answered: `no \\u{60}drive\\u{60}\\nhere`", "{kind:?} {verb}");
+                assert_eq!(said, "the storage answered: `no \\u{60}drive\\u{60}\\nhere`", "{kind:?} {verb}");
             }
             for (verb, said) in each_said(UserResponse::NotPairedAs { kind, message: long.clone() }).await {
                 assert_eq!(said, cut, "{kind:?} {verb}");
@@ -2381,9 +2381,9 @@ mod tests {
     #[tokio::test]
     async fn an_answer_not_asked_for_is_said_by_its_name_alone() {
         let want = [
-            ("follow", "the vault answered `VaultFull` to TenantDrives"),
-            ("renew_lease", "the vault answered `VaultFull`"),
-            ("tell", "the vault answered `VaultFull`"),
+            ("follow", "the storage answered `VaultFull` to TenantDrives"),
+            ("renew_lease", "the storage answered `VaultFull`"),
+            ("tell", "the storage answered `VaultFull`"),
         ];
         let said = each_said(UserResponse::VaultFull { held: 17, quota: 9 }).await;
         assert_eq!(said, want.map(|(v, s)| (v, s.to_string())).to_vec());
@@ -2464,7 +2464,7 @@ mod tests {
                 self.retired_under.lock().unwrap().push(*lease);
             }
             match request {
-                VaultPeerRequest::TenantDriveRetire { .. } if self.refuse_retire.load(Ordering::SeqCst) => Err("the vault would not".into()),
+                VaultPeerRequest::TenantDriveRetire { .. } if self.refuse_retire.load(Ordering::SeqCst) => Err("the storage would not".into()),
                 VaultPeerRequest::TenantDriveRetire { .. } => {
                     self.objects.lock().unwrap().clear();
                     if self.lose_retire_answer.swap(false, Ordering::SeqCst) {

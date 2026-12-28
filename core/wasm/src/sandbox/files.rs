@@ -3,16 +3,16 @@
 
 use std::sync::Arc;
 
-use kotton_schemas::{is_one_name, to_object_key, CapabilityKind, CapabilityTarget, GrantDrive};
+use kotton_schemas::{is_one_name, to_object_key};
 use kotton_wire::runner::{
-    is_opened_outside, LeftOutReason as Why, RunnerOutsideAsk, RunnerOutsideFile, RunnerOutsideState,
+    is_opened_outside, LeftOutReason as Why, RunnerKeeperKind, RunnerOutsideAsk, RunnerOutsideFile, RunnerOutsideState,
     RunnerPathKind, RunnerPutBackAsk, RunnerTransferAsk, RunnerTransferState,
     TransferDirection as Direction, OUTSIDE_OPEN_MAX,
 };
 use wasmtime::component::Resource;
 
 use super::kotton::app::files::{
-    DeletedEntry, DirEntry, Host, HostDirectory, LeftOut, LeftOutReason, OutsideFile, OutsideState,
+    DeletedEntry, DirEntry, DriveFacts, Host, HostDirectory, KeeperKind, LeftOut, LeftOutReason, OutsideFile, OutsideState,
     PutBackAsk, Transfer, TransferDirection, TransferOutcome, TransferState,
 };
 use super::AppState;
@@ -22,7 +22,7 @@ use crate::limits::{
     READ_MAX,
 };
 
-/// A directory an app holds, made from a grant the host checked.
+/// A directory an app holds in one drive, made from a grant the daemon checked.
 ///
 /// The handle is the authority. An app's name for a file is resolved beneath the
 /// handle's root, so a handle on `/notes` cannot name anything beside it.
@@ -31,7 +31,10 @@ use crate::limits::{
 /// is a name two apps could join on. An app is told the label.
 pub struct DirHandle {
     port: Arc<dyn FilePort>,
-    /// Where the handle is rooted, absolute in the person's tree: `/notes`, or `/`.
+    /// The daemon's number for the drive, which means nothing outside this instance. No function
+    /// hands it to the app: a handle is the only name an app has for a drive.
+    drive: u32,
+    /// Where the handle is rooted, absolute in the drive's tree: `/notes`, or `/`.
     root: String,
     /// The one name this handle resolves, when what was granted is a file. The root is
     /// then the file's folder, which holds other files the grant does not cover.
@@ -41,7 +44,7 @@ pub struct DirHandle {
     writable: bool,
 }
 
-/// A file an app asked to have copied: its path in the person's tree, and the app's name for it.
+/// A file an app asked to have copied: its path in its drive's tree, and the app's name for it.
 struct Copy {
     path: String,
     name: String,
@@ -49,10 +52,10 @@ struct Copy {
 
 /// What an app asked for in one call.
 enum Asked {
-    /// Copies of these files, saved out.
-    Out(Vec<Copy>),
-    /// Files brought into this folder, absolute in the person's tree.
-    Into(String),
+    /// Copies of these files of the drive, saved out.
+    Out(u32, Vec<Copy>),
+    /// Files brought into this folder, absolute in the drive's tree.
+    Into(u32, String),
 }
 
 /// What an app has asked to have copied, out to the computer or in from it.
@@ -76,12 +79,12 @@ impl Copies {
         let asked = self.asked.take()?;
         self.sent.clear();
         Some(match asked {
-            Asked::Out(files) => {
+            Asked::Out(drive, files) => {
                 self.sent = files;
                 let paths = self.sent.iter().map(|copy| copy.path.clone()).collect();
-                RunnerTransferAsk::SavingOut { paths }
+                RunnerTransferAsk::SavingOut { drive, paths }
             }
-            Asked::Into(folder) => RunnerTransferAsk::BringingIn { folder },
+            Asked::Into(drive, folder) => RunnerTransferAsk::BringingIn { drive, folder },
         })
     }
 
@@ -99,6 +102,7 @@ impl Copies {
 struct Opened {
     /// What was granted that the app asked through ([`DirHandle::granted`]), which tells of it.
     through: String,
+    drive: u32,
     path: String,
     /// The app's name for it.
     name: String,
@@ -115,6 +119,13 @@ pub(super) struct Outside {
     sent: Vec<Opened>,
 }
 
+impl Opened {
+    /// Whether `file` is this one: one path in two drives is two files.
+    fn is(&self, file: &RunnerOutsideFile) -> bool {
+        (self.drive, &self.path) == (file.drive, &file.path)
+    }
+}
+
 impl Outside {
     pub(super) fn forget_the_ask(&mut self) {
         self.asked = None;
@@ -122,10 +133,10 @@ impl Outside {
 
     pub(super) fn take_the_ask(&mut self) -> Option<RunnerOutsideAsk> {
         let asked = self.asked.take()?;
-        let path = asked.path.clone();
-        self.sent.retain(|earlier| earlier.path != path);
+        let ask = RunnerOutsideAsk { drive: asked.drive, path: asked.path.clone() };
+        self.sent.retain(|earlier| (earlier.drive, &earlier.path) != (ask.drive, &ask.path));
         self.sent.push(asked);
-        Some(RunnerOutsideAsk { path })
+        Some(ask)
     }
 }
 
@@ -136,7 +147,7 @@ fn in_tree(path: &str) -> String {
 }
 
 impl DirHandle {
-    /// The path that was granted. It is what makes two handles one directory: an app that asks for
+    /// The path that was granted. With the drive it is what makes two handles one directory: an app that asks for
     /// its handles again is given others on the same grants.
     fn granted(&self) -> String {
         match &self.only {
@@ -145,7 +156,7 @@ impl DirHandle {
         }
     }
 
-    /// The path in the person's tree that `name` is, through this handle.
+    /// The path in the drive's tree that `name` is, through this handle.
     ///
     /// `..` is resolved in the name before the root is put before it, so a name that
     /// climbs is a name beneath the root and no other. A name over [`PATH_MAX`] is refused
@@ -189,24 +200,29 @@ impl DirHandle {
         self.resolve(name)
     }
 
-    /// Refuse unless this handle reads the person's whole tree. What was deleted from a folder
+    /// Whether what was granted is the whole of the drive.
+    fn is_whole(&self) -> bool {
+        self.root == "/" && self.only.is_none()
+    }
+
+    /// Refuse unless this handle reads the whole of its drive. What was deleted from a folder
     /// is no longer in it, so a handle on the folder does not reach it.
     fn to_list_deleted(&self) -> Result<(), String> {
-        if self.root == "/" && self.only.is_none() && self.readable {
+        if self.is_whole() && self.readable {
             return Ok(());
         }
         Err(format!(
-            "permission denied: '{}' is not all of the person's files, to read",
+            "permission denied: '{}' is not the whole of its drive, to read",
             self.label
         ))
     }
 
-    /// Refuse unless this handle reads and writes the person's whole tree, and `files` are no
+    /// Refuse unless this handle reads and writes the whole of its drive, and `files` are no
     /// more than one call may name.
     fn to_change_deleted(&self, files: usize) -> Result<(), String> {
         if self.to_list_deleted().is_err() || !self.writable {
             return Err(format!(
-                "permission denied: '{}' is not all of the person's files, to read and to write",
+                "permission denied: '{}' is not the whole of its drive, to read and to write",
                 self.label
             ));
         }
@@ -239,43 +255,29 @@ fn failed(verb: &str, name: &str, promised: &[&str], words: String) -> String {
 }
 
 impl AppState {
-    /// One handle for each path this app was granted, read from what granted it.
+    /// One handle for each drive and each path in it that this app was granted.
     ///
-    /// Each is put through the grant check for reading and for writing, and a path that
-    /// passes neither makes no handle.
+    /// The daemon is asked at each call, so a drive made since the app started is among them where
+    /// a grant reaches it. It answers what the grants that hold now give and names each drive by a
+    /// number of this instance's.
     async fn granted_vfs_roots(&mut self) -> Vec<DirHandle> {
         let Some(port) = &self.ports.files else {
             return Vec::new();
         };
-        let mut granted: Vec<String> = Vec::new();
-        for target in self.grants.targets() {
-            // The tree behind the port is the person's first drive, so a grant to another
-            // drive makes no handle on it.
-            if let CapabilityTarget::Vfs { drive, path } = target {
-                if !drive.covers(&GrantDrive::first()) {
-                    continue;
-                }
-                let path = in_tree(path);
-                if !granted.contains(&path) {
-                    granted.push(path);
-                }
-            }
-        }
+        let drives = port.drives().await.unwrap_or_else(|words| {
+            tracing::warn!(app_id = %self.app_id, %words, "the drives of an app were not answered");
+            Vec::new()
+        });
+        let granted = drives.into_iter().flat_map(|drive| drive.granted.into_iter().map(move |held| (drive.number, held)));
 
         let mut handles = Vec::new();
-        for path in granted {
-            let target = CapabilityTarget::Vfs { drive: GrantDrive::first(), path: path.clone() };
-            let readable = self.granted(&CapabilityKind::Read, &target);
-            let writable = self.granted(&CapabilityKind::Write, &target);
-            if let (Err(why), Err(_)) = (&readable, &writable) {
-                tracing::warn!(app_id = %self.app_id, %why, "a file grant that does not hold made no handle");
-                continue;
-            }
+        for (drive, held) in granted {
+            let path = in_tree(&held.path);
             // A grant names a path and not whether it is a folder or a file, so the store
             // is asked. The answer shapes the handle and widens nothing: with no answer it
             // is a directory rooted at the path that was granted.
             let is_file = matches!(
-                port.kind(path.clone()).await,
+                port.kind(drive, path.clone()).await,
                 Ok(Some(RunnerPathKind::File))
             );
             let (root, only) = match path.rsplit_once('/') {
@@ -287,14 +289,16 @@ impl AppState {
             };
             handles.push(DirHandle {
                 port: Arc::clone(port),
+                drive,
                 label: only.clone().unwrap_or_else(|| self.label_for(&path)),
                 root,
                 only,
-                readable: readable.is_ok(),
-                writable: writable.is_ok(),
+                readable: held.readable,
+                writable: held.writable,
             });
         }
-        // An app opened on a file is about that file, so its handle comes first.
+        // An app opened on a file is about that file, so its handle comes first. The rest stay in
+        // the order of their drives.
         handles.sort_by_key(|h| h.only.is_none());
         handles
     }
@@ -412,6 +416,30 @@ impl HostDirectory for AppState {
         self.directory(&this).is_ok_and(|h| h.writable)
     }
 
+    async fn drive(&mut self, this: Resource<DirHandle>) -> Option<DriveFacts> {
+        let handle = self.directory(&this).ok()?;
+        if !handle.is_whole() {
+            return None;
+        }
+        let facts = match handle.port.facts(handle.drive).await {
+            Ok(facts) => facts,
+            Err(words) => {
+                tracing::warn!(app_id = %self.app_id, %words, "what a drive is was not answered");
+                return None;
+            }
+        };
+        Some(DriveFacts {
+            name: facts.name,
+            kept_by: match facts.kept_by {
+                RunnerKeeperKind::ThisDevice => KeeperKind::ThisDevice,
+                RunnerKeeperKind::OwnComputer => KeeperKind::OwnComputer,
+                RunnerKeeperKind::Host => KeeperKind::Host,
+            },
+            keeper: facts.keeper,
+            copies: facts.copies,
+        })
+    }
+
     async fn read(
         &mut self,
         this: Resource<DirHandle>,
@@ -426,7 +454,7 @@ impl HostDirectory for AppState {
         }
         handle
             .port
-            .read(at, offset, length)
+            .read(handle.drive, at, offset, length)
             .await
             .map_err(|e| failed("read", &path, &["not found"], e))
     }
@@ -441,7 +469,7 @@ impl HostDirectory for AppState {
         let at = handle.to_write(&path)?;
         handle
             .port
-            .write(at, data)
+            .write(handle.drive, at, data)
             .await
             .map_err(|e| failed("write", &path, &[], e))
     }
@@ -456,7 +484,7 @@ impl HostDirectory for AppState {
         let at = handle.to_write(&path)?;
         handle
             .port
-            .replace(at, data)
+            .replace(handle.drive, at, data)
             .await
             .map_err(|e| failed("replace-file", &path, &[], e))
     }
@@ -466,7 +494,7 @@ impl HostDirectory for AppState {
         let at = handle.to_write(&path)?;
         handle
             .port
-            .delete(at)
+            .delete(handle.drive, at)
             .await
             .map_err(|e| failed("delete-file", &path, &["not found"], e))
     }
@@ -483,7 +511,7 @@ impl HostDirectory for AppState {
         }
         handle
             .port
-            .delete_dir(at)
+            .delete_dir(handle.drive, at)
             .await
             .map_err(|e| failed("delete-dir", &path, &["not found"], e))
     }
@@ -493,7 +521,7 @@ impl HostDirectory for AppState {
         let at = handle.to_write(&path)?;
         handle
             .port
-            .create_dir(at)
+            .create_dir(handle.drive, at)
             .await
             .map_err(|e| failed("create-dir", &path, &["already exists"], e))
     }
@@ -538,7 +566,7 @@ impl HostDirectory for AppState {
             let left = limit - entries.len() as u32;
             let page = handle
                 .port
-                .list(at.clone(), after, left)
+                .list(handle.drive, at.clone(), after, left)
                 .await
                 .map_err(|e| failed("list-entries", &path, &[], e))?;
             after = page.entries.last().map(|child| child.name.clone());
@@ -580,7 +608,7 @@ impl HostDirectory for AppState {
             let left = limit - entries.len() as u32;
             let page = handle
                 .port
-                .list_deleted(after, left)
+                .list_deleted(handle.drive, after, left)
                 .await
                 .map_err(|e| failed("list-deleted", "", &["not found"], e))?;
             after = page.entries.last().map(|file| file.id.clone());
@@ -624,7 +652,7 @@ impl HostDirectory for AppState {
             .collect();
         handle
             .port
-            .put_back(asks)
+            .put_back(handle.drive, asks)
             .await
             .map_err(|e| failed("put-back", "", &[], e))
     }
@@ -638,7 +666,7 @@ impl HostDirectory for AppState {
         handle.to_change_deleted(ids.len())?;
         handle
             .port
-            .delete_now(ids)
+            .delete_now(handle.drive, ids)
             .await
             .map_err(|e| failed("delete-now", "", &[], e))
     }
@@ -654,8 +682,8 @@ impl HostDirectory for AppState {
         if handle.only.is_some() {
             return Err(format!("permission denied: '{}' is a file", handle.label));
         }
-        let port = Arc::clone(&handle.port);
-        self.queue(port, "import-into", Asked::Into(into)).await
+        let (port, drive) = (Arc::clone(&handle.port), handle.drive);
+        self.queue(port, "import-into", Asked::Into(drive, into)).await
     }
 
     async fn open_outside(&mut self, this: Resource<DirHandle>, name: String) -> Result<(), String> {
@@ -671,15 +699,15 @@ impl HostDirectory for AppState {
         // The daemon holds each of these. It is asked here so that the app is told.
         let files = handle.port.outside_status().await.map_err(|e| failed("open-outside", &name, &[], e))?;
         let open = || files.iter().filter(|file| file.is_open());
-        if open().any(|file| file.path == path) {
+        let asked = Opened { through: handle.granted(), drive: handle.drive, path, name };
+        if open().any(|file| asked.is(file)) {
             return Err("this file is open outside already".into());
         }
         if open().count() >= OUTSIDE_OPEN_MAX {
             return Err(format!("over the limit: an app may have {OUTSIDE_OPEN_MAX} files open outside at once"));
         }
-        let through = handle.granted();
-        self.outside.sent.retain(|earlier| files.iter().any(|file| file.path == earlier.path));
-        self.outside.asked = Some(Opened { through, path, name });
+        self.outside.sent.retain(|earlier| files.iter().any(|file| earlier.is(file)));
+        self.outside.asked = Some(asked);
         Ok(())
     }
 
@@ -688,7 +716,7 @@ impl HostDirectory for AppState {
         let at = handle.to_write(&name)?;
         handle
             .port
-            .close_outside(at)
+            .close_outside(handle.drive, at)
             .await
             .map_err(|e| failed("close-outside", &name, &["not open outside"], e))
     }
@@ -701,10 +729,10 @@ impl HostDirectory for AppState {
             tracing::warn!(%words, "the files open outside were not answered");
             Vec::new()
         });
-        let through = handle.granted();
+        let (drive, through) = (handle.drive, handle.granted());
         // The daemon tells of every file the app asked for, and this handle of its own.
         let told = |file: RunnerOutsideFile| {
-            let asked = self.outside.sent.iter().find(|asked| asked.path == file.path && asked.through == through)?;
+            let asked = self.outside.sent.iter().find(|asked| asked.is(&file) && asked.drive == drive && asked.through == through)?;
             Some(OutsideFile {
                 path: asked.name.clone(),
                 state: match file.state {
@@ -749,8 +777,8 @@ impl HostDirectory for AppState {
             let bytes = path.len();
             asked.push(Copy { path, name }, bytes)?;
         }
-        let port = Arc::clone(&handle.port);
-        self.queue(port, "export-copy", Asked::Out(asked.take())).await
+        let (port, drive) = (Arc::clone(&handle.port), handle.drive);
+        self.queue(port, "export-copy", Asked::Out(drive, asked.take())).await
     }
 
     async fn drop(&mut self, this: Resource<DirHandle>) -> wasmtime::Result<()> {
@@ -761,6 +789,15 @@ impl HostDirectory for AppState {
 
 #[cfg(test)]
 impl DirHandle {
+    /// A handle on the folder `root` of `drive`, to read and to write.
+    pub(super) fn on(port: Arc<dyn FilePort>, drive: u32, root: &str) -> Self {
+        Self { port, drive, root: root.into(), only: None, label: "Your files".into(), readable: true, writable: true }
+    }
+
+    pub(super) fn drive_and_root(&self) -> (u32, &str) {
+        (self.drive, &self.root)
+    }
+
     /// Where the handle is rooted and the one name it resolves, which only the host knows.
     pub(super) fn rooted(&self) -> (&str, Option<&str>) {
         (&self.root, self.only.as_deref())

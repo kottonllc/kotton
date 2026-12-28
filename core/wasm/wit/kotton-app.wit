@@ -132,7 +132,31 @@ interface files {
     trouble: option<string>,      // why the last save, or the open, did not go through: words to show
   }
 
-  /// A rooted subtree this app may address.
+  /// Who keeps a drive: the one place that always holds all of it.
+  enum keeper-kind {
+    /// This device. One copy, kept here and nowhere else.
+    this-device,
+    /// A storage on a computer the person runs.
+    own-computer,
+    /// A storage a host runs.
+    host,
+  }
+
+  /// What a drive is, told by a handle on the whole of it.
+  record drive-facts {
+    /// The person's name for it.
+    name: string,
+    kept-by: keeper-kind,
+    /// The keeper's name: this device's, or the person's name for the storage, or the label they
+    /// saw when they enrolled it. Absent where none was given.
+    keeper: option<string>,
+    /// How many places hold all of it: the keeper, and each device that keeps it whole.
+    copies: u32,
+  }
+
+  /// A rooted subtree of one drive of the person's, which this app may address.
+  ///
+  /// Every call acts on the drive of the handle it is made on, and on no other.
   ///
   /// The host mints it from a grant and there is no constructor here: the
   /// authority is held, not re-established per call. No function returns the
@@ -148,6 +172,14 @@ interface files {
     /// A read-only handle rejects every call that changes something with
     /// `err("permission denied: ...")`. Ask before offering a save button.
     writable: func() -> bool;
+
+    /// What this handle's drive is, or `none` from a handle on less than the whole of it.
+    ///
+    /// It is asked each time, since a drive can be renamed or be kept elsewhere. `on-message` is
+    /// given `{"kind":"kotton:drives-changed","body":null}`, always those bytes, when a drive this
+    /// app holds is made, renamed or removed, or this changes. It says only to ask `preopens`
+    /// again.
+    drive: func() -> option<drive-facts>;
 
     /// Read at most `length` bytes of a file, from `offset`.
     ///
@@ -191,7 +223,7 @@ interface files {
     /// before the one last returned.
     list-entries: func(path: string, after: option<string>, limit: u32) -> result<list<dir-entry>, string>;
 
-    /// List at most `limit` of the files deleted from the person's tree and
+    /// List at most `limit` of the files deleted from this handle's drive and
     /// still kept, newest first. A folder is listed as the files that were in it.
     ///
     /// With `after`, an `id` this list gave, the list starts after it, and is
@@ -199,25 +231,25 @@ interface files {
     /// `limit` is the last. `limit` and the names of one list are bounded as they
     /// are for `list-entries`.
     ///
-    /// Answered only by a handle that reads the person's whole tree, and
+    /// Answered only by a handle that reads the whole of its drive, and
     /// `put-back` and `delete-now` only by one that reads and writes it. Any other
     /// answers `err("permission denied: ...")`, whatever was deleted.
     list-deleted: func(after: option<string>, limit: u32) -> result<list<deleted-entry>, string>;
 
-    /// Put deleted files back, in one step, each where it was or under its
+    /// Put files deleted from this handle's drive back, in one step, each where it was or under its
     /// `other-name` in that folder. At most 1024 asks, and an empty list does
     /// nothing.
     ///
     /// Answers the ids of the files it left deleted, in the order asked, and puts
     /// the rest back. One is left where its place is taken, by a file or a folder
     /// there, a file where its folder was, or an ask before it; and where it is no
-    /// longer kept. An id asked twice is asked once, as it was first. On an `err`,
+    /// longer kept in its drive, as one of another drive is. An id asked twice is asked once, as it was first. On an `err`,
     /// which is a refusal of the call, none is put back.
     put-back: func(asks: list<put-back-ask>) -> result<list<string>, string>;
 
-    /// Delete deleted files for good, now, in one step. There is no way back. At
-    /// most 1024 ids, and an empty list does nothing. An id that is no longer kept
-    /// is passed over, so asking twice is not an error.
+    /// Delete files deleted from this handle's drive for good, now, in one step. There is no way
+    /// back. At most 1024 ids, and an empty list does nothing. An id that is no longer kept in its
+    /// drive is passed over, so asking twice is not an error.
     delete-now: func(ids: list<string>) -> result<_, string>;
 
     /// Ask that files of the computer's, which the person picks in the computer's own dialog, be
@@ -254,7 +286,7 @@ interface files {
 
     /// The files this app asked to open outside through this directory, since it started. One asked
     /// for through another of its directories is told by that one, also where the two hold the same
-    /// file. At most 8 are open at once, through all of an app's directories together.
+    /// file. One path in two drives is two files, each told by a directory of its drive. At most 8 are open at once, through all of an app's directories together.
     ///
     /// `on-message` is given `{"kind":"kotton:outside-changed","body":null}`, always those bytes,
     /// when any of this changes. It says only to ask this again.
@@ -277,8 +309,12 @@ interface files {
   /// when the pick is answered and when the transfer is over. It says only to ask this again.
   transfer-status: func() -> option<transfer>;
 
-  /// The roots this app holds, one handle each. Empty means the app was granted
-  /// no file access.
+  /// The roots this app holds, one handle each: of every drive a grant of its reaches, what was
+  /// granted there. Empty means the app was granted no file access.
+  ///
+  /// A file the app was opened on is first. The rest are in the order their drives came to this
+  /// device, so the first stays first as drives are made. A handle taken earlier goes on being of
+  /// its drive.
   preopens: func() -> list<directory>;
 }
 
@@ -451,10 +487,13 @@ interface apps {
   /// `args` reaches the launched app as its `on-launch` arguments. The host writes
   /// `"name"` from this call's `name`, and drops a `"name"` found in `args`.
   ///
-  /// `"path"` names a file in the person's own tree, and the host hands it on
-  /// only from the desk, where the person picked the file. `on-launch` says what
-  /// the launched app then receives. Beyond that one file, no authority moves
-  /// from the caller to the launched app.
+  /// `"path"` names a file of the person's, and the host hands it on only from the
+  /// desk, where the person picked the file. `"drive"` beside it is the name of the
+  /// drive the file is in, and without it the file is in the person's first drive.
+  /// No launched app is given `"drive"`. A name that is no drive's and one of a drive
+  /// the caller does not reach come to the same: the app opens on no file, and
+  /// nothing says which it was. `on-launch` says what the launched app then receives.
+  /// Beyond that one file, no authority moves from the caller to the launched app.
   launch-with-args: func(
     app-nsid: string,
     name: option<string>,
@@ -751,8 +790,8 @@ world app {
   ///                      read and write on that one file until the person closes
   ///                      the app's last window, and when the person has approved a
   ///                      file grant for the app, `files.preopens` holds a handle
-  ///                      for it under that name. Absent when there is no file or
-  ///                      the grant could not be made
+  ///                      for it under that name, in its drive, before every other.
+  ///                      Absent when there is no file or the grant could not be made
   ///   `"name"`         : the name the launching app passed, when it passed one
   /// Ignore a key you do not know. `err(message)` reports a failed launch.
   export on-launch: func(first-surface: surface, args: list<tuple<string, string>>) -> result<_, string>;
@@ -762,8 +801,11 @@ world app {
   export on-input: func(surface: borrow<surface>, event: input-event);
 
   /// A string for the app, from a client on the person's session, in whatever
-  /// form the app defines. The desk also receives the host's
-  /// `kotton:windows-changed` frame here; see `layer-surface.list-windows`.
+  /// form the app defines. The host's own frames come here too:
+  /// `kotton:drives-changed` (`files.directory.drive`), `kotton:transfer-changed`
+  /// (`files.transfer-status`) and `kotton:outside-changed`
+  /// (`files.directory.outside-status`), and to the desk `kotton:windows-changed`
+  /// (`layer-surface.list-windows`).
   ///
   /// The host logs `err(message)` and does not tell the sender.
   export on-message: func(msg: string) -> result<_, string>;

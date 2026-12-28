@@ -460,9 +460,27 @@ No two drives are under one name on this device, its own and a storage's alike; 
 the person's may keep one of its own under the same name. Names that render alike are one name:
 white space in a name is read as one space, and a character that is not seen is refused. No drive's
 name is empty, `*` or "All my drives", or holds `:/`. All of a drive kept here is here, so it takes
-no pin. An app's files are answered from `personal` alone: a grant to another drive reaches nothing
-yet, and a handle for each drive is not built. The daemon keeps that a person was asked what to call
-a drive of the device's own, so that they are asked once; nothing in the window asks it yet.
+no pin. The daemon keeps that a person was asked what to call a drive of the device's own, so that
+they are asked once; nothing in the window asks it yet.
+
+**An app is handed one directory for each drive it reaches and path it was given there.** Every call is of
+the drive of the directory it is made on, and no call names a drive: what was deleted, a transfer and an
+open outside are of that drive alone. A file the app was opened on comes first, and then the
+drives, `personal` and each of this device's own in the order they were made. A directory on the whole of
+a drive answers `drive`: its name, who keeps it (this device, a storage on a computer of the person's, or
+one a host runs), the keeper's name, and how many places hold all of it. A directory on less answers nothing. When a
+drive an app reaches is made or removed on this device, or one it holds the whole of is renamed or its
+facts change here, the app is sent `{"kind":"kotton:drives-changed","body":null}`, always those bytes, and
+asks for its directories again. What another device changed is answered when the app next asks. An app opened on
+a file by the desk or the terminal may be told the drive it is in, by name, as `drive` beside `path`; a
+name that is no drive's and one the asker does not hold are answered in the same words.
+
+**A drive's id does not leave the daemon toward an app.** The runner is told each drive by a number of that one
+instance's, which means nothing after it, and a number it was not told is refused as a path that was not
+granted is. A list of apps says each drive by the name it has when the list is asked for.
+
+**A guest's session and an imported grant are of `personal` alone.** One that names another drive, or
+all of them, is refused in words, or ended where it was stored.
 
 **Taking a grant back closes the app that held it.** An app holds what it was opened with, so
 every instance of it that is open for the person ends, and its windows close, before
@@ -635,9 +653,12 @@ grants, where it was. Its first opening is then behind it, whatever was installe
 - The daemon answers a desk call only for the instance it started as the desk, and refuses it in
   words while that desk's person is not in. The same call
   from any other instance ends that instance, and a test holds it.
-- Not built: the daemon alone verifying an app's grants. The runner's process verifies them, so
-  it is sent the person's public keys and the grants they signed, and both carry the person's
-  identifier. The app inside it is told none of it.
+- The daemon alone verifies an app's grants. The runner is sent what comes of them: which
+  interfaces the app has and until when, and, when it asks, each path it reaches and the number of the
+  drive it is in. No grant, no key and no identifier of the person's or of a drive's is in what it
+  is sent, and a test that searches those bytes holds it.
+- The integration suite holds, through the real runner, that a file an app writes in a drive of one
+  device's own is in no directory of the same app on another device, and that the storage keeps nothing of it.
 - The runner's wire carries the calls the two worlds have and no other: it has no frame that
   makes an identity, unlocks one or suggests a passphrase. A frame naming anything else is
   refused where it is read.

@@ -336,7 +336,7 @@ fn open_itself(path: &Path) -> io::Result<File> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::tests::{holding, Desk, Logged, Open, Tree, APP};
+    use super::super::tests::{holding, Desk, Logged, Open, Tree, APP, OWN};
     #[cfg(unix)]
     use super::super::transfers_db;
     use super::super::{Moves, NotShown, Transfer};
@@ -357,7 +357,7 @@ mod tests {
     }
 
     fn into(folder: &str) -> RunnerTransferAsk {
-        RunnerTransferAsk::BringingIn { folder: folder.into() }
+        RunnerTransferAsk::BringingIn { drive: 0, folder: folder.into() }
     }
 
     fn limits(transfer: &mut Transfer) -> &mut Limits {
@@ -452,6 +452,27 @@ mod tests {
         assert_eq!(transfers_db::recorded(&open.db, APP).await.unwrap(), None);
     }
 
+    /// **What comes in lands in the drive it was asked through** and in no other, and through a number
+    /// the app was never told nothing comes in.
+    #[tokio::test]
+    async fn an_import_lands_in_the_drive_asked_through() {
+        let (_there, picks) = computer(&[("b", b"b")]);
+        let desk = picking(Tree::default(), picks);
+        let mut open = Open::on(&desk).await;
+        let all = vec![CapabilityGrant::vfs(CapabilityKind::Write, GrantDrive::All, "/")];
+        open.reach = PersonalReach::granting("ana", all);
+        let ask = |drive| RunnerTransferAsk::BringingIn { drive, folder: "/in".into() };
+
+        open.asks(&desk, true, ask(1)).expect("the app is told").run(&desk, &open.live, None).await;
+        assert!(open.outcome().await.refused.is_some());
+        assert!(desk.raised.lock().unwrap().is_empty(), "a dialog was raised for a drive it was not told of");
+
+        let own = open.reach.number_of(OWN);
+        open.asks(&desk, true, ask(own)).unwrap().run(&desk, &open.live, None).await;
+        assert_eq!(open.outcome().await.refused, None);
+        assert_eq!((desk.own.paths(), desk.files.paths()), (vec!["/in/b".to_owned()], vec![]));
+    }
+
     /// No name makes a file where the tree cannot hold one or no app could say it: Kotton's own
     /// record, at the root, and a path longer than an app may pass.
     #[tokio::test]
@@ -463,7 +484,7 @@ mod tests {
         assert_eq!(left(&open.outcome().await), [(".kept", LeftOutReason::NameNotUsable)]);
         assert_eq!(desk.files.paths(), ["/b"]);
 
-        let deep = format!("/{}", "a".repeat(open.reach.longest_path() - 3));
+        let deep = format!("/{}", "a".repeat(open.reach.longest_path(kotton_schemas::FIRST_DRIVE_ID) - 3));
         let (_there, picks) = computer(&[("b", b"b"), ("cc", b"c")]);
         let desk = picking(Tree::default(), picks);
         let open = may_write(&desk, "/").await;

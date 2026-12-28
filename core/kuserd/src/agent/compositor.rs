@@ -323,14 +323,18 @@ impl DeviceDaemon {
 
     /// What app lifecycle asks of this daemon, borrowed for one call.
     pub(super) fn app_host(&self) -> super::app_host::DaemonAppHost<'_> {
-        super::app_host::app_host(
-            &self.runtime,
-            &self.surface_proxy,
-            &self.runner,
-            &self.shipped_apps,
-            &self.users,
-            self.sync_engine.hand_over_signal(),
-        )
+        super::app_host::DaemonAppHost {
+            events: self.runtime.event_bus(),
+            surface: &self.surface_proxy,
+            runner: &self.runner,
+            shipped_apps: &self.shipped_apps,
+            runtime: &self.runtime,
+            users: &self.users,
+            record_stores: &self.record_stores,
+            db: &self.db,
+            device_db: &self.device_db,
+            hand_overs: self.sync_engine.hand_over_signal(),
+        }
     }
 
     /// Tell the desk its window list moved, so the dock asks again.

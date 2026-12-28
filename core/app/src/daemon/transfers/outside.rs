@@ -37,7 +37,6 @@ use super::{in_the_tree, numbered, tell_or_say, usable, AppHost, LiveInstances, 
 use crate::daemon::apps::{FileSink, PersonalTree, MAX_FILE_READ};
 use crate::daemon::db::outside_db;
 use folder::{Folder, Run, Stamp};
-use kotton_common::LOCAL_MOUNT;
 use kotton_schemas::CapabilityKind;
 use kotton_wire::ipc::MAX_STREAMED_FILE_BYTES;
 use kotton_wire::runner::{
@@ -130,10 +129,15 @@ impl Limits {
 struct Place {
     person: String,
     app_id: String,
-    /// The mount the file is on. It is this device's own store, which is the only one a file is opened
-    /// from.
-    mount: &'static str,
+    /// The id of the drive the file is in: one path in two drives is two files.
+    drive: String,
     path: String,
+}
+
+impl Place {
+    fn is(&self, drive: &str, path: &str) -> bool {
+        (&*self.drive, &*self.path) == (drive, path)
+    }
 }
 
 /// What ends an open.
@@ -151,6 +155,8 @@ enum End {
 /// A file an app asked for outside.
 struct Opened {
     place: Place,
+    /// As the app is told of it, but for what that start of the app names the drive by, which is put
+    /// where it is told ([`Started::outside_status`]).
     stands: std::sync::Mutex<RunnerOutsideFile>,
     end: watch::Sender<Option<End>>,
     /// How many times it was asked to look at the copy once more, and how many of those it has done.
@@ -168,7 +174,7 @@ struct Opened {
 impl Opened {
     fn new(place: Place, state: RunnerOutsideState, trouble: Option<&str>) -> Arc<Self> {
         let trouble = trouble.map(str::to_owned);
-        let stands = RunnerOutsideFile { path: place.path.clone(), state, saves: 0, kept_before: false, beside: None, trouble };
+        let stands = RunnerOutsideFile { drive: 0, path: place.path.clone(), state, saves: 0, kept_before: false, beside: None, trouble };
         Arc::new(Self {
             place,
             stands: std::sync::Mutex::new(stands),
@@ -320,9 +326,9 @@ impl Opens {
         opened.left.send_replace(true);
     }
 
-    /// Say that the person is done with the file at `path`. Whether `app_id` has it open.
-    fn done(&self, person: &str, app_id: &str, path: &str) -> bool {
-        let is_it = |one: &&Arc<Opened>| (one.place.mount, &one.place.path[..]) == (LOCAL_MOUNT, path);
+    /// Say that the person is done with the file at `path` in `drive`. Whether `app_id` has it open.
+    fn done(&self, person: &str, app_id: &str, drive: &str, path: &str) -> bool {
+        let is_it = |one: &&Arc<Opened>| one.place.is(drive, path);
         let theirs = self.of(person, app_id);
         let Some(opened) = theirs.iter().find(is_it).filter(|one| one.stands().state == RunnerOutsideState::Open) else {
             return false;
@@ -438,7 +444,7 @@ impl Outside {
     /// Note `file` in place of what an earlier ask for it came to, and in place of the first that is
     /// over where [`OUTSIDE_TOLD_MAX`] are noted.
     fn note(&mut self, file: Arc<Opened>) {
-        self.0.retain(|earlier| earlier.place.path != file.place.path);
+        self.0.retain(|earlier| !earlier.place.is(&file.place.drive, &file.place.path));
         if self.0.len() >= OUTSIDE_TOLD_MAX {
             if let Some(over) = self.0.iter().position(|earlier| !earlier.is_open()) {
                 self.0.remove(over);
@@ -484,17 +490,24 @@ impl Started {
 
     /// The files it asked to open outside, as each stands, and before them those an earlier start of the
     /// app asked for that are open still.
-    pub(crate) fn outside_status(&self) -> Vec<RunnerOutsideFile> {
+    ///
+    /// `reach` is this start's, which says what it names each file's drive by.
+    pub(crate) fn outside_status(&self, reach: &PersonalReach) -> Vec<RunnerOutsideFile> {
+        let told = |one: Arc<Opened>| RunnerOutsideFile { drive: reach.number_of(&one.place.drive), ..one.stands() };
+        self.asked_outside().into_iter().map(told).collect()
+    }
+
+    fn asked_outside(&self) -> Vec<Arc<Opened>> {
         let own = self.outside.lock().unwrap();
         let earlier = self.person().map(|person| self.opens.of(person, self.app_id())).unwrap_or_default();
         let earlier = earlier.iter().filter(|one| !own.0.iter().any(|noted| Arc::ptr_eq(noted, one)));
-        earlier.chain(&own.0).map(|one| one.stands()).collect()
+        earlier.chain(&own.0).cloned().collect()
     }
 
-    /// Say that the person is done with the file at `path`, as the store resolves it. Whether the app
-    /// has it open outside. It is closed after this answers, and the app is told.
-    pub(crate) fn done_outside(&self, path: &str) -> bool {
-        self.person().is_some_and(|person| self.opens.done(person, self.app_id(), path))
+    /// Say that the person is done with the file at `path` in `drive`, an id, as the store resolves it.
+    /// Whether the app has it open outside. It is closed after this answers, and the app is told.
+    pub(crate) fn done_outside(&self, drive: &str, path: &str) -> bool {
+        self.person().is_some_and(|person| self.opens.done(person, self.app_id(), drive, path))
     }
 }
 
@@ -509,7 +522,7 @@ pub struct Ask {
 /// `may_ask` is whether the input this process sent was one the app may ask in. The sandbox host
 /// refuses the same to the app first; what the runner sent is measured here whatever it says of
 /// itself. `None` is an ask for a file that is open already, which stays as it is, and one whose
-/// path is too long to note.
+/// path is too long to note or whose drive the app was not told of.
 pub(crate) fn accept(
     host: &dyn AppHost,
     started: &Arc<Started>,
@@ -525,31 +538,35 @@ pub(crate) fn accept(
              it emitted an ask it could not have been asked for",
         ));
     };
-    if ask.path.len() > reach.longest_path() {
+    let Some(drive) = reach.drive(ask.drive) else {
+        tracing::warn!(app_id = %started.app_id(), "a file was asked for outside in a drive the app was not told of; refused");
+        return Ok(None);
+    };
+    if ask.path.len() > reach.longest_path(&drive) {
         tracing::warn!(app_id = %started.app_id(), "a file was asked for outside by a path over the limit; refused");
         return Ok(None);
     }
     let path = in_the_tree(&ask.path);
-    let asked = started.outside_status();
-    if asked.iter().any(|file| file.path == path && file.is_open()) {
+    let asked = started.asked_outside();
+    if asked.iter().any(|file| file.place.is(&drive, &path) && file.is_open()) {
         tracing::warn!(app_id = %started.app_id(), "a file open outside was asked for again; refused");
         return Ok(None);
     }
     let name = written_name(&path);
     let refused = if !may_ask {
         Some("An app may ask to open a file in another program only when you click or press a key in its window.")
-    } else if !reach.allows(&CapabilityKind::Write, &path) {
+    } else if !reach.allows(&CapabilityKind::Write, &drive, &path) {
         Some("This app may not change this file, so Kotton does not open it in another program. Export it instead.")
     } else if name.is_none() {
         Some("Kotton does not open this kind of file in another program. Export it instead.")
     } else if asked.iter().filter(|file| file.is_open()).count() >= OUTSIDE_OPEN_MAX {
         Some("Eight files are open outside Kotton. Close one first.")
-    } else if host.personal_tree(reach.person()).is_none() || db.is_none() {
+    } else if host.personal_tree(reach.person(), &drive).is_none() || db.is_none() {
         Some("Your files are not open on this device.")
     } else {
         None
     };
-    let place = Place { person: reach.person().to_owned(), app_id: started.app_id().to_owned(), mount: LOCAL_MOUNT, path };
+    let place = Place { person: reach.person().to_owned(), app_id: started.app_id().to_owned(), drive, path };
     let (opened, open) = match (refused, name, db) {
         (None, Some(name), Some(db)) => {
             let opened = Opened::new(place, RunnerOutsideState::Asking, None);
@@ -791,7 +808,7 @@ impl Opening {
     /// store, of a size that may come back, in a store that takes it back a piece at a time.
     async fn may_be_opened(&self, host: &dyn AppHost) -> Result<String, &'static str> {
         let place = &self.opened().place;
-        let tree = host.personal_tree(&place.person).ok_or(NOT_READ)?;
+        let tree = host.personal_tree(&place.person, &place.drive).ok_or(NOT_READ)?;
         if tree.kind(&place.path).await != Ok(Some(RunnerPathKind::File)) {
             return Err(NOT_READ);
         }
@@ -818,7 +835,7 @@ impl Opening {
             if self.opened().is_stopped() {
                 return Err(STOPPED);
             }
-            let tree = host.personal_tree(&place.person).ok_or(NOT_READ)?;
+            let tree = host.personal_tree(&place.person, &place.drive).ok_or(NOT_READ)?;
             let piece = tree.read(&place.path, offset, MAX_FILE_READ as u32).await.map_err(|_| NOT_READ)?;
             let last = piece.len() < MAX_FILE_READ;
             offset += piece.len() as u64;
@@ -1004,7 +1021,7 @@ impl Opening {
     async fn put(&self, host: &dyn AppHost, mut source: Source, hash: blake3::Hash, known: &mut Known) -> Result<(), NotBack> {
         let place = &self.opened().place;
         let failed = |_| NotBack::For(NOT_BROUGHT_BACK);
-        let tree = &*host.personal_tree(&place.person).ok_or(NotBack::For(NOT_BROUGHT_BACK))?;
+        let tree = &*host.personal_tree(&place.person, &place.drive).ok_or(NotBack::For(NOT_BROUGHT_BACK))?;
         // Asked first, so that a save that will be refused is not written into the store to find it out.
         let there = match tree.content_id(&known.at).await {
             // Nothing asks again after this, so a file that cannot be asked of is not written over.
@@ -1085,11 +1102,11 @@ impl Opening {
 
 #[cfg(test)]
 mod tests {
-    use super::super::tests::{content_id, holding, Card, Desk, Logged, Open, APP};
+    use super::super::tests::{content_id, holding, Card, Desk, Logged, Open, APP, OWN};
     use super::folder::{HELD, OUTSIDE};
     use super::*;
     use crate::daemon::started::OpenApps;
-    use kotton_schemas::{CapabilityGrant, GrantDrive};
+    use kotton_schemas::{CapabilityGrant, GrantDrive, FIRST_DRIVE_ID};
     use kotton_wire::runner::RunnerTransferAsk;
     use tokio::task::JoinHandle;
 
@@ -1100,11 +1117,11 @@ mod tests {
     }
 
     fn asks(desk: &Desk, open: &Open, reach: &PersonalReach, may_ask: bool, path: &str) -> bool {
-        accept(desk, &open.started, Some(reach), Some(&open.db), open.window, may_ask, RunnerOutsideAsk { path: path.into() }).unwrap().is_some()
+        accept(desk, &open.started, Some(reach), Some(&open.db), open.window, may_ask, RunnerOutsideAsk { drive: 0, path: path.into() }).unwrap().is_some()
     }
 
     fn standing(path: &str, state: RunnerOutsideState) -> Arc<Opened> {
-        Opened::new(Place { person: "ana".into(), app_id: APP.into(), mount: LOCAL_MOUNT, path: path.into() }, state, None)
+        Opened::new(Place { person: "ana".into(), app_id: APP.into(), drive: FIRST_DRIVE_ID.into(), path: path.into() }, state, None)
     }
 
     /// Ana's files, with one letter in them, and an app of hers that may write where it is. `answer` is
@@ -1167,7 +1184,7 @@ mod tests {
         }
 
         fn asks_by(&self, started: &Arc<Started>, path: &str) -> JoinHandle<()> {
-            let ask = RunnerOutsideAsk { path: path.into() };
+            let ask = RunnerOutsideAsk { drive: 0, path: path.into() };
             let ask = accept(&*self.desk, started, Some(&that_writes("/notes")), Some(&self.open.db), self.open.window, true, ask).unwrap();
             let (ask, desk, live) = (ask.expect("it is taken"), Arc::clone(&self.desk), Arc::clone(&self.open.live));
             tokio::spawn(async move { ask.run(&*desk, &live, None).await })
@@ -1177,13 +1194,17 @@ mod tests {
         async fn stands(&self, is: impl Fn(&RunnerOutsideFile) -> bool) -> RunnerOutsideFile {
             let within = tokio::time::timeout(Duration::from_secs(30), async {
                 loop {
-                    match self.open.started.outside_status().pop() {
+                    match self.told().pop() {
                         Some(file) if is(&file) => return file,
                         _ => tokio::time::sleep(Duration::from_millis(5)).await,
                     }
                 }
             });
-            within.await.unwrap_or_else(|_| panic!("it stands so: {:?}", self.open.started.outside_status()))
+            within.await.unwrap_or_else(|_| panic!("it stands so: {:?}", self.told()))
+        }
+
+        fn told(&self) -> Vec<RunnerOutsideFile> {
+            self.open.told_outside()
         }
 
         async fn opened(&self, path: &str) -> (JoinHandle<()>, Card) {
@@ -1248,17 +1269,17 @@ mod tests {
             (&locked, &writes, true, "/notes/a.pdf", "not open on this device"),
         ] {
             assert!(asks(desk, open, reach, may_ask, path), "the app is told of {path}");
-            let told = open.started.outside_status().pop().expect("it is noted");
+            let told = open.told_outside().pop().expect("it is noted");
             assert_eq!((told.path, told.state), (in_the_tree(path), RunnerOutsideState::NotOpened));
             assert!(told.trouble.as_ref().is_some_and(|words| words.contains(why)), "{path}: {:?}", told.trouble);
         }
-        let noted = open.started.outside_status();
+        let noted = open.told_outside();
         assert_eq!(noted.iter().filter(|file| file.path == "/notes/a.pdf").count(), 1, "one file, one place in the list");
 
-        let long = format!("/notes/{}.pdf", "a".repeat(writes.longest_path()));
+        let long = format!("/notes/{}.pdf", "a".repeat(writes.longest_path(FIRST_DRIVE_ID)));
         assert!(!asks(desk, open, &writes, true, &long));
-        assert_eq!(open.started.outside_status(), noted);
-        let nobodys = accept(desk, &open.started, None, Some(&open.db), open.window, true, RunnerOutsideAsk { path: "/notes/a.pdf".into() });
+        assert_eq!(open.told_outside(), noted);
+        let nobodys = accept(desk, &open.started, None, Some(&open.db), open.window, true, RunnerOutsideAsk { drive: 0, path: "/notes/a.pdf".into() });
         assert!(nobodys.is_err());
         assert!(desk.asked.lock().unwrap().is_empty(), "a card was shown");
         assert!(!writing.base.path().join(OUTSIDE).exists(), "something was written");
@@ -1295,19 +1316,19 @@ mod tests {
         let states = [Asking, Closed, NotRemoved, NotOpened].into_iter().chain([Opened; OUTSIDE_OPEN_MAX - 1]);
         let files: Vec<_> = states.enumerate().map(|(n, state)| standing(&format!("/notes/{n}.pdf"), state)).collect();
         open.started.outside.lock().unwrap().0 = files.clone();
-        let stood = open.started.outside_status();
+        let stood = open.told_outside();
 
         for already in ["/notes/0.pdf", "/notes/10.pdf", "/notes/trip/../10.pdf"] {
             assert!(!asks(&desk, &open, &writes, true, already), "{already}");
         }
-        assert_eq!(open.started.outside_status(), stood);
+        assert_eq!(open.told_outside(), stood);
         assert!(asks(&desk, &open, &writes, true, "/notes/ninth.pdf"));
-        let trouble = open.started.outside_status().pop().unwrap().trouble.unwrap();
+        let trouble = open.told_outside().pop().unwrap().trouble.unwrap();
         assert!(trouble.starts_with("Eight files are open"), "{trouble}");
         files[0].becomes(Closed, None);
-        let ninth = RunnerOutsideAsk { path: "/notes/ninth.pdf".into() };
+        let ninth = RunnerOutsideAsk { drive: 0, path: "/notes/ninth.pdf".into() };
         let _taken = accept(&desk, &open.started, Some(&writes), Some(&open.db), open.window, true, ninth).unwrap();
-        assert_eq!(open.started.outside_status().pop().unwrap().state, Asking);
+        assert_eq!(open.told_outside().pop().unwrap().state, Asking);
     }
 
     /// An app that goes on asking is told of so many files, and never let go of one that is open.
@@ -1387,14 +1408,14 @@ mod tests {
 
         // Done brings back a save that nothing has seen settle.
         std::fs::write(&card.copy, "dear all").unwrap();
-        assert!(writing.open.started.done_outside(LETTER));
+        assert!(writing.open.started.done_outside(FIRST_DRIVE_ID, LETTER));
         running.await.unwrap();
         let told = writing.saves(3).await;
         assert_eq!((told.state, told.trouble), (RunnerOutsideState::Closed, None));
         assert_eq!(writing.holds(LETTER), b"dear all");
         assert_eq!(writing.kept(), [(LETTER.to_owned(), b"dear".to_vec())]);
         assert_eq!((writing.copies(), writing.desk.files.paths().len()), (0, 2));
-        assert!(!writing.open.started.done_outside(LETTER), "it is closed once");
+        assert!(!writing.open.started.done_outside(FIRST_DRIVE_ID, LETTER), "it is closed once");
     }
 
     /// A file of more than one read goes out and comes back whole.
@@ -1600,7 +1621,7 @@ mod tests {
         let (running, card) = writing.opened(LETTER).await;
         std::fs::write(&card.copy, "dear").unwrap();
         a_while().await;
-        assert!(writing.open.started.done_outside(LETTER));
+        assert!(writing.open.started.done_outside(FIRST_DRIVE_ID, LETTER));
         running.await.unwrap();
         let told = writing.stands(|file| file.state == RunnerOutsideState::Closed).await;
         assert_eq!((told.saves, told.kept_before, writing.kept().len()), (0, false, 0));
@@ -1654,7 +1675,7 @@ mod tests {
 
         here(SECOND, b"from the phone too");
         std::fs::write(&card.copy, "a third save").unwrap();
-        assert!(writing.open.started.done_outside(LETTER));
+        assert!(writing.open.started.done_outside(FIRST_DRIVE_ID, LETTER));
         running.await.unwrap();
         let told = writing.stands(|file| file.state == RunnerOutsideState::Closed).await;
         assert_eq!((told.saves, told.beside.as_deref(), told.trouble.as_deref()), (3, Some("letter (3).pdf"), Some(KEPT_BESIDE)));
@@ -1677,7 +1698,7 @@ mod tests {
         }
         writing.desk.files.files.lock().unwrap().insert(LETTER.into(), b"another".to_vec());
         std::fs::write(&card.copy, "a last save").unwrap();
-        assert!(writing.open.started.done_outside(LETTER));
+        assert!(writing.open.started.done_outside(FIRST_DRIVE_ID, LETTER));
         running.await.unwrap();
         assert_eq!(writing.saves(3).await.beside.as_deref(), Some("letter (2).pdf"));
         assert_eq!((writing.holds(LETTER), writing.holds("/notes/letter (2).pdf")), (b"another".to_vec(), b"a last save".to_vec()));
@@ -1733,8 +1754,8 @@ mod tests {
         let grants = [CapabilityKind::Read, CapabilityKind::Write].map(|kind| CapabilityGrant::vfs(kind, GrantDrive::first(), "/notes"));
         writing.open.reach = PersonalReach::granting("ana", grants.to_vec());
         for (ask, pick) in [
-            (RunnerTransferAsk::BringingIn { folder: "/notes".into() }, from.path().join("new.txt")),
-            (RunnerTransferAsk::SavingOut { paths: vec![LETTER.into()] }, to.path().to_owned()),
+            (RunnerTransferAsk::BringingIn { drive: 0, folder: "/notes".into() }, from.path().join("new.txt")),
+            (RunnerTransferAsk::SavingOut { drive: 0, paths: vec![LETTER.into()] }, to.path().to_owned()),
         ] {
             let desk = Desk { files: Arc::clone(&writing.desk.files), picks: Some(Ok(vec![pick])), ..Default::default() };
             let transfer = writing.open.asks(&desk, true, ask).expect("it is taken beside an open");
@@ -1794,12 +1815,12 @@ mod tests {
         writing.desk = Arc::new(Desk { files: Arc::new(tree), opens: Some(OutsideAnswer::Started), ..Default::default() });
         let (running, card) = writing.opened(LETTER).await;
         std::fs::write(&card.copy, "dear ana").unwrap();
-        assert!(writing.open.started.done_outside(LETTER));
+        assert!(writing.open.started.done_outside(FIRST_DRIVE_ID, LETTER));
         let told = writing.stands(|file| file.trouble.as_deref() == Some(NOT_BROUGHT_BACK)).await;
         assert_eq!(told.state, RunnerOutsideState::Open);
         a_while().await;
         assert!(card.copy.exists(), "the edit was let go of unsaid");
-        assert!(writing.open.started.done_outside(LETTER));
+        assert!(writing.open.started.done_outside(FIRST_DRIVE_ID, LETTER));
         running.await.unwrap();
         assert_eq!((writing.saves(0).await.state, writing.copies()), (RunnerOutsideState::Closed, 0));
     }
@@ -1904,7 +1925,7 @@ mod tests {
             assert_eq!(writing.opens.of("ana", "sh.kotton.other").len(), left, "{what}");
             let [first, second] = running;
             first.await.unwrap();
-            assert!(!writing.open.started.outside_status().iter().any(RunnerOutsideFile::is_open), "{what}");
+            assert!(!writing.told().iter().any(RunnerOutsideFile::is_open), "{what}");
             if ends != Ends::TakenBack {
                 second.await.unwrap();
                 assert_eq!(writing.holds(LETTER), b"dear", "{what}");
@@ -1942,7 +1963,7 @@ mod tests {
             running.await.unwrap();
             assert_eq!((writing.holds(LETTER), writing.copies()), (b"a last save".to_vec(), 0));
             assert_eq!(writing.kept(), [(LETTER.to_owned(), b"dear".to_vec())]);
-            let told = writing.open.started.outside_status().pop().unwrap();
+            let told = writing.told().pop().unwrap();
             assert_eq!((told.saves, told.state, told.trouble), (1, RunnerOutsideState::Closed, None));
             // The next one's database is waited for by the clock.
             tokio::time::resume();
@@ -2164,7 +2185,7 @@ mod tests {
     async fn an_ask_beside_an_end_opens_nothing() {
         let writing = Writing::where_they_say(Some(OutsideAnswer::Started)).await;
         let ask = |path: &str| {
-            let ask = RunnerOutsideAsk { path: path.into() };
+            let ask = RunnerOutsideAsk { drive: 0, path: path.into() };
             accept(&*writing.desk, &writing.open.started, Some(&that_writes("/notes")), Some(&writing.open.db), writing.open.window, true, ask).unwrap().unwrap()
         };
         let before = ask(LETTER);
@@ -2172,7 +2193,7 @@ mod tests {
         writing.open.live.end_what_is_over(&*writing.desk, |_| true).await;
         for ask in [before, ask("/notes/other.pdf")] {
             ask.run(&*writing.desk, &writing.open.live, None).await;
-            let told = writing.open.started.outside_status().pop().unwrap();
+            let told = writing.told().pop().unwrap();
             assert_eq!((told.state, told.trouble.as_deref()), (RunnerOutsideState::NotOpened, Some(STOPPED)));
         }
         assert!(writing.desk.asked.lock().unwrap().is_empty() && !writing.base.path().join(OUTSIDE).exists());
@@ -2186,13 +2207,48 @@ mod tests {
         let (running, card) = writing.opened(LETTER).await;
         let start = |app| writing.open.live.start(&*writing.desk, app, Some("ana"), 0).unwrap();
         let (next, other) = (start(APP), start("sh.kotton.other"));
-        assert_eq!(next.outside_status(), writing.open.started.outside_status());
-        assert!(other.outside_status().is_empty() && !other.done_outside(LETTER));
-        let again = RunnerOutsideAsk { path: LETTER.into() };
+        assert_eq!(next.outside_status(&writing.open.reach), writing.told());
+        assert!(other.outside_status(&writing.open.reach).is_empty() && !other.done_outside(FIRST_DRIVE_ID, LETTER));
+        let again = RunnerOutsideAsk { drive: 0, path: LETTER.into() };
         assert!(accept(&*writing.desk, &next, Some(&that_writes("/notes")), Some(&writing.open.db), writing.open.window, true, again).unwrap().is_none());
-        assert!(next.done_outside(LETTER));
+        assert!(next.done_outside(FIRST_DRIVE_ID, LETTER));
         running.await.unwrap();
-        assert!(!card.copy.exists() && next.outside_status().is_empty());
+        assert!(!card.copy.exists() && next.outside_status(&writing.open.reach).is_empty());
+    }
+
+    /// **One path in two drives is two files**: each is open beside the other, is told by its own
+    /// drive's number, and is closed alone.
+    #[tokio::test]
+    async fn the_same_path_open_outside_in_two_drives_is_two_files() {
+        let writing = Writing::where_they_say(Some(OutsideAnswer::Started)).await;
+        let mut own = holding(&[(LETTER, b"another")]);
+        own.streams = true;
+        let desk = Desk { files: Arc::clone(&writing.desk.files), own: Arc::new(own), opens: Some(OutsideAnswer::Started), ..Default::default() };
+        let mut writing = Writing { desk: Arc::new(desk), ..writing };
+        let reach = PersonalReach::granting("ana", vec![CapabilityGrant::vfs(CapabilityKind::Write, GrantDrive::All, "/")]);
+        let number = reach.number_of(OWN);
+        writing.open.reach = reach;
+        let open_in = |drive| {
+            let ask = RunnerOutsideAsk { drive, path: LETTER.into() };
+            let (desk, live) = (Arc::clone(&writing.desk), Arc::clone(&writing.open.live));
+            let ask = accept(&*desk, &writing.open.started, Some(&writing.open.reach), Some(&writing.open.db), writing.open.window, true, ask);
+            let ask = ask.unwrap().expect("it is taken");
+            tokio::spawn(async move { ask.run(&*desk, &live, None).await })
+        };
+        let is_open = |file: &RunnerOutsideFile| file.state == RunnerOutsideState::Open;
+        let first = open_in(0);
+        writing.stands(|file| file.drive == 0 && is_open(file)).await;
+        let second = open_in(number);
+        writing.stands(|file| file.drive == number && is_open(file)).await;
+        assert_eq!(writing.told().iter().filter(|file| is_open(file) && file.path == LETTER).count(), 2);
+        assert_eq!(writing.card().held.as_deref(), Some(&b"another"[..]));
+
+        assert!(writing.open.started.done_outside(OWN, LETTER));
+        second.await.unwrap();
+        let still: Vec<u32> = writing.told().iter().filter(|file| is_open(file)).map(|file| file.drive).collect();
+        assert_eq!(still, [0]);
+        assert!(writing.open.started.done_outside(FIRST_DRIVE_ID, LETTER));
+        first.await.unwrap();
     }
 
     /// The rows that say an app has a file open.
@@ -2272,7 +2328,7 @@ mod tests {
             let (running, card) = writing.opened(LETTER).await;
             std::fs::write(&card.copy, "a last save").unwrap();
             if ends == "done" {
-                assert!(writing.open.started.done_outside(LETTER));
+                assert!(writing.open.started.done_outside(FIRST_DRIVE_ID, LETTER));
             } else {
                 writing.opens.take_back(|_, _| true).await;
             }
@@ -2346,7 +2402,7 @@ mod tests {
         let (other, _) = writing.opened("/notes/other.pdf").await;
         assert_eq!(recorded(&writing, APP).await, 2);
         assert_eq!(told_at_a_start(&writing, &writing.open.live, APP).await, (false, false));
-        assert!(writing.open.started.done_outside(LETTER));
+        assert!(writing.open.started.done_outside(FIRST_DRIVE_ID, LETTER));
         letter.await.unwrap();
         assert_eq!(recorded(&writing, APP).await, 1, "one that is closed took the other's row");
         writing.opens.end(|_, _| true).await;
@@ -2444,7 +2500,7 @@ mod tests {
         hear(&writing.stands(|file| file.trouble.is_some()).await);
         let in_use = Arc::clone(&writing.opens.run.lock().unwrap().as_ref().unwrap().in_use);
         in_use.store(true, Ordering::Relaxed);
-        assert!(writing.open.started.done_outside(LETTER));
+        assert!(writing.open.started.done_outside(FIRST_DRIVE_ID, LETTER));
         hear(&writing.stands(|file| file.state == RunnerOutsideState::NotRemoved).await);
         in_use.store(false, Ordering::Relaxed);
         running.await.unwrap();

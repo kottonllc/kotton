@@ -15,10 +15,8 @@ path = "src/runner.rs"
 [dependencies]
 # The manifest, the capability set and the store's own path canonicalisation.
 kotton-schemas = { path = "../schemas" }
-# The runner's wire, and `GrantEnvelope`.
+# The runner's wire.
 kotton-wire = { path = "../wire" }
-# The verifying key and the one Ed25519 check a grant's signature goes through.
-kotton-crypto = { path = "../crypto" }
 
 # The engine. 38 is the floor: below it a trap on a Windows fiber stack ends the process
 # instead of the call (bytecodealliance/wasmtime#11592).
@@ -41,9 +39,6 @@ tracing-log = "0.2"
 
 [dev-dependencies]
 workspace-hack = { path = "../../tools/workspace-hack" }
-# The keys and signatures a strict check refuses.
-kotton-crypto = { path = "../crypto", features = ["test-utils"] }
-ed25519-dalek = { workspace = true }
 # The tests' guests: core modules written in the text format, made components of the
 # contract's own worlds. In step with the `wit-parser` wasmtime reads the contract with.
 wat = "1"
