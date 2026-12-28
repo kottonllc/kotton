@@ -2431,9 +2431,6 @@ pub fn build_signed_envelope(
 /// [`hand_over_picked_file`] and the rewrite it does on its way out, and the
 /// drops in [`prepare_launch`] where a launch has nothing to hand a file to.
 const PICKED_FILE_ARG: &str = "path";
-/// The launch argument beside it that names the drive the file is in, by the drive's name. It
-/// reaches no app.
-const PICKED_DRIVE_ARG: &str = "drive";
 /// The launch argument carrying the one sentence a pre-auth screen shows
 /// about why it is the screen being shown ([`KEYS_NOT_LOADED_NOTICE`]).
 /// Host-authored, like `mode`.
@@ -2492,10 +2489,8 @@ pub const NOTICE_ARG: &str = "notice";
 ///
 /// # Which drive
 ///
-/// `drive`, beside `path`, is the name of the drive the file is in, and without it the file is in the
-/// first. It is the host's to read and reaches no app, whatever comes of it. A name that is no drive's
-/// of this person's here hands nothing over, and says no more than a file that is not there does: which
-/// drives there are is not said to whoever asked.
+/// The person's first, always. No launch argument names another: a `drive` in the list is a key this
+/// function does not know, as any other is.
 ///
 /// Returns the VFS path that was handed over, for the log; `None` when nothing
 /// was minted.
@@ -2507,8 +2502,6 @@ async fn hand_over_picked_file(
     app_id: &str,
     launch_args: &mut Vec<(String, String)>,
 ) -> Option<String> {
-    let named = launch_args.iter().find(|(k, _)| k == PICKED_DRIVE_ARG).map(|(_, name)| name.clone());
-    launch_args.retain(|(k, _)| k != PICKED_DRIVE_ARG);
     // Every `path` but the first goes before the first is looked at: the rest
     // of this function rewrites or drops one pair, and a second left standing
     // would reach the app as the person's own path.
@@ -2545,27 +2538,22 @@ async fn hand_over_picked_file(
     // and it pops nothing at the root. It asked the disk under `data/` until
     // 2026-09-24, which could only see a file that rested there in the clear
     // (`TASK-a-file-an-app-writes-rests-in-the-clear-in-the-sealed-stores-own-directory`).
-    let drive = match named {
-        None => Some(kotton_schemas::FIRST_DRIVE_ID.to_owned()),
-        Some(name) => host.drives(user_id).into_iter().find(|drive| drive.name == name).map(|drive| drive.id),
-    };
-    let tree = drive.as_deref().and_then(|drive| host.personal_tree(user_id, drive));
-    let is_a_file = match tree {
+    let is_a_file = match host.personal_tree(user_id, kotton_schemas::FIRST_DRIVE_ID) {
         Some(tree) => matches!(tree.kind(&vfs_path).await, Ok(Some(RunnerPathKind::File))),
         None => false,
     };
-    let Some(drive) = drive.filter(|_| is_a_file).map(GrantDrive::One) else {
+    if !is_a_file {
         tracing::warn!(
             %app_id,
             "apps.launch: `{vfs_path}` is not a file of this person's, so nothing was handed over"
         );
         drop_it(launch_args);
         return None;
-    };
+    }
 
     let grants = vec![
-        CapabilityGrant::vfs(CapabilityKind::Read, drive.clone(), vfs_path.clone()),
-        CapabilityGrant::vfs(CapabilityKind::Write, drive, vfs_path.clone()),
+        CapabilityGrant::vfs(CapabilityKind::Read, GrantDrive::first(), vfs_path.clone()),
+        CapabilityGrant::vfs(CapabilityKind::Write, GrantDrive::first(), vfs_path.clone()),
     ];
     let Some(envelope) = build_signed_envelope(
         host,
@@ -2976,7 +2964,7 @@ async fn prepare_launch(
     // branch below drops for the same reason.
     if body.wasm_path.is_empty() {
         let mut launch_args = launch_args;
-        launch_args.retain(|(k, _)| k != PICKED_FILE_ARG && k != PICKED_DRIVE_ARG);
+        launch_args.retain(|(k, _)| k != PICKED_FILE_ARG);
         let _ = host.events().publish(
             Event::with_payload(
                 EventCategory::WASM,
@@ -3054,7 +3042,7 @@ async fn prepare_launch(
     } else {
         // No identity, no VFS, nothing to hand over — and a `path` left in the
         // list would be a name with no grant behind it.
-        launch_args.retain(|(k, _)| k != PICKED_FILE_ARG && k != PICKED_DRIVE_ARG);
+        launch_args.retain(|(k, _)| k != PICKED_FILE_ARG);
     }
 
     // Load grant enforcement snapshots from the daemon DB.
@@ -3478,7 +3466,7 @@ fn guest_launch_args(
             tracing::warn!(key = %k, "apps.launch: dropping a host-authored launch argument");
             continue;
         }
-        if (k == PICKED_FILE_ARG || k == PICKED_DRIVE_ARG) && !from_the_desk {
+        if k == PICKED_FILE_ARG && !from_the_desk {
             tracing::warn!(
                 "apps.launch: dropping the file named by a guest that is not the desk; \
                  only the surface the person picks a file in may hand one over"
@@ -6575,43 +6563,34 @@ desc    = "The folder this editor reads and saves files in."
     /// The id of [`a_desk_drive`].
     const OWN_DRIVE: &str = "0d2f1c4b5a697887";
 
-    /// **The file handed over is the one in the drive that was named**, and the grant is on that drive
-    /// alone: the same path in the first stays out of reach. The app is told the file's name and no
-    /// drive's.
+    /// **A `drive` beside `path` is a key the host does not know**, and it is carried on to the app as
+    /// any such key is. Whatever it says, the file is looked for in the first drive and the grant is on
+    /// that one alone; a file that is only in the drive it names is not handed over.
     #[tokio::test]
-    async fn a_picked_file_is_granted_in_the_drive_it_was_picked_in() {
+    async fn a_drive_named_beside_a_path_is_ignored_and_the_file_is_of_the_first() {
         let tmp = a_person_with_files("trip-notes.md");
-        let db = grant_tables().await;
-        let host = LaunchHost { own: a_desk_drive(tmp.path()), ..a_host(tmp.path(), true) };
-        let mut args = vec![pair("drive", "Desk"), pair("path", "/photos/trip-notes.md")];
-        let handed = hand_over_picked_file(&host, &db, tmp.path(), OWNER, EDITOR, &mut args).await;
-        assert_eq!(handed.as_deref(), Some("/photos/trip-notes.md"));
-        assert_eq!(args, [pair("path", "trip-notes.md")]);
-        let envelope = grant_db::get_envelopes_for_app(&db, EDITOR).await.unwrap().remove(0);
-        let reach = PersonalReach::granting(OWNER, envelope.grants);
-        let reads = |drive| reach.allows(&CapabilityKind::Read, drive, "/photos/trip-notes.md");
-        assert!(reads(OWN_DRIVE) && !reads(kotton_schemas::FIRST_DRIVE_ID));
-    }
+        let elsewhere = a_person_with_files("only-here.md");
+        for drive in ["Desk", OWN_DRIVE, "Nowhere"] {
+            let db = grant_tables().await;
+            let host = LaunchHost { own: a_desk_drive(elsewhere.path()), ..a_host_of(tmp.path()) };
+            let asked = |path: &str| vec![pair("drive", drive), pair("path", path)];
 
-    /// **The name of no drive and the name of a drive the asker does not hold are answered alike.** An
-    /// app that asks for a launch has both dropped before anything is looked for, and the desk's ask on
-    /// a drive that is not there hands over nothing, as its ask for a file that is not there does.
-    #[tokio::test]
-    async fn an_unknown_drive_name_and_one_not_held_are_answered_alike() {
-        let tmp = a_person_with_files("trip-notes.md");
-        let db = grant_tables().await;
-        let host = LaunchHost { own: a_desk_drive(tmp.path()), ..a_host_of(tmp.path()) };
-        let asked = |drive: &str| vec![pair("drive", drive), pair("path", "/photos/trip-notes.md"), pair("theme", "light")];
-        let apps = |drive| guest_launch_args(None, asked(drive), false);
-        assert_eq!((apps("Desk"), apps("Nowhere")), (vec![pair("theme", "light")], vec![pair("theme", "light")]));
-        assert_eq!(guest_launch_args(None, asked("Desk"), true), asked("Desk"));
-
-        for (drive, path) in [("Nowhere", "/photos/trip-notes.md"), (OWN_DRIVE, "/photos/trip-notes.md"), ("Desk", "/photos/gone.md")] {
-            let mut args = vec![pair("drive", drive), pair("path", path)];
+            let mut args = guest_launch_args(None, asked("/photos/only-here.md"), true);
             assert_eq!(hand_over_picked_file(&host, &db, tmp.path(), OWNER, EDITOR, &mut args).await, None, "{drive}");
-            assert!(args.is_empty(), "{args:?}");
+            assert_eq!(args, [pair("drive", drive)]);
+            assert!(grant_db::get_envelopes_for_app(&db, EDITOR).await.unwrap().is_empty(), "{drive}");
+
+            let mut args = guest_launch_args(None, asked("/photos/trip-notes.md"), true);
+            let handed = hand_over_picked_file(&host, &db, tmp.path(), OWNER, EDITOR, &mut args).await;
+            assert_eq!(handed.as_deref(), Some("/photos/trip-notes.md"), "{drive}");
+            assert_eq!(args, [pair("drive", drive), pair("path", "trip-notes.md")]);
+            let envelope = grant_db::get_envelopes_for_app(&db, EDITOR).await.unwrap().remove(0);
+            let reach = PersonalReach::granting(OWNER, envelope.grants);
+            let reads = |drive| reach.allows(&CapabilityKind::Read, drive, "/photos/trip-notes.md");
+            assert!(reads(kotton_schemas::FIRST_DRIVE_ID) && !reads(OWN_DRIVE), "{drive}");
+
+            assert_eq!(guest_launch_args(None, asked("/photos/trip-notes.md"), false), [pair("drive", drive)]);
         }
-        assert!(grant_db::get_envelopes_for_app(&db, EDITOR).await.unwrap().is_empty());
     }
 
     /// A launch carrying no `path` mints nothing and changes nothing.

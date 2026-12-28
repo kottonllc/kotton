@@ -488,13 +488,10 @@ interface apps {
   /// `args` reaches the launched app as its `on-launch` arguments. The host writes
   /// `"name"` from this call's `name`, and drops a `"name"` found in `args`.
   ///
-  /// `"path"` names a file of the person's, and the host hands it on only from the
-  /// desk, where the person picked the file. `"drive"` beside it is the name of the
-  /// drive the file is in, and without it the file is in the person's first drive.
-  /// No launched app is given `"drive"`. A name that is no drive's and one of a drive
-  /// the caller does not reach come to the same: the app opens on no file, and
-  /// nothing says which it was. `on-launch` says what the launched app then receives.
-  /// Beyond that one file, no authority moves from the caller to the launched app.
+  /// `"path"` names a file in the person's own tree, and the host hands it on
+  /// only from the desk, where the person picked the file. `on-launch` says what
+  /// the launched app then receives. Beyond that one file, no authority moves
+  /// from the caller to the launched app.
   launch-with-args: func(
     app-nsid: string,
     name: option<string>,

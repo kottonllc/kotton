@@ -476,9 +476,8 @@ drive an app reaches is made or removed on this device, or one it holds the whol
 facts change here, by something the person asked of this device, the app is sent
 `{"kind":"kotton:drives-changed","body":null}`, always those bytes, and asks for its directories again. It is
 sent when what was asked has ended: a drive made or moved, a storage or a device admitted, a sync. What a sync
-nobody asked for wrote or learnt is answered when the app next asks. An app opened on
-a file by the desk or the terminal may be told the drive it is in, by name, as `drive` beside `path`; a
-name that is no drive's and one the asker does not hold are answered in the same words.
+nobody asked for wrote or learnt is answered when the app next asks. A file an
+app is opened on is of `personal`: a launch names no drive.
 
 **A drive's id does not leave the daemon toward an app.** The runner is told each drive by a number of that one
 instance's, which means nothing after it, and a number it was not told is refused as a path that was not
