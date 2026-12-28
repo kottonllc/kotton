@@ -9036,8 +9036,17 @@ mod tests {
     fn on_a_directory<F: kotton_sys::fs::Filesystem + 'static>(
         fs: F,
     ) -> PackedObjectStorage<SealedOver<crate::LocalObjectStorage>> {
-        let shelf = crate::LocalObjectStorage::new(std::path::PathBuf::from("shelf"), fs);
-        PackedObjectStorage::new(sealed_over(shelf, CEK), derive_pack_key(&CEK))
+        in_the_directory("shelf", CEK, fs)
+    }
+
+    /// [`on_a_directory`], in the directory `at`, under `cek`.
+    fn in_the_directory<F: kotton_sys::fs::Filesystem + 'static>(
+        at: &str,
+        cek: [u8; 32],
+        fs: F,
+    ) -> PackedObjectStorage<SealedOver<crate::LocalObjectStorage>> {
+        let shelf = crate::LocalObjectStorage::new(std::path::PathBuf::from(at), fs);
+        PackedObjectStorage::new(sealed_over(shelf, cek), derive_pack_key(&cek))
     }
 
     /// A pass the power is cut in.
@@ -9163,6 +9172,106 @@ mod tests {
             built.put(Path::new(key), bytes).await.unwrap();
         }
         cut_at_every_step(&fs, &kept, Pass::Packing).await;
+    }
+
+    /// **A loss of power at any step of a move between two drives leaves the
+    /// thing whole in one of them or in both** (kotton #1225), and at any step
+    /// of a copy in the one it was in: a folder of two small files and one that
+    /// is streamed. The steps are the daemon's, in its order. It packs the
+    /// first drive, writes each file where nothing is, packs the second, checks
+    /// each content id there, and only then deletes from the first.
+    #[tokio::test]
+    async fn a_move_cut_at_any_step_leaves_the_thing_whole_in_one_drive_or_both() {
+        type Drive = PackedObjectStorage<SealedOver<crate::LocalObjectStorage>>;
+        const OTHER: [u8; 32] = [8; 32];
+        const STREAMED: usize = 2;
+
+        async fn moved(from: &Drive, to: &Drive, thing: &[(String, Vec<u8>)], removes: &mut bool) -> ObjectStorageResult<()> {
+            from.pack_loose().await?;
+            for (n, (key, _)) in thing.iter().enumerate() {
+                let (key, bytes) = (Path::new(key), from.get(Path::new(key)).await?);
+                if n == STREAMED {
+                    let mut sink = to.begin_stream(key).await?.expect("a pack store streams");
+                    sink.push(&bytes).await?;
+                    sink.commit().await?;
+                } else {
+                    to.put_new(key, &bytes).await?;
+                }
+            }
+            to.pack_loose().await?;
+            for (key, _) in thing {
+                let ids = (from.content_id(Path::new(key)).await?, to.content_id(Path::new(key)).await?);
+                assert!(ids.0.is_some() && ids.0 == ids.1, "{key} is not what it was");
+            }
+            *removes = true;
+            let keys: Vec<&Path> = thing.iter().map(|(key, _)| Path::new(key)).collect();
+            from.delete_kept(&keys).await
+        }
+        /// Whether the file is in the drive's tree, where it must be whole.
+        async fn is_whole(drive: &Drive, (key, bytes): &(String, Vec<u8>), at: &str) -> bool {
+            match drive.get(Path::new(key)).await {
+                Ok(read) => {
+                    assert!(read.as_ref() == &bytes[..], "{at}: {key} is there in part");
+                    true
+                }
+                Err(ObjectStorageError::NotFound(_)) => false,
+                Err(e) => panic!("{at}: {key}: {e}"),
+            }
+        }
+
+        let before = PowerFs::with_root(Path::new("drives"));
+        for drive in ["drives/first", "drives/second"] {
+            kotton_sys::fs::Filesystem::create_dir_all(&before, Path::new(drive)).await.unwrap();
+        }
+        kotton_sys::fs::Filesystem::sync(&before, Path::new("drives")).await.unwrap();
+        let thing: Vec<(String, Vec<u8>)> =
+            (0u8..3).map(|i| (format!("files/trip/{i}.bin"), noise(3000, i.into()))).collect();
+        let built = in_the_directory("drives/first", CEK, before.clone());
+        for (key, bytes) in &thing {
+            built.put(Path::new(key), bytes).await.unwrap();
+        }
+        // One that is there already, so that the first pass is not the store's first.
+        let there = ("there.md".to_string(), noise(500, 9));
+        let other = in_the_directory("drives/second", OTHER, before.clone());
+        other.put(Path::new(&there.0), &there.1).await.unwrap();
+        other.pack_loose().await.unwrap();
+
+        for steps in 0.. {
+            let (fs, stop) = (before.copy(), Stop::default());
+            let on = || StoppingFs { fs: fs.clone(), stop: stop.clone() };
+            let (from, to) = (in_the_directory("drives/first", CEK, on()), in_the_directory("drives/second", OTHER, on()));
+            stop.after(steps);
+            // Until it removes, it is a copy.
+            let mut removes = false;
+            let ran = moved(&from, &to, &thing, &mut removes).await;
+            let mut opened_before: Vec<PowerFs> = Vec::new();
+            for cut in Cut::EACH {
+                let at = format!("cut after {steps} steps, removing: {removes}, {cut:?}");
+                let disk = fs.after_a_cut(cut);
+                if opened_before.iter().any(|d| d.holds_what(&disk)) {
+                    continue;
+                }
+                opened_before.push(disk.copy());
+                let from = in_the_directory("drives/first", CEK, disk.clone());
+                let to = in_the_directory("drives/second", OTHER, disk);
+                let mut left = 0;
+                for file in &thing {
+                    let (stays, came) = (is_whole(&from, file, &at).await, is_whole(&to, file, &at).await);
+                    assert!(stays || (removes && came), "{at}: {} is in neither drive", file.0);
+                    assert!(came || !removes, "{at}: {} is removed, and did not come", file.0);
+                    left += usize::from(!stays);
+                }
+                assert!(left == 0 || left == thing.len(), "{at}: {left} of the files left");
+                assert!(ran.is_err() || left == thing.len(), "{at}: {left} of the files left");
+                assert!(is_whole(&to, &there, &at).await, "{at}: what was there is gone");
+                assert_eq!(from.deleted().await.unwrap().len(), left, "{at}: what left is not in its own drive's trash");
+            }
+            if !stop.is_spent() {
+                ran.unwrap();
+                assert!(steps > 20, "it took {steps} steps");
+                break;
+            }
+        }
     }
 
     #[tokio::test]

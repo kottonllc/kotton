@@ -178,8 +178,9 @@ the clause *never weaken capability confinement*. An id is the name of one delet
 each of the person's devices; it opens nothing, and it is given only where the path is given too.
 
 An app built against the contract before these calls, or before those that follow, loads as it did: the host links a function by
-its name, and none that was there has changed but `outside-status`: it gained a state, so an app that
-imports it is built again. An app that imports one of them does not load in a
+its name, and none that was there has changed but `outside-status`, which gained a state, and
+`transfer-status`, which gained two directions, what a move removed and the name a thing was kept under: an app that imports either is
+built again. An app that imports one of them does not load in a
 host built before it.
 
 ## What an app saves out
@@ -252,16 +253,44 @@ refuses a file, the transfer stops there.
 packed yet, and refuses past a number of them. So the daemon packs before the first file and then
 each time it has written half of what a listing may open: 2048 files, or 256 MiB.
 
+## What an app copies or moves between drives
+
+**An app asks that a thing go from one drive to another, and the daemon carries it.** `copy-to` and
+`move-to` are called on the directory a file or a folder is in, with a directory of another drive and
+a folder beneath it. An ask is served as one to save copies is: in answer to the same three inputs,
+once in a call and one transfer at a time. It needs no grant of its own: the daemon asks its own record
+whether the app reads the thing, writes the folder and, for a move, writes the thing, at the ask and
+again at each file, so no dialog opens. Nothing of the content goes through the app. This holds the
+clause *never weaken capability confinement*. Refused too are two directories of one drive, a whole
+drive, a move of the folder that is itself what the app was granted, and a move of a file that is open
+in another program or of a folder that holds one.
+
+**What moves is removed once this device has checked the copy.** Each drive seals its content under its
+own keys, so every byte is opened from the one and sealed into the other. The daemon then compares the
+content id of each file in the two drives, reads the first drive's folder again, and only where every
+file is there and nothing changed deletes the thing from the drive it was in, in one step, into that
+drive's Trash. Otherwise it stays, and `removed` in the outcome is false. The check waits on no storage: a
+device keeps what came into a drive a storage keeps until the storage holds it, whatever it was told to
+keep. A file written into the folder between the last look and the delete goes to Trash with it. No
+content id is told to an app or written to the log.
+
+**A folder comes with everything in it**, its empty folders too, and where its name is taken it is
+`name (2)` beside what is there; two folders are never merged. `kept-as` in the outcome is the name the
+thing has there, and not where that is. A file over 8 GiB is left out, the rest
+is copied and nothing is removed. Where a file does not read or is not written, or the app calls
+`stop-transfer`, what had come is taken back and is not in that drive's Trash. `stop-transfer` stops no
+transfer to or from the computer.
+
 ## How a transfer stands
 
 **How a transfer stands is asked, and what is sent says only to ask.** `transfer-status` answers
 from the daemon's memory: the dialog is open, so many files are being copied, or it is over and
 how. The app is sent `{"kind":"kotton:transfer-changed","body":null}`, always those bytes, when the
-pick is answered and when the transfer is over. The files move in a task of their own, so other
+pick is answered, or a transfer between drives starts, and when the transfer is over. The files move in a task of their own, so other
 windows, and the app itself, go on meanwhile.
 
 **A transfer ends with its window.** It ends too with a lock, with a grant of the app taken back and
-with the daemon. The files already whole stay. One row in the person's own database on this device
+with the daemon. The files already whole stay, and nothing that was moving is removed. One row in the person's own database on this device
 says that the app had a transfer under way and which way it went, from when copying begins until it
 is over by itself; it holds no name, no count and no place. One found at the app's next start is
 answered as cut short, once, and removed.
@@ -502,7 +531,7 @@ no pin.
 
 **An app is handed one directory for each drive it reaches and path it was given there.** Every call is of
 the drive of the directory it is made on, and no call names a drive: what was deleted, a transfer and an
-open outside are of that drive alone. A file the app was opened on comes first, and then the
+open outside are of that drive alone, but for a copy or a move to another, which is handed a directory of each. A file the app was opened on comes first, and then the
 drives, `personal` where a storage keeps it and each of this device's own in the order they were made.
 A directory on the whole of a drive answers `drive`: its name, who keeps it (this device, a storage on a computer of the person's, or
 one a host runs), the keeper's name, and how many places hold all of it. A directory on less answers nothing. When a
@@ -607,6 +636,11 @@ grants, where it was. Its first opening is then behind it, whatever was installe
   is shown no file kept after, and that an uninstall closes the app too. The daemon's own tests hold
   it for each way a grant is taken back, for an app that is still opening, and for a call of the
   app's for a file that is under way.
+- An app copies and moves a thing between two drives through the real runner: the integration suite holds
+  that a move cut short by the daemon's end leaves the thing whole where it was, that a stopped one leaves
+  nothing where it was going, that a move into the drive a storage keeps ends with the storage away, and that
+  the two drives share no pack after. A test of the store cuts the power at each step. None of this has been
+  run on Windows or macOS.
 - What `keep` records about each device's folders, under `/.kept` in the person's tree, is Kotton's
   and is not shown to an app: whatever folder an app was granted, nothing is there for it to list,
   read or change. A test holds it.

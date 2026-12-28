@@ -64,8 +64,9 @@ interface files {
     other-name: option<string>,
   }
 
-  /// Which way a transfer goes, between the person's files and their computer's.
-  enum transfer-direction { bringing-in, saving-out }
+  /// Which way a transfer goes: between the person's files and their computer's, or from one
+  /// drive of the person's to another.
+  enum transfer-direction { bringing-in, saving-out, copying-across, moving-across }
 
   /// Why a file was not copied.
   enum left-out-reason {
@@ -94,7 +95,8 @@ interface files {
     /// The files copied, each whole.
     copied: u32,
     /// Those of `copied` whose name was taken where they went, and that are beside what was
-    /// there, as `name (2)` or the next number that is free.
+    /// there, as `name (2)` or the next number that is free. A folder copied from one drive to
+    /// another that is beside what was there is one.
     kept-both: u32,
     /// At most 64, the first left out. `left-out-count` is all of them, one whose name cannot
     /// be written here among them, so what was picked is `copied` and `left-out-count` together.
@@ -104,12 +106,20 @@ interface files {
     cut-short: bool,
     /// Why the ask was not served, in words to show the person.
     refused: option<string>,
+    /// Of a move: whether the thing left the directory it was in. False for every other
+    /// direction, and for a move that ended as a copy or copied nothing.
+    removed: bool,
+    /// Between drives, the name the file or folder has in the folder it went to: its own, or the
+    /// `name (2)` it is beside what was there as. A name and no path. None where nothing of it is
+    /// there, and for every other direction.
+    kept-as: option<string>,
   }
 
   variant transfer-state {
     /// The computer's dialog is open.
     choosing,
-    /// Copying this many files.
+    /// Copying this many files. Between drives, the files still to copy, counted before the first
+    /// is read, and 0 until they are counted.
     running(u32),
     over(transfer-outcome),
   }
@@ -276,6 +286,22 @@ interface files {
     /// answer an `err`, and no dialog opens. At most 1024 paths, and 262144 bytes of them.
     export-copy: func(paths: list<string>) -> result<_, string>;
 
+    /// Copy the file or folder at `path`, a folder with everything in it, into `folder` beneath
+    /// `to`, a directory of another drive of the person's. A taken name is kept, and what comes
+    /// in is `name (2)`. Nothing passes through the app, and it is told no more of the content
+    /// than `transfer-status` says.
+    ///
+    /// Answers at once. Served as `export-copy` is: in answer to a click, a pointer release or a
+    /// key in this app's window, once in a call, while no transfer of this app's is running.
+    /// Needs to read `path` here and to write `folder` there. `err` between two directories of
+    /// one drive.
+    copy-to: func(path: string, to: borrow<directory>, folder: string) -> result<_, string>;
+
+    /// `copy-to`, and then the thing is deleted here, as `delete-file` or `delete-dir` deletes
+    /// it, once the drive it went to is checked to hold the whole of it. Needs to write `path`
+    /// too. Where the thing changed meanwhile it stays, and the outcome says `removed: false`.
+    move-to: func(path: string, to: borrow<directory>, folder: string) -> result<_, string>;
+
     /// Ask that this file be opened in the computer's own program for its kind, and that what
     /// that program saves be brought back to the file. The person is asked first, in Kotton's
     /// own window. The app is not told which program, or where on the computer the copy is.
@@ -319,8 +345,14 @@ interface files {
   /// answered until the next ask.
   ///
   /// `on-message` is given `{"kind":"kotton:transfer-changed","body":null}`, always those bytes,
-  /// when the pick is answered and when the transfer is over. It says only to ask this again.
+  /// when the pick is answered, or a transfer between drives starts, and when the transfer is
+  /// over. It says only to ask this again.
   transfer-status: func() -> option<transfer>;
+
+  /// Stop this app's transfer between drives. The file being written leaves nothing where it was
+  /// going, and what the transfer had put there is taken back. Nothing is removed from where it
+  /// was. `err` where no such transfer is running.
+  stop-transfer: func() -> result<_, string>;
 
   /// The roots this app holds, one handle each: of every drive a grant of its reaches, what was
   /// granted there. Empty means the app was granted no file access.

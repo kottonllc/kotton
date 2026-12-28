@@ -1414,4 +1414,37 @@ mod keep_tests {
         assert_eq!(short.wanted, crate::pack::PACK_SIZE as u64);
         assert!(!c.kept_here("/photos/a.jpg").await.unwrap());
     }
+
+    /// **A pass with room for nothing lets go of no content pack that its host did not list and was
+    /// not sent in that pass**, and the file in it reads with the host away: one packed and not sent, as
+    /// what a move brought in is until its first pass, and one not packed yet. Once a pass has put the
+    /// pack at the host, the same room lets it go.
+    #[tokio::test]
+    async fn a_pass_lets_go_of_no_pack_its_host_does_not_hold() {
+        let (dir, dir_drive) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let rt = device(&dir, "did:key:zA");
+        let the_drive = drive(&dir_drive);
+        reach(&rt, &the_drive, &dir_drive);
+        let moved = noise(64 * 1024, 11);
+        rt.write_file("/moved/a.bin", &moved).await.unwrap();
+        pack_mount(&*rt.get_remote("local").unwrap(), "local").await.unwrap().unwrap();
+        rt.write_file("/moved/loose.md", b"not packed yet").await.unwrap();
+        let on_the_host = || async {
+            let packs = the_drive.list_sealed(Path::new(crate::packed::PACK_PREFIX)).await.unwrap();
+            packs.iter().filter(|m| crate::packed::is_content_pack(&m.key)).count()
+        };
+
+        let nothing = photos_whole(Some(0));
+        let pass = |direction| rt.sync_mount_keeping("local", "drive", direction, Outbound::PacksOnly, Some(&nothing));
+        let kept = pass(Some(SyncDirection::Pull)).await.unwrap().1.unwrap();
+        assert!(kept.held > 0 && on_the_host().await == 0, "the premise: over its room, and its host holds none of it");
+        assert_eq!(kept.evicted, 0, "{kept:?}");
+        // No source is lent, so nothing is read from the host.
+        assert_eq!(rt.read_file("/moved/a.bin").await.unwrap(), moved);
+
+        let sent = pass(None).await.unwrap().1.unwrap();
+        assert_eq!((sent.evicted, on_the_host().await), (1, 1), "the host holds the pack, and it was not let go: {sent:?}");
+        assert!(rt.read_file("/moved/a.bin").await.is_err());
+        assert_eq!(rt.read_file("/moved/loose.md").await.unwrap(), b"not packed yet");
+    }
 }
