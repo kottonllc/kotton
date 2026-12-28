@@ -661,7 +661,7 @@ pub(crate) async fn service_files_call(
         RunnerFileVerb::Kind { path } => (path, &[CapabilityKind::Read, CapabilityKind::Write]),
         // What was deleted is in no folder, so a grant on one does not reach it.
         RunnerFileVerb::ListDeleted { .. } => ("/", &[CapabilityKind::Read]),
-        RunnerFileVerb::TransferStatus { .. } | RunnerFileVerb::OutsideStatus => {
+        RunnerFileVerb::TransferStatus { .. } | RunnerFileVerb::OutsideStatus | RunnerFileVerb::OutsideCutShort => {
             return Err(io::Error::other("how an ask stands is answered from the start it is of, and this is not that"))
         }
         RunnerFileVerb::PutBack { .. } | RunnerFileVerb::DeleteNow { .. } => {
@@ -784,7 +784,7 @@ pub(crate) async fn service_files_call(
         // Closed after this is answered: the last save may be long in coming back, and every app would wait.
         RunnerFileVerb::CloseOutside { .. } if done_outside(&path) => RunnerHostReply::FileDone,
         RunnerFileVerb::CloseOutside { .. } => return refused("not open outside".to_string()),
-        RunnerFileVerb::TransferStatus { .. } | RunnerFileVerb::OutsideStatus => unreachable!("answered above"),
+        RunnerFileVerb::TransferStatus { .. } | RunnerFileVerb::OutsideStatus | RunnerFileVerb::OutsideCutShort => unreachable!("answered above"),
     })
 }
 
@@ -2723,6 +2723,7 @@ async fn launch_instance(
             let started = live_instances.start(host, &app_id, user_id.as_deref(), as_of)?;
             if let Some(db) = &transfers {
                 started.recall_transfer(db).await;
+                started.recall_outside(db).await;
             }
             let presented = spawn_and_present(
                 host,
@@ -3484,6 +3485,7 @@ pub async fn app_message(
             let started = live_instances.start(host, &app_id, user_id.as_deref(), as_of)?;
             if user_id.is_some() {
                 started.recall_transfer(user_db).await;
+                started.recall_outside(user_db).await;
             }
             // This path opens no launch surface of its own, but the guest can still ask for one
             // while its init frame is serviced, and a start that failed closes those.
@@ -3760,7 +3762,7 @@ pub async fn app_input_event(
                 None => None,
             };
             let outside = match outside {
-                Some(ask) => transfers::outside::accept(host, &started, reach, surface, may_ask, ask)?,
+                Some(ask) => transfers::outside::accept(host, &started, reach, user_db, surface, may_ask, ask)?,
                 None => None,
             };
             instances.insert(app_id.clone(), instance);
@@ -4162,6 +4164,9 @@ async fn drain_until_result(
             }
             RunnerHostCall::Files { verb: RunnerFileVerb::OutsideStatus } if instance.personal.is_some() => {
                 RunnerHostReply::FilesOutside { files: started.outside_status() }
+            }
+            RunnerHostCall::Files { verb: RunnerFileVerb::OutsideCutShort } if instance.personal.is_some() => {
+                RunnerHostReply::FilesOutsideCutShort { cut_short: started.outside_cut_short().await }
             }
             // The person's files: whose they are and what the grant covers are
             // the instance's, so they are answered here for the reason the
@@ -5666,7 +5671,7 @@ mod host_call_tests {
 #[cfg(test)]
 mod desk_tests {
     use super::*;
-    use crate::daemon::db::transfers_db;
+    use crate::daemon::db::{outside_db, transfers_db};
 
     /// The desk's own id, which an installed app may also declare.
     const DESKS_ID: &str = "sh.kotton.shell";
@@ -7752,6 +7757,7 @@ desc    = "The folder this editor reads and saves files in."
             hrdb::upsert_handler(&db, app_id, "com.example.entry", 0).await.unwrap();
             role_db::set_role(&db, &format!("role of {app_id}"), app_id).await.unwrap();
             transfers_db::begin(&db, app_id, kotton_wire::runner::TransferDirection::SavingOut).await.unwrap();
+            outside_db::begin(&db, app_id).await.unwrap();
         }
         let (before, editors) = (rows_under(&db, LEDGER).await, rows_under(&db, EDITOR).await);
         assert!(before.values().all(|rows| *rows > 0), "a table this test records nothing in: {before:?}");
@@ -8816,8 +8822,10 @@ mod files_call_tests {
             let answer = ask(RunnerFileVerb::CloseOutside { path: path.into() }, Some(&both("/documents")), &spy).await.unwrap();
             assert!(matches!(&answer, RunnerHostReply::FileFailed { message } if message.starts_with(why)), "{answer:?}");
         }
-        assert!(ask(RunnerFileVerb::OutsideStatus, Some(&both("/")), &spy).await.is_err());
-        assert!(ask(RunnerFileVerb::OutsideStatus, None, &spy).await.is_err());
+        for verb in [RunnerFileVerb::OutsideStatus, RunnerFileVerb::OutsideCutShort] {
+            assert!(ask(verb.clone(), Some(&both("/")), &spy).await.is_err());
+            assert!(ask(verb, None, &spy).await.is_err());
+        }
         assert!(spy.asked.lock().unwrap().is_empty(), "the tree was asked");
     }
 

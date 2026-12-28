@@ -14,5 +14,6 @@ pub(crate) fn db_err(e: sqlx::Error) -> std::io::Error {
 
 pub mod app_registry_db;
 pub mod handler_registry_db;
+pub mod outside_db;
 pub mod role_db;
 pub mod transfers_db;

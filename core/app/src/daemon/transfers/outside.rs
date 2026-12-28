@@ -20,6 +20,12 @@
 //!    ([`Opens::look_once_more`]), and after that nothing is brought back ([`Opens::end`]). The copy is
 //!    removed either way, and tried again where a program holds it.
 //!
+//! 5. One row in the person's own database says that the app has a file open, and nothing of which
+//!    ([`outside_db`]). It is there before the program is asked for, and no program is given a copy that it
+//!    could not be written for. It is removed where no program was started and at an end of the first kind.
+//!    A lock, a quit and a crash leave it, so one that is there when the app starts again is of an open that
+//!    was cut short. The app is told so once ([`Started::outside_cut_short`]).
+//!
 //! An open does not end with the app's window. It is kept with every other of the daemon's
 //! ([`Opens`]), by whose it is, which app asked, the mount and the path.
 //!
@@ -29,6 +35,7 @@
 use super::bringing_in::{reading, Source};
 use super::{in_the_tree, numbered, tell_or_say, usable, AppHost, LiveInstances, OccupantHost, PersonalReach, Started, NUMBERS};
 use crate::daemon::apps::{FileSink, PersonalTree, MAX_FILE_READ};
+use crate::daemon::db::outside_db;
 use folder::{Folder, Run, Stamp};
 use kotton_common::LOCAL_MOUNT;
 use kotton_schemas::CapabilityKind;
@@ -38,10 +45,11 @@ use kotton_wire::runner::{
     OUTSIDE_TOLD_MAX,
 };
 use kotton_wire::{OutsideAnswer, SurfaceHandle};
+use sqlx::SqlitePool;
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock, Weak};
 use std::time::Duration;
 use tokio::sync::watch;
 use tokio::time::Instant;
@@ -53,6 +61,7 @@ const NOT_ON_THIS_DEVICE: &str = "This file is not kept on this device, so Kotto
 const TOO_LARGE: &str = "This file is too large for Kotton to open in another program. Export it instead.";
 const NOT_WRITTEN: &str = "Kotton could not write a copy of this file on the computer, so it was not opened.";
 const STOPPED: &str = "Kotton stopped opening this file.";
+const NOT_RECORDED: &str = "Kotton could not note that this file is open, so it was not opened.";
 const NOT_STARTED: &str = "Kotton could not start a program for this file, so it was not opened.";
 const NOT_BROUGHT_BACK: &str = "A save of this file could not be brought back. Save it again, or save a copy somewhere else.";
 const TOO_LARGE_TO_BRING_BACK: &str = "A save of this file is too large to bring back. Save a copy somewhere else.";
@@ -120,6 +129,8 @@ struct Opened {
     looked: watch::Sender<u64>,
     /// Whether its task has begun. Changed with [`Opens::open`] held. One that has not has no copy.
     begun: AtomicBool,
+    /// The row that says it is open, from before its program is asked for. Set with [`Opens::rows`] held.
+    row: OnceLock<i64>,
     /// Whether nothing of it is being done any more: its copy is removed, or its removal has failed and
     /// is tried again.
     left: watch::Sender<bool>,
@@ -136,6 +147,7 @@ impl Opened {
             look: watch::Sender::new(0),
             looked: watch::Sender::new(0),
             begun: AtomicBool::new(false),
+            row: OnceLock::new(),
             left: watch::Sender::new(false),
         })
     }
@@ -214,6 +226,9 @@ pub(crate) struct Opens {
     run: std::sync::Mutex<Option<Run>>,
     /// `None` once the daemon ends.
     open: std::sync::Mutex<Which>,
+    /// Held while a row that says a file is open is written or removed, and while a start of an app reads
+    /// them, so that it takes none of an open that goes on for one that was cut short.
+    rows: tokio::sync::Mutex<()>,
 }
 
 struct Which(Option<Vec<Arc<Opened>>>);
@@ -248,6 +263,11 @@ impl Opens {
         let open = self.open.lock().unwrap();
         let theirs = |one: &&Arc<Opened>| one.place.person == person && one.place.app_id == app_id && one.is_open();
         open.0.iter().flatten().filter(theirs).cloned().collect()
+    }
+
+    /// The rows of those of them that go on.
+    fn rows_of(&self, person: &str, app_id: &str) -> Vec<i64> {
+        self.of(person, app_id).iter().filter(|one| !one.is_over()).filter_map(|one| one.row.get().copied()).collect()
     }
 
     /// Keep `opened` until its [`Kept`] is dropped, or `None` once the daemon ends.
@@ -399,7 +419,40 @@ impl Outside {
     }
 }
 
+/// What says that opens of an app's were cut short.
+pub(crate) struct CutShort {
+    /// Not held open: the person's keys may close before the app asks.
+    db: Weak<SqlitePool>,
+    rows: Vec<i64>,
+}
+
 impl Started {
+    /// Hold what `db` records of files the app had open that a lock, a quit or a stop of the daemon ended.
+    pub(crate) async fn recall_outside(&self, db: &Arc<SqlitePool>) {
+        let Some(person) = self.person() else { return };
+        let _rows = self.opens.rows.lock().await;
+        match outside_db::recorded(db, self.app_id()).await {
+            Ok(mut rows) => {
+                let going_on = self.opens.rows_of(person, self.app_id());
+                rows.retain(|row| !going_on.contains(row));
+                *self.cut_short.lock().unwrap() = (!rows.is_empty()).then(|| CutShort { db: Arc::downgrade(db), rows });
+            }
+            Err(e) => tracing::warn!(app_id = %self.app_id(), error = %e, "whether an open outside was cut short did not read"),
+        }
+    }
+
+    /// Whether a file the app had open was closed by a lock, a quit or a stop of the daemon before this
+    /// start. Answered `true` once, and what is recorded of it is removed.
+    pub(crate) async fn outside_cut_short(&self) -> bool {
+        let Some(cut_short) = self.cut_short.lock().unwrap().take() else { return false };
+        // Where their keys have closed, this start has ended with them, and the next is told.
+        let Some(db) = cut_short.db.upgrade() else { return false };
+        if let Err(e) = outside_db::forget(&db, &cut_short.rows).await {
+            tracing::warn!(app_id = %self.app_id(), error = %e, "the record of an open outside cut short was not removed");
+        }
+        true
+    }
+
     /// The files it asked to open outside, as each stands, and before them those an earlier start of the
     /// app asked for that are open still.
     pub(crate) fn outside_status(&self) -> Vec<RunnerOutsideFile> {
@@ -432,6 +485,7 @@ pub(crate) fn accept(
     host: &dyn AppHost,
     started: &Arc<Started>,
     reach: Option<&PersonalReach>,
+    db: Option<&Arc<SqlitePool>>,
     surface: SurfaceHandle,
     may_ask: bool,
     ask: RunnerOutsideAsk,
@@ -461,14 +515,14 @@ pub(crate) fn accept(
         Some("Kotton does not open this kind of file in another program. Export it instead.")
     } else if asked.iter().filter(|file| file.is_open()).count() >= OUTSIDE_OPEN_MAX {
         Some("Eight files are open outside Kotton. Close one first.")
-    } else if host.personal_tree(reach.person()).is_none() {
+    } else if host.personal_tree(reach.person()).is_none() || db.is_none() {
         Some("Your files are not open on this device.")
     } else {
         None
     };
     let place = Place { person: reach.person().to_owned(), app_id: started.app_id().to_owned(), mount: LOCAL_MOUNT, path };
-    let (opened, open) = match (refused, name) {
-        (None, Some(name)) => {
+    let (opened, open) = match (refused, name, db) {
+        (None, Some(name), Some(db)) => {
             let opened = Opened::new(place, RunnerOutsideState::Asking, None);
             // Kept before this asks whether they are over: what ends them says so first, and then ends
             // what is kept.
@@ -477,9 +531,9 @@ pub(crate) fn accept(
             if kept.is_none() {
                 opened.becomes(RunnerOutsideState::NotOpened, Some(STOPPED));
             }
-            (opened, kept.map(|kept| Opening { kept, surface, name }))
+            (opened, kept.map(|kept| Opening { kept, surface, name, db: Arc::downgrade(db) }))
         }
-        (refused, _) => {
+        (refused, ..) => {
             let trouble = refused.unwrap_or(NOT_READ);
             tracing::warn!(app_id = %started.app_id(), "a file was not opened outside: {trouble}");
             (Opened::new(place, RunnerOutsideState::NotOpened, Some(trouble)), None)
@@ -507,6 +561,9 @@ struct Opening {
     /// The window the input was on, which the card is over.
     surface: SurfaceHandle,
     name: String,
+    /// The person's own database, not held open: this may go on after their keys close, where a program
+    /// holds the copy.
+    db: Weak<SqlitePool>,
 }
 
 /// What this open last knew of the file, and of the copy.
@@ -636,6 +693,9 @@ impl Opening {
             (Ok(known), Some(copy)) => (known, copy.to_owned()),
             (written, _) => return self.close(changed, folder, NotOpened, Some(written.err().unwrap_or(NOT_WRITTEN))).await,
         };
+        if !self.is_recorded().await {
+            return self.close(changed, folder, NotOpened, Some(NOT_RECORDED)).await;
+        }
         let started = tokio::select! {
             biased;
             () = self.opened().until_stopped() => Err(STOPPED),
@@ -648,12 +708,39 @@ impl Opening {
             Ok(true) => {
                 self.becomes(changed, Open, None);
                 let trouble = self.watch(host, &folder, known, changed).await;
+                self.is_recorded_no_more().await;
                 return self.close(changed, folder, Closed, trouble).await;
             }
             Ok(false) => "This computer has no program that opens this file.",
             Err(why) => why,
         };
+        self.is_recorded_no_more().await;
         self.close(changed, folder, NotOpened, Some(why_not)).await;
+    }
+
+    /// Record that the app has a file open. Whether that is written.
+    async fn is_recorded(&self) -> bool {
+        let app_id = &self.opened().place.app_id;
+        let _rows = self.opens().rows.lock().await;
+        // Their keys have closed.
+        let Some(db) = self.db.upgrade() else { return false };
+        match outside_db::begin(&db, app_id).await {
+            Ok(row) => self.opened().row.set(row).is_ok(),
+            Err(e) => {
+                tracing::warn!(%app_id, error = %e, "a file was not opened outside: that it is open was not recorded");
+                false
+            }
+        }
+    }
+
+    /// Remove that record, unless the open was cut short: then it is what the app's next start is told by.
+    async fn is_recorded_no_more(&self) {
+        let _rows = self.opens().rows.lock().await;
+        let Some(row) = self.opened().row.get().filter(|_| !self.opened().is_over()) else { return };
+        let Some(db) = self.db.upgrade() else { return };
+        if let Err(e) = outside_db::forget(&db, &[*row]).await {
+            tracing::warn!(app_id = %self.opened().place.app_id, error = %e, "a file that is closed is still recorded as open outside");
+        }
     }
 
     /// Remove the copy, and only then say how the open ended. One that is held is said to be there
@@ -972,7 +1059,7 @@ mod tests {
     }
 
     fn asks(desk: &Desk, open: &Open, reach: &PersonalReach, may_ask: bool, path: &str) -> bool {
-        accept(desk, &open.started, Some(reach), open.window, may_ask, RunnerOutsideAsk { path: path.into() }).unwrap().is_some()
+        accept(desk, &open.started, Some(reach), Some(&open.db), open.window, may_ask, RunnerOutsideAsk { path: path.into() }).unwrap().is_some()
     }
 
     fn standing(path: &str, state: RunnerOutsideState) -> Arc<Opened> {
@@ -986,6 +1073,8 @@ mod tests {
         base: tempfile::TempDir,
         opens: Arc<Opens>,
         open: Open,
+        /// Whether the clock stands still but for the waits ([`Self::by_the_real_limits`]).
+        paused: bool,
     }
 
     impl Writing {
@@ -1005,7 +1094,7 @@ mod tests {
             let live = Arc::new(LiveInstances::with(Opens { limits: quick, ..Opens::under(base.path()) }));
             let open = Open::among(live, &desk).await;
             let opens = Arc::clone(&open.started.opens);
-            Self { desk, base, opens, open }
+            Self { desk, base, opens, open, paused: false }
         }
 
         /// The same, with Kotton's own limits, and with the clock from here on moving only when nothing
@@ -1014,6 +1103,7 @@ mod tests {
             let live = Arc::new(LiveInstances::with(Opens::under(self.base.path())));
             self.open = Open::among(live, &self.desk).await;
             self.opens = Arc::clone(&self.open.started.opens);
+            self.paused = true;
             tokio::time::pause();
             self
         }
@@ -1024,7 +1114,7 @@ mod tests {
 
         fn asks_by(&self, started: &Arc<Started>, path: &str) -> JoinHandle<()> {
             let ask = RunnerOutsideAsk { path: path.into() };
-            let ask = accept(&*self.desk, started, Some(&that_writes("/notes")), self.open.window, true, ask).unwrap();
+            let ask = accept(&*self.desk, started, Some(&that_writes("/notes")), Some(&self.open.db), self.open.window, true, ask).unwrap();
             let (ask, desk, live) = (ask.expect("it is taken"), Arc::clone(&self.desk), Arc::clone(&self.open.live));
             tokio::spawn(async move { ask.run(&*desk, &live, None).await })
         }
@@ -1043,8 +1133,15 @@ mod tests {
         }
 
         async fn opened(&self, path: &str) -> (JoinHandle<()>, Card) {
+            // The database works on a thread of its own, which a clock that stands still does not wait for.
+            if self.paused {
+                tokio::time::resume();
+            }
             let running = self.asks(path);
             self.stands(|file| file.path == path && file.state == RunnerOutsideState::Open).await;
+            if self.paused {
+                tokio::time::pause();
+            }
             (running, self.card())
         }
 
@@ -1107,7 +1204,7 @@ mod tests {
         let long = format!("/notes/{}.pdf", "a".repeat(writes.longest_path()));
         assert!(!asks(desk, open, &writes, true, &long));
         assert_eq!(open.started.outside_status(), noted);
-        let nobodys = accept(desk, &open.started, None, open.window, true, RunnerOutsideAsk { path: "/notes/a.pdf".into() });
+        let nobodys = accept(desk, &open.started, None, Some(&open.db), open.window, true, RunnerOutsideAsk { path: "/notes/a.pdf".into() });
         assert!(nobodys.is_err());
         assert!(desk.asked.lock().unwrap().is_empty(), "a card was shown");
         assert!(!writing.base.path().join(OUTSIDE).exists(), "something was written");
@@ -1155,7 +1252,7 @@ mod tests {
         assert!(trouble.starts_with("Eight files are open"), "{trouble}");
         files[0].becomes(Closed, None);
         let ninth = RunnerOutsideAsk { path: "/notes/ninth.pdf".into() };
-        let _taken = accept(&desk, &open.started, Some(&writes), open.window, true, ninth).unwrap();
+        let _taken = accept(&desk, &open.started, Some(&writes), Some(&open.db), open.window, true, ninth).unwrap();
         assert_eq!(open.started.outside_status().pop().unwrap().state, Asking);
     }
 
@@ -1775,22 +1872,26 @@ mod tests {
     }
 
     /// **A program that was not started leaves no copy, and the app is told**: where the start is answered
-    /// neither way, and where it is not answered in ten seconds.
+    /// neither way, and where it is not answered within the bound, which is ten seconds.
     #[tokio::test]
     async fn a_start_that_is_not_answered_is_not_waited_for() {
-        for (opens, start_unanswered, waits) in [(OutsideAnswer::Open, false, 0), (OutsideAnswer::Started, true, 10)] {
+        assert_eq!(Limits::default().start, Duration::from_secs(10), "the page says ten seconds");
+        let start = Duration::from_millis(300);
+        for (opens, start_unanswered) in [(OutsideAnswer::Open, false), (OutsideAnswer::Started, true)] {
             let mut writing = Writing::where_they_say(None).await;
             let files = Arc::clone(&writing.desk.files);
             writing.desk = Arc::new(Desk { files, opens: Some(opens), start_unanswered, ..Default::default() });
-            let writing = writing.by_the_real_limits().await;
+            // By the clock, and by a shorter bound: the row is written before the start is waited for.
+            let limits = Limits { start, ..writing.opens.limits };
+            let live = Arc::new(LiveInstances::with(Opens { limits, ..Opens::under(writing.base.path()) }));
+            writing.open = Open::among(live, &writing.desk).await;
             let began = Instant::now();
-            writing.asks(LETTER).await.unwrap();
-            assert_eq!(began.elapsed().as_secs(), waits);
+            let asked = tokio::time::timeout(Duration::from_secs(30), writing.asks(LETTER)).await;
+            asked.expect("the start is not waited for").unwrap();
+            assert!(!start_unanswered || began.elapsed() >= start, "{:?}", began.elapsed());
             let told = writing.stands(|_| true).await;
             assert_eq!((told.state, told.trouble.as_deref()), (RunnerOutsideState::NotOpened, Some(NOT_STARTED)));
             assert_eq!((writing.desk.cards.lock().unwrap().len(), writing.copies()), (1, 0));
-            // The next one's database is waited for by the clock.
-            tokio::time::resume();
         }
     }
 
@@ -1824,7 +1925,7 @@ mod tests {
         let writing = Writing::where_they_say(Some(OutsideAnswer::Started)).await;
         let ask = |path: &str| {
             let ask = RunnerOutsideAsk { path: path.into() };
-            accept(&*writing.desk, &writing.open.started, Some(&that_writes("/notes")), writing.open.window, true, ask).unwrap().unwrap()
+            accept(&*writing.desk, &writing.open.started, Some(&that_writes("/notes")), Some(&writing.open.db), writing.open.window, true, ask).unwrap().unwrap()
         };
         let before = ask(LETTER);
         // It waits for no task that has not begun.
@@ -1848,10 +1949,187 @@ mod tests {
         assert_eq!(next.outside_status(), writing.open.started.outside_status());
         assert!(other.outside_status().is_empty() && !other.done_outside(LETTER));
         let again = RunnerOutsideAsk { path: LETTER.into() };
-        assert!(accept(&*writing.desk, &next, Some(&that_writes("/notes")), writing.open.window, true, again).unwrap().is_none());
+        assert!(accept(&*writing.desk, &next, Some(&that_writes("/notes")), Some(&writing.open.db), writing.open.window, true, again).unwrap().is_none());
         assert!(next.done_outside(LETTER));
         running.await.unwrap();
         assert!(!card.copy.exists() && next.outside_status().is_empty());
+    }
+
+    /// The rows that say an app has a file open.
+    async fn recorded(writing: &Writing, app_id: &str) -> usize {
+        outside_db::recorded(&writing.open.db, app_id).await.unwrap().len()
+    }
+
+    /// What a start of `app_id` is told, asked twice. `live` is the daemon's that it starts in.
+    async fn told_at_a_start(writing: &Writing, live: &LiveInstances, app_id: &str) -> (bool, bool) {
+        let started = live.start(&*writing.desk, app_id, Some("ana"), live.taken_back(app_id, Some("ana"))).unwrap();
+        started.recall_outside(&writing.open.db).await;
+        (started.outside_cut_short().await, started.outside_cut_short().await)
+    }
+
+    /// **An open that a lock, a quit or a crash ended is told of once, at the app's next start**, and to no
+    /// other app. What says so holds the app's id and no name, no place and nothing of the content, in any
+    /// byte of the database.
+    #[tokio::test]
+    async fn an_open_cut_short_is_told_of_once_and_by_no_name() {
+        for ends in ["lock", "quit", "crash"] {
+            let mut writing = Writing::where_they_say(Some(OutsideAnswer::Started)).await;
+            let on_disk = writing.base.path().join("agent.db");
+            let options = sqlx::sqlite::SqliteConnectOptions::new().filename(&on_disk).create_if_missing(true);
+            writing.open.db = Arc::new(SqlitePool::connect_with(options).await.unwrap());
+            let table = include_str!("../../../../kuserd/migrations_user/0017_outside_open.sql");
+            sqlx::raw_sql(table).execute(&*writing.open.db).await.unwrap();
+            let (running, card) = writing.opened(LETTER).await;
+            assert_eq!(recorded(&writing, APP).await, 1, "{ends}");
+            match ends {
+                "lock" => drop(writing.open.live.end_what_is_over(&*writing.desk, |person| person == "ana").await),
+                "quit" => writing.open.live.end_all_outside().await,
+                _ => running.abort(),
+            }
+            let _ = running.await;
+
+            let columns: Vec<(String, String)> =
+                sqlx::query_as("SELECT name, type FROM pragma_table_info('outside_open')").fetch_all(&*writing.open.db).await.unwrap();
+            assert_eq!(columns, [("id", "INTEGER"), ("app_id", "TEXT")].map(|(name, kind)| (name.to_owned(), kind.to_owned())));
+            let bytes = std::fs::read(&on_disk).unwrap();
+            let holds = |text: &str| bytes.windows(text.len()).any(|at| at == text.as_bytes());
+            assert!(holds(APP), "{ends}: the row is not in what was read");
+            let folder = card.copy.parent().unwrap().file_name().unwrap().to_str().unwrap();
+            let content = content_id(b"dear");
+            for text in ["letter", "notes", ".pdf", "dear", "ana", folder, content.as_str()] {
+                assert!(!holds(text), "{ends}: the database holds {text}");
+            }
+
+            // A crash and a quit are followed by another daemon, and a lock by the same.
+            let next = Arc::new(LiveInstances::default());
+            let live = if ends == "lock" { &writing.open.live } else { &next };
+            assert_eq!(told_at_a_start(&writing, live, "sh.kotton.other").await, (false, false), "{ends}: another app");
+            assert_eq!(told_at_a_start(&writing, live, APP).await, (true, false), "{ends}");
+            assert_eq!(told_at_a_start(&writing, live, APP).await, (false, false), "{ends}: at the start after");
+            assert_eq!(recorded(&writing, APP).await, 0, "{ends}");
+        }
+    }
+
+    /// An app that is not told, since it never asks or is ended before it does, is told at a later start.
+    #[tokio::test]
+    async fn an_open_cut_short_is_told_of_when_the_app_asks() {
+        let writing = Writing::where_they_say(Some(OutsideAnswer::Started)).await;
+        let (running, _) = writing.opened(LETTER).await;
+        writing.opens.end(|_, _| true).await;
+        running.await.unwrap();
+        let silent = writing.open.live.start(&*writing.desk, APP, Some("ana"), 0).unwrap();
+        silent.recall_outside(&writing.open.db).await;
+        assert_eq!(recorded(&writing, APP).await, 1);
+        assert_eq!(told_at_a_start(&writing, &writing.open.live, APP).await, (true, false));
+    }
+
+    /// **An open that ends in the ordinary way leaves no row**: the person is done, or a grant of the app is
+    /// taken back. One that was not opened never has any.
+    #[tokio::test]
+    async fn an_open_that_ends_by_itself_leaves_nothing_to_tell() {
+        for ends in ["done", "taken back"] {
+            let writing = Writing::where_they_say(Some(OutsideAnswer::Started)).await;
+            let (running, card) = writing.opened(LETTER).await;
+            std::fs::write(&card.copy, "a last save").unwrap();
+            if ends == "done" {
+                assert!(writing.open.started.done_outside(LETTER));
+            } else {
+                writing.opens.take_back(|_, _| true).await;
+            }
+            running.await.unwrap();
+            assert_eq!(writing.holds(LETTER), b"a last save");
+            assert_eq!(recorded(&writing, APP).await, 0, "{ends}");
+            assert_eq!(told_at_a_start(&writing, &writing.open.live, APP).await, (false, false), "{ends}");
+        }
+        for answer in [OutsideAnswer::Declined, OutsideAnswer::NoProgram, OutsideAnswer::Open] {
+            let writing = Writing::where_they_say(Some(answer)).await;
+            writing.asks(LETTER).await.unwrap();
+            assert_eq!(recorded(&writing, APP).await, 0, "{answer:?}");
+        }
+        let (writing, running) = a_start_that_is_waited_for().await;
+        writing.opens.take_back(|_, _| true).await;
+        running.await.unwrap();
+        assert_eq!(recorded(&writing, APP).await, 0, "taken back before the program was started");
+    }
+
+    /// An open whose program was asked for, and whose start is not answered.
+    async fn a_start_that_is_waited_for() -> (Writing, JoinHandle<()>) {
+        let mut writing = Writing::where_they_say(None).await;
+        let files = Arc::clone(&writing.desk.files);
+        writing.desk = Arc::new(Desk { files, opens: Some(OutsideAnswer::Started), start_unanswered: true, ..Default::default() });
+        let running = writing.asks(LETTER);
+        let asked = async {
+            while writing.desk.cards.lock().unwrap().is_empty() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(30), asked).await.expect("the program is asked for");
+        (writing, running)
+    }
+
+    /// **The row is there before the program is asked for**, so an open that a lock or a crash ended before
+    /// the start was answered is told of too: the program may have come up with the copy.
+    #[tokio::test]
+    async fn an_open_cut_short_before_its_start_is_answered_is_told_of() {
+        for ends in ["lock", "crash"] {
+            let (writing, running) = a_start_that_is_waited_for().await;
+            assert_eq!(recorded(&writing, APP).await, 1, "{ends}: the program was asked for with no row");
+            if ends == "lock" {
+                writing.opens.end(|_, _| true).await;
+            } else {
+                running.abort();
+            }
+            let _ = running.await;
+            let next = Arc::new(LiveInstances::default());
+            assert_eq!(told_at_a_start(&writing, &next, APP).await, (true, false), "{ends}");
+        }
+    }
+
+    /// **No program is given a copy that no row could be written for**: the copy is removed, and the app is
+    /// told why.
+    #[tokio::test]
+    async fn an_open_that_cannot_be_recorded_is_not_opened() {
+        let writing = Writing::where_they_say(Some(OutsideAnswer::Started)).await;
+        sqlx::query("DROP TABLE outside_open").execute(&*writing.open.db).await.unwrap();
+        writing.asks(LETTER).await.unwrap();
+        let told = writing.stands(|_| true).await;
+        assert_eq!((told.state, told.trouble.as_deref()), (RunnerOutsideState::NotOpened, Some(NOT_RECORDED)));
+        assert_eq!((writing.desk.cards.lock().unwrap().len(), writing.copies()), (0, 0));
+    }
+
+    /// **An open that goes on while the app starts again is not told of**, and is once it has been cut
+    /// short. Of two, one that was closed and one that was cut short, the app is told once.
+    #[tokio::test]
+    async fn an_open_that_goes_on_is_not_told_of_as_cut_short() {
+        let writing = Writing::where_they_say(Some(OutsideAnswer::Started)).await;
+        let (letter, _) = writing.opened(LETTER).await;
+        let (other, _) = writing.opened("/notes/other.pdf").await;
+        assert_eq!(recorded(&writing, APP).await, 2);
+        assert_eq!(told_at_a_start(&writing, &writing.open.live, APP).await, (false, false));
+        assert!(writing.open.started.done_outside(LETTER));
+        letter.await.unwrap();
+        assert_eq!(recorded(&writing, APP).await, 1, "one that is closed took the other's row");
+        writing.opens.end(|_, _| true).await;
+        other.await.unwrap();
+        assert_eq!(told_at_a_start(&writing, &writing.open.live, APP).await, (true, false));
+        assert_eq!(recorded(&writing, APP).await, 0);
+    }
+
+    /// **An open holds no database of a person's whose keys have closed**, where a program holds the copy,
+    /// and neither does a start that was not asked.
+    #[tokio::test]
+    async fn an_open_that_was_cut_short_holds_no_database_open() {
+        let mut writing = Writing::where_they_say(Some(OutsideAnswer::Started)).await;
+        let (running, _) = writing.opened(LETTER).await;
+        writing.opens.run.lock().unwrap().as_ref().unwrap().in_use.store(true, Ordering::Relaxed);
+        writing.opens.end(|_, _| true).await;
+        let next = writing.open.live.start(&*writing.desk, APP, Some("ana"), 0).unwrap();
+        next.recall_outside(&writing.open.db).await;
+        let db = std::mem::replace(&mut writing.open.db, Arc::new(SqlitePool::connect_lazy("sqlite::memory:").unwrap()));
+        assert_eq!(Arc::strong_count(&db), 1);
+        drop(db);
+        assert!(!next.outside_cut_short().await);
+        running.abort();
     }
 
     /// **A copy a program holds is said to be there still, and is removed once it is let go**. What ends

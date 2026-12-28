@@ -28,7 +28,8 @@
 //! other is reported by itself, as `told`, with `transfer` and `outside`.
 //!
 //! Each named `open` is a file to open outside and each named `close` one to be done with, asked with
-//! those above, and `outside` is what `outside-status` of the first directory answers.
+//! those above, and `outside` is what `outside-status` of the first directory answers. `cut-short` beside
+//! `asked` is what `outside-cut-short` of it answers.
 
 wit_bindgen::generate!({
     path: "../../../core/wasm/wit/kotton-app.wit",
@@ -174,7 +175,7 @@ fn asked(args: &[(String, String)], directories: &[Directory]) -> Option<String>
         Some(or_null(answer.err()))
     };
     let asked: Vec<String> = args.iter().filter_map(ask).collect();
-    (!asked.is_empty()).then(|| format!(r#","asked":[{}],"transfer":{},"outside":{}"#, asked.join(","), transfer(), outside(first)))
+    (!asked.is_empty()).then(|| format!(r#","asked":[{}],"transfer":{},"outside":{},"cut-short":{}"#, asked.join(","), transfer(), outside(first), first.outside_cut_short()))
 }
 
 /// What `outside-status` of `directory` answers.

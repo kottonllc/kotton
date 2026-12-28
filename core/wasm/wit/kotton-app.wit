@@ -259,6 +259,15 @@ interface files {
     /// `on-message` is given `{"kind":"kotton:outside-changed","body":null}`, always those bytes,
     /// when any of this changes. It says only to ask this again.
     outside-status: func() -> list<outside-file>;
+
+    /// Whether a file this app had open outside before it started was closed by a lock, or by Kotton
+    /// quitting or stopping. One closed by `close-outside`, or because a grant of the app was taken
+    /// back, is not told of. What the program saved after that end did not come back.
+    ///
+    /// `true` the first time the app asks after such an end, at its next start or at a later one,
+    /// and `false` after. Where Kotton could not clear its record, a later start may be told again.
+    /// It is of all of the app's directories together, whichever is asked, and names no file.
+    outside-cut-short: func() -> bool;
   }
 
   /// How this app's one transfer stands, or `none` where it has asked for none. `over` is

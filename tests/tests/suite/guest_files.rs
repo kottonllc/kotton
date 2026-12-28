@@ -1009,6 +1009,54 @@ async fn a_save_made_one_second_before_a_lock_is_in_kotton_after_it() {
     }
 }
 
+/// **An open that a lock, the keys' time running out or a quit ended is told of at the app's next start,
+/// once**, through the real runner, and one that the person was done with is not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_open_that_kotton_ended_is_told_of_at_the_next_start_only() {
+    for ends in ["lock", "time", "quit", "done"] {
+        let name = format!("{GRANTED}/{NOTE}");
+        let mut asking = asking_outside(&name).await;
+        let launched = asking.reported().await;
+        assert_eq!(launched["cut-short"], false, "{ends}: {launched}");
+        let copy = asking.opens_outside(&name, OutsideAnswer::Started).await;
+        asking.outside(|file| file["state"] == "OutsideState::Open").await;
+        match ends {
+            "lock" => asking.env.client.lock_custody(USER).await.expect("they lock"),
+            "time" => {
+                let now = kotton_common::time::now_secs();
+                assert!(asking.env.runtime.custody().set_open_until(USER, now - 1));
+                asking.env.daemon.close_expired_custody(now).await;
+            }
+            "quit" => {
+                asking.env.restarts().await;
+                asking.window = Window::open(&asking.env.daemon).await;
+            }
+            _ => {
+                press(&asking.window, asking.surface).await;
+                asking.outside(|file| file["state"] == "OutsideState::Closed").await;
+                asking.window.say(CompositorEvent::SurfaceClosed { handle: asking.surface }).await;
+            }
+        }
+        is_gone(&copy).await;
+        if ends != "done" {
+            asking.env.client.unlock_with_pin(USER, TEST_PASSPHRASE).await.expect("they unlock");
+        }
+        for told in [ends != "done", false] {
+            // Launched before the daemon has read that its window closed, it is raised and not started.
+            let opened = loop {
+                asking.env.client.app_launch(&asking.app_id, outside_args(&name)).await.expect("it starts again");
+                if let Some(opened) = asking.window.next_within("SurfaceOpen", Duration::from_secs(1)).await {
+                    break opened;
+                }
+            };
+            asking.surface = serde_json::from_value(opened["handle"].clone()).expect("a handle");
+            let report = asking.reported().await;
+            assert_eq!((&report["cut-short"], &report["outside"]), (&json!(told), &json!([])), "{ends}: {report}");
+            asking.window.say(CompositorEvent::SurfaceClosed { handle: asking.surface }).await;
+        }
+    }
+}
+
 /// **A second ask while the dialog is open is refused to the app, raises no dialog, and holds up
 /// nothing**: the app goes on answering its person.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

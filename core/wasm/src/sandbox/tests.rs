@@ -301,6 +301,7 @@ async fn an_app_built_before_a_files_call_was_added_loads() {
         "open-outside",
         "close-outside",
         "outside-status",
+        "outside-cut-short",
     ];
     let mut grants = both("/notes");
     grants.push(launch_grant());
@@ -369,6 +370,8 @@ struct Tree {
     told: Mutex<Vec<bool>>,
     /// What it says was asked for outside.
     outside: Mutex<Vec<RunnerOutsideFile>>,
+    /// Whether it says, at the next ask, that an open was cut short.
+    cut_short: Mutex<bool>,
 }
 
 impl Tree {
@@ -462,6 +465,9 @@ impl FilePort for Tree {
     }
     async fn outside_status(&self) -> Result<Vec<RunnerOutsideFile>, String> {
         Ok(self.outside.lock().unwrap().clone())
+    }
+    async fn outside_cut_short(&self) -> Result<bool, String> {
+        Ok(std::mem::take(&mut *self.cut_short.lock().unwrap()))
     }
     async fn put_back(&self, asks: Vec<RunnerPutBackAsk>) -> Result<Vec<String>, String> {
         self.asked.lock().unwrap().push("put-back".into());
@@ -819,6 +825,20 @@ async fn a_file_open_outside_is_named_as_the_app_named_it() {
     let again = the_one(&mut state).await;
     let told = state.outside_status(again).await;
     assert_eq!((told[0].path.as_str(), told[0].state), ("./trip/a.txt", OutsideState::Closed), "one grant is one directory");
+}
+
+/// **That an open was cut short is told once, to the app**, by whichever of its directories it asks.
+#[tokio::test]
+async fn an_open_cut_short_is_told_once_through_any_directory() {
+    let tree = notes_and_secrets();
+    let mut state = over(&tree, "", approved([both("/notes"), both("/work")].concat()));
+    let dirs = state.preopens().await.unwrap();
+    assert!(!state.outside_cut_short(lent(&dirs[0])).await);
+    *tree.cut_short.lock().unwrap() = true;
+    assert!(state.outside_cut_short(lent(&dirs[1])).await);
+    for dir in &dirs {
+        assert!(!state.outside_cut_short(lent(dir)).await);
+    }
 }
 
 /// **Each directory tells of the files asked for through it and of no other**, so two that each hold

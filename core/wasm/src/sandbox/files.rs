@@ -718,6 +718,16 @@ impl HostDirectory for AppState {
         files.into_iter().filter_map(told).collect()
     }
 
+    async fn outside_cut_short(&mut self, this: Resource<DirHandle>) -> bool {
+        let Ok(handle) = self.directory(&this) else {
+            return false;
+        };
+        handle.port.outside_cut_short().await.unwrap_or_else(|words| {
+            tracing::warn!(%words, "whether a file open outside was cut short was not answered");
+            false
+        })
+    }
+
     async fn export_copy(
         &mut self,
         this: Resource<DirHandle>,
