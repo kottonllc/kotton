@@ -214,6 +214,7 @@ async fn join_identity(client: &mut KottonClient) -> anyhow::Result<Option<Strin
                 .unwrap_or_else(|| "join did not complete".to_string())
         );
     }
+    crate::out::render(&outcome.out, None);
     Ok(Some(name))
 }
 
@@ -235,14 +236,17 @@ async fn create_identity(client: &mut KottonClient) -> anyhow::Result<String> {
         anyhow::bail!("a name is required to create an identity");
     }
     let passphrase = prompt_new_passphrase()?;
-    let (did, _) = client
-        .create_user(&name, &passphrase)
+    let (did, _, first_drive) = client
+        .create_user_saying_its_drive(&name, &passphrase)
         .await
         .map_err(|e| anyhow::anyhow!("could not create identity: {e}"))?;
 
     ui::blank();
     ui::body(&format!("identity created {}", short_did(&did)));
     ui::body("this identity has no way back in yet — add a device or a recovery phrase when you want one.");
+    if let Some(first) = &first_drive {
+        ui::hint(&crate::commands::first_drive_line(first));
+    }
     // The first identity on this device is the one its surfaces act as, in
     // both processes: the CLI reads this file, and it must not be told "no
     // active identity" about the identity the shell just made.

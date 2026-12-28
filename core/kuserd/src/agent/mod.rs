@@ -4265,6 +4265,9 @@ pub async fn supervise_kinferd(
 #[cfg(test)]
 mod unlock_tests;
 
+#[cfg(test)]
+mod first_drive_tests;
+
 /// **kuserd's door admits its own uid and no other**: another uid, root when this
 /// is not root, and a caller the kernel did not name are refused at accept.
 #[cfg(all(test, unix))]

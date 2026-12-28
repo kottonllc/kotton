@@ -28,9 +28,10 @@
 //! 3. **Make the name the identity this machine acts as.**
 //! 4. **Sync** this machine's drives, as `kotton sync` does.
 //!
-//! Three things are said beside the success: other sets of the person's words that this
-//! recovery retired and each node that did not take it, as soon as it has, and a sync that
-//! brought nothing back, with the likely reason (`kotton_shell::recover`).
+//! Four things are said beside the success: other sets of the person's words that this
+//! recovery retired and each node that did not take it, as soon as it has, a sync that
+//! brought nothing back, with the likely reason (`kotton_shell::recover`), and last, whatever the
+//! steps after the recovery answered, the drive this machine made for the person.
 //!
 //! **A recovery that is refused writes nothing of the name here.** This command
 //! writes nothing before the daemon's answer, and everything `Recover` can fail on
@@ -57,6 +58,7 @@ use kotton::KottonClient;
 use kotton_shell::out::Out;
 use kotton_shell::recover::{Card, NotAsked};
 use kotton_shell::Asking;
+use kotton_wire::ipc::FirstDrive;
 use kotton_wire::line::InstanceLine;
 
 /// Everything `kotton id recover` asks for, all of it before anything is sent: the
@@ -107,18 +109,24 @@ pub(crate) async fn run(given: Option<&str>) -> io::Result<()> {
     let answers = asked.map_err(|why| io::Error::new(io::ErrorKind::InvalidInput, format!("id recover: {why}")))?;
 
     let mut client = KottonClient::connect().await?;
-    match recover_here(&mut client, &answers).await? {
-        Back { things: 0, held_here } => {
+    let mut first_drive = None;
+    let back = recover_here(&mut client, &answers, &mut first_drive).await;
+    match &back {
+        Err(_) => {}
+        Ok(Back { things: 0, held_here }) => {
             println!("✓ '{}' is yours on this machine again, and your passphrase unlocks it here.", answers.name);
-            kotton_shell::out::render(&[kotton_shell::recover::nothing_came_back(held_here)], None);
+            kotton_shell::out::render(&[kotton_shell::recover::nothing_came_back(*held_here)], None);
         }
-        Back { things, .. } => println!(
+        Ok(Back { things, .. }) => println!(
             "✓ '{}' is yours on this machine again: {things} thing(s) came back from the vault, and your \
              passphrase unlocks them here.",
             answers.name
         ),
     }
-    Ok(())
+    if let Some(first) = &first_drive {
+        println!("  {}", kotton_shell::commands::first_drive_line(first));
+    }
+    back.map(drop)
 }
 
 /// What a recovery brought back.
@@ -129,8 +137,9 @@ struct Back {
     held_here: bool,
 }
 
-/// The pieces, in order, on one connection; what the sync brought back. See the module doc.
-async fn recover_here(client: &mut KottonClient, a: &Answers) -> io::Result<Back> {
+/// The pieces, in order, on one connection; what the sync brought back, and in `first_drive` the
+/// drive the recovery made. See the module doc.
+async fn recover_here(client: &mut KottonClient, a: &Answers, first_drive: &mut Option<FirstDrive>) -> io::Result<Back> {
     let name = a.name.as_str();
     let refused = |e: String| io::Error::other(format!("id recover: {e}"));
     InstanceLine::vault(&a.card.line).map_err(|why| refused(format!("{why}; nothing was changed")))?;
@@ -139,6 +148,7 @@ async fn recover_here(client: &mut KottonClient, a: &Answers) -> io::Result<Back
     // proof, the drive recorded after it, or the node taken back — all in the daemon,
     // as for the REPL's door.
     let recovered = kotton_shell::recover::send(client, name, &a.card).await.map_err(|e| refused(e.to_string()))?;
+    first_drive.clone_from(&recovered.first_drive);
     // Said as soon as it is so, whatever the steps after it answer: the words it retired are
     // retired from here, and a vault that did not take it lacks it until it is reached.
     kotton_shell::out::render(&kotton_shell::recover::beside(name, &recovered), None);

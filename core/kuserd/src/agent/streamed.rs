@@ -204,7 +204,7 @@ fn opening<'a>(
     use kotton_device::users::residency::Residency;
     use kotton_device::users::{contacts, pairing};
     let residency =
-        move || Arc::new(crate::residency::Installs::new(&ctx.users, &ctx.gates, &ctx.base, asking.clone())) as Arc<dyn Residency>;
+        move || Arc::new(crate::residency::Installs::new(&ctx.users, &ctx.gates, &ctx.db, &ctx.base, asking.clone())) as Arc<dyn Residency>;
     Some(Opening::Ready(match request {
         // The session user's events only (#393): built from the user the gate
         // read, never the device's bus and never a second read of the session.

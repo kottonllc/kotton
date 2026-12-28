@@ -849,7 +849,7 @@ async fn dispatch_inner(
             ));
         }
         let asking = super::custody_window::Asking::of(session.as_ref(), &ctx.sessions);
-        let residency = std::sync::Arc::new(crate::residency::Installs::new(&ctx.users, &ctx.gates, &ctx.base, asking))
+        let residency = std::sync::Arc::new(crate::residency::Installs::new(&ctx.users, &ctx.gates, &ctx.db, &ctx.base, asking))
             as std::sync::Arc<dyn kotton_device::users::residency::Residency>;
         let started = match call.request {
             UserRequest::ContactPairStart {

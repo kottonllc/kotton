@@ -357,7 +357,7 @@ pub(crate) use device::join_identity;
 #[cfg(feature = "cli")]
 pub use doctor::DoctorCommand;
 #[cfg(feature = "cli")]
-pub use drive::DriveCommand;
+pub use drive::{first_drive_line, DriveCommand};
 #[cfg(feature = "cli")]
 pub use pin::PinCommand;
 #[cfg(feature = "cli")]

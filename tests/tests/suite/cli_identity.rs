@@ -15,6 +15,7 @@
 
 use crate::common::cli::{said, Cli};
 use crate::common::{TestEnv, TEST_PASSPHRASE};
+use kotton_device::users::drive_verbs::STARTING_NAME;
 use kotton_wire::ipc::{FIRST_DRIVE_ID, FIRST_DRIVE_NAME};
 
 const USER: &str = "alice";
@@ -1251,7 +1252,7 @@ async fn a_joined_device_makes_no_words_and_the_words_made_before_it_joined_reco
     clean.holds_her_things("the words made before the join", &recovered).await;
 }
 
-/// What is at the root of alice's tree on `env`'s device, by name, and whether it is a folder.
+/// What is at the root of alice's tree in `data` on `env`'s device, by name, and whether it is a folder.
 async fn at_the_root(env: &TestEnv) -> Vec<(String, bool)> {
     let store = env.daemon.users().get(USER).expect("alice is resident");
     let mut listed: Vec<_> =
@@ -1260,47 +1261,59 @@ async fn at_the_root(env: &TestEnv) -> Vec<(String, bool)> {
     listed
 }
 
-/// **A new identity starts with two empty folders, `Documents` and `Photos`, and one the person
-/// deletes stays deleted**: after the device is locked as a restart leaves it, and unlocked.
+/// Each drive of `env`'s device's own that is alice's, with what is at its root.
+async fn own_drives(env: &TestEnv) -> Vec<(String, Vec<(String, bool)>)> {
+    let store = env.daemon.users().get(USER).expect("alice is resident");
+    let mut held = Vec::new();
+    for drive in store.own_drives().expect("they are open") {
+        let tree = store.own_drive(&drive.id).expect("it is open");
+        let mut listed: Vec<_> =
+            tree.list_children("/").await.expect("the root lists").into_iter().map(|c| (c.name, c.is_dir)).collect();
+        listed.sort();
+        held.push((drive.name, listed));
+    }
+    held
+}
+
+/// **A new identity starts with one drive of its device's own, two empty folders in it, `Documents`
+/// and `Photos`, and nothing in `data`; one the person deletes stays deleted, and no second drive is
+/// made**: after the device is locked as a restart leaves it, and unlocked.
 #[tokio::test]
-async fn a_new_identity_has_two_folders_and_a_deleted_one_does_not_return() {
+async fn a_new_identity_has_one_drive_with_two_folders_and_a_deleted_one_does_not_return() {
     let (mut env, _cli) = ready().await;
     let folder = |name: &str| (name.to_string(), true);
-    assert_eq!(at_the_root(&env).await, [folder("Documents"), folder("Photos")]);
+    assert_eq!(own_drives(&env).await, [(STARTING_NAME.to_string(), vec![folder("Documents"), folder("Photos")])]);
+    assert!(at_the_root(&env).await.is_empty(), "something is in `data`");
     let store = env.daemon.users().get(USER).expect("alice is resident");
+    let id = store.own_drives().expect("they are open").remove(0).id;
     for name in ["Documents", "Photos"] {
-        assert!(store.list_children(name).await.expect("it lists").is_empty(), "{name} is not empty");
+        let inside = store.own_drive(&id).expect("open").list_children(name).await.expect("it lists");
+        assert!(inside.is_empty(), "{name} is not empty");
     }
 
-    store.delete_dir("Documents").await.expect("the person deletes it");
+    store.own_drive(&id).expect("open").delete_dir("Documents").await.expect("the person deletes it");
     drop(store);
     for again in ["the first", "the second"] {
         env.lock_as_a_restart_would(USER).await;
         let opened = env.client.unlock_with_pin(USER, TEST_PASSPHRASE).await.expect("unlock");
         assert_eq!(opened, kotton::PinUnlock::Unlocked);
-        assert_eq!(at_the_root(&env).await, [folder("Photos")], "after {again} unlock");
+        assert_eq!(own_drives(&env).await, [(STARTING_NAME.to_string(), vec![folder("Photos")])], "after {again} unlock");
+        assert!(at_the_root(&env).await.is_empty(), "after {again} unlock");
     }
 }
 
-/// **A device that joins an identity, or recovers it, makes no folder.** Alice deleted both of
-/// hers before the second device joined, so one that is there on it, or on the machine her words
-/// recover, was made by the join or the recovery. Her other things are there on both.
+/// **A device that joins an identity, or recovers it, makes one drive of its own and no folder**: the
+/// drive is empty, and what is in `data` is what alice kept there. Her other things are there on both.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_join_and_a_recovery_make_no_folder() {
-    let (hers, _vault) = alice_and_her_vault(false).await;
-    let store = hers.env.daemon.users().get(USER).expect("alice is resident");
-    for name in ["Documents", "Photos"] {
-        store.delete_dir(name).await.expect("the person deletes it");
-    }
+async fn a_join_and_a_recovery_make_a_drive_and_no_folder() {
+    let one_empty = [(STARTING_NAME.to_string(), Vec::new())];
+    let (hers, _vault) = alice_and_her_vault(true).await;
     let theirs = at_the_root(&hers.env).await;
     assert_eq!(theirs, [("notes.txt".into(), false), ("papers".into(), true), ("photo.bin".into(), false)]);
-    let synced = hers.cli.run(&["sync", "--user", USER]);
-    assert!(synced.status.success(), "`kotton sync` failed.\n{}", said(&synced));
     let words = hers.adds_words();
 
     let joined = joins_from(&hers).await;
-    let made = at_the_root(&joined.env).await;
-    assert!(made.iter().all(|entry| theirs.contains(entry)), "the join made a folder: {made:?}");
+    assert_eq!(own_drives(&joined.env).await, one_empty, "the joined device");
     let synced = joined.cli.run(&["sync", "--user", USER]);
     assert!(synced.status.success(), "the joined device's sync.\n{}", said(&synced));
     assert_eq!(at_the_root(&joined.env).await, theirs, "the joined device");
@@ -1311,6 +1324,33 @@ async fn a_join_and_a_recovery_make_no_folder() {
     assert!(recovered.ok, "the words did not recover.\n{recovered}");
     clean.holds_her_things("a recovery", &recovered).await;
     assert_eq!(at_the_root(&clean.env).await, theirs, "the recovered device");
+    assert_eq!(own_drives(&clean.env).await, one_empty, "the recovered device");
+}
+
+/// **The terminal ends by saying the drive the device made**, that it is one copy and how to rename
+/// it: `kotton id create`, `kotton id join` and `kotton id recover` alike.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_terminal_says_the_drive_it_made() {
+    let line = format!(
+        "Made a drive called \"{STARTING_NAME}\" on this device. One copy. Rename it with: kotton drive rename \"{STARTING_NAME}\" <new>"
+    );
+    let ends_with_it = |verb: &str, terminal: &str| {
+        let last = terminal.lines().rev().map(str::trim).find(|l| !l.is_empty()).unwrap_or_default();
+        assert!(last.ends_with(&line), "`{verb}` ends otherwise: {last:?}\n{terminal}");
+    };
+    let env = TestEnv::spawn_cli_reachable().await;
+    let created = Cli::for_env(&env).run_on_a_terminal(&["id", "create", USER], &[TEST_PASSPHRASE, TEST_PASSPHRASE]);
+    assert!(created.ok, "{created}");
+    ends_with_it("id create", &created.transcript);
+
+    ends_with_it("id join", &crate::device_add_join::a_join_at_a_terminal().await);
+
+    let (hers, _vault) = alice_and_her_vault(true).await;
+    let words = hers.adds_words();
+    drop(hers);
+    let recovered = Machine::clean().await.recovers_with(&words);
+    assert!(recovered.ok, "{recovered}");
+    ends_with_it("id recover", &recovered.transcript);
 }
 
 /// **An app that ships opens on a device her words recovered**, in the real runner: it is given

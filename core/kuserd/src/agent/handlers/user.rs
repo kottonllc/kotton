@@ -47,6 +47,7 @@ pub(crate) async fn create_user(
     gates: &crate::agent::custody_window::PersonGates,
     user_dbs: &crate::db::user_db::UserDbMap,
     event_log_tasks: &crate::event_log::EventLogTasks,
+    db: &std::sync::Arc<sqlx::SqlitePool>,
     base: &std::path::Path,
     new: NewIdentity,
     sessions: &sessions::SessionMap,
@@ -68,23 +69,28 @@ pub(crate) async fn create_user(
     };
     let created = runtime.create_user(&user_id, passphrase.expose()).await;
     let answered =
-        created_answer(runtime, users, gates, &held, user_dbs, event_log_tasks, base, &user_id, display_name, created, sessions, stands)
+        created_answer(runtime, users, gates, &held, user_dbs, event_log_tasks, db, base, &user_id, display_name, created, sessions, stands)
             .await;
     held.arrived(base);
     answered
 }
 
-/// The folders a new identity's tree starts with. They are the person's from then on, to
+/// The folders a new identity's own drive starts with. They are the person's from then on, to
 /// rename or delete, and nothing else knows these names.
 const FIRST_FOLDERS: [&str; 2] = ["Documents", "Photos"];
 
-/// Make [`FIRST_FOLDERS`], empty, at the root of a new person's tree. Called where an identity is
-/// created and nowhere else, so a device that joins or recovers makes none, and one the person
-/// deleted stays deleted. A folder that cannot be made is reported and does not unwind the
-/// identity: the person can make it themselves.
+/// Make [`FIRST_FOLDERS`], empty, at the root of `store`'s one drive of this device's own, the one
+/// just made. Called where an identity is created and nowhere else, so a device that joins or
+/// recovers makes none, and one the person deleted stays deleted. A folder that cannot be made is
+/// reported and does not unwind the identity: the person can make it themselves.
 async fn make_first_folders(store: &kotton_store::runtime::user::UserStore, user_id: &str) {
-    for folder in FIRST_FOLDERS {
-        if let Err(e) = store.create_dir(folder).await {
+    let own = store.own_drives().unwrap_or_default();
+    for (drive, folder) in own.iter().flat_map(|drive| FIRST_FOLDERS.map(|folder| (drive, folder))) {
+        let made = match store.own_drive(&drive.id) {
+            Ok(tree) => tree.create_dir(folder).await,
+            Err(e) => Err(e),
+        };
+        if let Err(e) = made {
             tracing::error!(%user_id, %folder, error = %e, "created the identity but not this folder of it");
         }
     }
@@ -99,6 +105,7 @@ async fn created_answer(
     held: &crate::agent::custody_window::PersonHeld,
     user_dbs: &crate::db::user_db::UserDbMap,
     event_log_tasks: &crate::event_log::EventLogTasks,
+    db: &std::sync::Arc<sqlx::SqlitePool>,
     base: &std::path::Path,
     user_id: &str,
     display_name: Option<String>,
@@ -134,6 +141,7 @@ async fn created_answer(
                 },
                 None => None,
             };
+            let first_drive = kotton_device::users::drive_verbs::first_of_its_own(runtime, &user_rt, db, &user_id).await;
             make_first_folders(&user_rt, &user_id).await;
             users.insert(held, user_rt);
             #[cfg(test)]
@@ -191,6 +199,7 @@ async fn created_answer(
                 did: result.did,
                 device_fingerprint: result.device_fingerprint,
                 session_token: kotton_wire::ipc::SecretText::new(token),
+                first_drive,
             })
         }
         Err(e) => {
@@ -489,6 +498,7 @@ pub(crate) async fn login_with_recovery_key(
     runtime: &DeviceRuntime,
     users: &crate::residency::UserRegistry,
     gates: &crate::agent::custody_window::PersonGates,
+    db: &std::sync::Arc<sqlx::SqlitePool>,
     recovery_key: String,
     device_name: Option<String>,
     user_id: Option<String>,
@@ -533,6 +543,9 @@ pub(crate) async fn login_with_recovery_key(
             // were given rather than from a second lookup of the user we just
             // logged in.
             let did = user_rt.did().to_string();
+            // Said in the log alone: a login that opened no keys makes none, and the recovery that
+            // brings them does.
+            let _ = kotton_device::users::drive_verbs::first_of_its_own(runtime, &user_rt, db, &uid).await;
             users.insert(held, user_rt);
             // An identity arriving by recovery has no display name on this
             // device yet; the shell draws its fallbacks until one is set.
@@ -649,7 +662,7 @@ pub(crate) async fn recover(
     // is given (`custody_window::Asking`).
     let installed = recover::install(
         runtime,
-        &crate::residency::LentLock::new(users, &held),
+        &crate::residency::LentLock::new(users, &held, db),
         &SessionsHere(sessions),
         &ClaimsHere { holders, held: &held },
         db,
@@ -707,6 +720,7 @@ pub(crate) async fn recover(
                 words_retired: done.words_retired,
                 drive_not_recorded: done.drive_not_recorded,
                 not_taken: done.not_taken,
+                first_drive: done.first_drive,
             })
         }
         Err(e) => {

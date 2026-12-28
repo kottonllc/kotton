@@ -321,6 +321,8 @@ async fn recover(rest: &[&str], state: &mut ShellState) -> Result<CommandOutput>
         Err(NotAsked::NobodyToAsk(what)) => return Ok(nobody_to_ask("recover", what, &username)),
         Err(NotAsked::Refused(why)) => return Ok(CommandOutput::error(1, format!("id recover: {why}"))),
     };
+    let first_drive_said =
+        |recovered: &kotton::Recovery| recovered.first_drive.iter().map(|first| Out::Hint(super::first_drive_line(first))).collect::<Vec<_>>();
     let recovered = {
         let mut client = state.client.lock().await;
         let recovered = crate::recover::send(&mut client, &username, &card)
@@ -331,6 +333,7 @@ async fn recover(rest: &[&str], state: &mut ShellState) -> Result<CommandOutput>
             _ => {
                 let told: String = crate::recover::beside(&username, &recovered)
                     .iter()
+                    .chain(&first_drive_said(&recovered))
                     .map(|out| format!("\n{}", crate::out::render_shape(out)))
                     .collect();
                 return Ok(CommandOutput::error(
@@ -345,6 +348,7 @@ async fn recover(rest: &[&str], state: &mut ShellState) -> Result<CommandOutput>
         recovered
     };
     let told = crate::recover::beside(&username, &recovered);
+    let first_drive = first_drive_said(&recovered);
     let mut said = vec![
         Out::Confirm { action: "recovered onto this device".to_string(), subject: username },
         Out::Record(vec![
@@ -365,6 +369,7 @@ async fn recover(rest: &[&str], state: &mut ShellState) -> Result<CommandOutput>
             consequence: "this device does not yet treat the vault as one of yours; do not recover again".to_string(),
         }),
     }
+    said.extend(first_drive);
     Ok(CommandOutput::shapes(said))
 }
 

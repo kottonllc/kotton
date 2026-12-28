@@ -468,12 +468,23 @@ async fn an_add_and_a_join_showing_digits() -> (
     (have, new, add, join, digits)
 }
 
+/// What the new device's terminal showed of a join that was completed.
+pub(crate) async fn a_join_at_a_terminal() -> String {
+    let (_have, _new, mut add, mut join, digits) = an_add_and_a_join_showing_digits().await;
+    join.types("y");
+    add.types(&digits);
+    let (added, add_said) = add.exits().await;
+    let (joined, join_said) = join.exits().await;
+    assert!(added && joined, "the add\n{add_said}\nthe join\n{join_said}");
+    join_said.out
+}
+
 /// **Joining an identity from a second device is one command at its terminal.** On
 /// the device you have, `kotton device add` prints the command; on a device with no
 /// identity, `kotton id join alice <code>` asks for the passphrase the join seals under,
 /// then shows six digits, they are typed where the add asks for them, and the join
-/// answers `y`. Both exit 0; the new device acts as `alice` and says so on its last
-/// line, its terminal never shows the passphrase, and its next command, with no
+/// answers `y`. Both exit 0; the new device acts as `alice` and says so as it ends, its
+/// terminal never shows the passphrase, and its next command, with no
 /// terminal to ask a credential at, acts as `alice` on the session the ceremony issued
 /// and says her vault is open until a time and she is answered here until one.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -485,12 +496,12 @@ async fn id_join_at_a_terminal_with_no_identity_takes_the_digits_device_add_asks
     let (joined, join_said) = join.exits().await;
     assert!(added, "the add, given the digits the new device showed, failed\n{add_said}");
     assert!(joined, "the join failed\n--- the new device ---\n{join_said}");
-    // The last line it printed to stdout; a refusal or a warning on stderr is not it,
-    // wherever the pipes put one against the other.
-    let last = join_said.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or_default();
+    // The last line but the one of the drive this device made for her, which `cli_identity` reads.
+    let mut from_the_end = join_said.lines().rev().map(str::trim).filter(|l| !l.is_empty());
+    let last = from_the_end.find(|l| !l.contains("Made a drive called")).unwrap_or_default();
     assert!(
         last.contains("this device acts as") && last.contains("alice"),
-        "the join's last line does not say the device acts as alice: {last:?}\n{join_said}"
+        "the join does not end by saying the device acts as alice: {last:?}\n{join_said}"
     );
 
     let at_new = crate::common::cli::Cli::for_env(&new);

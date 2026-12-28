@@ -27,8 +27,8 @@
 //! `import` a folder to bring files into. Every one is
 //! asked for at the launch, and again at each input event, of the first directory and before the
 //! rest of the report. `asked` is what each ask answered, `null` where it was taken, and `transfer`
-//! is what `transfer-status` answers. The message `ask` has it report as an input event does. Any
-//! other is reported by itself, as `told`, with `transfer` and `outside`.
+//! is what `transfer-status` answers. The message `ask` has it report as an input event does, and
+//! `ask-again` has it ask for its directories anew and report of those. Any other is reported by itself, as `told`, with `transfer` and `outside`.
 //!
 //! Each named `open` is a file to open outside and each named `close` one to be done with, asked with
 //! those above, and `outside` is what `outside-status` of the first directory answers. `cut-short` beside
@@ -294,6 +294,7 @@ impl Guest for FilesProbe {
     fn on_message(msg: String) -> Result<(), String> {
         LAUNCHED.with_borrow(|launched| match launched {
             Some(launched) if msg == "ask" => report(&launched.surface, &launched.args, &launched.directories, &[]),
+            Some(launched) if msg == "ask-again" => report(&launched.surface, &launched.args, &preopens(), &[]),
             Some(launched) => commit(&launched.surface, &format!(r#"{{"told":{msg},"transfer":{},"outside":{}}}"#, transfer(), launched.directories.first().map_or("[]".into(), outside))),
             None => Ok(()),
         })

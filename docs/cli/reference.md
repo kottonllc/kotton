@@ -893,14 +893,17 @@ USAGE:
                                        carry a drive, sealed, to another of your storages
   drive enrol <invite>                 take a storage's invite: the storage keeps drives for you
 
+Your device makes the first for you when your identity comes to it, kept on that
+device alone, under a plain name you can change with `rename`.
+
 You say where a drive is kept when you make it. One made with `--here` is kept
 on this device and nowhere else: it is one copy, and losing the device loses
 it. No storage and none of your other devices is told that it is there.
 
 A drive you make with `--on` is a sealed tree a storage keeps for you; a
 storage keeps as many as you make. Its name is sealed under your key: the
-storage cannot read it. Your first drive is `personal`: one drive, at one
-storage, made at the first storage you enrol, and the one this device's files
+storage cannot read it. The first your storages keep is `personal`: one drive, at
+one storage, made at the first storage you enrol, and the one this device's files
 sync with wherever it lives. A storage you enrol after that holds nothing of
 yours until a drive is made or moved there.
 

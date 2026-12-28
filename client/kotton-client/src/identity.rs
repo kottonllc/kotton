@@ -51,6 +51,8 @@ pub struct Recovery {
     /// empty when every one took it. Said beside the success: recovering again would rotate
     /// again.
     pub not_taken: Vec<String>,
+    /// The drive this device made for the person; `None` where it had one of its own for them.
+    pub first_drive: Option<kotton_wire::ipc::FirstDrive>,
 }
 
 /// The `identity` domain, bound to one user.
@@ -155,6 +157,17 @@ impl KottonClient {
         user_id: &str,
         passphrase: &str,
     ) -> io::Result<(String, String)> {
+        let (did, device_fingerprint, _) = self.create_user_saying_its_drive(user_id, passphrase).await?;
+        Ok((did, device_fingerprint))
+    }
+
+    /// [`create_user`](Self::create_user), with what came of the drive the device makes for the
+    /// person: they are to be told, since it is one copy.
+    pub async fn create_user_saying_its_drive(
+        &mut self,
+        user_id: &str,
+        passphrase: &str,
+    ) -> io::Result<(String, String, Option<kotton_wire::ipc::FirstDrive>)> {
         let request = UserRequest::CreateUser {
             user_id: user_id.to_string(),
             passphrase: kotton_wire::ipc::SecretText::new(passphrase),
@@ -164,10 +177,11 @@ impl KottonClient {
                 did,
                 device_fingerprint,
                 session_token,
+                first_drive,
             } => {
                 self.authenticate(session_token.expose()).await?;
                 self.cache_session(user_id, session_token.expose());
-                Ok((did, device_fingerprint))
+                Ok((did, device_fingerprint, first_drive))
             }
             UserResponse::Error { message } => Err(io::Error::other(message)),
             got => Err(crate::protocol::unexpected(got)),
@@ -320,8 +334,8 @@ impl KottonClient {
             vault_line: vault_line.trim().to_string(),
         };
         match self.client.send(&request).await? {
-            UserResponse::Recovered { did, new_key_hex, sealed_copy_removed, words_retired, drive_not_recorded, not_taken } => {
-                Ok(Recovery { did, new_key_hex, sealed_copy_removed, words_retired, drive_not_recorded, not_taken })
+            UserResponse::Recovered { did, new_key_hex, sealed_copy_removed, words_retired, drive_not_recorded, not_taken, first_drive } => {
+                Ok(Recovery { did, new_key_hex, sealed_copy_removed, words_retired, drive_not_recorded, not_taken, first_drive })
             }
             UserResponse::Error { message } => Err(io::Error::other(message)),
             got => Err(crate::protocol::unexpected(got)),

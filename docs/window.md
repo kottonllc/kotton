@@ -456,8 +456,20 @@ more by an opening that then refuses. One that ships and holds nothing yet has n
 until its first opening has given it what it asks: where the records cannot be read then, it does not
 open, and it keeps what it was given. A guest session that does not read is ended.
 
-A grant can name `personal`, the tree in `data`, which is offered first, and each drive this device
-alone keeps. `kotton drive create <name> --here` makes one, `drive rename` gives it another name,
+A grant can name `personal`, the tree in `data`, once a storage keeps it, and each drive this device
+alone keeps. An app that asks for one drive is offered `personal` where a storage keeps it, and the
+first of this device's own where none does. Until a storage keeps `personal` it is no drive: no app is
+told of it, `kotton drive list` does not say it, and a grant that names it reaches nothing.
+
+The device makes its own first drive when a person's identity comes to it: made, joined, recovered, or
+logged in with recovery words that open their keys. It asks nothing. The drive is called "My PC" on
+Windows, "My Mac" on macOS and "My computer" on anything else, with " 2", then " 3" after it where a
+drive the person has here is called that; nothing of the machine is read for the name. For a new
+identity, `Documents` and `Photos` are made in it, empty. `kotton id create`, `id join` and `id recover`
+end by saying the drive that was made, or why none was: the identity stands either way. An unlock makes
+no drive.
+
+`kotton drive create <name> --here` makes another, `drive rename` gives it another name,
 and `drive list` says it is one copy, on this device. No storage and no other device is told of it.
 No two drives are under one name on this device, its own and a storage's alike; another device of
 the person's may keep one of its own under the same name. Names that render alike are one name:
@@ -468,15 +480,16 @@ no pin.
 **An app is handed one directory for each drive it reaches and path it was given there.** Every call is of
 the drive of the directory it is made on, and no call names a drive: what was deleted, a transfer and an
 open outside are of that drive alone. A file the app was opened on comes first, and then the
-drives, `personal` and each of this device's own in the order they were made. A directory on the whole of
-a drive answers `drive`: its name, who keeps it (this device, a storage on a computer of the person's, or
+drives, `personal` where a storage keeps it and each of this device's own in the order they were made.
+A directory on the whole of a drive answers `drive`: its name, who keeps it (this device, a storage on a computer of the person's, or
 one a host runs), the keeper's name, and how many places hold all of it. A directory on less answers nothing. When a
 drive an app reaches is made or removed on this device, or one it holds the whole of is renamed or its
 facts change here, by something the person asked of this device, the app is sent
 `{"kind":"kotton:drives-changed","body":null}`, always those bytes, and asks for its directories again. It is
 sent when what was asked has ended: a drive made or moved, a storage or a device admitted, a sync. What a sync
 nobody asked for wrote or learnt is answered when the app next asks. A file an
-app is opened on is of `personal`: a launch names no drive.
+app is opened on is of `personal`: a launch names no drive, and where no storage keeps `personal` nothing
+is handed over and the log says why.
 
 **A drive's id does not leave the daemon toward an app.** The runner is told each drive by a number of that one
 instance's, which means nothing after it, and a number it was not told is refused as a path that was not

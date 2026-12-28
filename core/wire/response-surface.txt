@@ -297,6 +297,8 @@ PairingComplete
     not_handed: Vec<crate::note::RowNote>
     #[serde(default, skip_serializing_if = "Option::is_none")]
     nothing_sealed: Option<String>
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    first_drive: Option<crate::ipc::FirstDrive>
 Pins
     pins: crate::ipc::PinReadout
 QuicGatewayStatusResult
@@ -329,6 +331,8 @@ Recovered
     drive_not_recorded: Option<String>
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     not_taken: Vec<String>
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    first_drive: Option<crate::ipc::FirstDrive>
 RecoveryMaterial
     kel: Vec<crate::kel::KelEvent>
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -445,6 +449,8 @@ UserCreated
     did: String
     device_fingerprint: String
     session_token: crate::ipc::SecretText
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    first_drive: Option<crate::ipc::FirstDrive>
 UserList
     users: Vec<String>
 UserLoggedOut

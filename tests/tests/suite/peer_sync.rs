@@ -149,16 +149,13 @@ async fn claims(env: &mut TestEnv) -> Vec<serde_json::Value> {
         .expect("query whole-keeper claims")
 }
 
-/// The folders a new identity starts with, `Documents` and `Photos`: an object
-/// each, as any folder is, so a first pass pushes them beside the person's files.
-const FIRST_FOLDERS: usize = 2;
-
-/// A first pass pushed `files` files and the [`FIRST_FOLDERS`], and beside them exactly the history log
+/// A first pass pushed `files` files, none of the folders a new identity starts with, which are in
+/// the device's own drive, and beside them exactly the history log
 /// segment that carries this device's claim: one index pack, one superblock, no
 /// content pack; and alice's store holds that one claim.
 async fn assert_first_pass(env: &mut TestEnv, result: &kotton_wire::remote::SyncResult, files: usize) {
     let p = pushed(result);
-    assert_eq!(p.files, files + FIRST_FOLDERS, "the files pushed, and the two folders: {result:?}");
+    assert_eq!(p.files, files, "the files pushed: {result:?}");
     assert_eq!(p.index_packs.len(), 1, "one index pack, the segment carrying the claim: {result:?}");
     assert_eq!(p.superblocks.len(), 1, "one superblock, the generation that committed it: {result:?}");
     assert_eq!(p.content_packs, 0, "no content pack: nothing packed the files: {result:?}");
@@ -471,7 +468,7 @@ async fn sync_lww_remote_newer_wins() {
         "remote (backup) should have been pulled to local (pulled={})",
         result.pulled
     );
-    // Remote is newer: no file is pushed, only the folders and the claim's segment.
+    // Remote is newer: no file is pushed, only the claim's segment.
     assert_first_pass(&mut env, &result, 0).await;
 
     // Verify local now holds the remote version.

@@ -268,7 +268,7 @@ fn spawn_join(ctx: &AgentContext) -> JoinHandle<UserResponse> {
         let joined = alice_joins_again(&ctx);
         kotton_device::users::pairing::finalize_joined_node(
             &ctx.runtime,
-            &crate::residency::Installs::new(&ctx.users, &ctx.gates, &ctx.base, custody_window::Asking::NoSession),
+            &crate::residency::Installs::new(&ctx.users, &ctx.gates, &ctx.db, &ctx.base, custody_window::Asking::NoSession),
             &ctx.db,
             &ctx.sessions,
             "alice",

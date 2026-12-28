@@ -414,11 +414,11 @@ mod a_meeting_presents_tests {
             runtime: &DeviceRuntime,
             user_id: &str,
             first: crate::users::residency::First<'_>,
-        ) -> std::io::Result<Arc<UserStore>> {
+        ) -> std::io::Result<crate::users::residency::Arrived> {
             first()?;
             let store = runtime.reload_user_runtime(user_id).await.map_err(std::io::Error::other)?;
             *self.0.lock().unwrap() = Some((user_id.to_string(), Arc::clone(&store)));
-            Ok(store)
+            Ok(crate::users::residency::Arrived { store, first_drive: None })
         }
         fn get(&self, user_id: &str) -> Option<Arc<UserStore>> {
             self.0.lock().unwrap().as_ref().filter(|(lent, _)| lent == user_id).map(|(_, store)| Arc::clone(store))

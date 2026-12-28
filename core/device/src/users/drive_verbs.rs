@@ -7,8 +7,9 @@
 //! **A drive of this device's own is a store beside the tree in `data`**
 //! ([`kotton_store::runtime::user::own_drives`]) and is in no record a vault's is in. The verbs
 //! about one dial no vault, take no lease, write no claim and send no note: [`create`] returns
-//! from the place "here" before the code that lists the vaults' drives. What follows is of the
-//! drives a vault keeps.
+//! from the place "here" before the code that lists the vaults' drives. The first of them is made
+//! by the device, when a person's identity comes to it ([`first_of_its_own`]). What follows is of
+//! the drives a vault keeps.
 //!
 //! **A drive is a sealed tree a vault keeps for its tenant** (`kvaultd::drives`):
 //! each a tree made in the tenant's pool, `personal` among them; the
@@ -269,7 +270,7 @@ use kotton_store::runtime::user::UserStore;
 use kotton_store::{NotCanonical, StorageKey};
 use kotton_sys::store::SealedObjectAccess as _;
 use kotton_wire::ipc::{
-    unasked, DriveDescriptor, DriveKeeper, DriveLease, DrivePlace, Holding, MadeDrive, TenantDrive, UserResponse, VaultPeerRequest, FIRST_DRIVE_ID,
+    unasked, DriveDescriptor, DriveKeeper, DriveLease, DrivePlace, FirstDrive, Holding, MadeDrive, TenantDrive, UserResponse, VaultPeerRequest, FIRST_DRIVE_ID,
     FIRST_DRIVE_NAME, TENANCY_TREE,
 };
 use kotton_wire::peer::PairedNode;
@@ -925,24 +926,83 @@ async fn free_here(store: &UserStore, db: &Arc<SqlitePool>, user_id: &str, name:
     Ok(if taken { Err(already(name)) } else { Ok(()) })
 }
 
-/// `drive create <name> --here`, `name` read ([`name_said`]). No storage is dialled, no lease
-/// is taken and no claim is written.
-async fn create_here(runtime: &DeviceRuntime, store: &UserStore, db: &Arc<SqlitePool>, user_id: &str, name: &str) -> io::Result<UserResponse> {
+/// Make a drive of this device's own called `name`, read ([`name_said`]), or say why none is. No
+/// storage is dialled, no lease is taken and no claim is written.
+async fn make_here(runtime: &DeviceRuntime, store: &UserStore, db: &Arc<SqlitePool>, user_id: &str, name: &str) -> io::Result<Result<OwnDrive, String>> {
     // Before the lock too, so a name that is taken is not waited for.
     if let Err(e) = free_here(store, db, user_id, name, None).await? {
-        return refused(format!("drive create: {e}"));
+        return Ok(Err(e));
     }
     let _held = runtime.lock_mount(user_id, &drive_lock(name)).await;
     if let Err(e) = free_here(store, db, user_id, name, None).await? {
-        return refused(format!("drive create: {e}"));
+        return Ok(Err(e));
     }
-    match store.make_own_drive(name, runtime.shelves()) {
-        Ok(made) => {
-            tracing::info!(user_id, "made a drive of this device's own");
-            own_answered(made)
+    let made = store.make_own_drive(name, runtime.shelves()).map_err(|e| format!("{e:#}"));
+    if made.is_ok() {
+        tracing::info!(user_id, "made a drive of this device's own");
+    }
+    Ok(made)
+}
+
+/// `drive create <name> --here`.
+async fn create_here(runtime: &DeviceRuntime, store: &UserStore, db: &Arc<SqlitePool>, user_id: &str, name: &str) -> io::Result<UserResponse> {
+    match make_here(runtime, store, db, user_id, name).await? {
+        Ok(made) => own_answered(made),
+        Err(e) => refused(format!("drive create: {e}")),
+    }
+}
+
+/// What a device's own first drive is called until its person renames it, on Windows, on macOS and
+/// on anything else: fixed words for a computer, the same on every one of its kind.
+const STARTING_NAMES: [&str; 3] = ["My PC", "My Mac", "My computer"];
+
+/// The one of [`STARTING_NAMES`] for the platform this is built for. Nothing of the machine is read.
+pub const STARTING_NAME: &str = STARTING_NAMES[if cfg!(target_os = "windows") {
+    0
+} else if cfg!(target_os = "macos") {
+    1
+} else {
+    2
+}];
+
+/// The last number tried after [`STARTING_NAME`].
+const LAST_NUMBER: u32 = 99;
+
+/// Make this person's first drive of the device's own, where they have none, and say what came of
+/// it; `None` where they have one. Called where an identity comes to this device and nowhere else:
+/// made, joined, recovered, or logged in with recovery words. Nothing is asked and no storage is
+/// dialled.
+///
+/// It is called [`STARTING_NAME`], with " 2", then " 3" after it where a drive this person has here
+/// is called that ([`free_here`]). A drive that cannot be made is said and unwinds nothing.
+pub async fn first_of_its_own(runtime: &DeviceRuntime, store: &UserStore, db: &Arc<SqlitePool>, user_id: &str) -> Option<FirstDrive> {
+    let made = match store.own_drives() {
+        Ok(own) if !own.is_empty() => return None,
+        Ok(_) => make_first_of_its_own(runtime, store, db, user_id).await,
+        Err(why) => Err(format!("{why:#}")),
+    };
+    Some(match made {
+        Ok(drive) => FirstDrive::Made { name: drive.name },
+        Err(why) => {
+            tracing::warn!(user_id, "an identity came to this device and no drive of its own was made for it: {why}");
+            FirstDrive::NotMade { why }
         }
-        Err(e) => refused(format!("drive create: {e:#}")),
+    })
+}
+
+async fn make_first_of_its_own(runtime: &DeviceRuntime, store: &UserStore, db: &Arc<SqlitePool>, user_id: &str) -> Result<OwnDrive, String> {
+    let mut refused = String::new();
+    for number in 1..=LAST_NUMBER {
+        let name = name_said(&match number {
+            1 => STARTING_NAME.to_string(),
+            _ => format!("{STARTING_NAME} {number}"),
+        })?;
+        match free_here(store, db, user_id, &name, None).await.map_err(|e| e.to_string())? {
+            Ok(()) => return make_here(runtime, store, db, user_id, &name).await.map_err(|e| e.to_string())?,
+            Err(taken) => refused = taken,
+        }
     }
+    Err(refused)
 }
 
 /// `drive rename <drive> <name>`, for a drive of this device's own. No storage is dialled.
@@ -3301,5 +3361,108 @@ mod tests {
         for refused in [device.show(&bob, "Letters").await, device.rename(&bob, "Letters", "Mine").await] {
             assert!(refused.unwrap_err().contains("you have no drive called 'Letters'"));
         }
+    }
+
+    fn made(name: &str) -> Option<FirstDrive> {
+        Some(FirstDrive::Made { name: name.into() })
+    }
+
+    impl AtADevice {
+        async fn first_of_its_own(&self, who: &Person) -> Option<FirstDrive> {
+            first_of_its_own(&self.rt, &who.store, &self.db, who.id).await
+        }
+    }
+
+    /// **An identity that comes to a device is given one drive of the device's own, under the words
+    /// for its platform**, with nothing asked: it is listed, kept here, and dials no storage.
+    #[tokio::test]
+    async fn an_identity_that_arrives_is_given_a_drive_under_the_platforms_words() {
+        let words = if cfg!(target_os = "windows") {
+            "My PC"
+        } else if cfg!(target_os = "macos") {
+            "My Mac"
+        } else {
+            "My computer"
+        };
+        assert_eq!(STARTING_NAME, words);
+        let device = AtADevice::new().await;
+        let alice = device.person("alice").await;
+        assert!(device.list(&alice).await.is_empty(), "the premise: a store is made with no drive");
+        let reached = device.a_storage_that_counts(&alice).await;
+        assert_eq!(device.first_of_its_own(&alice).await, made(words));
+        assert_eq!(reached.load(Ordering::SeqCst), 0, "a storage was dialled");
+        let own = device.show(&alice, words).await.unwrap();
+        assert_eq!((names(&own), &own[0].kept_by), (vec![words], &DriveKeeper::ThisDevice));
+    }
+
+    /// **The first drive's name is the same whatever the device is called.**
+    #[tokio::test]
+    async fn the_starting_name_is_the_same_whatever_the_device_is_called() {
+        for called in [Some("Harriet's laptop"), Some("lab-7"), None] {
+            let device = AtADevice::new().await;
+            if let Some(called) = called {
+                crate::config::db::set_key(&device.db, "device-name", Some(called)).await.unwrap();
+                assert_eq!(crate::config::ops::resolve_device_name(&device.db).await, called);
+            }
+            let alice = device.person("alice").await;
+            assert_eq!(device.first_of_its_own(&alice).await, made(STARTING_NAME), "{called:?}");
+        }
+    }
+
+    /// **Each platform's words are a name a drive may have**, and so is the longest numbered one.
+    #[test]
+    fn the_starting_name_is_one_a_drive_may_have() {
+        for name in STARTING_NAMES {
+            assert_eq!(name_said(name).as_deref(), Ok(name));
+            let last = format!("{name} {LAST_NUMBER}");
+            assert_eq!(name_said(&last), Ok(last.clone()));
+        }
+    }
+
+    /// **Where the words are a drive's already the next number is taken**: " 2", then " 3", whether
+    /// the drive is one of this device's own or one recorded at a storage. Past the last it is said
+    /// that none was made.
+    #[tokio::test]
+    async fn a_name_taken_here_gets_a_number() {
+        let device = AtADevice::new().await;
+        let alice = device.person("alice").await;
+        device.a_storage_that_counts(&alice).await;
+        let key = kotton_crypto::ed25519::verifying_key(&ed25519_dalek::SigningKey::from_bytes(&[9; 32]));
+        let listed = record::Listed { tree: MadeDrive([1; 16]).tree(), name: STARTING_NAME.into(), id: mint_id() };
+        record::reconcile(&device.db, alice.id, key.as_bytes(), &[listed]).await.unwrap();
+        assert_eq!(device.first_of_its_own(&alice).await, made(&format!("{STARTING_NAME} 2")), "one at a storage has it");
+        // The naming alone, since a person who has a drive of the device's own is given no other.
+        for number in 3..=LAST_NUMBER {
+            let next = make_first_of_its_own(&device.rt, &alice.store, &device.db, alice.id).await.unwrap();
+            assert_eq!(next.name, format!("{STARTING_NAME} {number}"));
+        }
+        let refused = make_first_of_its_own(&device.rt, &alice.store, &device.db, alice.id).await.unwrap_err();
+        assert!(refused.contains("already"), "{refused}");
+    }
+
+    /// **A person who has a drive of this device's own is given no other**, whatever it is called.
+    #[tokio::test]
+    async fn a_person_who_has_an_own_drive_is_given_no_other() {
+        let device = AtADevice::new().await;
+        let alice = device.person("alice").await;
+        assert_eq!(device.first_of_its_own(&alice).await, made(STARTING_NAME));
+        assert_eq!(device.first_of_its_own(&alice).await, None);
+        device.rename(&alice, STARTING_NAME, "Desk").await.unwrap();
+        assert_eq!(device.first_of_its_own(&alice).await, None);
+        assert_eq!(names(&device.list(&alice).await), ["Desk"]);
+    }
+
+    /// **Two people at one device are each given a drive under the same words, and neither's record
+    /// is read for the other** (Principle XIV): a name taken for one is free for the other.
+    #[tokio::test]
+    async fn two_people_at_one_device_are_each_given_one_and_neither_reads_the_others() {
+        let device = AtADevice::new().await;
+        let (alice, bob) = (device.person("alice").await, device.person("bob").await);
+        for person in [&alice, &bob] {
+            assert_eq!(device.first_of_its_own(person).await, made(STARTING_NAME), "{}", person.id);
+        }
+        let (hers, his) = (device.list(&alice).await, device.list(&bob).await);
+        assert_eq!((names(&hers), names(&his)), (vec![STARTING_NAME], vec![STARTING_NAME]));
+        assert_ne!(hers[0].id, his[0].id);
     }
 }

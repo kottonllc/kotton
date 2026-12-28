@@ -445,6 +445,22 @@ async fn connected(endpoint: &IpcEndpoint) -> KottonClient {
 }
 
 impl TestEnv {
+    /// Record a storage as keeping `user`'s shared tree, `personal`, so that it is one of the drives
+    /// their apps can be given: at a storage called `attic`, which nothing here dials.
+    pub async fn a_storage_keeps_personal(&self, user: &str) {
+        use kotton_peer::daemon::{db, drives};
+        let key = kotton_crypto::ed25519::verifying_key(&ed25519_dalek::SigningKey::from_bytes(&[9; 32]));
+        let machine = self.daemon.machine_db();
+        db::insert_paired_node(&machine, "attic", user, &key, "[]", 0, None).await.expect("a storage of theirs");
+        drives::record(&machine, user, key.as_bytes()).await.expect("it keeps drives");
+        let listed = drives::Listed {
+            tree: kotton_wire::ipc::MadeDrive([1; 16]).tree(),
+            name: kotton_wire::ipc::FIRST_DRIVE_NAME.into(),
+            id: kotton_wire::ipc::FIRST_DRIVE_ID.into(),
+        };
+        drives::reconcile(&machine, user, key.as_bytes(), &[listed]).await.expect("it keeps this one");
+    }
+
     /// Quit the daemon, and start another on its directory and on the store beneath its custody, in the
     /// same process. Nobody is unlocked on it, and [`Self::client`] is a new one with no session. The
     /// tokens minted for the first are not the second's.

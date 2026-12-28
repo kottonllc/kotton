@@ -69,7 +69,7 @@ pub async fn install(
     let mut held_nothing = holds_nothing_of(runtime, &fetched.user_id);
     let mut rotated = false;
     match section(runtime, users, sessions, claims, db, &mut fetched, &mut held_nothing, &mut rotated).await {
-        Ok(Section { did, rotation, sealed_copy_removed, words_retired }) => {
+        Ok(Section { did, rotation, sealed_copy_removed, words_retired, first_drive }) => {
             let new_key_hex = hex::encode(fetched.device_key.public_bytes());
             let nodes = std::mem::take(&mut fetched.nodes);
             let (user_id, vault) = wiped(fetched);
@@ -82,7 +82,7 @@ pub async fn install(
                 None
             });
             let vault_key = vault.as_ref().map(|v| *v.key());
-            Ok(Installed { user_id, did, new_key_hex, rotation, vault_key, copy, nodes, sealed_copy_removed, words_retired, drive_not_recorded })
+            Ok(Installed { user_id, did, new_key_hex, rotation, vault_key, copy, nodes, sealed_copy_removed, words_retired, drive_not_recorded, first_drive })
         }
         Err(refused) => {
             let (user_id, vault) = wiped(fetched);
@@ -105,6 +105,7 @@ struct Section {
     rotation: KelEvent,
     sealed_copy_removed: bool,
     words_retired: u32,
+    first_drive: Option<kotton_wire::ipc::FirstDrive>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -361,12 +362,13 @@ async fn section(
         .map_err(|e| rotated("this device's record of them could not be written", e, false))?;
     // Reloaded with its keys and installed as one act of the host's, under the person's
     // lock, which a recovery's door holds across this section and lends to it.
-    users
+    let first_drive = users
         .reload_and_install(runtime, user_id, Box::new(|| Ok(())))
         .await
-        .context("reopen the user's store with its keys")?;
+        .context("reopen the user's store with its keys")?
+        .first_drive;
 
-    Ok(Section { did, rotation, sealed_copy_removed, words_retired })
+    Ok(Section { did, rotation, sealed_copy_removed, words_retired, first_drive })
 }
 
 /// Whether one connection carries `not_seen` and a recovery's rotation after them to a node, as

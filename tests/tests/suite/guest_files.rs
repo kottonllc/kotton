@@ -73,10 +73,19 @@ async fn a_person_who_keeps_two_folders() -> (TestEnv, String) {
 
 /// [`a_person_who_keeps_two_folders`], with the probe's manifest as `asks` makes it.
 async fn a_person_whose_probe_asks(asks: impl Fn(String) -> String) -> (TestEnv, String) {
+    a_person_with_the_probe(asks, true).await
+}
+
+/// [`a_person_whose_probe_asks`], where a storage keeps the tree both folders are in only if
+/// `stored`: with none the probe is told of the device's own drive alone.
+async fn a_person_with_the_probe(asks: impl Fn(String) -> String, stored: bool) -> (TestEnv, String) {
     let (manifest, wasm) = probe();
     let manifest = asks(manifest);
     let mut env = TestEnv::spawn_with_real_runner().await;
     env.client.create_user(USER, TEST_PASSPHRASE).await.expect("create_user");
+    if stored {
+        env.a_storage_keeps_personal(USER).await;
+    }
     let cli = Cli::for_env(&env);
     cli.seed_session(USER, env.client.session_token.as_deref().expect("create_user binds a session"));
 
@@ -330,6 +339,7 @@ async fn a_person_at_their_desk() -> (TestEnv, Cli, Window, SurfaceHandle) {
     std::fs::write(ships.join("app.wasm"), wasm).unwrap();
 
     env.client.create_user(USER, TEST_PASSPHRASE).await.expect("create_user");
+    env.a_storage_keeps_personal(USER).await;
     let cli = Cli::for_env(&env);
     cli.seed_session(USER, env.client.session_token.as_deref().expect("create_user binds a session"));
     for (file, bytes) in [(NOTE, note_bytes().as_slice()), (NESTED, NESTED_BYTES)] {
@@ -1241,21 +1251,23 @@ async fn an_import_cut_short_leaves_whole_files_and_is_told_of_at_the_next_start
 }
 
 /// **A running app is told when a storage begins to keep its person's drive.** The app holds the
-/// whole of every drive and is open while its person enrols their first storage from this device: it
-/// is sent the one constant line, and asked then says that the storage keeps `personal`. A sync the
-/// person asks for after tells it what the pass wrote: this device keeps the drive whole too.
+/// whole of every drive and is open while its person enrols their first storage from this device: at
+/// its start it is told of the device's own drive alone, and at the enrolment it is sent the one
+/// constant line. Asking for its directories again, it says that the storage keeps `personal`. A sync
+/// the person asks for after tells it what the pass wrote: this device keeps the drive whole too.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_enrolment_of_the_first_storage_tells_a_running_app() {
     let folder = "[capabilities]\n\"files.read\" = [\"/Notebook\"]\n";
     let every = "[[capabilities]]\nid = \"all\"\ntype = \"vfs-tree\"\ndrives = \"all\"\naccess = [\"read\"]\ndefault = \"/\"\n";
-    let open = a_person_whose_probe_asks(|manifest| {
+    let asks = |manifest: String| {
         assert!(manifest.contains(folder), "{manifest}");
         manifest.replace(folder, every)
-    })
-    .await;
-    let mut saving = Saving::launched(open, vec![], "SaveInto").await;
+    };
+    let mut saving = Saving::launched(a_person_with_the_probe(asks, false).await, vec![], "SaveInto").await;
     let opened = saving.reported().await;
-    assert_eq!((&opened["drives"][0]["name"], &opened["drives"][0]["kept-by"]), (&json!("personal"), &json!("this-device")), "{opened}");
+    assert_eq!(opened["drives"].as_array().map(Vec::len), Some(1), "{opened}");
+    let own = json!(kotton_device::users::drive_verbs::STARTING_NAME);
+    assert_eq!((&opened["drives"][0]["name"], &opened["drives"][0]["kept-by"]), (&own, &json!("this-device")), "{opened}");
 
     let vault = crate::vault::spawn_vault("vault").await;
     let token = saving.env.client.session_token.clone().expect("she is in");
@@ -1265,16 +1277,17 @@ async fn an_enrolment_of_the_first_storage_tells_a_running_app() {
     let changed = json!({"kind": "kotton:drives-changed", "body": null});
     let told = saving.reported().await;
     assert_eq!(told["told"], changed, "{told}");
-    saving.env.client.app_message(&saving.app_id, "ask".into()).await.expect("it answers");
+    saving.env.client.app_message(&saving.app_id, "ask-again".into()).await.expect("it answers");
     let now = saving.reported().await;
     let kept = |report: &Value| (report["drives"][0]["name"].clone(), report["drives"][0]["kept-by"].clone(), report["drives"][0]["copies"].clone());
     assert_eq!(kept(&now), (json!("personal"), json!("host"), json!(1)), "{now}");
+    assert_eq!((now["drives"].as_array().map(Vec::len), &now["drives"][1]["name"]), (Some(2), &own), "{now}");
 
     let (job, _) = enrols.sync_drives(USER).await.expect("she syncs");
     enrols.sync_await(USER, job, 120).await.expect("the pass ends");
     let told = saving.reported().await;
     assert_eq!(told["told"], changed, "{told}");
-    saving.env.client.app_message(&saving.app_id, "ask".into()).await.expect("it answers");
+    saving.env.client.app_message(&saving.app_id, "ask-again".into()).await.expect("it answers");
     let now = saving.reported().await;
     assert_eq!(kept(&now), (json!("personal"), json!("host"), json!(2)), "{now}");
 }
