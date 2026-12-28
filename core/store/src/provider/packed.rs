@@ -7007,7 +7007,8 @@ impl<S: LooseObjectSource + 'static> SealedObjectAccess for StandingStore<S> {
 mod tests {
     use super::*;
     use crate::pack::PACK_SIZE;
-    use crate::stopping::{Stop, StoppingStore};
+    use crate::power::{Cut, PowerFs};
+    use crate::stopping::{Stop, StoppingFs, StoppingStore};
     use crate::{BlindedObjectStorage, EncryptedObjectStorage, MemoryObjectStorage};
     use kotton_crypto::path_blind::derive_path_blind_key;
     use kotton_crypto::derive_pack_key;
@@ -9029,6 +9030,139 @@ mod tests {
             all_whole(&again, &kept, &format!("{at}, after the next pass")).await;
             all_whole(&s, &kept, &format!("{at}, after another store's pass")).await;
         }
+    }
+
+    /// A store on a directory shelf over `fs`, opened as a start opens it.
+    fn on_a_directory<F: kotton_sys::fs::Filesystem + 'static>(
+        fs: F,
+    ) -> PackedObjectStorage<SealedOver<crate::LocalObjectStorage>> {
+        let shelf = crate::LocalObjectStorage::new(std::path::PathBuf::from("shelf"), fs);
+        PackedObjectStorage::new(sealed_over(shelf, CEK), derive_pack_key(&CEK))
+    }
+
+    /// A pass the power is cut in.
+    #[derive(Clone, Copy, Debug)]
+    enum Pass {
+        Packing,
+        Compaction,
+    }
+
+    impl Pass {
+        /// The generation it committed.
+        async fn run<S: LooseObjectSource + 'static>(self, s: &PackedObjectStorage<S>) -> ObjectStorageResult<Option<u64>> {
+            Ok(match self {
+                Pass::Packing => s.pack_loose().await?.and_then(|p| p.generation),
+                Pass::Compaction => s.compact().await?.and_then(|c| c.generation),
+            })
+        }
+    }
+
+    /// Run `pass` on a copy of `before` once for each step it takes on the
+    /// disk, a sync among them, cut the power there, and open what is left:
+    /// every file of `kept` reads whole, at the generation the pass was run on
+    /// or the one it made, and does so again after the next pass.
+    async fn cut_at_every_step(before: &PowerFs, kept: &[(String, Vec<u8>)], pass: Pass) {
+        async fn all_whole<S: LooseObjectSource + 'static>(s: &PackedObjectStorage<S>, kept: &[(String, Vec<u8>)], at: &str) {
+            for (key, bytes) in kept {
+                let read = s.get(Path::new(key)).await.unwrap_or_else(|e| panic!("{at}: {key}: {e}"));
+                assert!(read.as_ref() == &bytes[..], "{at}: {key} is not what was written");
+            }
+            let gone = s.get(Path::new("trash/gone.bin")).await;
+            assert!(matches!(gone, Err(ObjectStorageError::NotFound(_))), "{at}: the deleted file: {gone:?}");
+        }
+        let generation = |loaded: Option<(u64, Arc<Manifest>)>| loaded.map(|(generation, _)| generation);
+        let base = generation(on_a_directory(before.copy()).manifest().await.unwrap());
+
+        for steps in 0.. {
+            let (fs, stop) = (before.copy(), Stop::default());
+            let s = on_a_directory(StoppingFs { fs: fs.clone(), stop: stop.clone() });
+            // A state read before the pass, as a store in use has.
+            all_whole(&s, kept, "before the pass").await;
+            stop.after(steps);
+            let ran = pass.run(&s).await;
+            let mut opened_before: Vec<PowerFs> = Vec::new();
+            for cut in Cut::EACH {
+                let at = format!("{pass:?} cut after {steps} steps, {cut:?}");
+                let disk = fs.after_a_cut(cut);
+                // Where nothing waits for a sync every cut leaves the same.
+                if opened_before.iter().any(|d| d.holds_what(&disk)) {
+                    continue;
+                }
+                opened_before.push(disk.copy());
+                let left = on_a_directory(disk);
+                let opened = generation(left.manifest().await.unwrap_or_else(|e| panic!("{at}: does not open: {e}")));
+                let made = Some(base.unwrap_or(0) + 1);
+                assert!(opened == made || (ran.is_err() && opened == base), "{at}: opened at {opened:?}, from {base:?}");
+                all_whole(&left, kept, &at).await;
+                pass.run(&left).await.unwrap_or_else(|e| panic!("{at}: the next pass: {e}"));
+                all_whole(&left, kept, &format!("{at}, after the next pass")).await;
+            }
+            if !stop.is_spent() {
+                assert_eq!(ran.unwrap(), Some(base.unwrap_or(0) + 1), "{pass:?} made no generation");
+                assert!(steps > 10, "{pass:?} took {steps} steps");
+                break;
+            }
+        }
+    }
+
+    /// Write `file` over as a large one is written: straight into packs.
+    async fn stream_over<S: LooseObjectSource + 'static>(s: &PackedObjectStorage<S>, file: &mut (String, Vec<u8>)) {
+        file.1 = noise(6000, 77);
+        let mut sink = s.begin_stream(Path::new(&file.0)).await.unwrap().expect("a pack store streams");
+        sink.push(&file.1).await.unwrap();
+        sink.commit().await.unwrap();
+    }
+
+    /// **A loss of power at any step of a compaction leaves every file whole**
+    /// (kotton #1216): the shelf of
+    /// `compaction_stopped_after_any_of_its_writes_leaves_every_file_whole`,
+    /// in a directory, with a file written over by a stream, whose first
+    /// version is a loose object the packing pass took away.
+    #[tokio::test]
+    async fn compaction_cut_at_any_step_leaves_every_file_whole() {
+        let fs = PowerFs::with_root(Path::new("shelf"));
+        let built = on_a_directory(fs.clone());
+        let mut kept: Vec<(String, Vec<u8>)> =
+            (0u8..2).map(|i| (format!("notes/{i}.bin"), noise(20 * 1024, i.into()))).collect();
+        kept.push(("videos/long.bin".into(), noise(20 * 1024, 2)));
+        for (key, bytes) in &kept {
+            built.put(Path::new(key), bytes).await.unwrap();
+            built.pack_loose().await.unwrap();
+        }
+        built.put(Path::new("trash/gone.bin"), b"deleted before the pass").await.unwrap();
+        built.pack_loose().await.unwrap();
+        built.delete(Path::new("trash/gone.bin")).await.unwrap();
+        built.pack_loose().await.unwrap();
+        stream_over(&built, &mut kept[2]).await;
+        cut_at_every_step(&fs, &kept, Pass::Compaction).await;
+    }
+
+    /// **A loss of power at any step of a packing pass leaves every file
+    /// whole** (kotton #1216): of the first one a store runs, and of one over a
+    /// store that has packed before, with a file written over since, one
+    /// written over by a stream, and one deleted.
+    #[tokio::test]
+    async fn packing_cut_at_any_step_leaves_every_file_whole() {
+        let fs = PowerFs::with_root(Path::new("shelf"));
+        let built = on_a_directory(fs.clone());
+        let mut kept: Vec<(String, Vec<u8>)> =
+            (0u8..3).map(|i| (format!("notes/{i}.md"), noise(3000, i.into()))).collect();
+        kept.push(("videos/long.bin".into(), noise(3000, 3)));
+        for (key, bytes) in &kept {
+            built.put(Path::new(key), bytes).await.unwrap();
+        }
+        cut_at_every_step(&fs, &kept, Pass::Packing).await;
+
+        built.put(Path::new("trash/gone.bin"), b"deleted before the pass").await.unwrap();
+        built.pack_loose().await.unwrap();
+        built.delete(Path::new("trash/gone.bin")).await.unwrap();
+        stream_over(&built, &mut kept[3]).await;
+        kept[0].1 = noise(4000, 9);
+        kept.push(("photos/new.bin".into(), noise(5000, 10)));
+        for (key, bytes) in [&kept[0], &kept[4]] {
+            built.put(Path::new(key), bytes).await.unwrap();
+        }
+        cut_at_every_step(&fs, &kept, Pass::Packing).await;
     }
 
     #[tokio::test]
