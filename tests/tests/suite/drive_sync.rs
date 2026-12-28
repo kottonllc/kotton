@@ -16,6 +16,7 @@
 use crate::common::{connect_when_ready, enroll_streamed_as, init_crypto};
 use crate::vault::{enrol_vault_from, recover_from, refused_at_the_handshake, spawn_device, spawn_vault, tenants_at_the_door, try_ask_the_vault_as, RunningDevice, RunningVault, VaultIdentity};
 use kotton::SyncDirection;
+use kotton_device::users::drive_verbs::STARTING_NAME;
 use kotton_schemas::membership::Posture;
 use kotton_wire::ipc::{DriveKeeper, DrivePlace, TenantDeviceAct, TenantDeviceChange, UserRequest, UserResponse, VaultPeerRequest};
 use kotton_wire::remote::RemoteBackend;
@@ -826,7 +827,8 @@ async fn a_vault_keeps_several_drives_and_a_moved_drive_is_followed_by_every_dev
     synced(&mut client_b, "B").await;
     assert_eq!(where_recorded(&b, "photos").await, at_first, "B's sync did not follow the new drive");
     let listed = client_b.drive_list(USER).await.expect("drive list on B");
-    let mut said: Vec<(String, String)> = listed.iter().map(|d| (d.name.clone(), d.storage_key().unwrap_or_default().to_string())).collect();
+    let at_a_storage = listed.iter().filter(|d| d.kept_by != DriveKeeper::ThisDevice);
+    let mut said: Vec<(String, String)> = at_a_storage.map(|d| (d.name.clone(), d.storage_key().unwrap_or_default().to_string())).collect();
     said.sort();
     // `personal` once, where it lives: the second vault is a place for
     // drives, and keeps none.
@@ -1130,7 +1132,8 @@ async fn a_fresh_install_makes_personal_at_its_first_vault_and_a_later_vault_rec
     assert_eq!(trees_at(&second), [TENANCY_TREE.to_string()], "a pass made a drive at the second vault");
     assert!(sealed_in(&second, TENANCY_TREE).await.is_empty(), "a pass synced the device's tree to the second vault");
     let listed = client_a.drive_list(USER).await.expect("drive list");
-    assert!(listed.iter().all(|d| d.storage() == Some("vault")), "a drive is said to be at the second vault: {listed:?}");
+    let stored = |d: &&kotton_wire::ipc::DriveDescriptor| d.kept_by != DriveKeeper::ThisDevice;
+    assert!(listed.iter().filter(stored).all(|d| d.storage() == Some("vault")), "a drive is said to be at the second vault: {listed:?}");
 
     // The pin that leaves no device keeping it whole says so, first.
     let personal_scope = PinScope::Drive { drive: FIRST_DRIVE_NAME.into() };
@@ -1596,6 +1599,7 @@ fn files_under(at: &std::path::Path) -> Vec<(String, Vec<u8>)> {
 /// drive's, B and C hold none either, and a file written beside it in the person's tree
 /// reaches all three, so the passes are shown to carry.
 ///
+/// Each lists the drive it made itself as alice's identity came to it, and no other device's.
 /// A renames the drive once the three are in step: A lists it, and no other device does.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn nothing_of_a_devices_own_drive_reaches_the_storage_or_another_device() {
@@ -1654,17 +1658,20 @@ async fn nothing_of_a_devices_own_drive_reaches_the_storage_or_another_device() 
         listed.iter().filter(|d| d.kept_by == DriveKeeper::ThisDevice).map(|d| d.name.clone()).collect()
     };
     let listed = client_a.drive_list(USER).await.expect("drive list on A");
-    assert_eq!(own_of(&listed), ["Study"]);
+    assert_eq!(own_of(&listed), [STARTING_NAME, "Study"]);
     assert!(listed.iter().any(|d| d.name == kotton_wire::ipc::FIRST_DRIVE_NAME && d.storage_key() == Some(first.pubkey_hex.as_str())), "{listed:?}");
     for (who, device, client) in [("B", &b, &mut client_b), ("C", &c, &mut client_c)] {
         let listed = client.drive_list(USER).await.expect("drive list");
-        assert!(own_of(&listed).is_empty() && listed.iter().all(|d| d.name == kotton_wire::ipc::FIRST_DRIVE_NAME), "{who}: {listed:?}");
+        let mut names: Vec<_> = listed.iter().map(|d| d.name.as_str()).collect();
+        names.sort_unstable();
+        assert_eq!(names, [STARTING_NAME, kotton_wire::ipc::FIRST_DRIVE_NAME], "{who}: {listed:?}");
         assert_eq!(client.read_file(USER, "shared.txt").await.expect("the shared file"), b"in the person's tree");
         for name in ["own-before.txt", "own-after.txt"] {
             assert!(client.read_file(USER, name).await.is_err(), "{who} reads {name}");
         }
         let store = device.daemon.users().get(USER).expect("alice is resident");
-        assert!(store.own_drives().expect("read").is_empty(), "{who} is told of A's own drive");
+        let own = store.own_drives().expect("read");
+        assert!(own.len() == 1 && own[0].id != desk, "{who} is told of A's own drive");
     }
     let store = a.daemon.users().get(USER).expect("alice is resident");
     let own = store.own_drive(&desk).expect("open");
@@ -1672,11 +1679,66 @@ async fn nothing_of_a_devices_own_drive_reaches_the_storage_or_another_device() 
     assert_eq!(own.read_file("/own-after.txt").await.expect("read"), b"after the enrol");
 }
 
+/// **The drive a device makes as an identity comes to it is in nothing a storage or another device
+/// holds**: a file kept in A's, before its person enrols a storage and before B joins, is on neither
+/// after both sync, and B lists the drive it made itself beside `personal` and not A's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_devices_own_drive_is_in_nothing_a_storage_or_another_device_holds() {
+    const KEPT: &[u8] = b"kept on the first device alone";
+    init_crypto();
+    let vault = spawn_vault("vault").await;
+    let a = spawn_device("device A").await;
+    let mut client_a = connect_when_ready(&a.ipc, "client A").await;
+    client_a.create_user(USER, crate::common::TEST_PASSPHRASE).await.expect("create_user on A");
+    let its_own = |device: &RunningDevice| {
+        let store = device.daemon.users().get(USER).expect("alice is resident");
+        let mut own = store.own_drives().expect("read");
+        assert_eq!((own.len(), own[0].name.as_str()), (1, STARTING_NAME));
+        (store, own.remove(0).id)
+    };
+    let (on_a, made_by_a) = its_own(&a);
+    on_a.own_drive(&made_by_a).expect("open").write_file("/Documents/only-here.txt", KEPT).await.expect("write");
+
+    let (client_a, _first) = enrol_vault_from(client_a, "device-a", &vault, USER, "vault").await;
+    let trees = trees_at(&vault);
+    let b = spawn_device("device B").await;
+    let client_b = connect_when_ready(&b.ipc, "client B").await;
+    let (mut client_a, mut client_b, _node_b) =
+        enroll_streamed_as(client_a, client_b, USER, "device-a", "device-b", Posture::Full).await;
+    synced(&mut client_a, "A").await;
+    synced(&mut client_b, "B").await;
+
+    let mut listed: Vec<_> =
+        client_b.drive_list(USER).await.expect("drive list on B").iter().map(|d| (d.name.clone(), d.id.clone().unwrap_or_default())).collect();
+    listed.sort();
+    let (on_b, made_by_b) = its_own(&b);
+    assert_ne!(made_by_a, made_by_b);
+    let mut want = vec![(STARTING_NAME.to_string(), made_by_b.clone()), ("personal".to_string(), kotton_wire::ipc::FIRST_DRIVE_ID.to_string())];
+    want.sort();
+    assert_eq!(listed, want);
+    assert!(on_b.own_drive(&made_by_b).expect("open").list_children("/").await.expect("it lists").is_empty(), "the join made a folder");
+    assert!(client_b.read_file(USER, "/Documents/only-here.txt").await.is_err());
+
+    let theirs = |device: &RunningDevice| device.daemon.runtime().base_dir().join("users").join(USER);
+    let kept = files_under(&theirs(&a).join("drives"));
+    assert!(!kept.is_empty(), "A's own drive holds nothing to look for");
+    assert_eq!(trees_at(&vault), trees, "the storage was given a tree");
+    for (who, at) in [("the storage", vault.base_path.clone()), ("B", theirs(&b))] {
+        let held = files_under(&at);
+        assert!(!held.is_empty(), "{who} holds nothing to look through");
+        for (name, bytes) in &held {
+            assert!(!kept.iter().any(|(_, own)| own == bytes), "{who} holds {name}, a file of A's own drive");
+        }
+    }
+    assert_eq!(on_a.own_drive(&made_by_a).expect("open").read_file("/Documents/only-here.txt").await.expect("read"), KEPT);
+}
+
 /// **What an app writes in a device's own drive is on no other device and in nothing a storage
 /// lists**, through the real runner: A and B each keep a storage and give one app every drive.
-/// On A the app has a directory for `personal` and one for A's own drive, and writes a file
-/// through each. After both sync, B's app has one directory, reads the shared file through it
-/// and not the other, and the storage keeps the trees it kept and nothing of that drive's.
+/// On A the app has a directory for `personal`, one for the drive A made for its person and one for
+/// the drive they made there, and writes a file through the last. After both sync, B's app has the
+/// first and one for the drive B made, reads the shared file through the first and the other through
+/// neither, and the storage keeps the trees it kept and nothing of that drive's.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn what_an_app_writes_in_a_devices_own_drive_is_on_no_other_device() {
     use crate::common::{InstallApprovingAll as _, TestEnv};
@@ -1714,19 +1776,19 @@ async fn what_an_app_writes_in_a_devices_own_drive_is_on_no_other_device() {
     let names = |report: &Value| -> Vec<Value> {
         report["drives"].as_array().unwrap().iter().map(|d| d["name"].clone()).collect()
     };
-    assert_eq!(names(&on_a), ["personal", "Desk"], "{on_a}");
-    let desk = &on_a["drives"][1];
+    assert_eq!(names(&on_a), ["personal", STARTING_NAME, "Desk"], "{on_a}");
+    let desk = &on_a["drives"][2];
     assert_eq!((&desk["kept-by"], &desk["copies"]), (&json!("this-device"), &json!(1)), "{on_a}");
     assert!(on_a["acts"][0].get("error").is_none(), "{on_a}");
     let bytes = |report: &Value| -> Vec<Value> { report["reads"].as_array().unwrap().iter().map(|r| r["bytes"].clone()).collect() };
-    assert_eq!(bytes(&on_a), [Value::Null, json!(b"replaced")], "it is in the drive it was written through alone: {on_a}");
+    assert_eq!(bytes(&on_a), [Value::Null, Value::Null, json!(b"replaced")], "it is in the drive it was written through alone: {on_a}");
     client_a.write_file(USER, "shared.txt", b"in the person's tree").await.expect("write on A");
     synced(&mut client_a, "A").await;
     synced(&mut client_b, "B").await;
 
     let on_b = report(&mut client_b, &app, &[("read", "shared.txt"), ("read", "only-here.txt"), ("list", "")]).await;
-    assert_eq!(names(&on_b), ["personal"], "{on_b}");
-    assert_eq!(bytes(&on_b), [json!(b"in the person's tree"), Value::Null], "{on_b}");
+    assert_eq!(names(&on_b), ["personal", STARTING_NAME], "{on_b}");
+    assert_eq!(bytes(&on_b), [json!(b"in the person's tree"), Value::Null, Value::Null, Value::Null], "{on_b}");
     let listed = on_b["lists"][0]["entries"].as_array().unwrap_or_else(|| panic!("{on_b}"));
     assert!(listed.contains(&json!("shared.txt")) && !listed.contains(&json!("only-here.txt")), "{on_b}");
 

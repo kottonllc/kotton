@@ -207,14 +207,20 @@ async fn ana_in(daemon: &DeviceDaemon, window: &mut Window) -> String {
     daemon.users().ids().remove(0)
 }
 
-/// **An identity made at the window starts with two folders, and one that is deleted stays
-/// deleted** when a daemon started again on the device lets the person in.
+/// **An identity made at the window starts with two folders in the drive its device made for it, and
+/// one that is deleted stays deleted** when a daemon started again on the device lets the person in.
 #[tokio::test]
 async fn an_identity_made_at_the_window_has_two_folders_once() {
+    fn own_drive(store: &kotton_store::runtime::user::UserStore) -> kotton_store::runtime::user::files::PersonTree<'_> {
+        let own = store.own_drives().expect("they are open");
+        assert_eq!(own.len(), 1, "one drive of this device's own");
+        store.own_drive(&own[0].id).expect("it is open")
+    }
     async fn at_the_root(daemon: &DeviceDaemon, ana: &str) -> Vec<(String, bool)> {
         let store = daemon.users().get(ana).expect("she is resident");
+        assert!(store.list_children("/").await.unwrap().is_empty(), "something is in `data`");
         let mut listed: Vec<_> =
-            store.list_children("/").await.unwrap().into_iter().map(|child| (child.name, child.is_dir)).collect();
+            own_drive(&store).list_children("/").await.unwrap().into_iter().map(|child| (child.name, child.is_dir)).collect();
         listed.sort();
         listed
     }
@@ -224,7 +230,7 @@ async fn an_identity_made_at_the_window_has_two_folders_once() {
     let (daemon, mut window) = Window::on_with(dir.path(), Arc::clone(&secrets)).await;
     let ana = ana_in(&daemon, &mut window).await;
     assert_eq!(at_the_root(&daemon, &ana).await, [folder("Documents"), folder("Photos")]);
-    daemon.users().get(&ana).unwrap().delete_dir("Documents").await.expect("she deletes it");
+    own_drive(&daemon.users().get(&ana).unwrap()).delete_dir("Documents").await.expect("she deletes it");
     drop((daemon, window));
 
     let (daemon, mut window) = Window::on_with(dir.path(), secrets).await;

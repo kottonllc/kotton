@@ -110,6 +110,10 @@ pub enum UserResponse {
         device_fingerprint: String,
         /// Session token to pass to `Authenticate` on subsequent requests.
         session_token: crate::ipc::SecretText,
+        /// The drive this device made for the person as their identity came to it. Left off the
+        /// wire where it had one of its own for them already.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        first_drive: Option<crate::ipc::FirstDrive>,
     },
     /// Creation was refused because the credential is too weak, with the reason.
     ///
@@ -197,6 +201,10 @@ pub enum UserResponse {
         /// and its next dial to that node offers it the recovery again.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         not_taken: Vec<String>,
+        /// The drive this device made for the person as their identity came to it. Left off the
+        /// wire where it had one of its own for them already.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        first_drive: Option<crate::ipc::FirstDrive>,
     },
     /// Answer to `RecoveryFetch`: the identity's public chain and, when this node
     /// holds one, its phrase-sealed recovery copy as the JSON it was written in.
@@ -811,6 +819,10 @@ pub enum UserResponse {
         /// wire where the join sealed what it was handed, and for the issuer.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         nothing_sealed: Option<String>,
+        /// The joining side only: the drive this device made for the person as their identity
+        /// came to it. Left off the wire where it had one of its own for them already.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        first_drive: Option<crate::ipc::FirstDrive>,
     },
 
     // -- RFC-0040 streamed pairing ceremony -----------------------------------
@@ -1750,7 +1762,7 @@ mod secret_debug_tests {
         let token = "5e55104d7c3b9a01e2f4";
         let t = || SecretText::new(token);
         hides(
-            &UserResponse::UserCreated { did: "did:key:z6Mk".into(), device_fingerprint: "fp".into(), session_token: t() },
+            &UserResponse::UserCreated { did: "did:key:z6Mk".into(), device_fingerprint: "fp".into(), session_token: t(), first_drive: None },
             &[token],
         );
         hides(
@@ -1768,7 +1780,7 @@ mod secret_debug_tests {
             relay_url: None,
             posture: None,
         };
-        hides(&UserResponse::PairingComplete { node, session_token: Some(t()), relay_offer: None, not_handed: vec![], nothing_sealed: None }, &[token]);
+        hides(&UserResponse::PairingComplete { node, session_token: Some(t()), relay_offer: None, not_handed: vec![], nothing_sealed: None, first_drive: None }, &[token]);
     }
 }
 

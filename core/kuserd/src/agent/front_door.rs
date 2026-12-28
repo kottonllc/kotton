@@ -380,6 +380,7 @@ async fn welcome(
         &ctx.gates,
         &ctx.user_dbs,
         &ctx.event_log_tasks,
+        &ctx.db,
         &ctx.base,
         handlers::user::NewIdentity { user_id: user_id.clone(), passphrase, display_name },
         &ctx.sessions,

@@ -43,6 +43,7 @@ use std::io;
 use std::sync::Arc;
 
 use kotton_store::runtime::user::UserStore;
+use kotton_wire::ipc::FirstDrive;
 
 use crate::DeviceRuntime;
 
@@ -51,6 +52,15 @@ use crate::DeviceRuntime;
 /// under the lock but the step's own writes, and it shows the host nothing: the
 /// host runs it and reads only whether it failed.
 pub type First<'a> = Box<dyn FnOnce() -> io::Result<()> + Send + 'a>;
+
+/// What [`Residency::reload_and_install`] answers of an identity that came to this device.
+pub struct Arrived {
+    /// The store installed.
+    pub store: Arc<UserStore>,
+    /// The drive the host made for the person ([`crate::users::drive_verbs::first_of_its_own`]):
+    /// `None` where it had one for them already, and from a host that makes none, as a storage's.
+    pub first_drive: Option<FirstDrive>,
+}
 
 /// The host's live user map, as much of it as a ceremony needs.
 ///
@@ -66,7 +76,7 @@ pub trait Residency: Send + Sync {
 
     /// Run `first`, reload `user_id`'s store through `runtime`, and make it the live
     /// handle, in that order and as one act under the person's lock where the host
-    /// keeps one; answer the store installed. Nothing is reloaded or installed where
+    /// keeps one; answer the store installed and the drive made in it. Nothing is reloaded or installed where
     /// `first` fails, and nothing is installed where the host no longer holds the
     /// person.
     ///
@@ -78,7 +88,7 @@ pub trait Residency: Send + Sync {
         runtime: &DeviceRuntime,
         user_id: &str,
         first: First<'_>,
-    ) -> io::Result<Arc<UserStore>>;
+    ) -> io::Result<Arrived>;
 
     /// `user_id`'s live handle, or `None` when that user is not resident.
     fn get(&self, user_id: &str) -> Option<Arc<UserStore>>;
@@ -147,10 +157,11 @@ impl Residency for NobodyResident {
         Ok(())
     }
 
-    async fn reload_and_install(&self, runtime: &DeviceRuntime, user_id: &str, first: First<'_>) -> io::Result<Arc<UserStore>> {
+    async fn reload_and_install(&self, runtime: &DeviceRuntime, user_id: &str, first: First<'_>) -> io::Result<Arrived> {
         use crate::users::DeviceUsers as _;
         first()?;
-        runtime.reload_user_runtime(user_id).await.map_err(io::Error::other)
+        let store = runtime.reload_user_runtime(user_id).await.map_err(io::Error::other)?;
+        Ok(Arrived { store, first_drive: None })
     }
 
     fn get(&self, _: &str) -> Option<Arc<UserStore>> {

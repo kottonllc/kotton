@@ -646,7 +646,9 @@ async fn the_claim_writes(cold: &RunningDevice, claimant: &mut kotton::KottonCli
 }
 
 /// Every path of the name's on `device`: under `users/alice`, where the person's store and
-/// keys are, and under `device/users/alice`, where their lock policy is, relative to the base.
+/// keys are, and under `device/users/alice`, where their lock policy is, relative to the base. The
+/// directory of a drive of the device's own is named at random as it is made, so it is listed by its
+/// place among them: `drives/0`, then `drives/1`.
 fn the_names_tree(device: &RunningDevice) -> std::collections::BTreeSet<String> {
     let base = device._base.path();
     let mut tree = std::collections::BTreeSet::new();
@@ -663,7 +665,15 @@ fn the_names_tree(device: &RunningDevice) -> std::collections::BTreeSet<String> 
             }
         }
     }
-    tree
+    let drives: Vec<String> = tree
+        .iter()
+        .filter_map(|path| path.strip_prefix("users/alice/drives/"))
+        .filter(|beneath| !beneath.contains('/'))
+        .map(str::to_owned)
+        .collect();
+    tree.into_iter()
+        .map(|path| drives.iter().enumerate().fold(path, |path, (at, named)| path.replace(named.as_str(), &at.to_string())))
+        .collect()
 }
 
 /// [`the_names_tree`], read once alice's record store is open on `device`.
@@ -674,9 +684,12 @@ fn the_names_tree(device: &RunningDevice) -> std::collections::BTreeSet<String> 
 /// whenever its next turn comes. Two devices are listed here, recovered at different times, so
 /// each is asked for alice's records first: the store is hers and there on both, whichever
 /// turns the pickup has had. It opens under her keys alone, and a recovery brings no record.
+/// Her `agent.db` is the same: the daemon's sync pass opens it at its own turn, and what lies beside
+/// it differs while it is being made, so it is asked for first too.
 async fn the_tree_with_her_records_open(device: &RunningDevice, owner: &mut kotton::KottonClient) -> std::collections::BTreeSet<String> {
     let records = owner.record_search("alice", None, None, None).await.expect("alice's record store opens under her keys");
     assert!(records.is_empty(), "a recovery that pulled nothing holds records: {records:?}");
+    owner.app_list().await.expect("alice's own database opens under her keys");
     the_names_tree(device)
 }
 

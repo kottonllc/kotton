@@ -187,6 +187,8 @@ pub struct Recovered {
     /// the phrase proved and the record could not be written; `None` when it is
     /// recorded.
     pub drive_not_recorded: Option<String>,
+    /// The drive this device made for the person ([`crate::users::residency::Arrived`]).
+    pub first_drive: Option<kotton_wire::ipc::FirstDrive>,
 }
 
 /// What a node served a recovery's fetch: the key log, and the recovery copies it keeps.
@@ -241,6 +243,7 @@ pub struct Installed {
     pub(super) sealed_copy_removed: bool,
     pub(super) words_retired: u32,
     pub(super) drive_not_recorded: Option<String>,
+    pub(super) first_drive: Option<kotton_wire::ipc::FirstDrive>,
 }
 
 impl Installed {
@@ -822,6 +825,7 @@ pub async fn admit(runtime: &DeviceRuntime, installed: Installed) -> Recovered {
         sealed_copy_removed: installed.sealed_copy_removed,
         words_retired: installed.words_retired,
         drive_not_recorded: installed.drive_not_recorded.clone(),
+        first_drive: installed.first_drive.clone(),
     }
 }
 
@@ -1391,9 +1395,10 @@ pub(super) mod tests {
             runtime: &DeviceRuntime,
             user_id: &str,
             first: crate::users::residency::First<'_>,
-        ) -> std::io::Result<Arc<UserStore>> {
+        ) -> std::io::Result<crate::users::residency::Arrived> {
             first()?;
-            runtime.reload_user_runtime(user_id).await.map_err(std::io::Error::other)
+            let store = runtime.reload_user_runtime(user_id).await.map_err(std::io::Error::other)?;
+            Ok(crate::users::residency::Arrived { store, first_drive: None })
         }
         fn get(&self, _: &str) -> Option<Arc<UserStore>> {
             None

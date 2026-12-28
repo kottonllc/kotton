@@ -627,6 +627,14 @@ impl DeviceRuntime {
         Self::build(base_dir, config, custody, shelves, None).await
     }
 
+    /// This runtime with its mounts on `shelves`, for a case of a device that rests them elsewhere
+    /// than its own disk.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn on_shelves_for_a_case(mut self, shelves: Arc<dyn kotton_sys::store::Shelves>) -> Self {
+        self.shelves = shelves;
+        self
+    }
+
     /// Where this node's mounts rest.
     pub fn shelves(&self) -> &dyn kotton_sys::store::Shelves {
         self.shelves.as_ref()

@@ -61,11 +61,19 @@ pub struct DaemonAppHost<'a> {
     pub hand_overs: kotton_sync::engine::HandOverSignal,
 }
 
-/// The drives a grant can name for the person whose open store is `store`: the tree in `data`,
-/// then this device's own in the order they were made. Where those could not be read, or no
-/// store is open, the first alone, so what is offered is never nothing.
-fn drives_of(store: Option<&kotton_store::runtime::user::UserStore>) -> Vec<NamedDrive> {
-    let mut drives = vec![first_drive()];
+/// The drives a grant can name for `user_id`, whose open store is `store`: the tree in `data` where
+/// this device records that a storage keeps it, then this device's own in the order they were made.
+/// Empty where no storage does and there are none of the device's own, no store is open, or neither
+/// could be read.
+async fn drives_of(db: &Arc<sqlx::SqlitePool>, user_id: &str, store: Option<&kotton_store::runtime::user::UserStore>) -> Vec<NamedDrive> {
+    let mut drives = match kotton_peer::daemon::drives::firsts(db, user_id).await {
+        Ok(kept) if kept.is_empty() => Vec::new(),
+        Ok(_) => vec![first_drive()],
+        Err(why) => {
+            tracing::warn!("whether a storage keeps a person's shared drive could not be read, so it is not among those an app can be given: {why}");
+            Vec::new()
+        }
+    };
     match store.map(|store| store.own_drives()) {
         Some(Ok(own)) => drives.extend(own.into_iter().map(|drive| NamedDrive { id: drive.id, name: drive.name })),
         Some(Err(why)) => tracing::warn!("this device's own drives are not among those an app can be given: {why:#}"),
@@ -190,8 +198,9 @@ impl AppHost for DaemonAppHost<'_> {
         roots_of(self.users, user_id, own_aid)
     }
 
-    fn drives(&self, user_id: &str) -> Vec<NamedDrive> {
-        drives_of(self.users.get(user_id).as_deref())
+    async fn drives(&self, user_id: &str) -> Vec<NamedDrive> {
+        let store = self.users.get(user_id);
+        drives_of(self.db, user_id, store.as_deref()).await
     }
 
     fn keys_loaded(&self, user_id: &str) -> bool {
@@ -226,20 +235,18 @@ impl AppHost for DaemonAppHost<'_> {
 
     async fn drive_facts(&self, user_id: &str, drive: &str) -> Option<RunnerDriveFacts> {
         let store = self.users.get(user_id)?;
-        let named = drives_of(Some(&store)).into_iter().find(|named| named.id == drive)?;
-        let kept = match named.id.as_str() {
-            FIRST_DRIVE_ID => self.first_drive_is_kept(user_id, &store).await,
-            _ => Ok(None),
-        };
-        let (kept_by, keeper, copies) = match kept {
-            Ok(Some(kept)) => kept,
-            Ok(None) => {
+        let named = drives_of(self.db, user_id, Some(&store)).await.into_iter().find(|named| named.id == drive)?;
+        let (kept_by, keeper, copies) = match named.id.as_str() {
+            FIRST_DRIVE_ID => match self.first_drive_is_kept(user_id, &store).await {
+                Ok(kept) => kept?,
+                Err(why) => {
+                    tracing::warn!(%user_id, "who keeps a drive could not be read here, so an app that asked was not told: {why}");
+                    return None;
+                }
+            },
+            _ => {
                 let name = kotton_device::config::ops::resolve_device_name(self.device_db).await;
                 (RunnerKeeperKind::ThisDevice, Some(name), kotton_store::runtime::user::own_drives::OwnDrive::COPIES)
-            }
-            Err(why) => {
-                tracing::warn!(%user_id, "who keeps a drive could not be read here, so an app that asked was not told: {why}");
-                return None;
             }
         };
         let keeper = keeper.filter(|name| !name.trim().is_empty());
@@ -1593,28 +1600,6 @@ mod tests {
         assert_eq!(tree.read("/film", 7, 5).await.unwrap(), b"bytes");
     }
 
-    /// **The drives a grant can name are the tree in `data` first, then this device's own** in
-    /// the order they were made and by the names they have now; the first alone where no store
-    /// is open or its own drives could not be read.
-    #[tokio::test]
-    async fn the_drives_a_grant_can_name_are_the_first_and_then_the_devices_own() {
-        let temp = tempfile::tempdir().unwrap();
-        let shelves = kotton_store::LocalShelves(kotton_fs::OsFilesystem);
-        let store = |keys| UserStore::create("alice", "did:key:z6MkAliceDevice", temp.path().join("alice"), keys, &shelves).unwrap();
-        let named = |store: Option<&UserStore>| -> Vec<(String, String)> {
-            super::drives_of(store).into_iter().map(|drive| (drive.id, drive.name)).collect()
-        };
-        let first = (kotton_schemas::FIRST_DRIVE_ID.to_string(), "personal".to_string());
-        assert_eq!(named(None), std::slice::from_ref(&first));
-
-        let alice = store(UserKeys::new(Some([7u8; 32])));
-        let (desk, shed) = (alice.make_own_drive("Desk", &shelves).unwrap(), alice.make_own_drive("Shed", &shelves).unwrap());
-        alice.rename_own_drive(&desk.id, "Study").unwrap();
-        assert_eq!(named(Some(&alice)), [first.clone(), (desk.id, "Study".into()), (shed.id, "Shed".into())]);
-
-        assert_eq!(named(Some(&store(UserKeys::new(None)))), [first]);
-    }
-
     /// `one` over another drive of the same person's.
     fn over(one: &super::DaemonPersonalTree, drive: &str) -> super::DaemonPersonalTree {
         super::DaemonPersonalTree {
@@ -1732,9 +1717,8 @@ mod tests {
             Self { dir, runtime, store, users, record_stores, db, device_db, surface, engine }
         }
 
-        async fn of(&self, drive: &str) -> Option<super::RunnerDriveFacts> {
-            use super::AppHost as _;
-            let host = super::DaemonAppHost {
+        fn host(&self) -> super::DaemonAppHost<'_> {
+            super::DaemonAppHost {
                 events: self.runtime.event_bus(),
                 surface: &self.surface,
                 runner: self.dir.path(),
@@ -1745,8 +1729,27 @@ mod tests {
                 db: &self.db,
                 device_db: &self.device_db,
                 hand_overs: self.engine.hand_over_signal(),
-            };
-            host.drive_facts("alice", drive).await
+            }
+        }
+
+        async fn of(&self, drive: &str) -> Option<super::RunnerDriveFacts> {
+            use super::AppHost as _;
+            self.host().drive_facts("alice", drive).await
+        }
+
+        /// Alice's drives as an app of hers can be given them: the id and the name of each.
+        async fn told(&self) -> Vec<(String, String)> {
+            use super::AppHost as _;
+            self.host().drives("alice").await.into_iter().map(|drive| (drive.id, drive.name)).collect()
+        }
+
+        /// The drive this device makes for alice as her identity comes to it: its id and its name.
+        async fn first_of_her_own(&self) -> (String, String) {
+            use kotton_device::users::drive_verbs;
+            let made = drive_verbs::first_of_its_own(&self.runtime, &self.store, &self.db, "alice").await;
+            assert_eq!(made, Some(kotton_wire::ipc::FirstDrive::Made { name: drive_verbs::STARTING_NAME.into() }));
+            let drive = self.store.own_drives().unwrap().remove(0);
+            (drive.id, drive.name)
         }
 
         /// Alice's first drive is at a storage she calls `label`.
@@ -1765,6 +1768,71 @@ mod tests {
         }
     }
 
+    /// The tree in `data`, as one of a person's drives.
+    fn the_first() -> (String, String) {
+        (kotton_schemas::FIRST_DRIVE_ID.to_owned(), "personal".to_owned())
+    }
+
+    /// **The tree in `data` is a drive an app can be given, and has facts, only once a storage keeps
+    /// it.** It comes first then, before this device's own in the order they were made and by the
+    /// names they have now. With no store open the device's own are not said.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_tree_in_data_is_no_drive_until_a_storage_keeps_it() {
+        let alice = Facts::of_alice().await;
+        let own = alice.first_of_her_own().await;
+        let shed = alice.store.make_own_drive("Shed", &kotton_store::LocalShelves(kotton_fs::OsFilesystem)).unwrap();
+        alice.store.rename_own_drive(&shed.id, "Study").unwrap();
+        let study = (shed.id, "Study".to_owned());
+        assert_eq!(alice.told().await, [own.clone(), study.clone()]);
+        assert!(alice.of(kotton_schemas::FIRST_DRIVE_ID).await.is_none());
+
+        alice.a_storage_keeps_the_first("attic").await;
+        assert_eq!(alice.told().await, [the_first(), own, study]);
+        assert_eq!(alice.of(kotton_schemas::FIRST_DRIVE_ID).await.expect("it is a drive").name, "personal");
+        let no_store: Vec<_> = super::drives_of(&alice.db, "alice", None).await.into_iter().map(|drive| (drive.id, drive.name)).collect();
+        assert_eq!(no_store, [the_first()]);
+        assert!(super::drives_of(&alice.db, "bob", None).await.is_empty(), "a storage of alice's is read for bob");
+    }
+
+    /// **With no storage and no drive of the device's own a person has no drives**, and nothing is
+    /// told in their place.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn with_no_storage_and_no_own_drive_a_person_has_no_drives() {
+        let alice = Facts::of_alice().await;
+        assert_eq!(alice.told().await, []);
+        assert!(alice.of(kotton_schemas::FIRST_DRIVE_ID).await.is_none());
+    }
+
+    /// **`kotton drive list` and `kotton drive show` say the drives an app is told of.** On a fresh
+    /// identity that is the drive its device made, and `personal` is in neither; once a storage keeps
+    /// the shared tree, `personal` is in both.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_terminal_lists_the_drives_an_app_is_told_of() {
+        use kotton_device::users::drive_verbs;
+        use kotton_wire::ipc::UserResponse;
+        let alice = Facts::of_alice().await;
+        let own = alice.first_of_her_own().await;
+        let records = alice.record_stores.get_or_open(alice.runtime.base_dir(), "alice", alice.runtime.secrets()).unwrap();
+        let said = |answer: UserResponse| match answer {
+            UserResponse::Drives { drives, .. } => Ok(drives.into_iter().map(|drive| (drive.id.expect("it has an id").to_string(), drive.name)).collect::<Vec<_>>()),
+            UserResponse::Error { message } => Err(message),
+            _ => panic!("neither drives nor a refusal"),
+        };
+        for kept in [false, true] {
+            if kept {
+                alice.a_storage_keeps_the_first("attic").await;
+            }
+            let listed = drive_verbs::list(&alice.runtime, &alice.store, &records, &alice.db, "alice").await.unwrap();
+            let told = alice.told().await;
+            assert_eq!(said(listed).unwrap(), told, "a storage keeps the shared tree: {kept}");
+            assert_eq!(told, if kept { vec![the_first(), own.clone()] } else { vec![own.clone()] });
+            for (id, name) in [the_first(), own.clone()] {
+                let shown = drive_verbs::show(&alice.runtime, &alice.store, &records, &alice.db, "alice", &name).await.unwrap();
+                assert_eq!(said(shown).is_ok_and(|shown| shown == [(id.clone(), name.clone())]), told.contains(&(id, name)), "a storage keeps the shared tree: {kept}");
+            }
+        }
+    }
+
     /// **The facts say each of the three keepers**: this device by its name, a storage the person runs by
     /// the name they gave it, and any other by the label they know it by. A drive of the device's own
     /// is kept by this device wherever the first one is, and an id that is no drive's has none.
@@ -1776,8 +1844,7 @@ mod tests {
         let desk = alice.store.make_own_drive("Desk", &kotton_store::LocalShelves(kotton_fs::OsFilesystem)).unwrap().id;
         let said = |facts: Option<super::RunnerDriveFacts>| facts.map(|facts| (facts.name, facts.kept_by, facts.keeper, facts.copies));
         let first = kotton_schemas::FIRST_DRIVE_ID;
-        let own = Some(("Desk".to_owned(), ThisDevice, Some(here.clone()), 1));
-        assert_eq!(said(alice.of(first).await), Some(("personal".to_owned(), ThisDevice, Some(here), 1)));
+        let own = Some(("Desk".to_owned(), ThisDevice, Some(here), 1));
         assert_eq!(said(alice.of(&desk).await), own);
         assert_eq!(said(alice.of("no-drive").await), None);
 

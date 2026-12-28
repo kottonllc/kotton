@@ -243,6 +243,7 @@ mod tests {
             words_retired: 0,
             drive_not_recorded: None,
             not_taken: Vec::new(),
+            first_drive: None,
         };
         assert!(beside("sam", &recovered).is_empty());
         recovered.not_taken = vec!["The vault 'vault' did not take the recovery.".to_string()];

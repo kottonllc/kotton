@@ -379,6 +379,7 @@ async fn an_app_on_a_joined_device_holds_what_its_person_grants_there() {
     };
     assert!(identity_key(&first).is_some(), "the premise: the first device holds it, under this label");
     assert_eq!(identity_key(&joined), None, "the join handed the identity key");
+    joined.a_storage_keeps_personal("alice").await;
 
     for (path, bytes) in [("/Notebook/today.txt", b"a note"), ("/Diary/secret.txt", b"a page")] {
         client_n.write_file("alice", path, bytes).await.expect("she keeps a file");

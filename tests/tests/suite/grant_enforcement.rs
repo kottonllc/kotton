@@ -462,6 +462,9 @@ async fn a_user_can_bind_a_shape_to_a_path_of_their_own() {
         .await
         .expect("preview");
 
+    // The drive this device made for her, which is all she has here.
+    let own = env.daemon.users().get(USER).expect("she is resident").own_drives().expect("read").remove(0);
+
     // The preview must offer something to bind, or this proves nothing.
     let shape = preview
         .shapes
@@ -477,24 +480,24 @@ async fn a_user_can_bind_a_shape_to_a_path_of_their_own() {
             RW_MANIFEST.to_string(),
             STUB_WASM.to_vec(),
             vec![],
-            vec![(shape.id.clone(), "personal:/journal".to_owned())],
+            vec![(shape.id.clone(), format!("{}:/journal", own.name))],
         )
         .await
         .expect("binding a declared shape to a chosen path must be accepted");
 
     let grants = env.client.app_grants(&app_id).await.expect("app_grants");
     assert!(
-        grants.approved_display.iter().any(|d| d == "vfs.read:first:/journal"),
+        grants.approved_display.iter().any(|d| *d == format!("vfs.read:{}:/journal", own.id)),
         "the app must hold what the user chose, got {:?}",
         grants.approved_display
     );
     assert!(
-        !grants.approved_display.iter().any(|d| d == "vfs.read:first:/notes"),
+        !grants.approved_display.iter().any(|d| *d == format!("vfs.read:{}:/notes", own.id)),
         "and not what the manifest suggested: {:?}",
         grants.approved_display
     );
     assert!(
-        grants.requested_display.iter().any(|d| d == "vfs.read:first:/notes"),
+        grants.requested_display.iter().any(|d| *d == format!("vfs.read:{}:/notes", own.id)),
         "while the request is still reported as made"
     );
 }

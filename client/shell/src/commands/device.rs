@@ -854,7 +854,7 @@ pub(crate) async fn run_ceremony_to(
             }
             UserResponse::PairAwaitingPeer => ui::body("waiting for the other device to confirm…"),
             UserResponse::PairTransferring => ui::body("setting things up…"),
-            UserResponse::PairingComplete { node, relay_offer, not_handed, nothing_sealed, .. } => {
+            UserResponse::PairingComplete { node, relay_offer, not_handed, nothing_sealed, first_drive, .. } => {
                 ui::blank();
                 let (words, name) = greeting(role, Some(&node.id));
                 ui::greet(words, &name);
@@ -881,7 +881,9 @@ pub(crate) async fn run_ceremony_to(
                         }
                     }
                 }
-                return Ok((CommandOutput::success(), Some(node.id), taken));
+                // Handed on to be said last, after what the caller says of the join.
+                let said = first_drive.iter().map(|first| Out::Hint(super::first_drive_line(first))).collect();
+                return Ok((CommandOutput::shapes(said), Some(node.id), taken));
             }
             UserResponse::PairFailed { reason } => {
                 return Ok((CommandOutput::error(1, reason), None, None));

@@ -56,7 +56,7 @@ fn may_change_drives(request: &UserRequest) -> bool {
 async fn drives_now(ctx: &AgentContext, person: &str) -> Drives {
     let host = ctx.app_host();
     let mut drives = Vec::new();
-    for drive in host.drives(person) {
+    for drive in host.drives(person).await {
         let facts = host.drive_facts(person, &drive.id).await;
         drives.push((drive.id, facts));
     }

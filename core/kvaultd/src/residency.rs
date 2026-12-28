@@ -67,12 +67,12 @@ impl Residency for Pools {
         runtime: &kotton_device::DeviceRuntime,
         user_id: &str,
         first: kotton_device::users::residency::First<'_>,
-    ) -> std::io::Result<Arc<UserStore>> {
+    ) -> std::io::Result<kotton_device::users::residency::Arrived> {
         use kotton_device::users::DeviceUsers as _;
         first()?;
         let store = runtime.reload_user_runtime(user_id).await.map_err(std::io::Error::other)?;
         self.stores.write().unwrap().insert(user_id.to_string(), Arc::clone(&store));
-        Ok(store)
+        Ok(kotton_device::users::residency::Arrived { store, first_drive: None })
     }
 
     fn get(&self, user_id: &str) -> Option<Arc<UserStore>> {

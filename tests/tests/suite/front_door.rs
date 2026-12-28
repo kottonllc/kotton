@@ -442,6 +442,7 @@ async fn a_file_opened_with_an_app_is_not_its_own_after_a_lock() {
     put_a_desk_at(&env.desk);
     env.client.create_user("ana", TEST_PASSPHRASE).await.expect("she is made");
     let (ana, _) = people(&env).remove(0);
+    env.a_storage_keeps_personal(&ana).await;
     env.client.unlock_with_pin(&ana, TEST_PASSPHRASE).await.expect("she unlocks");
     env.client.write_file(&ana, FILE, b"packed").await.expect("she keeps a file");
     let app = install(&mut env, &ana, "reader").await;

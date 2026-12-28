@@ -1248,6 +1248,7 @@ async fn answer_request(
                 gates,
                 user_dbs,
                 event_log_tasks,
+                db,
                 base,
                 handlers::user::NewIdentity {
                     user_id,
@@ -1298,6 +1299,7 @@ async fn answer_request(
                 runtime,
                 users,
                 gates,
+                db,
                 recovery_key.expose().to_owned(),
                 device_name,
                 user_id,
@@ -2508,7 +2510,7 @@ async fn answer_request(
 
         // -- App lifecycle ----------------------------------------------------
         UserRequest::AppGrants { app_id } => {
-            let drives = AppHost::drives(&host(), handed(&session_user)?.as_str());
+            let drives = AppHost::drives(&host(), handed(&session_user)?.as_str()).await;
             let user_db =
                 session_db().await?;
             kotton_app::daemon::apps::app_grants(&user_db, base, &ctx.shipped_apps, drives, app_id).await
@@ -2517,7 +2519,7 @@ async fn answer_request(
             user_id,
             manifest_toml,
             wasm_bytes,
-        } => kotton_app::daemon::apps::app_install_preview(&manifest_toml, &wasm_bytes, AppHost::drives(&host(), &user_id)),
+        } => kotton_app::daemon::apps::app_install_preview(&manifest_toml, &wasm_bytes, AppHost::drives(&host(), &user_id).await),
         UserRequest::AppInstall {
             user_id,
             manifest_toml,
@@ -2537,7 +2539,7 @@ async fn answer_request(
             };
             // The bindings travel with the approval, and `app_install` keeps them beside
             // it: the record of which paths the person chose.
-            let approved = kotton_app::daemon::apps::approval_of(&manifest_toml, approved, &bindings, &AppHost::drives(&host(), &user_id))?;
+            let approved = kotton_app::daemon::apps::approval_of(&manifest_toml, approved, &bindings, &AppHost::drives(&host(), &user_id).await)?;
             // An app reaches what a person approved for it: an instance that is live holds the
             // body and the reach it started with, so an update ends it, as an uninstall does.
             kotton_app::daemon::apps::app_install(
@@ -2554,7 +2556,7 @@ async fn answer_request(
             .await
         }
         UserRequest::AppShippedPreview { app_id } => {
-            let drives = AppHost::drives(&host(), handed(&session_user)?.as_str());
+            let drives = AppHost::drives(&host(), handed(&session_user)?.as_str()).await;
             let user_db =
                 session_db().await?;
             kotton_app::daemon::apps::app_shipped_preview(&user_db, &ctx.shipped_apps, drives, &app_id).await
@@ -2595,7 +2597,7 @@ async fn answer_request(
                 live_instances.lock().await.keys().cloned().collect();
             let user_db =
                 session_db().await?;
-            kotton_app::daemon::apps::app_list(&user_db, &AppHost::drives(&host(), handed(&session_user)?.as_str()), &live_ids).await
+            kotton_app::daemon::apps::app_list(&user_db, &AppHost::drives(&host(), handed(&session_user)?.as_str()).await, &live_ids).await
         }
         UserRequest::AppRegisterBundle {
             app_id,

@@ -3,7 +3,7 @@ use anyhow::Result;
 use async_trait::async_trait;
 use kotton_schemas::membership::Posture;
 use kotton_sys::store::key::NotCanonical;
-use kotton_wire::ipc::{DriveDescriptor, DriveKeeper, DrivePlace};
+use kotton_wire::ipc::{DriveDescriptor, DriveKeeper, DrivePlace, FirstDrive};
 use kotton_wire::peer::PairedNode;
 
 use super::device::ENROL_POSTURES;
@@ -253,6 +253,25 @@ fn made_said(d: &DriveDescriptor) -> Out {
     Out::Confirm { action, subject: d.name.clone() }
 }
 
+/// What `drive rename` says of a drive called `was` until now: its old name, then its new.
+fn renamed_said(was: &str, to: &str) -> Out {
+    Out::Confirm { action: format!("drive '{was}' renamed"), subject: to.to_string() }
+}
+
+/// The line a person is told of the drive their device made as their identity came to it, or of
+/// why there is none: what `id create`, `id join` and `id recover` each end with.
+pub fn first_drive_line(first: &FirstDrive) -> String {
+    match first {
+        FirstDrive::Made { name } => format!(
+            "Made a drive called \"{name}\" on this device. One copy. Rename it with: kotton drive rename \"{name}\" <new>"
+        ),
+        FirstDrive::NotMade { why } => format!(
+            "No drive was made on this device: {}. Make one with: kotton drive create <name> --here",
+            why.trim_end_matches('.')
+        ),
+    }
+}
+
 /// What `--json` prints: the descriptors the daemon answered, as they cross, a
 /// payload on stdout.
 fn json(drives: &[DriveDescriptor]) -> Result<CommandOutput> {
@@ -272,7 +291,7 @@ async fn run(line: Line<'_>, state: &mut ShellState) -> Result<CommandOutput> {
         Line::Rename { name, to } => {
             let drives = client.lock().await.drive_rename(&user_id, name, to).await.map_err(|e| said("rename", e))?;
             let to = drives.first().map_or(to, |d| d.name.as_str());
-            Ok(CommandOutput::shapes(vec![Out::Confirm { action: format!("drive renamed to '{to}'"), subject: name.to_string() }]))
+            Ok(CommandOutput::shapes(vec![renamed_said(name, to)]))
         }
         Line::List { json: as_json } => {
             let drives = client.lock().await.drive_list(&user_id).await.map_err(|e| said("list", e))?;
@@ -386,14 +405,17 @@ USAGE:
                                        carry a drive, sealed, to another of your storages
   drive enrol <invite>                 take a storage's invite: the storage keeps drives for you
 
+Your device makes the first for you when your identity comes to it, kept on that
+device alone, under a plain name you can change with `rename`.
+
 You say where a drive is kept when you make it. One made with `--here` is kept
 on this device and nowhere else: it is one copy, and losing the device loses
 it. No storage and none of your other devices is told that it is there.
 
 A drive you make with `--on` is a sealed tree a storage keeps for you; a
 storage keeps as many as you make. Its name is sealed under your key: the
-storage cannot read it. Your first drive is `personal`: one drive, at one
-storage, made at the first storage you enrol, and the one this device's files
+storage cannot read it. The first your storages keep is `personal`: one drive, at
+one storage, made at the first storage you enrol, and the one this device's files
 sync with wherever it lives. A storage you enrol after that holds nothing of
 yours until a drive is made or moved there.
 
@@ -683,6 +705,29 @@ mod tests {
         let Out::Table { rows, .. } = table(std::slice::from_ref(&here)) else { panic!("drive list is a table") };
         assert_eq!(rows[0][2..], ["one copy, on this device", "-", "this device"]);
         assert!(lines_said(&[here], &[]).is_empty());
+    }
+
+    /// A rename is said with the old name before the new.
+    #[test]
+    fn a_rename_reads_old_to_new() {
+        let said = crate::out::render_shape(&renamed_said("Scratch", "Desk"));
+        assert!(said.find("Scratch").unwrap() < said.find("Desk").unwrap() && said.contains("drive 'Scratch' renamed"), "{said}");
+    }
+
+    /// The drive a device made for its person is named, with how to rename it; where none was
+    /// made, why, and how to make one. Each command is a line this parser takes.
+    #[test]
+    fn the_first_drives_line_says_what_was_made_or_why_none_was() {
+        assert_eq!(
+            first_drive_line(&FirstDrive::Made { name: "My PC".into() }),
+            "Made a drive called \"My PC\" on this device. One copy. Rename it with: kotton drive rename \"My PC\" <new>"
+        );
+        assert_eq!(
+            first_drive_line(&FirstDrive::NotMade { why: "the disk is full.".into() }),
+            "No drive was made on this device: the disk is full. Make one with: kotton drive create <name> --here"
+        );
+        assert!(parse(&["rename".into(), "My PC".into(), "<new>".into()]).is_ok());
+        assert!(parse(&words("create <name> --here")).is_ok());
     }
 
     #[test]

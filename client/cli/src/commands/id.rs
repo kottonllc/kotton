@@ -295,8 +295,8 @@ impl IdCommand {
                 // person could dismiss.
                 println!("\nChoose how you'll unlock '{username}' on this device.");
                 let passphrase = choose_passphrase()?;
-                let (did, _device_fingerprint) =
-                    client.create_user(&username, &passphrase).await?;
+                let (did, _device_fingerprint, first_drive) =
+                    client.create_user_saying_its_drive(&username, &passphrase).await?;
                 // The device now holds an identity. If it holds no other, that is
                 // the one it acts as — see `active_identity::initialise`.
                 crate::active_identity::initialise(&username);
@@ -306,6 +306,10 @@ impl IdCommand {
                 println!();
                 println!("  This identity has no way back in yet.");
                 println!("  Add a device or a recovery phrase when you want one.");
+                if let Some(first) = &first_drive {
+                    println!();
+                    println!("  {}", kotton_shell::commands::first_drive_line(first));
+                }
             }
 
             IdCommand::Rm { username, force } => {

@@ -31,6 +31,8 @@
 
 use crate::agent::custody_window::{PersonGates, PersonHeld};
 use anyhow::Result;
+use kotton_device::users::drive_verbs::first_of_its_own;
+use kotton_device::users::residency::Arrived;
 use kotton_device::users::DeviceUsers as _;
 use kotton_record::SqliteRecordStore;
 use kotton_store::runtime::user::UserStore;
@@ -498,6 +500,8 @@ impl kotton_sync::PeerLinks for DaemonUserResources {
 pub struct Installs {
     users: UserRegistry,
     gates: PersonGates,
+    /// What a person's first drive here is made beside: the drives this device records at a storage.
+    db: Arc<sqlx::SqlitePool>,
     base: std::path::PathBuf,
     /// Whose request the ceremony runs for: a session's is read again once the
     /// person's lock is given, and an install on a session that ended is refused.
@@ -510,10 +514,11 @@ impl Installs {
     pub(crate) fn new(
         users: &UserRegistry,
         gates: &PersonGates,
+        db: &Arc<sqlx::SqlitePool>,
         base: &Path,
         asking: crate::agent::custody_window::Asking,
     ) -> Self {
-        Self { users: users.clone(), gates: gates.clone(), base: base.to_path_buf(), asking }
+        Self { users: users.clone(), gates: gates.clone(), db: Arc::clone(db), base: base.to_path_buf(), asking }
     }
 
     async fn held(&self, user_id: &str) -> std::io::Result<PersonHeld> {
@@ -545,15 +550,16 @@ impl kotton_device::users::residency::Residency for Installs {
         runtime: &kotton_device::DeviceRuntime,
         user_id: &str,
         first: kotton_device::users::residency::First<'_>,
-    ) -> std::io::Result<Arc<UserStore>> {
+    ) -> std::io::Result<Arrived> {
         let held = self.held(user_id).await?;
         #[cfg(test)]
         self.gates.at(crate::agent::custody_window::holds::JOIN_RELOAD, user_id).await;
         first()?;
         let store = runtime.reload_user_runtime(user_id).await.map_err(std::io::Error::other)?;
         lay_down_apps(user_id, &store);
+        let first_drive = first_of_its_own(runtime, &store, &self.db, user_id).await;
         self.users.insert(&held, Arc::clone(&store));
-        Ok(store)
+        Ok(Arrived { store, first_drive })
     }
 
     fn get(&self, user_id: &str) -> Option<Arc<UserStore>> {
@@ -569,12 +575,14 @@ impl kotton_device::users::residency::Residency for Installs {
 pub struct LentLock<'a> {
     users: &'a UserRegistry,
     held: &'a PersonHeld,
+    /// As [`Installs`] holds it.
+    db: &'a Arc<sqlx::SqlitePool>,
 }
 
 impl<'a> LentLock<'a> {
     /// The host for a recovery whose door holds `held`.
-    pub fn new(users: &'a UserRegistry, held: &'a PersonHeld) -> Self {
-        Self { users, held }
+    pub fn new(users: &'a UserRegistry, held: &'a PersonHeld, db: &'a Arc<sqlx::SqlitePool>) -> Self {
+        Self { users, held, db }
     }
 
     fn for_whom(&self, user_id: &str) -> std::io::Result<()> {
@@ -603,13 +611,14 @@ impl kotton_device::users::residency::Residency for LentLock<'_> {
         runtime: &kotton_device::DeviceRuntime,
         user_id: &str,
         first: kotton_device::users::residency::First<'_>,
-    ) -> std::io::Result<Arc<UserStore>> {
+    ) -> std::io::Result<Arrived> {
         self.for_whom(user_id)?;
         first()?;
         let store = runtime.reload_user_runtime(user_id).await.map_err(std::io::Error::other)?;
         lay_down_apps(user_id, &store);
+        let first_drive = first_of_its_own(runtime, &store, self.db, user_id).await;
         self.users.insert(self.held, Arc::clone(&store));
-        Ok(store)
+        Ok(Arrived { store, first_drive })
     }
 
     fn get(&self, user_id: &str) -> Option<Arc<UserStore>> {

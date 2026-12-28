@@ -443,12 +443,11 @@ pub async fn finalize_joined_node(
     sessions::insert(sessions, token.clone(), user_id.to_string());
 
     // Then record membership + wire sync/allowlist.
-    match reloaded {
-        Ok(user_rt) => {
+    let first_drive = match reloaded {
+        Ok(crate::users::residency::Arrived { store, first_drive }) => {
             // The reload built the refreshed runtime and the host swapped it in for
             // the stale one. In-flight requests holding the old handle finish
             // against it.
-            let store = user_rt;
             if keyless {
                 tracing::info!(
                     user_id,
@@ -484,12 +483,13 @@ pub async fn finalize_joined_node(
                     tracing::warn!(user_id, error = %e, "a joined device did not write that it keeps drives on demand");
                 }
             }
+            first_drive
         }
-        Err(e) => tracing::warn!(
-            user_id,
-            "failed to refresh user runtime after join (CEK applies on next restart): {e}"
-        ),
-    }
+        Err(e) => {
+            tracing::warn!(user_id, "failed to refresh user runtime after join (CEK applies on next restart): {e}");
+            Some(kotton_wire::ipc::FirstDrive::NotMade { why: "your files could not be opened here yet".to_string() })
+        }
+    };
 
     Ok(UserResponse::PairingComplete {
         node,
@@ -497,6 +497,7 @@ pub async fn finalize_joined_node(
         relay_offer: None,
         not_handed: Vec::new(),
         nothing_sealed: nothing_sealed.map(str::to_string),
+        first_drive,
     })
 }
 
@@ -965,6 +966,7 @@ pub async fn handle_device_add(
                             relay_offer: None,
                             not_handed,
                             nothing_sealed: None,
+                            first_drive: None,
                         }
                     }
                     Err(NotRecorded::Refused(why)) => UserResponse::PairFailed {
@@ -1083,6 +1085,7 @@ pub async fn handle_gateway_enroll(
                         relay_offer: None,
                         not_handed: Vec::new(),
                         nothing_sealed: None,
+                        first_drive: None,
                     },
                     Err(NotRecorded::Refused(why)) => UserResponse::PairFailed {
                         reason: recorded_nothing_of("the gateway", &why),
@@ -1649,6 +1652,7 @@ pub async fn handle_device_admit(
                             relay_offer,
                             not_handed,
                             nothing_sealed: None,
+                            first_drive: None,
                         }
                     }
                     Err(reason) => UserResponse::PairFailed { reason },
@@ -3555,12 +3559,12 @@ mod handed_drive_tests {
                 runtime: &crate::DeviceRuntime,
                 user_id: &str,
                 first: crate::users::residency::First<'_>,
-            ) -> std::io::Result<Arc<UserStore>> {
+            ) -> std::io::Result<crate::users::residency::Arrived> {
                 use crate::users::DeviceUsers as _;
                 first()?;
                 let store = runtime.reload_user_runtime(user_id).await.map_err(std::io::Error::other)?;
                 self.0.lock().unwrap().push(Arc::clone(&store));
-                Ok(store)
+                Ok(crate::users::residency::Arrived { store, first_drive: None })
             }
             fn get(&self, _: &str) -> Option<Arc<UserStore>> {
                 None

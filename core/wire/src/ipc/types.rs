@@ -972,6 +972,15 @@ pub enum DriveKeeper {
     },
 }
 
+/// What came of the drive a device makes for a person when their identity comes to it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum FirstDrive {
+    /// It is made, kept on this device alone, and called this.
+    Made { name: String },
+    /// None is, and why, in words for the person.
+    NotMade { why: String },
+}
+
 /// A drive, as a person's device describes it to its person (the drive
 /// decision's types): its id, its name, who keeps this copy of it,
 /// its size as a storage last said, the devices that claim it whole, and
