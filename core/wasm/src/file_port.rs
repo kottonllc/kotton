@@ -66,6 +66,8 @@ pub trait FilePort: Send + Sync {
     async fn close_outside(&self, path: String) -> Result<(), String>;
     /// The files this app asked to open outside, in the order it asked.
     async fn outside_status(&self) -> Result<Vec<RunnerOutsideFile>, String>;
+    /// Whether an open of this app's was cut short before it started, answered `true` once.
+    async fn outside_cut_short(&self) -> Result<bool, String>;
 }
 
 /// The files calls over the runner's wire: `RunnerHostCall::Files`.
@@ -201,6 +203,13 @@ where
         match self.ask(RunnerFileVerb::OutsideStatus).await? {
             RunnerHostReply::FilesOutside { files } => Ok(files),
             other => Err(unrelated_reply("files.outside-status", &other)),
+        }
+    }
+
+    async fn outside_cut_short(&self) -> Result<bool, String> {
+        match self.ask(RunnerFileVerb::OutsideCutShort).await? {
+            RunnerHostReply::FilesOutsideCutShort { cut_short } => Ok(cut_short),
+            other => Err(unrelated_reply("files.outside-cut-short", &other)),
         }
     }
 }

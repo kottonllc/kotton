@@ -375,6 +375,8 @@ pub struct TestEnv {
     /// The runtime the daemon was built and run on. Taken in [`Drop`] so its
     /// teardown can block without stalling the test's own runtime.
     daemon_rt: Option<tokio::runtime::Runtime>,
+    /// What the daemon was made of, for another in its place ([`Self::restarts`]).
+    served: Served,
     /// The prefix this environment's daemon threads carry, so a teardown check
     /// can tell them from every other test's in a parallel run.
     daemon_thread_prefix: String,
@@ -388,7 +390,75 @@ pub struct TestEnv {
     doors: std::sync::Mutex<Vec<Door>>,
 }
 
+/// What a daemon is made of.
+#[derive(Clone)]
+struct Served {
+    base: PathBuf,
+    endpoint: IpcEndpoint,
+    secrets: Arc<dyn SecretsStore + Send + Sync>,
+    relay: RelayChoice,
+    kdeviced: IpcEndpoint,
+    runner: PathBuf,
+    desk: PathBuf,
+}
+
+impl Served {
+    /// Make the daemon and have it serve, both on `rt`.
+    async fn on(self, rt: &tokio::runtime::Runtime) -> (Arc<DeviceDaemon>, JoinHandle<std::io::Result<()>>) {
+        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+        let task = rt.spawn(async move {
+            let supervision = kuserd::agent::Supervision {
+                principal: std::env::var("KOTTON_USER_DID").ok(),
+                kdeviced: Some(self.kdeviced),
+            };
+            let daemon = DeviceDaemon::new_supervised(self.base, self.endpoint, self.secrets, self.relay, supervision)
+                .await
+                .expect("DeviceDaemon::new_supervised");
+            let daemon = Arc::new(daemon.with_runner(self.runner).with_desk(self.desk));
+            // Hand the caller its handle before serving, so it can mint the
+            // gateway token and reach the runtime while `run` is blocking.
+            ready_tx.send(Arc::clone(&daemon)).ok();
+            daemon.run().await
+        });
+        (ready_rx.await.expect("daemon constructed"), task)
+    }
+}
+
+/// A client of the daemon at `endpoint`, once it accepts one.
+///
+/// Polled rather than slept for. A fixed sleep is unreliable under a fully
+/// parallel `cargo test`: the suite oversubscribes the CPU, so a freshly
+/// spawned daemon can take far longer than any fixed guess to bind its
+/// listener. Retrying on a generous deadline returns the instant the
+/// daemon is ready (no cost on the happy path) and stays green under load.
+async fn connected(endpoint: &IpcEndpoint) -> KottonClient {
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        match KottonClient::connect_to(endpoint.clone()).await {
+            Ok(client) => return client,
+            Err(_) if std::time::Instant::now() < deadline => {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            Err(e) => panic!("test daemon did not accept a connection within 30s: {e}"),
+        }
+    }
+}
+
 impl TestEnv {
+    /// Quit the daemon, and start another on its directory and on the store beneath its custody, in the
+    /// same process. Nobody is unlocked on it, and [`Self::client`] is a new one with no session. The
+    /// tokens minted for the first are not the second's.
+    pub async fn restarts(&mut self) {
+        self.daemon_task.abort();
+        let _ = (&mut self.daemon_task).await;
+        self.daemon.shutdown().await;
+        let rt = self.daemon_rt.as_ref().expect("it is taken only as this is dropped");
+        (self.daemon, self.daemon_task) = self.served.clone().on(rt).await;
+        self.runtime = self.daemon.runtime();
+        self.users = self.daemon.users();
+        self.client = connected(&self.endpoint).await;
+    }
+
     /// Spin up an isolated daemon and return a connected client.
     ///
     /// Apps run in the mock runner: every test here that launches one wants a
@@ -559,61 +629,23 @@ impl TestEnv {
             .build()
             .expect("daemon runtime");
 
-        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
-        let daemon_task = daemon_rt.spawn({
-            let base_path = base.path().to_owned();
-            let endpoint = endpoint.clone();
-            let secrets = Arc::clone(&secrets);
-            let kdeviced = kdeviced.clone();
-            let desk = desk.clone();
-            async move {
-                let daemon = Arc::new(
-                    DeviceDaemon::new_supervised(
-                        base_path,
-                        endpoint,
-                        secrets,
-                        relay,
-                        kuserd::agent::Supervision {
-                            principal: std::env::var("KOTTON_USER_DID").ok(),
-                            kdeviced: Some(kdeviced),
-                        },
-                    )
-                    .await
-                    .expect("DeviceDaemon::new_supervised")
-                    .with_runner(runner)
-                    .with_desk(desk),
-                );
-                // Hand the caller its handle before serving, so it can mint the
-                // gateway token and reach the runtime while `run` is blocking.
-                ready_tx.send(Arc::clone(&daemon)).ok();
-                daemon.run().await
-            }
-        });
-        let daemon: Arc<DeviceDaemon> = ready_rx.await.expect("daemon constructed");
+        let served = Served {
+            base: base.path().to_owned(),
+            endpoint: endpoint.clone(),
+            secrets: Arc::clone(&secrets),
+            relay,
+            kdeviced: kdeviced.clone(),
+            runner,
+            desk: desk.clone(),
+        };
+        let (daemon, daemon_task) = served.clone().on(&daemon_rt).await;
 
         let gateway_token = daemon.mint_gateway_bootstrap_token("owner");
         let carrier_token = daemon.mint_carrier_token("owner");
         let runtime = daemon.runtime();
         let users = daemon.users();
 
-        // Poll until the daemon's IPC listener accepts a connection, rather than
-        // sleeping a fixed interval.  A fixed sleep is unreliable under a fully
-        // parallel `cargo test`: the suite oversubscribes the CPU, so a freshly
-        // spawned daemon can take far longer than any fixed guess to bind its
-        // listener.  Retrying on a generous deadline returns the instant the
-        // daemon is ready (no cost on the happy path) and stays green under load.
-        let client = {
-            let deadline = std::time::Instant::now() + Duration::from_secs(30);
-            loop {
-                match KottonClient::connect_to(endpoint.clone()).await {
-                    Ok(client) => break client,
-                    Err(_) if std::time::Instant::now() < deadline => {
-                        tokio::time::sleep(Duration::from_millis(50)).await;
-                    }
-                    Err(e) => panic!("test daemon did not accept a connection within 30s: {e}"),
-                }
-            }
-        };
+        let client = connected(&endpoint).await;
 
         TestEnv {
             client,
@@ -626,6 +658,7 @@ impl TestEnv {
             users,
             daemon,
             daemon_rt: Some(daemon_rt),
+            served,
             daemon_thread_prefix,
             kdeviced,
             doors: std::sync::Mutex::new(vec![door, kdeviced_door]),

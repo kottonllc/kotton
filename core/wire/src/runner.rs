@@ -428,6 +428,10 @@ pub enum RunnerFileVerb {
     /// sandbox host tells each through the one it was asked through. It names no path and is answered
     /// from memory, by [`RunnerHostReply::FilesOutside`].
     OutsideStatus,
+    /// Whether a file an earlier start of this app had open outside was closed by a lock, a quit or a
+    /// stop of the daemon. `true` once an instance. It names no path, and is answered by
+    /// [`RunnerHostReply::FilesOutsideCutShort`].
+    OutsideCutShort,
 }
 
 /// A transfer an app asked for while it answered an input, carried by
@@ -1436,6 +1440,8 @@ pub enum RunnerHostReply {
     /// The files the instance asked to open outside, in the order it asked, answering
     /// [`RunnerFileVerb::OutsideStatus`]. At most [`OUTSIDE_TOLD_MAX`].
     FilesOutside { files: Vec<RunnerOutsideFile> },
+    /// Whether an open was cut short, answering [`RunnerFileVerb::OutsideCutShort`]. Nothing of which.
+    FilesOutsideCutShort { cut_short: bool },
     /// A `files` verb was refused or failed; the message is shown to the guest.
     FileFailed { message: String },
     /// The daemon minted and opened a surface; this is its handle.
@@ -1497,7 +1503,7 @@ variant_names!(RunnerHostReply {
     AuthIdentityRead, AuthDisplayNameSet,
     AuthFailed, Devices, Browsers, DeviceFailed, NetworkRelay, NetworkVaults, NetworkDevice,
     NetworkOperatedRelays, NetworkFailed, FileContent, FileDone, FileEntries, FileDeleted, FilesLeft, FileKind,
-    FileTransfer, FilesOutside, FileFailed, SurfaceCreated, SurfaceReleased, SurfaceResized, SurfaceTitled, SurfaceFailed,
+    FileTransfer, FilesOutside, FilesOutsideCutShort, FileFailed, SurfaceCreated, SurfaceReleased, SurfaceResized, SurfaceTitled, SurfaceFailed,
     SurfaceWindows, SurfaceRaised,
 });
 
@@ -1700,7 +1706,7 @@ mod outside_tests {
         }
     }
 
-    /// The ask, the two verbs and the answer, as they are on the wire.
+    /// The ask, the three verbs and their answers, as they are on the wire.
     #[test]
     fn what_is_asked_of_a_file_open_outside_crosses_as_written() {
         let path = || "/notes/a.docx".to_owned();
@@ -1715,10 +1721,13 @@ mod outside_tests {
         for (verb, wire) in [
             (RunnerFileVerb::CloseOutside { path: path() }, json!({ "verb": "close_outside", "path": path() })),
             (RunnerFileVerb::OutsideStatus, json!({ "verb": "outside_status" })),
+            (RunnerFileVerb::OutsideCutShort, json!({ "verb": "outside_cut_short" })),
         ] {
             assert_eq!(serde_json::to_value(&verb).unwrap(), wire);
             assert_eq!(serde_json::from_value::<RunnerFileVerb>(wire).unwrap(), verb);
         }
+        let cut_short = serde_json::to_value(RunnerHostReply::FilesOutsideCutShort { cut_short: true }).unwrap();
+        assert_eq!(cut_short, json!({ "reply": "files_outside_cut_short", "cut_short": true }));
         for (state, wire) in [
             (RunnerOutsideState::Asking, "asking"),
             (RunnerOutsideState::NotOpened, "not_opened"),

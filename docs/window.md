@@ -357,6 +357,13 @@ waited for, and stops when the open is ended. Then the keys close and the copies
 person asks for answers once the copies are removed. Where their keys close because their time ran out the
 same look is made, and the copies are removed just after.
 
+**An open that Kotton ended is told of once.** One row in the person's own database on this device says
+that an app has a file open outside, from when the program is started until the open ends by the person's
+word or by a grant taken back. It holds the app's id and a number of its own, and no name, no place and no
+time. One that a lock, a quit or a stop of the daemon left is found at the app's next start:
+`outside-cut-short`, asked of any of the app's directories, answers true once, and the row is removed. It
+says no file, and no other app is told. An uninstall removes the app's rows.
+
 **A copy that is held is removed later.** A copy the computer will not
 remove because a program holds it is said as one that could not be removed, and is tried again until it
 goes. At its start, before it serves anyone, a daemon removes every copy an earlier one left, and reads
@@ -540,6 +547,8 @@ grants, where it was. Its first opening is then behind it, whatever was installe
   is kept beside it and it stays as it was; that a close removes the copy, and that a grant taken back, an
   uninstall and a lock each have removed it when they answer, with the last save brought back by each; that a
   save made one second before a lock, before the keys' time runs out and before a quit is in Kotton after;
+  that an open one of those three ended is told of at the app's next start and not at the one after, the
+  quit by another daemon on the same directory;
   that an ask at a message or a launch is refused with no card; and that where the copy was is in
   nothing the app is told and no file of the daemon's. The daemon's own tests hold each refusal and the two
   caps, that an edit of a file deleted meanwhile returns where it was, that a file past the
@@ -550,9 +559,8 @@ grants, where it was. Its first opening is then behind it, whatever was installe
   real compositor or with a real program. The compositor in `kotton-compositor` has to follow
   `OutsideRaise` without a place, `Open` and `OutsideStart` before the two open a file together.
 - Not built for a file open outside: choosing which program opens it;
-  telling the person, after a lock, a quit or a stop of the daemon, that a file's open was closed; taking
-  away the card of an ask that ended while it was up, whose answer then moves nothing; and opening a file
-  from a mounted drive. An open standing on a grant that ends by time or by count is not ended by that
+  taking away the card of an ask that ended while it was up, whose answer then moves nothing; and opening a
+  file from a mounted drive. An open standing on a grant that ends by time or by count is not ended by that
   end; nothing makes such a grant.
 - Not built: bringing in or saving a folder; replacing a file by one that comes in; a count while
   copying; and a way to stop but closing the window.

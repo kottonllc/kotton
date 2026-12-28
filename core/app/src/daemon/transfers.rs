@@ -991,8 +991,12 @@ mod tests {
             let reach = PersonalReach::granting("ana", grants);
             let one = sqlx::sqlite::SqlitePoolOptions::new().max_connections(1);
             let db = one.connect("sqlite::memory:").await.unwrap();
-            let table = include_str!("../../../kuserd/migrations_user/0016_transfers_under_way.sql");
-            sqlx::raw_sql(table).execute(&db).await.unwrap();
+            for table in [
+                include_str!("../../../kuserd/migrations_user/0016_transfers_under_way.sql"),
+                include_str!("../../../kuserd/migrations_user/0017_outside_open.sql"),
+            ] {
+                sqlx::raw_sql(table).execute(&db).await.unwrap();
+            }
             Self { live, started, window, reach, db: Arc::new(db) }
         }
 
