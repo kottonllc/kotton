@@ -195,7 +195,7 @@ async fn dispatch_op(sandbox: &mut WasmSandbox, op: RunnerOp) -> RunnerOutput {
         RunnerOp::Input { surface, event } => {
             let ran = sandbox.on_input(surface, event).await;
             // Read now, so that an ask goes with the answer to its own input or not at all.
-            let asked = (sandbox.take_transfer(), sandbox.take_outside());
+            let asked = (sandbox.take_transfer(), sandbox.take_outside(), sandbox.take_drive_card());
             let mut output = answer(sandbox, name, ran, |patches, launches, raises| {
                 RunnerOutput::InputHandled {
                     patches,
@@ -203,10 +203,11 @@ async fn dispatch_op(sandbox: &mut WasmSandbox, op: RunnerOp) -> RunnerOutput {
                     raises,
                     transfer: None,
                     outside: None,
+                    drive_card: None,
                 }
             });
-            if let RunnerOutput::InputHandled { transfer, outside, .. } = &mut output {
-                (*transfer, *outside) = asked;
+            if let RunnerOutput::InputHandled { transfer, outside, drive_card, .. } = &mut output {
+                (*transfer, *outside, *drive_card) = asked;
             }
             output
         }

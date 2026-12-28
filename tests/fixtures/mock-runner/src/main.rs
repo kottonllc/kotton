@@ -129,6 +129,7 @@ fn respond(
                 raises: vec![],
                 transfer: None,
                 outside: None,
+                drive_card: None,
             },
             RunnerOp::Terminate => RunnerOutput::MessageHandled {
                 patches: vec![],

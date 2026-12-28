@@ -28,7 +28,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use kotton_schemas::{AppManifest, CapabilityShape};
 use kotton_wire::ipc::types::InputEventPayload;
 use kotton_wire::note::quoted_cut;
-use kotton_wire::runner::{LaunchRequest, RunnerGiven, RunnerOutsideAsk, RunnerRoots, RunnerTransferAsk, SurfacePatch};
+use kotton_wire::runner::{LaunchRequest, RunnerDriveCardAsk, RunnerGiven, RunnerOutsideAsk, RunnerRoots, RunnerTransferAsk, SurfacePatch};
 use kotton_wire::SurfaceHandle;
 use wasmtime::component::{
     Component, HasSelf, Linker, Resource, ResourceTable, ResourceTableError,
@@ -109,6 +109,7 @@ struct AppState {
     pending_launches: Queue<LaunchRequest>,
     copies: files::Copies,
     outside: files::Outside,
+    drive_cards: files::DriveCards,
 }
 
 impl AppState {
@@ -134,6 +135,7 @@ impl AppState {
             pending_launches: Queue::new(limits::LAUNCHES),
             copies: files::Copies::default(),
             outside: files::Outside::default(),
+            drive_cards: files::DriveCards::default(),
         }
     }
 
@@ -369,6 +371,7 @@ impl WasmSandbox {
             self.take_raises();
             self.store.data_mut().copies.forget_the_ask();
             self.store.data_mut().outside.forget_the_ask();
+            self.store.data_mut().drive_cards.asked = None;
         }
         ran
     }
@@ -409,12 +412,14 @@ impl WasmSandbox {
         };
         self.arm();
         self.store.data_mut().copies.may_be_asked_for = event.may_ask_for_a_transfer();
+        self.store.data_mut().drive_cards.may_be_asked_for = event.may_ask_for_a_drive_card();
         let event = surface::input_event(event);
         let ran = self
             .exports
             .call_on_input(&mut self.store, lent, &event)
             .await;
         self.store.data_mut().copies.may_be_asked_for = false;
+        self.store.data_mut().drive_cards.may_be_asked_for = false;
         self.settled(ran.map_err(SandboxError::from))
     }
 
@@ -471,6 +476,11 @@ impl WasmSandbox {
     /// The file the app asked to open outside in the input it just answered, if it did.
     pub fn take_outside(&mut self) -> Option<RunnerOutsideAsk> {
         self.store.data_mut().outside.take_the_ask()
+    }
+
+    /// The card about a drive the app asked for in the input it just answered, if it did.
+    pub fn take_drive_card(&mut self) -> Option<RunnerDriveCardAsk> {
+        self.store.data_mut().drive_cards.asked.take()
     }
 
     /// The surfaces the app asked to raise since this was last asked.

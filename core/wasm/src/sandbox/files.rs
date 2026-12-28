@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use kotton_schemas::{is_one_name, to_object_key};
 use kotton_wire::runner::{
-    is_opened_outside, LeftOutReason as Why, RunnerKeeperKind, RunnerOutsideAsk, RunnerOutsideFile, RunnerOutsideState,
+    is_opened_outside, LeftOutReason as Why, RunnerDriveCardAsk, RunnerKeeperKind, RunnerOutsideAsk, RunnerOutsideFile, RunnerOutsideState,
     RunnerPathKind, RunnerPutBackAsk, RunnerTransferAsk, RunnerTransferState,
     TransferDirection as Direction, OUTSIDE_OPEN_MAX,
 };
@@ -140,6 +140,16 @@ impl Outside {
     }
 }
 
+/// The card about a drive an app has asked Kotton to show.
+#[derive(Default)]
+pub(super) struct DriveCards {
+    /// Whether the app is answering an input it may ask in, as [`Copies::may_be_asked_for`] says of a
+    /// copy, by a rule of its own. The daemon holds the same.
+    pub(super) may_be_asked_for: bool,
+    /// The ask of this call, which goes with its answer.
+    pub(super) asked: Option<RunnerDriveCardAsk>,
+}
+
 /// `path` as the store reads it: absolute, with `\` a separator and `..` resolved. The
 /// store's own rule, so that the name resolved here is the name the store resolves.
 fn in_tree(path: &str) -> String {
@@ -203,6 +213,14 @@ impl DirHandle {
     /// Whether what was granted is the whole of the drive.
     fn is_whole(&self) -> bool {
         self.root == "/" && self.only.is_none()
+    }
+
+    /// Refuse unless this handle writes the whole of its drive.
+    fn to_ask_for_settings(&self) -> Result<(), String> {
+        if self.is_whole() && self.writable {
+            return Ok(());
+        }
+        Err(format!("permission denied: '{}' is not the whole of its drive, to write", self.label))
     }
 
     /// Refuse unless this handle reads the whole of its drive. What was deleted from a folder
@@ -350,6 +368,21 @@ impl AppState {
         Ok(())
     }
 
+    /// Queue `ask`, which goes with the answer to the input the app is answering. Whether the daemon
+    /// takes it, and what became of a card, the app is not told.
+    fn queue_drive_card(&mut self, ask: RunnerDriveCardAsk) -> Result<(), String> {
+        if !self.drive_cards.may_be_asked_for {
+            return Err("permission denied: a card about a drive is asked for in answer to a click, a pointer release, \
+                        or Enter or Space in this app's window, and at no other time"
+                .into());
+        }
+        if self.drive_cards.asked.is_some() {
+            return Err("this call has asked for a card already".into());
+        }
+        self.drive_cards.asked = Some(ask);
+        Ok(())
+    }
+
     fn directory(&self, this: &Resource<DirHandle>) -> Result<&DirHandle, String> {
         self.table.get(this).map_err(|e| e.to_string())
     }
@@ -359,6 +392,10 @@ impl Host for AppState {
     async fn preopens(&mut self) -> wasmtime::Result<Vec<Resource<DirHandle>>> {
         let handles = self.granted_vfs_roots().await;
         Ok(self.hand_over(handles)?)
+    }
+
+    async fn ask_new_drive(&mut self) -> Result<(), String> {
+        self.queue_drive_card(RunnerDriveCardAsk::NewDrive)
     }
 
     async fn transfer_status(&mut self) -> Option<Transfer> {
@@ -438,6 +475,13 @@ impl HostDirectory for AppState {
             keeper: facts.keeper,
             copies: facts.copies,
         })
+    }
+
+    async fn ask_drive_settings(&mut self, this: Resource<DirHandle>) -> Result<(), String> {
+        let handle = self.directory(&this)?;
+        handle.to_ask_for_settings()?;
+        let drive = handle.drive;
+        self.queue_drive_card(RunnerDriveCardAsk::Settings { drive })
     }
 
     async fn read(

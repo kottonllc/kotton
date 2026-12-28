@@ -210,6 +210,9 @@ impl DeviceDaemon {
             CompositorEvent::OutsideAnswered { id, .. } => {
                 tracing::debug!(id, "kuserd: an answer about a file to open outside reached the drain with no one waiting");
             }
+            CompositorEvent::DriveCardAnswered { id, .. } => {
+                tracing::debug!(id, "kuserd: an answer to a card about a drive reached the drain with no one waiting");
+            }
         }
     }
 

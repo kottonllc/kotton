@@ -92,8 +92,8 @@
 use kotton_ipc::{frame_within, read_frame_within};
 use kotton_wire::ipc::SecretText;
 use kotton_wire::kuid_ipc::{shown_name, MAX_KUID_FRAME_LEN};
-use kotton_app::daemon::transfers::{NotShown, Picked};
-use kotton_wire::{CompositorEvent, ComputerPick, CopiesAsked, FromCompositor, KuidRequest, KuidResponse, OutsideAnswer, OutsideHow, PromptAnswer};
+use kotton_app::daemon::transfers::{drive_card, NotShown, Picked};
+use kotton_wire::{CompositorEvent, ComputerPick, CopiesAsked, DriveCard, DriveCardAnswer, FromCompositor, KuidRequest, KuidResponse, OutsideAnswer, OutsideHow, PromptAnswer};
 use kotton_wire::SurfaceHandle;
 use std::collections::{HashMap, VecDeque};
 use std::io;
@@ -142,8 +142,9 @@ fn payload_bytes(req: &KuidRequest) -> usize {
 /// Which surface `req` is about. Every *surface* variant on this wire addresses
 /// one, which is what lets the backlog be keyed by surface at all.
 ///
-/// `None` for the computer's dialogs ([`SurfaceProxy::pick`]) and the card that asks to open a file
-/// outside ([`SurfaceProxy::open_outside`]), and for the platform's prompts, which are the compositor's
+/// `None` for the computer's dialogs ([`SurfaceProxy::pick`]), the card that asks to open a file
+/// outside ([`SurfaceProxy::open_outside`]) and those about a drive
+/// ([`SurfaceProxy::raise_drive_card`]), and for the platform's prompts, which are the compositor's
 /// own layer and no surface's — and which are never held: a question asked of a
 /// desk that is not there is answered *no desk* now ([`SurfaceProxy::ask`]),
 /// not asked later of whoever attaches.
@@ -158,6 +159,7 @@ fn handle_of(req: &KuidRequest) -> Option<SurfaceHandle> {
         | KuidRequest::SurfaceRestore { handle } => Some(*handle),
         KuidRequest::PromptRaise { .. } | KuidRequest::PromptWithdraw { .. } | KuidRequest::PickRaise { .. } => None,
         KuidRequest::OutsideRaise { .. } | KuidRequest::OutsideStart { .. } => None,
+        KuidRequest::DriveCardRaise { .. } | KuidRequest::DriveCardNow { .. } | KuidRequest::DriveCardWithdraw { .. } => None,
     }
 }
 
@@ -189,6 +191,9 @@ struct Waiting {
     opens: HashMap<u64, (AskedOutside, oneshot::Sender<OutsideAnswer>)>,
     /// The cards of those the person chose Open on, of which nothing was started yet.
     chosen: std::collections::HashSet<u64>,
+    /// The cards about a drive that are up, by id. Each is answered as often as the person gives a
+    /// name, and is here until it is down.
+    drive_cards: HashMap<u64, mpsc::UnboundedSender<DriveCardAnswer>>,
 }
 
 /// Which of the two an answer about a file to open outside is waited on for.
@@ -871,6 +876,36 @@ impl SurfaceProxy {
         rx.await.ok()
     }
 
+    /// Show the compositor's `card` about a drive over the window `handle` is. `None` where nobody
+    /// holds the window, no compositor is attached, or the one attached could not: there is then
+    /// nothing to wait on. What is answered ends where the compositor goes with the card up.
+    pub async fn raise_drive_card(&self, handle: SurfaceHandle, card: DriveCard) -> Option<drive_card::Up> {
+        self.owner(handle)?;
+        let id = self.next_prompt.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        let (tx, answers) = mpsc::unbounded_channel();
+        let mut guard = self.conn.lock().await;
+        let waiting = Arc::clone(&guard.writer.as_ref()?.waiting);
+        waiting.lock().unwrap().drive_cards.insert(id, tx);
+        if !matches!(guard.write_one(&KuidRequest::DriveCardRaise { id, handle, card }).await, Wrote::Done) {
+            waiting.lock().unwrap().drive_cards.remove(&id);
+            return None;
+        }
+        Some(drive_card::Up { id, answers })
+    }
+
+    /// Have the card `id` ([`Self::raise_drive_card`]) say `card` from now.
+    pub async fn drive_card_now(&self, id: u64, card: DriveCard) {
+        let _ = self.send(KuidRequest::DriveCardNow { id, card }).await;
+    }
+
+    /// Take the card `id` ([`Self::raise_drive_card`]) down. An answer to it moves nothing after this.
+    pub async fn withdraw_drive_card(&self, id: u64) {
+        if let Some(writer) = &self.conn.lock().await.writer {
+            writer.waiting.lock().unwrap().drive_cards.remove(&id);
+        }
+        let _ = self.send(KuidRequest::DriveCardWithdraw { id }).await;
+    }
+
     /// Send one request, or hold it until a compositor attaches.
     ///
     /// Always returns `Ok`. A compositor that is not running, or a channel that
@@ -967,7 +1002,8 @@ impl Channel {
                 }
             }
             KuidRequest::PromptRaise { .. } | KuidRequest::PromptWithdraw { .. } | KuidRequest::PickRaise { .. }
-            | KuidRequest::OutsideRaise { .. } | KuidRequest::OutsideStart { .. } => {
+            | KuidRequest::OutsideRaise { .. } | KuidRequest::OutsideStart { .. }
+            | KuidRequest::DriveCardRaise { .. } | KuidRequest::DriveCardNow { .. } | KuidRequest::DriveCardWithdraw { .. } => {
                 unreachable!("a prompt has no handle and returned above")
             }
             KuidRequest::SurfaceCommit { .. } => {
@@ -1185,6 +1221,17 @@ async fn read_from_compositor(
                     None => tracing::debug!(id, "SurfaceProxy: an answer about a file to open outside nobody is waiting on"),
                 }
             }
+            FromCompositor::Event(CompositorEvent::DriveCardAnswered { id, answer }) => {
+                let mut waiting = waiting.lock().unwrap();
+                let stays_up = matches!(answer, DriveCardAnswer::Named(_));
+                let was_waited_on = waiting.drive_cards.get(&id).is_some_and(|slot| slot.send(answer).is_ok());
+                if !(was_waited_on && stays_up) {
+                    waiting.drive_cards.remove(&id);
+                }
+                if !was_waited_on {
+                    tracing::debug!(id, "SurfaceProxy: an answer to a card about a drive nobody is waiting on");
+                }
+            }
             FromCompositor::Event(event) => match &events {
                 Some(sink) => {
                     if sink.send(event).is_err() {
@@ -1207,6 +1254,7 @@ async fn read_from_compositor(
     waiting.picks.clear();
     waiting.opens.clear();
     waiting.chosen.clear();
+    waiting.drive_cards.clear();
 }
 
 #[cfg(test)]
@@ -1987,6 +2035,91 @@ mod tests {
         let logged = logged.text();
         assert!(logged.contains("a file to open outside nobody is waiting on"), "nothing was logged: {logged}");
         assert!(!logged.contains("/copy/"), "{logged}");
+    }
+
+    /// **A card about a drive is raised, said again and taken down by its id**, and each name on it
+    /// reaches the one waiting, for as long as it is up. An answer to another id, one after the card is
+    /// down and one after it was taken down reach nobody. With no window or no desk, or where the one
+    /// there could not, nothing is raised, waited on or held. No name is logged.
+    #[tokio::test]
+    async fn a_drive_card_is_raised_said_again_and_withdrawn_by_its_id() {
+        use DriveCardAnswer::{Closed, Named};
+        let (logged, _logging) = Logged::everything();
+        let proxy = SurfaceProxy::new();
+        let (sink, mut drained) = mpsc::unbounded_channel();
+        proxy.on_event(sink);
+        let (_, window) = handle();
+        let spec = kotton_wire::SurfaceSpec { role: SurfaceRole::Window, edge: None, title: "Files".into(), width: 1, height: 1 };
+        proxy.open(window, "sh.kotton.files", spec).await.unwrap();
+        let new = |refused| DriveCard::New { refused };
+        assert!(proxy.raise_drive_card(window, new(None)).await.is_none(), "there is no desk");
+        proxy.drive_card_now(1, new(None)).await;
+        proxy.withdraw_drive_card(1).await;
+        assert_eq!(proxy.conn.lock().await.backlog.len(), 1, "a card was held beside the open");
+
+        let (kuid_read, daemon_write) = tokio::io::duplex(64 * 1024);
+        let (daemon_read, kuid_write) = tokio::io::duplex(64 * 1024);
+        // Its second half is written by the test too, so the frames of both are on one wire.
+        let (mut relayed, relay) = tokio::io::duplex(64 * 1024);
+        let mut asked = fake_compositor(kuid_read, relay);
+        let kuid_write = Arc::new(Mutex::new(kuid_write));
+        let answers = Arc::clone(&kuid_write);
+        tokio::spawn(async move {
+            while let kotton_ipc::FrameRead::Frame(reply) = read_frame_within::<FromCompositor, _>(&mut relayed, MAX_KUID_FRAME_LEN).await {
+                write_frame(&mut *answers.lock().await, &reply).await.unwrap();
+            }
+        });
+        let says = |id, answer| {
+            let kuid_write = Arc::clone(&kuid_write);
+            async move {
+                let event = FromCompositor::Event(CompositorEvent::DriveCardAnswered { id, answer });
+                write_frame(&mut *kuid_write.lock().await, &event).await.unwrap();
+            }
+        };
+        let named = |name: &str| Named(SecretText::new(name));
+        proxy.attach(daemon_write, daemon_read).await;
+        asked.recv().await.expect("the open");
+        assert!(proxy.raise_drive_card(SurfaceHandle::mint(), new(None)).await.is_none(), "nobody holds that window");
+
+        let mut one = proxy.raise_drive_card(window, new(None)).await.expect("it is up");
+        let mut two = proxy.raise_drive_card(window, new(None)).await.expect("it is up");
+        assert_ne!(one.id, two.id);
+        says(one.id + 100, named("Stray")).await;
+        says(two.id, named("Second")).await;
+        says(one.id, named("First")).await;
+        says(one.id, named("Again")).await;
+        assert_eq!(two.answers.recv().await, Some(named("Second")));
+        assert_eq!((one.answers.recv().await, one.answers.recv().await), (Some(named("First")), Some(named("Again"))));
+        proxy.drive_card_now(one.id, new(Some(kotton_wire::DriveNameRefusal::Taken))).await;
+        proxy.withdraw_drive_card(one.id).await;
+        says(one.id, named("Late")).await;
+        assert_eq!(one.answers.recv().await, None);
+        says(two.id, Closed).await;
+        says(two.id, named("Later")).await;
+        assert_eq!((two.answers.recv().await, two.answers.recv().await), (Some(Closed), None));
+
+        let sent: Vec<serde_json::Value> = std::iter::from_fn(|| asked.try_recv().ok()).map(|frame| serde_json::from_str(&frame).unwrap()).collect();
+        let raise = |id: u64| serde_json::json!({ "DriveCardRaise": { "id": id, "handle": window, "card": { "New": { "refused": null } } } });
+        let now = serde_json::json!({ "DriveCardNow": { "id": one.id, "card": { "New": { "refused": "Taken" } } } });
+        assert_eq!(sent, [raise(one.id), raise(two.id), now, serde_json::json!({ "DriveCardWithdraw": { "id": one.id } })]);
+
+        let mut last = proxy.raise_drive_card(window, new(None)).await.expect("it is up");
+        proxy.detach().await;
+        drop(kuid_write);
+        assert_eq!(last.answers.recv().await, None, "the desk went");
+        assert!(drained.try_recv().is_err(), "an answer went to the drain");
+
+        let (kuid_read, daemon_write) = tokio::io::duplex(64 * 1024);
+        let (daemon_read, kuid_write) = tokio::io::duplex(64 * 1024);
+        let _asked = compositor_answering(kuid_read, kuid_write, KuidResponse::Error { message: "it is not known".into() });
+        proxy.attach(daemon_write, daemon_read).await;
+        assert!(proxy.raise_drive_card(window, new(None)).await.is_none(), "it could not");
+
+        let logged = logged.text();
+        assert!(logged.contains("a card about a drive nobody is waiting on"), "nothing was logged: {logged}");
+        for name in ["Stray", "First", "Second", "Again", "Late"] {
+            assert!(!logged.contains(name), "{logged}");
+        }
     }
 
     /// **A dialog's answer reaches the one waiting for it, by its id, and none that nobody waits

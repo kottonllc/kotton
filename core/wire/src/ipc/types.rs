@@ -618,6 +618,15 @@ impl InputEventPayload {
             Self::Paste { .. } | Self::Resize { .. } | Self::CloseRequest => false,
         }
     }
+
+    /// Whether an app may answer this by asking for Kotton's card about a drive: a click, a pointer
+    /// release, or Enter or Space, which is how a key presses what it is on. No other key does.
+    pub fn may_ask_for_a_drive_card(&self) -> bool {
+        match self {
+            Self::Key { key, .. } => matches!(key.as_str(), "Enter" | " "),
+            other => other.may_ask_for_a_transfer(),
+        }
+    }
 }
 
 #[cfg(test)]

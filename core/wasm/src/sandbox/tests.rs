@@ -301,6 +301,8 @@ async fn an_app_built_before_a_files_call_was_added_loads() {
         "outside-status",
         "outside-cut-short",
         "drive",
+        "ask-new-drive",
+        "ask-drive-settings",
     ];
     let mut grants = both("/notes");
     grants.push(launch_grant());
@@ -865,6 +867,43 @@ async fn a_file_left_out_is_named_as_the_app_named_it() {
         panic!("it is over")
     };
     assert_eq!(told.left_out[0].name, "a.txt");
+}
+
+/// **An app asks for a card about a drive in answer to the person and at no other time, once in a
+/// call**, whichever of the two it is, and for a drive's own through a handle that writes the whole of
+/// it. An ask that is refused queues nothing. An app that asks is told no more than that it was taken.
+#[tokio::test]
+async fn a_card_is_asked_for_in_answer_to_the_person_and_once_in_a_call() {
+    use kotton_wire::runner::RunnerDriveCardAsk::{NewDrive, Settings};
+    let tree = notes_and_secrets();
+    let mut state = over(&tree, "", approved(both("/")));
+    let dir = the_one(&mut state).await;
+    // What may ask for a copy is no word for a card.
+    state.copies.may_be_asked_for = true;
+    for refused in [state.ask_new_drive().await, state.ask_drive_settings(lent(&dir)).await] {
+        let refused = refused.unwrap_err();
+        assert!(refused.starts_with("permission denied: "), "{refused}");
+    }
+    assert_eq!(state.drive_cards.asked, None, "a refused ask was queued");
+
+    state.drive_cards.may_be_asked_for = true;
+    state.ask_new_drive().await.unwrap();
+    state.ask_drive_settings(lent(&dir)).await.unwrap_err();
+    state.ask_new_drive().await.unwrap_err();
+    assert_eq!(state.drive_cards.asked.take(), Some(NewDrive));
+    state.ask_drive_settings(lent(&dir)).await.unwrap();
+    state.ask_new_drive().await.unwrap_err();
+    assert_eq!(state.drive_cards.asked.take(), Some(Settings { drive: DRIVE }));
+
+    let reads = vec![CapabilityGrant::vfs(CapabilityKind::Read, GrantDrive::first(), "/")];
+    for grants in [both("/notes"), reads] {
+        let mut state = over(&tree, "", approved(grants));
+        let dir = the_one(&mut state).await;
+        state.drive_cards.may_be_asked_for = true;
+        let refused = state.ask_drive_settings(lent(&dir)).await.unwrap_err();
+        assert!(refused.starts_with("permission denied: "), "{refused}");
+        assert_eq!(state.drive_cards.asked, None);
+    }
 }
 
 /// A file open outside at `path`, as the daemon tells of it.

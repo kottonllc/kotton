@@ -15,12 +15,13 @@
 
 use crate::surface_proxy::SurfaceProxy;
 use kotton_app::daemon::apps::{first_drive, AppHost, MAX_FILE_PATH};
-use kotton_app::daemon::transfers::{NotShown, Picked};
+use kotton_app::daemon::transfers::{drive_card, NotShown, Picked};
+use kotton_device::users::drive_verbs::{self, NotNamed};
 use kotton_schemas::{is_the_record_of_what_is_kept, NamedDrive};
 use kotton_diag::service::EventBus;
 use kotton_schemas::FIRST_DRIVE_ID;
 use kotton_wire::runner::{RootsUnread, RunnerDriveFacts, RunnerKeeperKind, RunnerRoot};
-use kotton_wire::GrantEnvelope;
+use kotton_wire::{DriveCard, DriveNameRefusal, GrantEnvelope};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -82,6 +83,15 @@ async fn drives_of(db: &Arc<sqlx::SqlitePool>, user_id: &str, store: Option<&kot
     drives
 }
 
+/// What a card says of `why` a drive was not made or renamed on it. The log is told of a failure and of
+/// no refusal, whose words have the name in them.
+fn said_on_a_card(user_id: &str, why: NotNamed) -> DriveNameRefusal {
+    if why.kind == DriveNameRefusal::Failed {
+        tracing::warn!(%user_id, "a drive was not made or renamed on its card: {why}");
+    }
+    why.kind
+}
+
 #[async_trait::async_trait]
 impl AppHost for DaemonAppHost<'_> {
     fn events(&self) -> &Arc<EventBus> {
@@ -140,6 +150,37 @@ impl AppHost for DaemonAppHost<'_> {
 
     async fn surface_start_outside(&self, card: u64, copy: String) -> Option<bool> {
         self.surface.start_outside(card, copy).await
+    }
+
+    async fn surface_raise_drive_card(&self, handle: kotton_wire::SurfaceHandle, card: DriveCard) -> Option<drive_card::Up> {
+        self.surface.raise_drive_card(handle, card).await
+    }
+
+    async fn surface_drive_card_now(&self, id: u64, card: DriveCard) {
+        self.surface.drive_card_now(id, card).await
+    }
+
+    async fn surface_withdraw_drive_card(&self, id: u64) {
+        self.surface.withdraw_drive_card(id).await
+    }
+
+    async fn make_drive(&self, user_id: &str, name: &str) -> Result<(), DriveNameRefusal> {
+        let store = self.users.get(user_id).ok_or(DriveNameRefusal::Failed)?;
+        let made = drive_verbs::make_named(self.runtime, &store, self.db, user_id, name).await;
+        made.map(drop).map_err(|why| said_on_a_card(user_id, why))
+    }
+
+    async fn rename_drive(&self, user_id: &str, drive: &str, name: &str) -> Result<String, DriveNameRefusal> {
+        let store = self.users.get(user_id).ok_or(DriveNameRefusal::Failed)?;
+        let renamed = drive_verbs::rename_by_id(self.runtime, &store, self.db, user_id, drive, name).await;
+        renamed.map(|drive| drive.name).map_err(|why| said_on_a_card(user_id, why))
+    }
+
+    async fn drive_space(&self, user_id: &str, drive: &str) -> Option<u64> {
+        let (store, id) = (self.users.get(user_id)?, drive.to_owned());
+        let measured = tokio::task::spawn_blocking(move || store.own_drive_space(&id)).await;
+        let measured = measured.map_err(anyhow::Error::from).and_then(|bytes| bytes);
+        measured.inspect_err(|why| tracing::warn!(%user_id, "the space a drive takes was not measured: {why:#}")).ok()
     }
 
     fn runner(&self) -> &Path {

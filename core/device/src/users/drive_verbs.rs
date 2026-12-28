@@ -269,6 +269,7 @@ use kotton_store::runtime::user::own_drives::OwnDrive;
 use kotton_store::runtime::user::UserStore;
 use kotton_store::{NotCanonical, StorageKey};
 use kotton_sys::store::SealedObjectAccess as _;
+use kotton_wire::DriveNameRefusal;
 use kotton_wire::ipc::{
     unasked, DriveDescriptor, DriveKeeper, DriveLease, DrivePlace, FirstDrive, Holding, MadeDrive, TenantDrive, UserResponse, VaultPeerRequest, FIRST_DRIVE_ID,
     FIRST_DRIVE_NAME, TENANCY_TREE,
@@ -868,14 +869,40 @@ async fn vault_named(db: &Arc<SqlitePool>, user_id: &str, named: Option<&str>, f
     })
 }
 
+/// Why a drive was not given a name: in the words a terminal prints, and as which of the kinds
+/// Kotton's card says.
+#[derive(Debug, PartialEq, Eq)]
+pub struct NotNamed {
+    pub kind: DriveNameRefusal,
+    words: String,
+}
+
+impl NotNamed {
+    fn new(kind: DriveNameRefusal, words: String) -> Self {
+        Self { kind, words }
+    }
+
+    /// The name is a good one, and `why` it was not given.
+    fn failed(why: impl std::fmt::Display) -> Self {
+        Self::new(DriveNameRefusal::Failed, format!("{why:#}"))
+    }
+}
+
+impl std::fmt::Display for NotNamed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.words)
+    }
+}
+
 /// A name a drive may have ([`kotton_schemas::drive_name`]): short, and not a flag.
-fn name_said(name: &str) -> Result<String, String> {
-    let name = kotton_schemas::drive_name(name)?;
+fn name_said(name: &str) -> Result<String, NotNamed> {
+    let not_usable = |words| NotNamed::new(DriveNameRefusal::NotUsable, words);
+    let name = kotton_schemas::drive_name(name).map_err(not_usable)?;
     if name.len() > MAX_NAME {
-        return Err(format!("a drive's name is at most {MAX_NAME} bytes"));
+        return Err(NotNamed::new(DriveNameRefusal::TooLong, format!("a drive's name is at most {MAX_NAME} bytes")));
     }
     if name.starts_with('-') {
-        return Err(format!("'{name}' is not a drive's name: it starts with '-'"));
+        return Err(not_usable(format!("'{name}' is not a drive's name: it starts with '-'")));
     }
     Ok(name)
 }
@@ -914,21 +941,24 @@ fn own_answered(drive: OwnDrive) -> io::Result<UserResponse> {
 /// Whether `name` is free for a drive of this device's own, read on this device alone: `Err`
 /// where it is that of another drive it shows, its own (but the one whose id is `but`) or one
 /// recorded at a storage, or of the tree in `data`, which is [`FIRST_DRIVE_NAME`] whether or
-/// not a storage keeps it.
-async fn free_here(store: &UserStore, db: &Arc<SqlitePool>, user_id: &str, name: &str, but: Option<&str>) -> io::Result<Result<(), String>> {
+/// not a storage keeps it. It is [`DriveNameRefusal::Taken`] only where the person is shown a drive
+/// so called.
+async fn free_here(store: &UserStore, db: &Arc<SqlitePool>, user_id: &str, name: &str, but: Option<&str>) -> io::Result<Result<(), NotNamed>> {
     let own = match store.own_drives() {
         Ok(own) => own,
-        Err(why) => return Ok(Err(format!("{why:#}"))),
+        Err(why) => return Ok(Err(NotNamed::failed(why))),
     };
-    let taken = name == FIRST_DRIVE_NAME
-        || own.iter().any(|d| d.name == name && Some(d.id.as_str()) != but)
-        || record::kept(db, user_id).await?.iter().any(|d| d.name == name);
-    Ok(if taken { Err(already(name)) } else { Ok(()) })
+    let is_shown = own.iter().any(|d| d.name == name && Some(d.id.as_str()) != but) || record::kept(db, user_id).await?.iter().any(|d| d.name == name);
+    Ok(match is_shown {
+        true => Err(NotNamed::new(DriveNameRefusal::Taken, already(name))),
+        false if name == FIRST_DRIVE_NAME => Err(NotNamed::new(DriveNameRefusal::NotUsable, already(name))),
+        false => Ok(()),
+    })
 }
 
 /// Make a drive of this device's own called `name`, read ([`name_said`]), or say why none is. No
 /// storage is dialled, no lease is taken and no claim is written.
-async fn make_here(runtime: &DeviceRuntime, store: &UserStore, db: &Arc<SqlitePool>, user_id: &str, name: &str) -> io::Result<Result<OwnDrive, String>> {
+async fn make_here(runtime: &DeviceRuntime, store: &UserStore, db: &Arc<SqlitePool>, user_id: &str, name: &str) -> io::Result<Result<OwnDrive, NotNamed>> {
     // Before the lock too, so a name that is taken is not waited for.
     if let Err(e) = free_here(store, db, user_id, name, None).await? {
         return Ok(Err(e));
@@ -937,11 +967,17 @@ async fn make_here(runtime: &DeviceRuntime, store: &UserStore, db: &Arc<SqlitePo
     if let Err(e) = free_here(store, db, user_id, name, None).await? {
         return Ok(Err(e));
     }
-    let made = store.make_own_drive(name, runtime.shelves()).map_err(|e| format!("{e:#}"));
+    let made = store.make_own_drive(name, runtime.shelves()).map_err(NotNamed::failed);
     if made.is_ok() {
         tracing::info!(user_id, "made a drive of this device's own");
     }
     Ok(made)
+}
+
+/// Make a drive of this device's own called what its person typed on Kotton's card: the one
+/// `drive create <name> --here` makes.
+pub async fn make_named(runtime: &DeviceRuntime, store: &UserStore, db: &Arc<SqlitePool>, user_id: &str, name: &str) -> Result<OwnDrive, NotNamed> {
+    make_here(runtime, store, db, user_id, &name_said(name)?).await.map_err(NotNamed::failed)?
 }
 
 /// `drive create <name> --here`.
@@ -996,10 +1032,11 @@ async fn make_first_of_its_own(runtime: &DeviceRuntime, store: &UserStore, db: &
         let name = name_said(&match number {
             1 => STARTING_NAME.to_string(),
             _ => format!("{STARTING_NAME} {number}"),
-        })?;
+        })
+        .map_err(|e| e.to_string())?;
         match free_here(store, db, user_id, &name, None).await.map_err(|e| e.to_string())? {
-            Ok(()) => return make_here(runtime, store, db, user_id, &name).await.map_err(|e| e.to_string())?,
-            Err(taken) => refused = taken,
+            Ok(()) => return make_here(runtime, store, db, user_id, &name).await.map_err(|e| e.to_string())?.map_err(|e| e.to_string()),
+            Err(taken) => refused = taken.to_string(),
         }
     }
     Err(refused)
@@ -1022,17 +1059,30 @@ pub async fn rename(runtime: &DeviceRuntime, store: &UserStore, db: &Arc<SqliteP
             false => format!("drive rename: you have no drive called '{name}'"),
         });
     };
+    match rename_here(runtime, store, db, user_id, drive, to).await? {
+        Ok(renamed) => own_answered(renamed),
+        Err(e) => refused(format!("drive rename: {e}")),
+    }
+}
+
+/// Call `drive`, one of this device's own, `to`, read ([`name_said`]), or say why it is not.
+async fn rename_here(runtime: &DeviceRuntime, store: &UserStore, db: &Arc<SqlitePool>, user_id: &str, drive: OwnDrive, to: String) -> io::Result<Result<OwnDrive, NotNamed>> {
     if let Err(e) = free_here(store, db, user_id, &to, Some(&drive.id)).await? {
-        return refused(format!("drive rename: {e}"));
+        return Ok(Err(e));
     }
     let _held = runtime.lock_mount(user_id, &drive_lock(&to)).await;
     if let Err(e) = free_here(store, db, user_id, &to, Some(&drive.id)).await? {
-        return refused(format!("drive rename: {e}"));
+        return Ok(Err(e));
     }
-    match store.rename_own_drive(&drive.id, &to) {
-        Ok(()) => own_answered(OwnDrive { name: to, ..drive }),
-        Err(e) => refused(format!("drive rename: {e:#}")),
-    }
+    Ok(store.rename_own_drive(&drive.id, &to).map_err(NotNamed::failed).map(|()| OwnDrive { name: to, ..drive }))
+}
+
+/// Call the drive of this device's own whose id is `id` what its person typed on Kotton's card.
+pub async fn rename_by_id(runtime: &DeviceRuntime, store: &UserStore, db: &Arc<SqlitePool>, user_id: &str, id: &str, to: &str) -> Result<OwnDrive, NotNamed> {
+    let to = name_said(to)?;
+    let own = store.own_drives().map_err(NotNamed::failed)?;
+    let drive = own.into_iter().find(|drive| drive.id == id).ok_or_else(|| NotNamed::failed("the drive is not on this device"))?;
+    rename_here(runtime, store, db, user_id, drive, to).await.map_err(NotNamed::failed)?
 }
 
 /// What `drive create` says where it was not told where the drive is kept: the places there are.
@@ -3325,6 +3375,89 @@ mod tests {
         let own: Vec<String> = alice.store.own_drives().unwrap().into_iter().map(|d| d.name).collect();
         assert_eq!(own, ["Desk", "Shed"]);
         assert_eq!(reached.load(Ordering::SeqCst), 0);
+    }
+
+    /// **The drive a name on Kotton's card makes is the one `drive create <name> --here` makes**: kept
+    /// here, one copy, its name folded, with no storage dialled.
+    #[tokio::test]
+    async fn the_drive_the_card_makes_is_the_one_the_terminal_would() {
+        let device = AtADevice::new().await;
+        let alice = device.person("alice").await;
+        let reached = device.a_storage_that_counts(&alice).await;
+        let typed = |name| make_named(&device.rt, &alice.store, &device.db, alice.id, name);
+        let made = typed("  My   things ").await.unwrap();
+        let theirs = device.create(&alice, "Work", Some(DrivePlace::Here)).await.unwrap().remove(0);
+        let ours = own_described(made.clone());
+        assert_eq!(ours.name, "My things");
+        assert_eq!(DriveDescriptor { id: theirs.id.clone(), name: theirs.name.clone(), ..ours }, theirs);
+        assert_eq!(alice.store.own_drives().unwrap()[0], made);
+        assert_eq!(reached.load(Ordering::SeqCst), 0, "a storage was dialled");
+    }
+
+    /// **A name refused on the card is refused as the terminal refuses it, by its kind**, and makes and
+    /// renames nothing. `personal`, where the person is shown no drive so called, is no name to use.
+    #[tokio::test]
+    async fn a_refusal_on_the_card_is_the_terminals_by_its_kind() {
+        use DriveNameRefusal::{NotUsable, Taken, TooLong};
+        let device = AtADevice::new().await;
+        let alice = device.person("alice").await;
+        device.a_storage_that_counts(&alice).await;
+        for name in ["Desk", "Shed"] {
+            device.create(&alice, name, Some(DrivePlace::Here)).await.unwrap();
+        }
+        let had = alice.store.own_drives().unwrap();
+        let long = "a".repeat(MAX_NAME + 1);
+        for (name, kind) in [
+            ("Shed", Taken), (" Shed", Taken), ("photos", Taken), (FIRST_DRIVE_NAME, NotUsable), (&long, TooLong),
+            ("", NotUsable), (" ", NotUsable), ("*", NotUsable), ("All my drives", NotUsable), ("a:/b", NotUsable), ("a\u{200b}b", NotUsable), ("-x", NotUsable),
+        ] {
+            let made = make_named(&device.rt, &alice.store, &device.db, alice.id, name).await.unwrap_err();
+            assert_eq!(made.kind, kind, "{name:?}");
+            assert_eq!(format!("drive create: {made}"), device.create(&alice, name, Some(DrivePlace::Here)).await.unwrap_err());
+            let renamed = rename_by_id(&device.rt, &alice.store, &device.db, alice.id, &had[0].id, name).await.unwrap_err();
+            assert_eq!(renamed.kind, kind, "{name:?}");
+            assert_eq!(format!("drive rename: {renamed}"), device.rename(&alice, "Desk", name).await.unwrap_err());
+        }
+        assert_eq!(alice.store.own_drives().unwrap(), had);
+    }
+
+    /// **A name on the card renames the drive it was resolved to and no other**, though that one is
+    /// called otherwise by now and another has the name it had.
+    #[tokio::test]
+    async fn the_card_renames_the_drive_the_ask_named_and_no_other() {
+        let device = AtADevice::new().await;
+        let alice = device.person("alice").await;
+        let id = device.create(&alice, "Desk", Some(DrivePlace::Here)).await.unwrap().remove(0).id.unwrap();
+        device.rename(&alice, "Desk", "Study").await.unwrap();
+        let other = device.create(&alice, "Desk", Some(DrivePlace::Here)).await.unwrap().remove(0).id.unwrap();
+        let typed = |id: String, name| {
+            let (device, alice) = (&device, &alice);
+            async move { rename_by_id(&device.rt, &alice.store, &device.db, alice.id, &id, name).await }
+        };
+        assert_eq!(typed(id.clone(), "  My   things ").await.unwrap().name, "My things");
+        typed(id.clone(), "My things").await.expect("a drive may be given the name it has");
+        for none in ["none", kotton_schemas::FIRST_DRIVE_ID] {
+            assert_eq!(typed(none.into(), "Other").await.unwrap_err().kind, DriveNameRefusal::Failed);
+        }
+        let own = alice.store.own_drives().unwrap().into_iter().map(|drive| (drive.id, drive.name));
+        assert_eq!(own.collect::<Vec<_>>(), [(id, "My things".to_owned()), (other, "Desk".to_owned())]);
+    }
+
+    /// **One person's names refuse nothing for another at the same device** (Principle XIV), so that no
+    /// answer on a card says that another has a drive so called.
+    #[tokio::test]
+    async fn one_persons_names_refuse_nothing_for_another() {
+        let device = AtADevice::new().await;
+        let (alice, bob) = (device.person("alice").await, device.person("bob").await);
+        device.a_storage_that_counts(&alice).await;
+        for name in ["Desk", "Shed"] {
+            device.create(&alice, name, Some(DrivePlace::Here)).await.unwrap();
+        }
+        let his = make_named(&device.rt, &bob.store, &device.db, bob.id, "Desk").await.expect("the name is free for him");
+        for name in ["Shed", "photos"] {
+            let renamed = rename_by_id(&device.rt, &bob.store, &device.db, bob.id, &his.id, name).await;
+            assert_eq!(renamed.expect("the name is free for him").name, name);
+        }
     }
 
     /// **A pin on a drive kept on this device alone is refused for what the drive is**, and not as

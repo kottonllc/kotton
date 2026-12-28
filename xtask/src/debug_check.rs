@@ -154,6 +154,7 @@ pub(crate) const ANSWERS: &[&str] = &[
     "KuidResponse",
     "PromptAnswer",
     "OutsideAnswer",
+    "DriveCardAnswer",
     "RunnerOutput",
     "RunnerHostCall",
     "PairingPayload",

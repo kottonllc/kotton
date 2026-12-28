@@ -33,6 +33,9 @@
 //! Each named `open` is a file to open outside and each named `close` one to be done with, asked with
 //! those above, and `outside` is what `outside-status` of the first directory answers. `cut-short` beside
 //! `asked` is what `outside-cut-short` of it answers.
+//!
+//! One named `new-drive` asks for the card a drive is made on and one named `settings` for the card of
+//! the directory's drive, with those above.
 
 wit_bindgen::generate!({
     path: "../../../core/wasm/wit/kotton-app.wit",
@@ -41,7 +44,7 @@ wit_bindgen::generate!({
 
 use std::cell::RefCell;
 
-use kotton::app::files::{preopens, transfer_status, Directory, KeeperKind, PutBackAsk, TransferState};
+use kotton::app::files::{ask_new_drive, preopens, transfer_status, Directory, KeeperKind, PutBackAsk, TransferState};
 
 /// The arguments that change something, and `deleted`, which lists what was. `put-back` and
 /// `delete-now` name a deleted file by where it was, and the id is looked up; one that is not
@@ -192,6 +195,8 @@ fn asked(args: &[(String, String)], directories: &[Directory]) -> Option<String>
             "import" => first.import_into(names),
             "open" => first.open_outside(names),
             "close" => first.close_outside(names),
+            "new-drive" => ask_new_drive(),
+            "settings" => first.ask_drive_settings(),
             _ => return None,
         };
         Some(or_null(answer.err()))

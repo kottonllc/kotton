@@ -370,7 +370,7 @@ mod tests {
     use super::*;
     use crate::limits::{COPIES, LAUNCHES, PATCHES, RAISES};
     use kotton_wire::runner::{
-        LaunchRequest, RunnerInput, RunnerNetworkVerb, RunnerOutsideAsk, RunnerTransferAsk, SurfacePatch, ANSWER_FRAME_MAX, CALL_FRAME_MAX,
+        LaunchRequest, RunnerDriveCardAsk, RunnerInput, RunnerNetworkVerb, RunnerOutsideAsk, RunnerTransferAsk, SurfacePatch, ANSWER_FRAME_MAX, CALL_FRAME_MAX,
         WRITE_FRAME_MAX,
     };
     use kotton_wire::SurfaceHandle;
@@ -465,6 +465,7 @@ mod tests {
             raises: vec![surface; RAISES.count],
             transfer: Some(RunnerTransferAsk::SavingOut { drive: u32::MAX, paths: vec![path; COPIES.count] }),
             outside: Some(RunnerOutsideAsk { drive: u32::MAX, path: "\u{1}".repeat(2 * crate::limits::PATH_MAX) }),
+            drive_card: Some(RunnerDriveCardAsk::Settings { drive: u32::MAX }),
         })
         .unwrap();
         assert!(full.starts_with(br#"{"result":"input_handled""#));

@@ -10,16 +10,12 @@
 //! Nothing here reaches a storage or a peer: it is a word between this daemon and the apps it runs.
 
 use super::{AgentContext, UserRequest, UserResponse};
-use kotton_app::daemon::apps::{app_drives_changed, AppHost as _, DriveChange};
+use kotton_app::daemon::apps::{drives_now, tell_drives_changed, Drives};
 use kotton_device::users::pairing::CeremonyEnded;
 use kotton_sync::engine::AwaitResult;
-use kotton_wire::runner::RunnerDriveFacts;
 
 /// How long a pass is waited for at a time, and then again until it has ended.
 const PASS_LOOK: std::time::Duration = std::time::Duration::from_secs(60);
-
-/// A person's drives by id, with what each is.
-type Drives = Vec<(String, Option<RunnerDriveFacts>)>;
 
 /// The drives of those whose drives a verb may change, as they were before it.
 pub(super) struct Before(Vec<(String, Drives)>);
@@ -53,27 +49,6 @@ fn may_change_drives(request: &UserRequest) -> bool {
     )
 }
 
-async fn drives_now(ctx: &AgentContext, person: &str) -> Drives {
-    let host = ctx.app_host();
-    let mut drives = Vec::new();
-    for drive in host.drives(person).await {
-        let facts = host.drive_facts(person, &drive.id).await;
-        drives.push((drive.id, facts));
-    }
-    drives
-}
-
-/// What came to each drive that is not as it was.
-fn changes(before: &Drives, after: &Drives) -> Vec<(String, DriveChange)> {
-    let facts_in = |drives: &Drives, id: &str| drives.iter().find(|(drive, _)| drive == id).map(|(_, facts)| facts.clone());
-    let gone = before.iter().filter(|(id, _)| facts_in(after, id).is_none()).map(|(id, _)| (id.clone(), DriveChange::Is));
-    let changed = after.iter().filter_map(|(id, facts)| match facts_in(before, id) {
-        None => Some((id.clone(), DriveChange::Is)),
-        Some(were) => (were != *facts).then(|| (id.clone(), DriveChange::Facts)),
-    });
-    gone.chain(changed).collect()
-}
-
 /// What is to be compared once `request` is answered: the drives of `session`'s person, or, where
 /// the verb is about the device, of each person whose store is open. `None` for any other verb.
 pub(super) async fn before(ctx: &AgentContext, request: &UserRequest, session: Option<&str>) -> Option<Before> {
@@ -86,7 +61,7 @@ pub(super) async fn before(ctx: &AgentContext, request: &UserRequest, session: O
     };
     let mut all = Vec::new();
     for person in people {
-        let drives = drives_now(ctx, &person).await;
+        let drives = drives_now(&ctx.app_host(), &person).await;
         all.push((person, drives));
     }
     Some(Before(all))
@@ -103,7 +78,7 @@ pub(super) fn pass_begun_by(answered: &std::io::Result<UserResponse>) -> Option<
 /// What a ceremony that `person` asks for holds until it has ended, when what it changed of their
 /// drives is told: it is answered as a stream, and may go on after the stream is left.
 pub(super) async fn at_the_end_of_a_ceremony(ctx: &AgentContext, person: &str) -> CeremonyEnded {
-    let before = Before(vec![(person.to_owned(), drives_now(ctx, person).await)]);
+    let before = Before(vec![(person.to_owned(), drives_now(&ctx.app_host(), person).await)]);
     let (held, ended) = tokio::sync::oneshot::channel();
     let ctx = ctx.clone();
     tokio::spawn(async move {
@@ -123,41 +98,18 @@ impl Before {
                 while matches!(ctx.sync_engine.await_job(&pass, PASS_LOOK).await, AwaitResult::Timeout) {}
             }
             for (person, before) in self.0 {
-                for (drive, change) in changes(&before, &drives_now(&ctx, &person).await) {
-                    let occupant = super::occupant_host::occupant_host(
-                        &ctx.runtime,
-                        &ctx.users,
-                        &ctx.sessions,
-                        &ctx.base,
-                        &ctx.db,
-                        &ctx.user_dbs,
-                        &ctx.device_db,
-                        &ctx.connected_peers,
-                    );
-                    app_drives_changed(&ctx.app_host(), &ctx.live_instances, &person, &drive, change, Some(&occupant)).await;
-                }
+                let occupant = super::occupant_host::occupant_host(
+                    &ctx.runtime,
+                    &ctx.users,
+                    &ctx.sessions,
+                    &ctx.base,
+                    &ctx.db,
+                    &ctx.user_dbs,
+                    &ctx.device_db,
+                    &ctx.connected_peers,
+                );
+                tell_drives_changed(&ctx.app_host(), &ctx.live_instances, &person, &before, Some(&occupant)).await;
             }
         });
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use kotton_wire::runner::RunnerKeeperKind;
-
-    fn desk(name: &str, copies: u32) -> Option<RunnerDriveFacts> {
-        Some(RunnerDriveFacts { name: name.into(), kept_by: RunnerKeeperKind::ThisDevice, keeper: None, copies })
-    }
-
-    /// A drive made and one gone are each a drive more or less, one called or kept otherwise is
-    /// not, and one that is as it was is nothing.
-    #[test]
-    fn what_differs_is_what_is_told() {
-        let before = vec![("first".to_owned(), desk("personal", 1)), ("a".to_owned(), desk("Desk", 1)), ("b".to_owned(), None)];
-        assert_eq!(changes(&before, &before), []);
-        let after = vec![("first".to_owned(), desk("personal", 2)), ("a".to_owned(), desk("Desk", 1)), ("c".to_owned(), desk("New", 1))];
-        let told = [("b", DriveChange::Is), ("first", DriveChange::Facts), ("c", DriveChange::Is)];
-        assert_eq!(changes(&before, &after), told.map(|(id, change)| (id.to_owned(), change)));
     }
 }
