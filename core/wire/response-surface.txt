@@ -2,7 +2,7 @@
 # Regenerate with `cargo xtask wire-surface`; `cargo xtask wire-check` gates it.
 # Variants sorted by name; fields in declaration order, which is the order
 # serde writes them. See xtask/src/wire_check.rs for why this file exists.
-# variants: 177
+# variants: 178
 ActiveSession
     user_id: String
 AppBundlePath
@@ -122,8 +122,13 @@ DriveHold
 DriveMoved
     drives: Vec<crate::ipc::DriveDescriptor>
     keys_refused: u32
+DriveNameQuestion
+    ask: bool
+    offered: String
 Drives
     drives: Vec<crate::ipc::DriveDescriptor>
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    own_unread: Option<String>
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     notes: Vec<crate::note::RowNote>
 Error

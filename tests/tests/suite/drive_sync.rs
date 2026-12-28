@@ -17,7 +17,7 @@ use crate::common::{connect_when_ready, enroll_streamed_as, init_crypto};
 use crate::vault::{enrol_vault_from, recover_from, refused_at_the_handshake, spawn_device, spawn_vault, tenants_at_the_door, try_ask_the_vault_as, RunningDevice, RunningVault, VaultIdentity};
 use kotton::SyncDirection;
 use kotton_schemas::membership::Posture;
-use kotton_wire::ipc::{TenantDeviceAct, TenantDeviceChange, UserRequest, UserResponse, VaultPeerRequest};
+use kotton_wire::ipc::{DriveKeeper, DrivePlace, TenantDeviceAct, TenantDeviceChange, UserRequest, UserResponse, VaultPeerRequest};
 use kotton_wire::remote::RemoteBackend;
 
 const USER: &str = "alice";
@@ -774,15 +774,15 @@ async fn a_vault_keeps_several_drives_and_a_moved_drive_is_followed_by_every_dev
     let domain = domain_at(&first, &personal);
 
     // A second drive on the first vault.
-    let made = client_a.drive_create(USER, "photos", Some("vault")).await.expect("drive create");
+    let made = client_a.drive_create(USER, "photos", Some(DrivePlace::On("vault".into()))).await.expect("drive create");
     assert_eq!(made.len(), 1, "{made:?}");
-    assert_eq!((made[0].name.as_str(), made[0].vault_key.as_str()), ("photos", first_id.pubkey_hex.as_str()));
+    assert_eq!((made[0].name.as_str(), made[0].storage_key()), ("photos", Some(first_id.pubkey_hex.as_str())));
     let at_first = where_recorded(&a, "photos").await;
     assert_eq!(at_first.len(), 1, "{at_first:?}");
     let tree = at_first[0].1.clone();
     assert_ne!(tree, TENANCY_TREE);
     assert_ne!(tree, personal);
-    let refused = client_a.drive_create(USER, "photos", Some("vault-2")).await.expect_err("a second drive called photos");
+    let refused = client_a.drive_create(USER, "photos", Some(DrivePlace::On("vault-2".into()))).await.expect_err("a second drive called photos");
     assert!(refused.to_string().contains("already"), "{refused}");
 
     // Kept in it: two objects sealed under alice's key, as a device writes them.
@@ -822,7 +822,7 @@ async fn a_vault_keeps_several_drives_and_a_moved_drive_is_followed_by_every_dev
     synced(&mut client_b, "B").await;
     assert_eq!(where_recorded(&b, "photos").await, at_first, "B's sync did not follow the new drive");
     let listed = client_b.drive_list(USER).await.expect("drive list on B");
-    let mut said: Vec<(String, String)> = listed.iter().map(|d| (d.name.clone(), d.vault_key.clone())).collect();
+    let mut said: Vec<(String, String)> = listed.iter().map(|d| (d.name.clone(), d.storage_key().unwrap_or_default().to_string())).collect();
     said.sort();
     // `personal` once, where it lives: the second vault is a place for
     // drives, and keeps none.
@@ -845,7 +845,7 @@ async fn a_vault_keeps_several_drives_and_a_moved_drive_is_followed_by_every_dev
     assert_eq!(moved.keys_refused, 0, "{moved:?}");
     let moved = moved.drives;
     assert_eq!(moved.len(), 1, "{moved:?}");
-    assert_eq!(moved[0].vault_key, second_id.pubkey_hex);
+    assert_eq!(moved[0].storage_key(), Some(second_id.pubkey_hex.as_str()));
     let now = where_recorded(&a, "photos").await;
     assert_eq!(now.len(), 1, "{now:?}");
     assert_eq!(now[0].0, second_id.pubkey_hex);
@@ -863,7 +863,7 @@ async fn a_vault_keeps_several_drives_and_a_moved_drive_is_followed_by_every_dev
     synced(&mut client_b, "B").await;
     assert_eq!(where_recorded(&b, "photos").await, now, "B's sync did not follow the moved drive");
     let shown = client_b.drive_show(USER, "photos").await.expect("drive show on B");
-    assert_eq!(shown.iter().map(|d| d.vault_key.as_str()).collect::<Vec<_>>(), [second_id.pubkey_hex.as_str()]);
+    assert_eq!(shown.iter().filter_map(|d| d.storage_key()).collect::<Vec<_>>(), [second_id.pubkey_hex.as_str()]);
 
     // Neither device's tree was synced with the second vault: it received
     // only the drive moved to it.
@@ -916,7 +916,7 @@ async fn personal_moves_like_any_drive_and_every_device_follows() {
     assert_eq!(trees_at(&vault_b), [TENANCY_TREE.to_string()], "the vault enrolled second received a drive");
     assert!(sealed_in(&vault_b, TENANCY_TREE).await.is_empty(), "the vault enrolled second received a copy of the device's tree");
     let personal_at = |listed: &[kotton_wire::ipc::DriveDescriptor]| -> Vec<String> {
-        listed.iter().filter(|d| d.name == FIRST_DRIVE_NAME).map(|d| d.vault_key.clone()).collect()
+        listed.iter().filter(|d| d.name == FIRST_DRIVE_NAME).filter_map(|d| d.storage_key().map(str::to_string)).collect()
     };
     let listed = client_b.drive_list(USER).await.expect("drive list on B");
     assert_eq!(personal_at(&listed), [a_id.pubkey_hex.as_str()], "B's drive list names personal once, at A: {listed:?}");
@@ -927,7 +927,7 @@ async fn personal_moves_like_any_drive_and_every_device_follows() {
     assert_eq!(moved.keys_refused, 0, "{moved:?}");
     assert_eq!(moved.drives.len(), 1, "{moved:?}");
     assert_eq!(moved.drives[0].name, FIRST_DRIVE_NAME);
-    assert_eq!(moved.drives[0].vault_key, b_id.pubkey_hex);
+    assert_eq!(moved.drives[0].storage_key(), Some(b_id.pubkey_hex.as_str()));
     assert_eq!(moved.drives[0].id.as_deref(), Some(FIRST_DRIVE_ID), "the copy is not read as personal");
     let at_b = personal_tree(&a, &b_id.pubkey_hex).await;
     assert_eq!(sealed_in(&vault_b, &at_b).await, held_at_a, "B does not hold the very sealed bytes A held");
@@ -958,7 +958,7 @@ async fn personal_moves_like_any_drive_and_every_device_follows() {
 
     // A move back carries it the same way: a tree of its own at A, retired at B.
     let back = client_b.drive_move(USER, FIRST_DRIVE_NAME, "vault", None).await.expect("drive move personal back");
-    assert_eq!(back.drives[0].vault_key, a_id.pubkey_hex);
+    assert_eq!(back.drives[0].storage_key(), Some(a_id.pubkey_hex.as_str()));
     assert_eq!(back.drives[0].id.as_deref(), Some(FIRST_DRIVE_ID));
     assert!(!trees_at(&vault_b).contains(&at_b), "B still keeps the tree personal moved away from");
     client_b.write_file(USER, "back.txt", b"written after the move back").await.expect("write on B");
@@ -1010,7 +1010,7 @@ async fn a_pass_that_could_not_read_where_personal_moved_is_not_complete() {
 
     // A moves it to vault B, and vault B stops answering.
     let moved = client_a.drive_move(USER, FIRST_DRIVE_NAME, "vault-2", None).await.expect("drive move personal");
-    assert_eq!(moved.drives[0].vault_key, b_id.pubkey_hex, "{moved:?}");
+    assert_eq!(moved.drives[0].storage_key(), Some(b_id.pubkey_hex.as_str()), "{moved:?}");
     vault_b.stop().await;
 
     // B read vault A's listing, which no longer names personal, and could not
@@ -1105,7 +1105,7 @@ async fn a_fresh_install_makes_personal_at_its_first_vault_and_a_later_vault_rec
     let listed = client_a.drive_list(USER).await.expect("drive list");
     let personal: Vec<_> = listed.iter().filter(|d| d.name == FIRST_DRIVE_NAME).collect();
     assert_eq!(personal.len(), 1, "{listed:?}");
-    assert_eq!((personal[0].vault_key.as_str(), personal[0].id.as_deref()), (first_id.pubkey_hex.as_str(), Some(FIRST_DRIVE_ID)));
+    assert_eq!((personal[0].storage_key(), personal[0].id.as_deref()), (Some(first_id.pubkey_hex.as_str()), Some(FIRST_DRIVE_ID)));
     assert_eq!(personal_tree(&a, &first_id.pubkey_hex).await, made[0]);
 
     // The first pass carries the tree, and the claim with it.
@@ -1126,7 +1126,7 @@ async fn a_fresh_install_makes_personal_at_its_first_vault_and_a_later_vault_rec
     assert_eq!(trees_at(&second), [TENANCY_TREE.to_string()], "a pass made a drive at the second vault");
     assert!(sealed_in(&second, TENANCY_TREE).await.is_empty(), "a pass synced the device's tree to the second vault");
     let listed = client_a.drive_list(USER).await.expect("drive list");
-    assert!(listed.iter().all(|d| d.vault == "vault"), "a drive is said to be at the second vault: {listed:?}");
+    assert!(listed.iter().all(|d| d.storage() == Some("vault")), "a drive is said to be at the second vault: {listed:?}");
 
     // The pin that leaves no device keeping it whole says so, first.
     let personal_scope = PinScope::Drive { drive: FIRST_DRIVE_NAME.into() };
@@ -1291,7 +1291,7 @@ async fn a_move_refuses_a_listed_key_that_is_not_canonical_and_says_so() {
     synced(&mut client_a, "A").await;
     let domain = domain_at(&first, &personal_tree(&a, &first_id.pubkey_hex).await);
 
-    client_a.drive_create(USER, "photos", Some("vault")).await.expect("drive create");
+    client_a.drive_create(USER, "photos", Some(DrivePlace::On("vault".into()))).await.expect("drive create");
     let tree = where_recorded(&a, "photos").await[0].1.clone();
     let objects: Vec<(String, Vec<u8>)> = vec![("p/one".into(), vec![1; 300])];
     for (key, body) in &objects {
@@ -1332,7 +1332,7 @@ async fn a_move_refuses_a_listed_key_that_is_not_canonical_and_says_so() {
     let moved = client_a.drive_move(USER, "photos", "vault-2", None).await.expect("drive moved");
     assert_eq!(moved.keys_refused, 1, "the refusal is not in the move's answer: {moved:?}");
     assert_eq!(moved.drives.len(), 1, "{moved:?}");
-    assert_eq!(moved.drives[0].vault_key, second_id.pubkey_hex);
+    assert_eq!(moved.drives[0].storage_key(), Some(second_id.pubkey_hex.as_str()));
     assert!(!trees_at(&first).contains(&tree), "the vault the drive left still keeps its tree");
     assert!(!source_dir.exists(), "the vault the drive left kept the tree's directory, or the file it refused");
     assert_eq!(
@@ -1421,7 +1421,7 @@ async fn a_pass_into_a_drive_another_device_is_moving_is_refused_and_its_write_r
     let let_go = VaultPeerRequest::TenantDriveLetGo { user_id: USER.into(), holding: Holding::Drive(personal), lease };
     assert!(matches!(as_device(&a, &first_id, &let_go).await, UserResponse::Ok));
     let moved = client_a.drive_move(USER, FIRST_DRIVE_NAME, "vault-2", None).await.expect("drive move personal");
-    assert_eq!(moved.drives[0].vault_key, second_id.pubkey_hex);
+    assert_eq!(moved.drives[0].storage_key(), Some(second_id.pubkey_hex.as_str()));
     synced(&mut client_b, "B").await;
     synced(&mut client_a, "A").await;
     assert_eq!(client_a.read_file(USER, "during.txt").await.expect("read on A"), b"written on B during the move");
@@ -1442,7 +1442,7 @@ async fn a_pass_into_a_drive_another_device_is_moving_is_refused_and_its_write_r
 async fn two_devices_moving_one_drive_at_once_end_with_one_finished_copy() {
     use kotton_wire::ipc::{Holding, MadeDrive};
     let (first, first_id, second, _second_id, a, mut client_a, b, mut client_b) = two_devices_and_two_vaults().await;
-    client_a.drive_create(USER, "photos", Some("vault")).await.expect("drive create");
+    client_a.drive_create(USER, "photos", Some(DrivePlace::On("vault".into()))).await.expect("drive create");
     let tree = where_recorded(&a, "photos").await[0].1.clone();
     let domain = domain_at(&first, &personal_tree(&a, &first_id.pubkey_hex).await);
     let objects: Vec<(String, Vec<u8>)> = vec![("p/one".into(), vec![1; 300]), ("p/two".into(), vec![2; 500])];
@@ -1504,13 +1504,13 @@ async fn two_devices_creating_one_name_at_once_end_with_one_drive_and_one_refusa
     let lowest = if first_id.pubkey_hex < second_id.pubkey_hex { &first_id } else { &second_id };
     let hold = VaultPeerRequest::TenantDriveHold { user_id: USER.into(), holding: Holding::Making, lease: None };
     let lease = the_lease(as_device(&a, lowest, &hold).await);
-    let refused = client_b.drive_create(USER, "held", Some("vault")).await.expect_err("B made a drive while A holds the making");
+    let refused = client_b.drive_create(USER, "held", Some(DrivePlace::On("vault".into()))).await.expect_err("B made a drive while A holds the making");
     assert!(refused.to_string().contains("a drive is being made by"), "{refused}");
     let let_go = VaultPeerRequest::TenantDriveLetGo { user_id: USER.into(), holding: Holding::Making, lease };
     assert!(matches!(as_device(&a, lowest, &let_go).await, UserResponse::Ok));
 
     for (name, on_a, on_b) in [("music", "vault", "vault"), ("films", "vault", "vault-2")] {
-        let (by_a, by_b) = tokio::join!(client_a.drive_create(USER, name, Some(on_a)), client_b.drive_create(USER, name, Some(on_b)));
+        let (by_a, by_b) = tokio::join!(client_a.drive_create(USER, name, Some(DrivePlace::On(on_a.into()))), client_b.drive_create(USER, name, Some(DrivePlace::On(on_b.into()))));
         assert_eq!(
             usize::from(by_a.is_ok()) + usize::from(by_b.is_ok()),
             1,
@@ -1564,7 +1564,7 @@ async fn an_on_demand_device_keeps_what_a_refused_pass_did_not_send_and_it_reach
     let let_go = VaultPeerRequest::TenantDriveLetGo { user_id: USER.into(), holding: Holding::Drive(personal), lease };
     assert!(matches!(as_device(&a, &first_id, &let_go).await, UserResponse::Ok));
     let moved = client_a.drive_move(USER, FIRST_DRIVE_NAME, "vault-2", None).await.expect("drive move personal");
-    assert_eq!(moved.drives[0].vault_key, second_id.pubkey_hex);
+    assert_eq!(moved.drives[0].storage_key(), Some(second_id.pubkey_hex.as_str()));
     synced(&mut client_b, "B").await;
     synced(&mut client_a, "A").await;
     assert_eq!(client_a.read_file(USER, "big-during.bin").await.expect("read on A"), body);
@@ -1592,7 +1592,7 @@ fn files_under(at: &std::path::Path) -> Vec<(String, Vec<u8>)> {
 /// drive's, B and C hold none either, and a file written beside it in the person's tree
 /// reaches all three, so the passes are shown to carry.
 ///
-/// The drive is made through A's own store: no verb of the daemon makes one yet (kotton #1200).
+/// A renames the drive once the three are in step: A lists it, and no other device does.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn nothing_of_a_devices_own_drive_reaches_the_storage_or_another_device() {
     init_crypto();
@@ -1601,12 +1601,13 @@ async fn nothing_of_a_devices_own_drive_reaches_the_storage_or_another_device() 
     let mut client_a = connect_when_ready(&a.ipc, "client A").await;
     client_a.create_user(USER, crate::common::TEST_PASSPHRASE).await.expect("create_user on A");
     let theirs = |device: &RunningDevice| device.daemon.runtime().base_dir().join("users").join(USER);
-    let shelves = kotton_store::LocalShelves(kotton_fs::OsFilesystem);
     let desk = {
+        let made = client_a.drive_create(USER, "Desk", Some(DrivePlace::Here)).await.expect("a drive of A's own");
+        assert_eq!((made.len(), &made[0].kept_by), (1, &DriveKeeper::ThisDevice));
+        let desk = made[0].id.clone().expect("its id");
         let store = a.daemon.users().get(USER).expect("alice is resident");
-        let desk = store.make_own_drive("Desk", &shelves).expect("a drive of A's own");
-        store.own_drive(&desk.id).expect("open").write_file("/own-before.txt", b"before the enrol").await.expect("write");
-        desk.id
+        store.own_drive(&desk).expect("open").write_file("/own-before.txt", b"before the enrol").await.expect("write");
+        desk
     };
 
     let (client_a, first) = enrol_vault_from(client_a, "device-a", &vault, USER, "vault").await;
@@ -1644,7 +1645,16 @@ async fn nothing_of_a_devices_own_drive_reaches_the_storage_or_another_device() 
             assert!(!kept.iter().any(|(_, own)| own == bytes), "{who} holds {name}, a file of A's own drive");
         }
     }
+    client_a.drive_rename(USER, "Desk", "Study").await.expect("the rename");
+    let own_of = |listed: &[kotton_wire::ipc::DriveDescriptor]| -> Vec<String> {
+        listed.iter().filter(|d| d.kept_by == DriveKeeper::ThisDevice).map(|d| d.name.clone()).collect()
+    };
+    let listed = client_a.drive_list(USER).await.expect("drive list on A");
+    assert_eq!(own_of(&listed), ["Study"]);
+    assert!(listed.iter().any(|d| d.name == kotton_wire::ipc::FIRST_DRIVE_NAME && d.storage_key() == Some(first.pubkey_hex.as_str())), "{listed:?}");
     for (who, device, client) in [("B", &b, &mut client_b), ("C", &c, &mut client_c)] {
+        let listed = client.drive_list(USER).await.expect("drive list");
+        assert!(own_of(&listed).is_empty() && listed.iter().all(|d| d.name == kotton_wire::ipc::FIRST_DRIVE_NAME), "{who}: {listed:?}");
         assert_eq!(client.read_file(USER, "shared.txt").await.expect("the shared file"), b"in the person's tree");
         for name in ["own-before.txt", "own-after.txt"] {
             assert!(client.read_file(USER, name).await.is_err(), "{who} reads {name}");

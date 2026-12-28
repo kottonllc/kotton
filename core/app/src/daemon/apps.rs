@@ -244,11 +244,13 @@ pub trait AppHost: Send + Sync {
     /// the tree [`Self::personal_tree`] answers, and a host that keeps more for them says so.
     fn drives(&self, user_id: &str) -> Vec<NamedDrive> {
         let _ = user_id;
-        vec![NamedDrive {
-            id: kotton_schemas::FIRST_DRIVE_ID.to_owned(),
-            name: kotton_wire::ipc::FIRST_DRIVE_NAME.to_owned(),
-        }]
+        vec![first_drive()]
     }
+}
+
+/// The first drive, the tree in `data`, as a grant names it and as the person knows it.
+pub fn first_drive() -> NamedDrive {
+    NamedDrive { id: kotton_schemas::FIRST_DRIVE_ID.to_owned(), name: kotton_wire::ipc::FIRST_DRIVE_NAME.to_owned() }
 }
 
 /// The drive offered to an app that asks for one: the first of the person's.
@@ -964,6 +966,21 @@ async fn envelopes_of(user_db: &SqlitePool, app_id: &str) -> io::Result<(Vec<Gra
         }
     }
     Ok((envelopes, taken_back))
+}
+
+/// The ids of those of `envelopes` that are good for a number of openings. A record of how long
+/// one lasts that does not read is an error, and is not taken for one that lasts.
+async fn counted_of(user_db: &SqlitePool, app_id: &str, envelopes: &[GrantEnvelope]) -> io::Result<Vec<String>> {
+    let mut counted = Vec::new();
+    for envelope in envelopes {
+        let kind = grant_db::lifetime_kind(user_db, &envelope.id).await.map_err(|e| {
+            io::Error::other(format!("the record of how long what you gave {app_id} lasts could not be read: {e}"))
+        })?;
+        if kind.as_deref() == Some("uses") {
+            counted.push(envelope.id.clone());
+        }
+    }
+    Ok(counted)
 }
 
 /// The path of the database an earlier build named for an app. Nothing here writes one.
@@ -2882,6 +2899,11 @@ async fn prepare_launch(
     // runner is told what this binary declares.
     let (manifest_toml, manifest) = body.manifest(base, &app_id).await?;
 
+    // What it holds is read before anything is given to it or minted for it, so an app that does
+    // not open is handed nothing.
+    let (held, _) = envelopes_of(user_db, &app_id).await?;
+    counted_of(user_db, &app_id, &held).await?;
+
     // An app that ships is given what it asks at the first opening its person asks for. One that
     // another app asks for gives nothing and is not recorded as the first: the app opens with what
     // it holds. An installed app is given nothing here: what it holds is what its person approved.
@@ -2923,8 +2945,6 @@ async fn prepare_launch(
     // mutable list and not two.
     let mut launch_args = launch_args;
     if let Some(uid) = user_id.as_deref() {
-        // Read before the hand-over too, so an app that does not open is handed nothing.
-        envelopes_of(user_db, &app_id).await?;
         let tree = host.personal_tree(uid);
         hand_over_picked_file(
             host,
@@ -2944,6 +2964,7 @@ async fn prepare_launch(
 
     // Load grant enforcement snapshots from the daemon DB.
     let (envelopes, taken_back) = envelopes_of(user_db, &app_id).await?;
+    let counted = counted_of(user_db, &app_id, &envelopes).await?;
     let revoked_ids = {
         let mut set = taken_back;
         // A launch is an **activation**: consume one use of every `Uses` grant
@@ -2952,13 +2973,9 @@ async fn prepare_launch(
         // revocation check above — the "allow once" the consent standard asks for
         // (TASK-a-grant-cannot-be-once-or-while-open). `while_open` grants are not
         // consumed here; they end at teardown.
-        for env in &envelopes {
-            if matches!(grant_db::lifetime_kind(user_db, &env.id).await, Ok(Some(ref k)) if k == "uses")
-                && !grant_db::consume_use(user_db, &env.id)
-                    .await
-                    .unwrap_or(false)
-            {
-                set.insert(env.id.clone());
+        for id in counted {
+            if !grant_db::consume_use(user_db, &id).await.unwrap_or(false) {
+                set.insert(id);
             }
         }
         set
@@ -3461,13 +3478,19 @@ pub async fn app_message(
     let body = AppBody::to_open(user_db, host.shipped_apps(), &app_id, false).await?;
     let (manifest_toml, manifest) = body.manifest(base, &app_id).await?;
     // As a launch does: a message that starts the app starts it with no `while_open` grant.
-    if !live_instances.lock().await.contains_key(&app_id) {
+    let starts = !live_instances.lock().await.contains_key(&app_id);
+    if starts {
         app_closed(&OpenApps { host, live: &live_instances, person: user_id.as_deref() }, user_db, &app_id).await;
     }
     let as_of = live_instances.taken_back(&app_id, user_id.as_deref());
     let approved = body.approved(user_db, &app_id).await?;
     let wasm_path = body.wasm_path;
     let (envelopes, revoked_ids) = envelopes_of(user_db, &app_id).await?;
+    if starts {
+        // Read, so that the app stays shut where one does not read. Which are good for a number
+        // of openings is not used: a message counts as none.
+        counted_of(user_db, &app_id, &envelopes).await?;
+    }
     let trusted_issuers: std::collections::HashSet<String> =
         grant_db::list_trusted_issuers(user_db)
             .await
@@ -8066,6 +8089,34 @@ desc    = "The folder this editor reads and saves files in."
             }
             assert!(!opened(&host), "ships: {ships}, {unread}");
         }
+    }
+
+    /// **An app does not open when the record of how long its permissions last cannot be read**,
+    /// and is given nothing by the opening that finds it so. It opens once the record reads.
+    #[tokio::test]
+    async fn an_app_does_not_open_when_how_long_its_permissions_last_cannot_be_read() {
+        let (tmp, db) = a_person_and_their_database().await;
+        a_chain_for_the_person(tmp.path());
+        install_at(tmp.path(), &db, ledger("1.0.0", b"one", Some(1)), b"one", "/notes").await.expect("installed");
+        let id = grant_db::get_envelopes_for_app(&db, LEDGER).await.unwrap().remove(0).id;
+        grant_db::set_lifetime(&db, LEDGER, &id, GrantLifetime::Uses(1)).await.unwrap();
+        let stored = recorded(&db).await;
+
+        sqlx::query("ALTER TABLE grant_lifetime RENAME TO elsewhere").execute(db.as_ref()).await.unwrap();
+        let host = a_host(tmp.path(), true);
+        let refused = ask_for(LEDGER, &host, (tmp.path(), &db), &Arc::default(), vec![], OWNER, AskedBy::Terminal).await.unwrap_err();
+        assert!(refused.to_string().contains("how long what you gave"), "{refused}");
+        assert!(!opened(&host));
+        let refused = app_message(&host, &db, tmp.path(), Arc::default(), LEDGER.into(), "hi".into(), Some(OWNER.into())).await.unwrap_err();
+        assert!(refused.to_string().contains("how long what you gave"), "by a message: {refused}");
+        assert!(!opened(&host));
+        assert_eq!(recorded(&db).await, stored);
+
+        sqlx::query("ALTER TABLE elsewhere RENAME TO grant_lifetime").execute(db.as_ref()).await.unwrap();
+        assert!(grant_db::lifetime_kind(&db, &id).await.unwrap().is_some());
+        let _no_runner = ask_for(LEDGER, &host, (tmp.path(), &db), &Arc::default(), vec![], OWNER, AskedBy::Terminal).await;
+        assert!(opened(&host));
+        assert!(grant_db::is_revoked(&db, &id).await.unwrap(), "the one opening it was good for is counted");
     }
 
     /// **An opening another app asks for gives nothing and records nothing**, so the first the

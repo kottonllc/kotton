@@ -447,11 +447,22 @@ of the person's drives, and `--bind <id>=<drive>:/<path>` picks another place. T
 `kotton app grants` say a drive by the person's name for it, and every drive as "All my drives". A
 grant that an earlier build wrote names no drive: it is not used, the app it was for does not open,
 and what is said is to give it again. An app does not open when its approval, or the record
-of what was taken back from it, cannot be read. A guest session that does not read is ended.
+of what was taken back from it or of how long what it was given lasts, cannot be read. A message to
+an app that is not open is held to the same. An app that holds something already is given nothing
+more by an opening that then refuses. One that ships and holds nothing yet has no such record to read
+until its first opening has given it what it asks: where the records cannot be read then, it does not
+open, and it keeps what it was given. A guest session that does not read is ended.
 
-A person has one drive that a grant can name today, `personal`, the tree in `data`, and an app's
-files are answered from it alone: a grant to another drive reaches nothing there. A handle for each
-drive is not built.
+A grant can name `personal`, the tree in `data`, which is offered first, and each drive this device
+alone keeps. `kotton drive create <name> --here` makes one, `drive rename` gives it another name,
+and `drive list` says it is one copy, on this device. No storage and no other device is told of it.
+No two drives are under one name on this device, its own and a storage's alike; another device of
+the person's may keep one of its own under the same name. Names that render alike are one name:
+white space in a name is read as one space, and a character that is not seen is refused. No drive's
+name is empty, `*` or "All my drives", or holds `:/`. All of a drive kept here is here, so it takes
+no pin. An app's files are answered from `personal` alone: a grant to another drive reaches nothing
+yet, and a handle for each drive is not built. The daemon keeps that a person was asked what to call
+a drive of the device's own, so that they are asked once; nothing in the window asks it yet.
 
 **Taking a grant back closes the app that held it.** An app holds what it was opened with, so
 every instance of it that is open for the person ends, and its windows close, before

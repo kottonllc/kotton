@@ -577,7 +577,7 @@ impl KottonClient {
         let mut raw = self.fresh_connection().await?;
         authenticate_raw(&mut raw, &token).await?;
         match raw.send(&UserRequest::DriveList { user_id: user_id.to_string() }).await? {
-            UserResponse::Drives { drives, notes } => Ok(kotton_wire::note::Listed { rows: drives, notes }),
+            UserResponse::Drives { drives, notes, .. } => Ok(kotton_wire::note::Listed { rows: drives, notes }),
             UserResponse::Error { message } => Err(io::Error::other(message)),
             got => Err(crate::protocol::unexpected(got)),
         }

@@ -117,7 +117,7 @@ A command a readout prints, as `peer show` prints the `peer add` line, is a line
 * `secret` — Your keychain — set, get, list, rm, generate: passwords and tokens as records in `personal`, kept from every app — the REPL's `secret`, one parser for both
 * `records` — The project's records, in a root you are in — import, export
 * `sync` — Sync this device's drives, now — the REPL's `sync`, one parser for both
-* `drive` — Your drives — create, list, show, move, enrol — the REPL's `drive`, one parser for both
+* `drive` — Your drives — create, rename, list, show, move, enrol — the REPL's `drive`, one parser for both
 * `pin` — What this device keeps of your drives — default, a drive or folder, list — the REPL's `pin`, one parser for both
 * `status` — When this device last synced, what it keeps of each drive, how many entries waiting to be sent it could not read, and the notices — shares the REPL's `status` verb
 * `logs` — Read your event log — by level, category or age, or follow it live — shares the REPL's `logs` verb
@@ -875,7 +875,7 @@ RETIRED:
 
 ## `Kotton drive`
 
-Your drives — create, list, show, move, enrol — the REPL's `drive`, one parser for both
+Your drives — create, rename, list, show, move, enrol — the REPL's `drive`, one parser for both
 
 **Usage:** `Kotton drive [OPTIONS] [ARGS]...`
 
@@ -883,53 +883,60 @@ Your drives — create, list, show, move, enrol — the REPL's `drive`, one pars
 drive — your drives: where your things live
 
 USAGE:
-  drive create <name> [--on <vault>]   make a drive on one of your vaults
-  drive list [--json]                  every drive: its id, where it lives, its size, which devices keep it whole;
-                                       and the line of each vault they live on, to keep with your recovery words
-  drive show <name> [--json]           one drive, on each vault it is kept on
-  drive move <name> --to <vault> [--from <vault>]
-                                       carry a drive, sealed, to another of your vaults
-  drive enrol <invite>                 take a vault's invite: the vault keeps drives for you
+  drive create <name> --here           make a drive this device alone keeps
+  drive create <name> --on <storage>   make a drive at a storage of yours
+  drive rename <drive> <name>          give a drive this device alone keeps another name
+  drive list [--json]                  every drive: its id, where it is kept, its size, which devices keep it whole;
+                                       and the line of each storage they live on, to keep with your recovery words
+  drive show <name> [--json]           one drive, on each storage it is kept on
+  drive move <name> --to <storage> [--from <storage>]
+                                       carry a drive, sealed, to another of your storages
+  drive enrol <invite>                 take a storage's invite: the storage keeps drives for you
 
-A drive is a sealed tree a vault keeps for you; a vault keeps as many as you
-make. Its name is sealed under your key: the vault cannot read it. Your first
-drive is `personal`: one drive, at one vault, made at the first vault you
-enrol, and the one this device's files sync with wherever it lives. A vault
-you enrol after that holds nothing of yours until a drive is made or moved
-there.
+You say where a drive is kept when you make it. One made with `--here` is kept
+on this device and nowhere else: it is one copy, and losing the device loses
+it. No storage and none of your other devices is told that it is there.
 
-A move copies every sealed object to the other vault under the same key, and
-retires the drive where it was only once the other vault holds all of it.
+A drive you make with `--on` is a sealed tree a storage keeps for you; a
+storage keeps as many as you make. Its name is sealed under your key: the
+storage cannot read it. Your first drive is `personal`: one drive, at one
+storage, made at the first storage you enrol, and the one this device's files
+sync with wherever it lives. A storage you enrol after that holds nothing of
+yours until a drive is made or moved there.
+
+A move copies every sealed object to the other storage under the same key, and
+retires the drive where it was only once the other storage holds all of it.
 Your other devices follow it at their next sync. A move that fails leaves the
-drive where it was; a copy the other vault would not take back is listed as an
+drive where it was; a copy the other storage would not take back is listed as an
 unfinished move, and moving the drive there again clears it. A move cut off
-after the other vault has the drive is finished by running it again. A key the
-vault lists that is not a storage key is refused, not carried, and noted in the
+after the other storage has the drive is finished by running it again. A key the
+storage lists that is not a storage key is refused, not carried, and noted in the
 move's answer; `logs --level warn` names it. `personal` moves like any drive,
 and every device's files follow it there.
 
 A machine that holds nothing of yours recovers with your words and the line of
-the vault your things live on, so a move changes the line and not the words:
+the storage your things live on, so a move changes the line and not the words:
 `move` prints the new line, and `list` prints the current ones at any time.
 
-`enrol` takes the invite a vault's landlord gave you (`vault invite <name>`
-at theirs): this device meets the vault at the invite's relay, and you type
-the six digits they read out. The vault keeps sealed what you put on a drive
+`enrol` takes the invite a storage's landlord gave you (`vault invite <name>`
+at theirs): this device meets the storage at the invite's relay, and you type
+the six digits they read out. The storage keeps sealed what you put on a drive
 there and can read none of it. It asks nothing else.
 
 FLAGS:
-  --on <vault>   the vault to make the drive on: its label, DID or key
-                 (needed when you keep drives on more than one)
-  --to <vault>   the vault to move the drive to: its label, DID or key
-  --from <vault> the copy to move, where two drives of yours share a name
-  --json         `list` and `show`: what the vaults answered, as JSON on stdout
+  --here           keep the drive on this device alone
+  --on <storage>   the storage to make the drive at: its label, DID or key
+  --to <storage>   the storage to move the drive to: its label, DID or key
+  --from <storage> the copy to move, where two drives of yours share a name
+  --json           `list` and `show`: what the storages answered, as JSON on stdout
 
 Exit 0 when done, 1 when refused (the reason on stderr), 2 for a line that is
 not one of the above.
 
 EXAMPLES:
-  drive create photos                  # on your one vault
-  drive create work --on office-vault  # on the vault labelled office-vault
+  drive create photos --here           # on this device alone
+  drive create work --on office-vault  # at the storage labelled office-vault
+  drive rename photos pictures
   drive list
   drive show photos
   drive move photos --to office-vault
@@ -939,7 +946,7 @@ EXAMPLES:
 
 ###### **Arguments:**
 
-* `<ARGS>` — Arguments: `create <name> [--on <vault>]` | `list [--json]` | `show <name> [--json]` | `move <name> --to <vault>` | `enrol <invite>`
+* `<ARGS>` — Arguments: `create <name> --here|--on <storage>` | `rename <drive> <name>` | `list [--json]` | `show <name> [--json]` | `move <name> --to <storage>` | `enrol <invite>`
 
 ###### **Options:**
 

@@ -528,8 +528,7 @@ fn verb(kind: &CapabilityKind) -> &'static str {
     }
 }
 
-/// Every drive of the person's, as a permission says it.
-pub const ALL_MY_DRIVES: &str = "All my drives";
+pub use kotton_schemas::ALL_MY_DRIVES;
 
 /// The drive a grant covers, by the person's name for it, and never by its id.
 pub fn drive_words(drive: &GrantDrive, known: &Known) -> String {

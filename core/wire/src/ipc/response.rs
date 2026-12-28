@@ -664,10 +664,14 @@ pub enum UserResponse {
         device_did: String,
         for_secs: u32,
     },
-    /// Answer to `DriveCreate`, `DriveList` and `DriveShow`: the drives the
-    /// verb is about, each as its descriptor.
+    /// Answer to `DriveCreate`, `DriveRename`, `DriveNameAnswer`, `DriveList` and
+    /// `DriveShow`: the drives the verb is about, each as its descriptor.
     Drives {
         drives: Vec<crate::ipc::DriveDescriptor>,
+        /// `drive list` only: why this device's own drives are not among `drives`,
+        /// where they could not be read. Left off the wire when they were.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        own_unread: Option<String>,
         /// `drive list` only: a note for each vault of the person's whose key
         /// is no key, named as the node listing names its node
         /// ([`crate::note`]); the drives kept there are reached through nothing.
@@ -676,6 +680,12 @@ pub enum UserResponse {
         /// second bound). Left off the wire when there is none.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         notes: Vec<crate::note::RowNote>,
+    },
+    /// Answer to `DriveNameAsk`: whether to ask the person what to call a drive of
+    /// this device's own, and what to offer: the device's name, a prefill alone.
+    DriveNameQuestion {
+        ask: bool,
+        offered: String,
     },
     /// Answer to `DriveMove` (kotton #314): the drive where it now lives, as its
     /// descriptor, and what the move refused. Its own answer, as `SyncComplete`
@@ -1499,7 +1509,7 @@ variant_names!(UserResponse {
     SyncComplete, NodePaired, NodeList, NodeRelayResult, OperatorMinted, OperatorMints,
     OperatorHeld, OperatorForgotten, OperatorEnrolled, OperatorEnrolledLines, RelayRule,
     RelayInvite, Introduced, VaultCapacityResult, TenantDrivesResult, DriveHold, DriveHeld, Drives,
-    DriveMoved, Pins, Status, VaultFull, VaultKeepsAlready, NotPairedAs, VaultTenants, InviteDigits,
+    DriveNameQuestion, DriveMoved, Pins, Status, VaultFull, VaultKeepsAlready, NotPairedAs, VaultTenants, InviteDigits,
     TenantDropped, NodeRevoked, PairingComplete, PairAdvertising, PairConnecting, PairConnected,
     PairShowCode, PairAwaitingPeer, PairTransferring, PairFailed, PairConfirmAck, DeviceNameInfo,
     SyncStarted, SyncOutcomeMsg, SyncJobFailed, SyncJobTimeout, SyncConfigured, SyncRuleList,
@@ -1779,11 +1789,11 @@ mod drive_answer_tests {
     /// as every daemon before kotton #274 wrote it, decodes (kotton #313).
     #[test]
     fn a_drives_answer_carries_no_refused_count_and_decodes_without_one() {
-        let wire = serde_json::to_string(&UserResponse::Drives { drives: vec![], notes: vec![] }).unwrap();
+        let wire = serde_json::to_string(&UserResponse::Drives { drives: vec![], own_unread: None, notes: vec![] }).unwrap();
         assert_eq!(wire, r#"{"Drives":{"drives":[]}}"#);
         let recorded: UserResponse = serde_json::from_str(r#"{"Drives":{"drives":[]}}"#).unwrap();
         assert!(
-            matches!(recorded, UserResponse::Drives { ref drives, ref notes } if drives.is_empty() && notes.is_empty()),
+            matches!(recorded, UserResponse::Drives { ref drives, own_unread: None, ref notes } if drives.is_empty() && notes.is_empty()),
             "{recorded:?}"
         );
     }

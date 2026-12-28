@@ -1,7 +1,14 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! The drive's verbs on a person's device: `drive
-//! create <name> [--on <vault>]`, `list`, `show <name>` and `move <name> --to
-//! <vault> [--from <vault>]`, over the several drives a person may keep on one vault or many.
+//! create <name> --here | --on <vault>`, `rename <name> <to>`, `list`, `show <name>` and `move
+//! <name> --to <vault> [--from <vault>]`, over the several drives a person may keep on one vault
+//! or many, and those of this device's own.
+//!
+//! **A drive of this device's own is a store beside the tree in `data`**
+//! ([`kotton_store::runtime::user::own_drives`]) and is in no record a vault's is in. The verbs
+//! about one dial no vault, take no lease, write no claim and send no note: [`create`] returns
+//! from the place "here" before the code that lists the vaults' drives. What follows is of the
+//! drives a vault keeps.
 //!
 //! **A drive is a sealed tree a vault keeps for its tenant** (`kvaultd::drives`):
 //! each a tree made in the tenant's pool, `personal` among them; the
@@ -257,11 +264,12 @@ use kotton_diag::{Event, EventCategory, EventLevel, EventScope};
 use kotton_record::SqliteRecordStore;
 use kotton_peer::daemon::drives::{self as record, Drive};
 use kotton_peer::KottonPeerObjectStorage;
+use kotton_store::runtime::user::own_drives::OwnDrive;
 use kotton_store::runtime::user::UserStore;
 use kotton_store::{NotCanonical, StorageKey};
 use kotton_sys::store::SealedObjectAccess as _;
 use kotton_wire::ipc::{
-    unasked, DriveDescriptor, DriveLease, Holding, MadeDrive, TenantDrive, UserResponse, VaultPeerRequest, FIRST_DRIVE_ID,
+    unasked, DriveDescriptor, DriveKeeper, DriveLease, DrivePlace, Holding, MadeDrive, TenantDrive, UserResponse, VaultPeerRequest, FIRST_DRIVE_ID,
     FIRST_DRIVE_NAME, TENANCY_TREE,
 };
 use kotton_wire::peer::PairedNode;
@@ -775,8 +783,7 @@ fn describe(drive: &Drive, sizes: &HashMap<([u8; 32], String), u64>, pins: &pins
         // ([`kotton_peer::daemon::drives::Drive::id`]).
         id: drive.id.clone(),
         name: drive.name.clone(),
-        vault: drive.node.id.clone(),
-        vault_key: hex::encode(drive.vault_key),
+        kept_by: DriveKeeper::Storage { name: drive.node.id.clone(), key: hex::encode(drive.vault_key) },
         size: sizes.get(&(drive.vault_key, drive.tree.clone())).copied(),
         // The devices whose whole-keeper claim for this drive's id is in the
         // drive, and which are still the person's (`crate::users::pins`).
@@ -818,8 +825,10 @@ async fn unfinished_described(db: &Arc<SqlitePool>, user_id: &str, seen: &Seen) 
             // move was of.
             id: Some(c.id.clone()),
             name: c.name.clone(),
-            vault: vaults.iter().find(|v| v.vault_key == c.vault_key).map(|v| v.node.id.clone()).unwrap_or_default(),
-            vault_key: hex::encode(c.vault_key),
+            kept_by: DriveKeeper::Storage {
+                name: vaults.iter().find(|v| v.vault_key == c.vault_key).map(|v| v.node.id.clone()).unwrap_or_default(),
+                key: hex::encode(c.vault_key),
+            },
             size: Some(c.held),
             pinned_whole: Vec::new(),
             unfinished: true,
@@ -835,9 +844,9 @@ async fn vault_named(db: &Arc<SqlitePool>, user_id: &str, named: Option<&str>, f
     let Some(named) = named else {
         return Ok(match vaults.as_slice() {
             [one] => Ok(one.clone()),
-            [] => Err("you keep drives on no vault yet; `vault invite --me` makes one".to_string()),
+            [] => Err("you keep drives on no storage yet; `vault invite --me` makes one".to_string()),
             many => Err(format!(
-                "you keep drives on {} vaults ({}); name one with {flag}",
+                "you keep drives on {} storages ({}); name one with {flag}",
                 many.len(),
                 many.iter().map(|v| v.node.id.as_str()).collect::<Vec<_>>().join(", ")
             )),
@@ -849,28 +858,174 @@ async fn vault_named(db: &Arc<SqlitePool>, user_id: &str, named: Option<&str>, f
         .collect();
     Ok(match found.as_slice() {
         [one] => Ok((*one).clone()),
-        [] => Err(format!("'{named}' names none of the vaults you keep drives on")),
+        [] => Err(format!("'{named}' names none of the storages you keep drives on")),
         many => Err(format!(
-            "'{named}' is the label of {} of your vaults ({}); name the one you mean by its DID",
+            "'{named}' is the label of {} of your storages ({}); name the one you mean by its DID",
             many.len(),
             many.iter().map(|v| v.node.device_did.to_string()).collect::<Vec<_>>().join(", ")
         )),
     })
 }
 
-/// A name a drive may have: some text, short, and not a flag.
+/// A name a drive may have ([`kotton_schemas::drive_name`]): short, and not a flag.
 fn name_said(name: &str) -> Result<String, String> {
-    let name = name.trim();
-    if name.is_empty() {
-        return Err("a drive needs a name".into());
-    }
+    let name = kotton_schemas::drive_name(name)?;
     if name.len() > MAX_NAME {
         return Err(format!("a drive's name is at most {MAX_NAME} bytes"));
     }
-    if name.starts_with('-') || name.chars().any(char::is_control) {
-        return Err(format!("'{name}' is not a drive's name: it starts with '-' or holds a control character"));
+    if name.starts_with('-') {
+        return Err(format!("'{name}' is not a drive's name: it starts with '-'"));
     }
-    Ok(name.to_string())
+    Ok(name)
+}
+
+fn already(name: &str) -> String {
+    format!("you have a drive called '{name}' already")
+}
+
+/// A drive of this device's own as its person is told of it: kept here, whole, by what it is.
+fn own_described(drive: OwnDrive) -> DriveDescriptor {
+    DriveDescriptor {
+        id: Some(drive.id),
+        name: drive.name,
+        kept_by: DriveKeeper::ThisDevice,
+        size: None,
+        pinned_whole: vec![pins::THIS_DEVICE.to_string()],
+        unfinished: false,
+    }
+}
+
+/// Whether no drive of this device's own is called `name`: `Err` where one is, or they could
+/// not be read.
+fn own_has_none(store: &UserStore, name: &str) -> Result<(), String> {
+    match store.own_drives() {
+        Ok(own) if own.iter().any(|d| d.name == name) => Err(already(name)),
+        Ok(_) => Ok(()),
+        Err(why) => Err(format!("{why:#}")),
+    }
+}
+
+/// `drive`, a drive of this device's own, as a verb answers it.
+fn own_answered(drive: OwnDrive) -> io::Result<UserResponse> {
+    Ok(UserResponse::Drives { drives: vec![own_described(drive)], own_unread: None, notes: Vec::new() })
+}
+
+/// Whether `name` is free for a drive of this device's own, read on this device alone: `Err`
+/// where it is that of another drive it shows, its own (but the one whose id is `but`) or one
+/// recorded at a storage, or of the tree in `data`, which is [`FIRST_DRIVE_NAME`] whether or
+/// not a storage keeps it.
+async fn free_here(store: &UserStore, db: &Arc<SqlitePool>, user_id: &str, name: &str, but: Option<&str>) -> io::Result<Result<(), String>> {
+    let own = match store.own_drives() {
+        Ok(own) => own,
+        Err(why) => return Ok(Err(format!("{why:#}"))),
+    };
+    let taken = name == FIRST_DRIVE_NAME
+        || own.iter().any(|d| d.name == name && Some(d.id.as_str()) != but)
+        || record::kept(db, user_id).await?.iter().any(|d| d.name == name);
+    Ok(if taken { Err(already(name)) } else { Ok(()) })
+}
+
+/// `drive create <name> --here`, `name` read ([`name_said`]). No storage is dialled, no lease
+/// is taken and no claim is written.
+async fn create_here(runtime: &DeviceRuntime, store: &UserStore, db: &Arc<SqlitePool>, user_id: &str, name: &str) -> io::Result<UserResponse> {
+    // Before the lock too, so a name that is taken is not waited for.
+    if let Err(e) = free_here(store, db, user_id, name, None).await? {
+        return refused(format!("drive create: {e}"));
+    }
+    let _held = runtime.lock_mount(user_id, &drive_lock(name)).await;
+    if let Err(e) = free_here(store, db, user_id, name, None).await? {
+        return refused(format!("drive create: {e}"));
+    }
+    match store.make_own_drive(name, runtime.shelves()) {
+        Ok(made) => {
+            tracing::info!(user_id, "made a drive of this device's own");
+            own_answered(made)
+        }
+        Err(e) => refused(format!("drive create: {e:#}")),
+    }
+}
+
+/// `drive rename <drive> <name>`, for a drive of this device's own. No storage is dialled.
+pub async fn rename(runtime: &DeviceRuntime, store: &UserStore, db: &Arc<SqlitePool>, user_id: &str, name: &str, to: &str) -> io::Result<UserResponse> {
+    let to = match name_said(to) {
+        Ok(to) => to,
+        Err(e) => return refused(format!("drive rename: {e}")),
+    };
+    let own = match store.own_drives() {
+        Ok(own) => own,
+        Err(why) => return refused(format!("drive rename: {why:#}")),
+    };
+    let Some(drive) = own.into_iter().find(|d| d.name == name) else {
+        let kept = name == FIRST_DRIVE_NAME || record::kept(db, user_id).await?.iter().any(|d| d.name == name);
+        return refused(match kept {
+            true => format!("drive rename: only a drive kept on this device alone can be renamed yet, and '{name}' is not one"),
+            false => format!("drive rename: you have no drive called '{name}'"),
+        });
+    };
+    if let Err(e) = free_here(store, db, user_id, &to, Some(&drive.id)).await? {
+        return refused(format!("drive rename: {e}"));
+    }
+    let _held = runtime.lock_mount(user_id, &drive_lock(&to)).await;
+    if let Err(e) = free_here(store, db, user_id, &to, Some(&drive.id)).await? {
+        return refused(format!("drive rename: {e}"));
+    }
+    match store.rename_own_drive(&drive.id, &to) {
+        Ok(()) => own_answered(OwnDrive { name: to, ..drive }),
+        Err(e) => refused(format!("drive rename: {e:#}")),
+    }
+}
+
+/// Whether `user_id` is to be asked what to call a drive of this device's own, `offered` with
+/// it. They are asked once on a device, whether or not they answer: where they have such a
+/// drive already they are not asked, now or later. `user_db` is the person's own.
+pub async fn ask_name(store: &UserStore, user_db: &SqlitePool, offered: String) -> io::Result<UserResponse> {
+    let has_one = match store.own_drives() {
+        Ok(own) => !own.is_empty(),
+        // Not asked while an answer could make nothing, and not recorded as asked.
+        Err(why) => return refused(format!("{why:#}")),
+    };
+    let first = record_asked(user_db).await?;
+    Ok(UserResponse::DriveNameQuestion { ask: first && !has_one, offered })
+}
+
+/// What the person answered ([`ask_name`]): a name, and the drive is made as `drive create
+/// --here` makes one, or none, and nothing is made. A name that is refused can be answered again.
+pub async fn answer_name(
+    runtime: &DeviceRuntime,
+    store: &UserStore,
+    db: &Arc<SqlitePool>,
+    user_db: &SqlitePool,
+    user_id: &str,
+    name: Option<&str>,
+) -> io::Result<UserResponse> {
+    record_asked(user_db).await?;
+    match name.map(name_said) {
+        None => Ok(UserResponse::Ok),
+        Some(Ok(name)) => create_here(runtime, store, db, user_id, &name).await,
+        Some(Err(e)) => refused(e),
+    }
+}
+
+/// Record that this person was asked, and whether they had not been before.
+async fn record_asked(user_db: &SqlitePool) -> io::Result<bool> {
+    let recorded = sqlx::query("INSERT OR IGNORE INTO drive_name_asked (once) VALUES (1)")
+        .execute(user_db)
+        .await
+        .map_err(|e| io::Error::other(format!("recording that a drive's name was asked: {e}")))?;
+    Ok(recorded.rows_affected() == 1)
+}
+
+/// What `drive create` says where it was not told where the drive is kept: the places there are.
+async fn places_said(db: &Arc<SqlitePool>, user_id: &str, name: &str) -> io::Result<String> {
+    let storages: Vec<String> = record::list(db, user_id).await?.into_iter().map(|v| v.node.id).collect();
+    let yours = match storages.is_empty() {
+        true => "you have none yet".to_string(),
+        false => format!("yours: {}", storages.join(", ")),
+    };
+    Ok(format!(
+        "drive create: say where '{name}' is kept. `--here` keeps it on this device alone, one copy; \
+         `--on <storage>` keeps it at a storage of yours ({yours})"
+    ))
 }
 
 /// Whether `name` is free for a new drive, given what every vault listed:
@@ -884,12 +1039,12 @@ fn name_is_free(seen: &Seen, name: &str) -> Result<(), String> {
         ));
     }
     if seen.copies.iter().any(|c| c.name == name) {
-        return Err(format!("you have a drive called '{name}' already"));
+        return Err(already(name));
     }
     Ok(())
 }
 
-/// `drive create <name> [--on <vault>]`.
+/// `drive create <name> --here | --on <storage>`.
 pub async fn create(
     runtime: &DeviceRuntime,
     store: &UserStore,
@@ -897,16 +1052,25 @@ pub async fn create(
     db: &Arc<SqlitePool>,
     user_id: &str,
     name: &str,
-    on: Option<&str>,
+    place: Option<&DrivePlace>,
 ) -> io::Result<UserResponse> {
     let name = match name_said(name) {
         Ok(n) => n,
         Err(e) => return refused(format!("drive create: {e}")),
     };
-    let vault = match vault_named(db, user_id, on, "--on").await? {
+    let on = match place {
+        None => return refused(places_said(db, user_id, &name).await?),
+        Some(DrivePlace::Here) => return create_here(runtime, store, db, user_id, &name).await,
+        Some(DrivePlace::On(on)) => on,
+    };
+    let vault = match vault_named(db, user_id, Some(on), "--on").await? {
         Ok(v) => v,
         Err(e) => return refused(format!("drive create: {e}")),
     };
+    // Before anything is dialled, and again beside the listing.
+    if let Err(e) = own_has_none(store, &name) {
+        return refused(format!("drive create: {e}"));
+    }
     // Held across the listing and the make, so two creates of one name on
     // this device, or a create of `personal` beside an enrolment's
     // [`make_first`], make one drive: the second reads the first's.
@@ -939,7 +1103,7 @@ async fn create_holding(
     // Every vault, not this one alone: a drive of this name made on another
     // by another device is taken whatever this device's record says.
     let seen = follow_every_vault(runtime, store, db, user_id).await?;
-    if let Err(e) = name_is_free(&seen, &name) {
+    if let Err(e) = name_is_free(&seen, &name).and_then(|()| own_has_none(store, &name)) {
         return refused(format!("drive create: {e}"));
     }
     // Still held when the drive is made: a listing slow enough to outlast it
@@ -962,8 +1126,8 @@ async fn create_holding(
     match ask(&client, VaultPeerRequest::TenantDriveMake { user_id: user_id.to_string(), drive, sealed_name }).await? {
         // The new tree's lease, which nothing here holds it under: let go.
         UserResponse::DriveHold { lease, .. } => holds.keep(&Leased::holding(client.clone(), &device_names(runtime, store, user_id).await, user_id, Holding::Drive(drive), lease)),
-        UserResponse::Error { message } | UserResponse::NotPairedAs { message, .. } => return refused(format!("drive create: the vault '{}' refused: {}", vault.node.id, quoted_cut(&message))),
-        other => return refused(format!("drive create: the vault answered {}", unasked(&other))),
+        UserResponse::Error { message } | UserResponse::NotPairedAs { message, .. } => return refused(format!("drive create: the storage '{}' refused: {}", vault.node.id, quoted_cut(&message))),
+        other => return refused(format!("drive create: the storage answered {}", unasked(&other))),
     }
     let copies = follow(store, db, user_id, &vault.vault_key, &client).await?;
     let sizes = Seen { copies, unanswered: vec![] }.sizes();
@@ -984,7 +1148,7 @@ async fn create_holding(
         made_here(db, user_id, &made).await?;
     }
     tracing::info!(user_id, vault = %vault.node.id, "made a drive");
-    Ok(UserResponse::Drives { drives: vec![describe(&made, &sizes, &pins_now(runtime, records, store, db, user_id).await?)], notes: Vec::new() })
+    Ok(UserResponse::Drives { drives: vec![describe(&made, &sizes, &pins_now(runtime, records, store, db, user_id).await?)], own_unread: None, notes: Vec::new() })
 }
 
 /// What [`make_first`] did at an enrolment.
@@ -1084,7 +1248,8 @@ async fn made_here(db: &Arc<SqlitePool>, user_id: &str, made: &Drive) -> io::Res
     Ok(())
 }
 
-/// `drive list`: every drive, after asking each vault what it keeps, and
+/// `drive list`: every drive, after asking each vault what it keeps, this
+/// device's own, for which nothing is asked, and
 /// every unfinished move's tree, marked so; and beside them a note for each
 /// vault of the person's whose key is no key ([`vaults_noted`]).
 pub async fn list(
@@ -1099,8 +1264,15 @@ pub async fn list(
     let pins = pins_now(runtime, records, store, db, user_id).await?;
     let mut drives: Vec<DriveDescriptor> = record::kept(db, user_id).await?.iter().map(|d| describe(d, &sizes, &pins)).collect();
     drives.extend(unfinished_described(db, user_id, &seen).await?);
+    let own_unread = match store.own_drives() {
+        Ok(own) => {
+            drives.extend(own.into_iter().map(own_described));
+            None
+        }
+        Err(why) => Some(format!("{why:#}")),
+    };
     let notes = vaults_noted(db, user_id).await?;
-    Ok(UserResponse::Drives { drives, notes })
+    Ok(UserResponse::Drives { drives, own_unread, notes })
 }
 
 /// One note for each vault of `user_id`'s whose key the Ed25519 rule refuses,
@@ -1126,6 +1298,8 @@ pub async fn vaults_noted(db: &Arc<SqlitePool>, user_id: &str) -> io::Result<Vec
 }
 
 /// `drive show <name>`: the drives called `name`, one per vault it is kept on.
+/// Where one is this device's own no vault is asked, and a drive of the same
+/// name a vault keeps is said as this device last recorded it.
 pub async fn show(
     runtime: &DeviceRuntime,
     store: &UserStore,
@@ -1134,20 +1308,24 @@ pub async fn show(
     user_id: &str,
     name: &str,
 ) -> io::Result<UserResponse> {
-    let seen = follow_every_vault(runtime, store, db, user_id).await?;
+    let own = store.own_drives();
+    let mut found: Vec<DriveDescriptor> =
+        own.iter().flatten().filter(|d| d.name == name).cloned().map(own_described).collect();
+    let seen = match found.is_empty() {
+        true => follow_every_vault(runtime, store, db, user_id).await?,
+        false => Seen::default(),
+    };
     let sizes = seen.sizes();
     let pins = pins_now(runtime, records, store, db, user_id).await?;
-    let mut drives: Vec<DriveDescriptor> = record::kept(db, user_id)
-        .await?
-        .iter()
-        .filter(|d| d.name == name)
-        .map(|d| describe(d, &sizes, &pins))
-        .collect();
-    drives.extend(unfinished_described(db, user_id, &seen).await?.into_iter().filter(|d| d.name == name));
-    if drives.is_empty() {
-        return refused(format!("drive show: you have no drive called '{name}'"));
+    found.extend(record::kept(db, user_id).await?.iter().filter(|d| d.name == name).map(|d| describe(d, &sizes, &pins)));
+    found.extend(unfinished_described(db, user_id, &seen).await?.into_iter().filter(|d| d.name == name));
+    if found.is_empty() {
+        return refused(match own {
+            Ok(_) => format!("drive show: you have no drive called '{name}'"),
+            Err(why) => format!("drive show: no storage of yours keeps a drive called '{name}', and {why:#}"),
+        });
     }
-    Ok(UserResponse::Drives { drives, notes: Vec::new() })
+    Ok(UserResponse::Drives { drives: found, own_unread: None, notes: Vec::new() })
 }
 
 /// One vault a move reads from or writes to: a made drive's tree there, and
@@ -1597,6 +1775,9 @@ pub async fn move_to(
     to: &str,
     from: Option<&str>,
 ) -> io::Result<UserResponse> {
+    if store.own_drives().is_ok_and(|own| own.iter().any(|d| d.name == name)) && record::kept(db, user_id).await?.iter().all(|d| d.name != name) {
+        return refused(format!("drive move: '{name}' is kept on this device alone, and one of those cannot be moved yet"));
+    }
     // The drive is held on this device for the whole move ([`drive_lock`]):
     // a second move of it here waits, and then reads where the first left it.
     // Another device's move, or a pass another device runs into the drive,
@@ -1701,7 +1882,7 @@ async fn move_holding(
         Plan::Ambiguous(copies) => {
             return refused(format!(
                 "drive move: you have {} drives called '{name}' that no move made ({}); name the one you mean with \
-                 --from <vault>",
+                 --from <storage>",
                 copies.len(),
                 copies.iter().map(|c| format!("{} on '{}'", c.tree, label(&c.vault_key))).collect::<Vec<_>>().join(", ")
             ))
@@ -2918,7 +3099,7 @@ mod tests {
         let pins = pins::Read { settings: Vec::new(), claims: Vec::new(), devices: Vec::new() };
         let described: Vec<DriveDescriptor> = record::kept(&db, "alice").await.unwrap().iter().map(|d| describe(d, &HashMap::new(), &pins)).collect();
         let id_at = |vault: &str, name: &str| -> Option<String> {
-            let found: Vec<_> = described.iter().filter(|d| d.vault == vault && d.name == name).collect();
+            let found: Vec<_> = described.iter().filter(|d| d.storage() == Some(vault) && d.name == name).collect();
             assert_eq!(found.len(), 1, "{vault}/{name}: {described:?}");
             found[0].id.clone()
         };
@@ -2930,7 +3111,7 @@ mod tests {
 
         let unfinished = unfinished_described(&db, "alice", &seen).await.unwrap();
         assert_eq!(unfinished.len(), 1, "{unfinished:?}");
-        assert!(unfinished[0].unfinished && unfinished[0].vault == "office", "{unfinished:?}");
+        assert!(unfinished[0].unfinished && unfinished[0].storage() == Some("office"), "{unfinished:?}");
         assert_eq!(unfinished[0].id, Some(recorded), "the copy a move left does not carry its drive's id: {unfinished:?}");
     }
 
@@ -2967,6 +3148,241 @@ mod tests {
         match moving.await.unwrap() {
             UserResponse::Error { message } => assert!(message.contains("drive move"), "{message}"),
             other => panic!("{other:?}"),
+        }
+    }
+
+    /// A runtime at `temp` with its machine database, and for each of `people` their store,
+    /// their records and their own database's table of what they were asked.
+    struct AtADevice {
+        rt: DeviceRuntime,
+        db: Arc<SqlitePool>,
+        _temp: tempfile::TempDir,
+    }
+
+    struct Person {
+        id: &'static str,
+        store: Arc<UserStore>,
+        records: SqliteRecordStore,
+        user_db: SqlitePool,
+    }
+
+    impl AtADevice {
+        async fn new() -> Self {
+            let temp = tempfile::TempDir::new().unwrap();
+            let secrets = Arc::new(kotton_secret::MemorySecrets::new());
+            let rt = DeviceRuntime::new_with_secrets(temp.path().to_path_buf(), crate::config::RuntimeConfig::default(), secrets)
+                .await
+                .unwrap();
+            let db = Arc::new(kotton_record::open_sqlite(&temp.path().join("machine.db")).await.unwrap());
+            crate::db::MIGRATOR.run(db.as_ref()).await.unwrap();
+            Self { rt, db, _temp: temp }
+        }
+
+        async fn person(&self, id: &'static str) -> Person {
+            use crate::users::DeviceUsers as _;
+            let (_, store) = self.rt.create_user(id, "canyon-orbit-velvet-fish-hospital").await.unwrap();
+            let records = kotton_record::open::user_record_store(self.rt.base_dir(), id, self.rt.secrets()).unwrap();
+            let user_db = sqlx::sqlite::SqlitePoolOptions::new().max_connections(1).connect("sqlite::memory:").await.unwrap();
+            sqlx::raw_sql(include_str!("../../../kuserd/migrations_user/0018_drive_name_asked.sql")).execute(&user_db).await.unwrap();
+            Person { id, store, records, user_db }
+        }
+
+        async fn create(&self, who: &Person, name: &str, place: Option<DrivePlace>) -> Result<Vec<DriveDescriptor>, String> {
+            answered(create(&self.rt, &who.store, &who.records, &self.db, who.id, name, place.as_ref()).await)
+        }
+
+        async fn rename(&self, who: &Person, name: &str, to: &str) -> Result<Vec<DriveDescriptor>, String> {
+            answered(rename(&self.rt, &who.store, &self.db, who.id, name, to).await)
+        }
+
+        async fn show(&self, who: &Person, name: &str) -> Result<Vec<DriveDescriptor>, String> {
+            answered(show(&self.rt, &who.store, &who.records, &self.db, who.id, name).await)
+        }
+
+        async fn list(&self, who: &Person) -> Vec<DriveDescriptor> {
+            answered(list(&self.rt, &who.store, &who.records, &self.db, who.id).await).unwrap()
+        }
+
+        /// A storage of `who`'s, recorded as keeping a drive called `photos`: a socket that
+        /// answers nothing and counts what reaches it.
+        async fn a_storage_that_counts(&self, who: &Person) -> Arc<std::sync::atomic::AtomicUsize> {
+            let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let key = kotton_crypto::ed25519::verifying_key(&ed25519_dalek::SigningKey::from_bytes(&[9; 32]));
+            let did = kotton_crypto::DidKeyMethod::from_public_key(&key).to_string();
+            let at = serde_json::to_string(&[socket.local_addr().unwrap()]).unwrap();
+            kotton_peer::daemon::db::seed_paired_node_as_stored(&self.db, "attic", who.id, &did, key.as_bytes(), &at, 0, Some("blind-storage"))
+                .await
+                .unwrap();
+            record::record(&self.db, who.id, key.as_bytes()).await.unwrap();
+            let photos = record::Listed { tree: MadeDrive([1; 16]).tree(), name: "photos".into(), id: mint_id() };
+            record::reconcile(&self.db, who.id, key.as_bytes(), &[photos]).await.unwrap();
+            let reached = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let counting = Arc::clone(&reached);
+            tokio::spawn(async move {
+                let mut heard = [0u8; 2048];
+                while socket.recv_from(&mut heard).await.is_ok() {
+                    counting.fetch_add(1, Ordering::SeqCst);
+                }
+            });
+            reached
+        }
+    }
+
+    fn answered(answer: io::Result<UserResponse>) -> Result<Vec<DriveDescriptor>, String> {
+        match answer.unwrap() {
+            UserResponse::Drives { drives, own_unread: None, .. } => Ok(drives),
+            UserResponse::Ok => Ok(vec![]),
+            UserResponse::Error { message } => Err(message),
+            other => panic!("{}", unasked(&other)),
+        }
+    }
+
+    fn names(drives: &[DriveDescriptor]) -> Vec<&str> {
+        drives.iter().map(|d| d.name.as_str()).collect()
+    }
+
+    /// **A making that is not told where is refused and names the places**, and makes nothing.
+    #[tokio::test]
+    async fn drive_create_without_a_place_is_refused_and_names_them() {
+        let device = AtADevice::new().await;
+        let alice = device.person("alice").await;
+        let refused = device.create(&alice, "Desk", None).await.unwrap_err();
+        assert!(refused.contains("`--here`") && refused.contains("`--on <storage>`") && refused.contains("you have none yet"), "{refused}");
+        device.a_storage_that_counts(&alice).await;
+        let refused = device.create(&alice, "Desk", None).await.unwrap_err();
+        assert!(refused.contains("yours: attic"), "{refused}");
+        assert!(alice.store.own_drives().unwrap().is_empty());
+    }
+
+    /// **A drive of this device's own is made, shown and renamed with no storage dialled**, and
+    /// listed though a storage does not answer: only the storage's own drives are asked of it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_own_drive_is_made_listed_and_renamed_with_no_storage_dialled() {
+        let device = AtADevice::new().await;
+        let alice = device.person("alice").await;
+        let made = device.create(&alice, " Desk ", Some(DrivePlace::Here)).await.unwrap();
+        assert_eq!(names(&device.list(&alice).await), ["Desk"], "with no storage at all");
+        let reached = device.a_storage_that_counts(&alice).await;
+
+        device.create(&alice, "Shed", Some(DrivePlace::Here)).await.unwrap();
+        let renamed = device.rename(&alice, "Desk", "Study").await.unwrap();
+        assert_eq!((renamed[0].id.as_ref(), renamed[0].name.as_str()), (made[0].id.as_ref(), "Study"), "it is the same drive");
+        assert_eq!(device.show(&alice, "Study").await.unwrap(), renamed);
+        assert_eq!((&renamed[0].kept_by, renamed[0].pinned_whole.as_slice()), (&DriveKeeper::ThisDevice, &["this device".to_string()][..]));
+        assert_eq!(reached.load(Ordering::SeqCst), 0, "a storage was dialled for a drive of this device's own");
+
+        let listed = device.list(&alice).await;
+        assert_eq!(names(&listed), ["photos", "Study", "Shed"]);
+        assert_eq!(listed[0].storage(), Some("attic"));
+        assert!(reached.load(Ordering::SeqCst) > 0, "the storage does not count what reaches it");
+    }
+
+    /// **A device shows no two drives under one name**: a making and a rename that would are
+    /// refused, whether the other is this device's own or a storage's, and for `personal`, the
+    /// tree every person has. A drive may be given the name it has.
+    #[tokio::test]
+    async fn two_drives_under_one_name_are_refused() {
+        let device = AtADevice::new().await;
+        let alice = device.person("alice").await;
+        let reached = device.a_storage_that_counts(&alice).await;
+        for name in ["Desk", "Shed"] {
+            device.create(&alice, name, Some(DrivePlace::Here)).await.unwrap();
+        }
+        for taken in ["Shed", " Shed", "photos\u{a0}", "photos", FIRST_DRIVE_NAME] {
+            let refused = device.create(&alice, taken, Some(DrivePlace::Here)).await.unwrap_err();
+            assert!(refused.contains("already"), "{taken}: {refused}");
+            let refused = device.rename(&alice, "Desk", taken).await.unwrap_err();
+            assert!(refused.contains("already"), "{taken}: {refused}");
+        }
+        let refused = device.create(&alice, "Desk", Some(DrivePlace::On("attic".into()))).await.unwrap_err();
+        assert!(refused.contains("already"), "at a storage: {refused}");
+        for name in ["", "*", "All my drives", "a:/b", "a\u{200b}b", "-x"] {
+            device.create(&alice, name, Some(DrivePlace::Here)).await.unwrap_err();
+            device.rename(&alice, "Desk", name).await.unwrap_err();
+        }
+        for (name, why) in [("photos", "only a drive kept on this device"), (FIRST_DRIVE_NAME, "only a drive kept on this device"), ("none", "no drive called")] {
+            let refused = device.rename(&alice, name, "other").await.unwrap_err();
+            assert!(refused.contains(why), "{refused}");
+        }
+        device.rename(&alice, "Desk", "Desk").await.unwrap();
+        let own: Vec<String> = alice.store.own_drives().unwrap().into_iter().map(|d| d.name).collect();
+        assert_eq!(own, ["Desk", "Shed"]);
+        assert_eq!(reached.load(Ordering::SeqCst), 0);
+    }
+
+    /// **A pin on a drive kept on this device alone is refused for what the drive is**, and not as
+    /// one the person does not have.
+    #[tokio::test]
+    async fn a_drive_of_the_devices_own_takes_no_pin() {
+        use kotton_wire::ipc::{PinScope, PinValue};
+        let device = AtADevice::new().await;
+        let alice = device.person("alice").await;
+        device.create(&alice, "Desk", Some(DrivePlace::Here)).await.unwrap();
+        let me = device.rt.device_public_key(alice.id).unwrap();
+        for (drive, why) in [("Desk", "takes no pin"), ("Shed", "you have no drive called 'Shed'")] {
+            for scope in [PinScope::Drive { drive: drive.into() }, PinScope::Folder { drive: drive.into(), folder: "/a".into() }] {
+                let (registry, value) = (&device.rt.schema_registry, Some(PinValue::Whole));
+                let refused = pins::set(registry, &alice.records, &alice.store, &device.db, alice.id, &me, &scope, value).await.unwrap().unwrap_err();
+                assert!(refused.contains(why), "{refused}");
+            }
+        }
+    }
+
+    /// **A person is asked once what to call a drive of the device's own**: not again where they
+    /// gave no name, and not at all where they have made one. A name that is refused can be
+    /// answered again.
+    #[tokio::test]
+    async fn the_name_is_asked_once() {
+        let device = AtADevice::new().await;
+        let asked = |who: &Person| {
+            let (store, user_db) = (Arc::clone(&who.store), who.user_db.clone());
+            async move {
+                match ask_name(&store, &user_db, "laptop".into()).await.unwrap() {
+                    UserResponse::DriveNameQuestion { ask, offered } => {
+                        assert_eq!(offered, "laptop");
+                        ask
+                    }
+                    other => panic!("{}", unasked(&other)),
+                }
+            }
+        };
+        let (alice, bob, carol) = (device.person("alice").await, device.person("bob").await, device.person("carol").await);
+        let answer = |who: Arc<UserStore>, user_db: SqlitePool, id: &'static str, name: Option<&'static str>| {
+            let (rt, db) = (&device.rt, &device.db);
+            async move { answered(answer_name(rt, &who, db, &user_db, id, name).await) }
+        };
+
+        assert!(asked(&alice).await);
+        assert!(!asked(&alice).await, "asked again before an answer");
+        assert!(answer(Arc::clone(&alice.store), alice.user_db.clone(), "alice", None).await.unwrap().is_empty());
+        assert!(!asked(&alice).await, "asked again after no name was given");
+        assert!(alice.store.own_drives().unwrap().is_empty(), "a drive was made with no name given");
+
+        assert!(asked(&bob).await, "what one person was asked was said for another");
+        answer(Arc::clone(&bob.store), bob.user_db.clone(), "bob", Some("*")).await.unwrap_err();
+        let made = answer(Arc::clone(&bob.store), bob.user_db.clone(), "bob", Some("Desk")).await.unwrap();
+        assert_eq!(names(&made), ["Desk"]);
+        assert!(!asked(&bob).await);
+
+        device.create(&carol, "Desk", Some(DrivePlace::Here)).await.unwrap();
+        assert!(!asked(&carol).await, "asked for a drive they have made");
+    }
+
+    /// **Two people at one device each see their own drives and nothing of the other's**
+    /// (Principle XIV): each may use a name the other does, and no answer to one says it.
+    #[tokio::test]
+    async fn two_people_at_one_device_each_see_their_own_drives_and_nothing_of_the_others() {
+        let device = AtADevice::new().await;
+        let (alice, bob) = (device.person("alice").await, device.person("bob").await);
+        let hers = device.create(&alice, "Desk", Some(DrivePlace::Here)).await.unwrap();
+        device.create(&alice, "Letters", Some(DrivePlace::Here)).await.unwrap();
+        assert!(device.list(&bob).await.is_empty());
+        let his = device.create(&bob, "Desk", Some(DrivePlace::Here)).await.unwrap();
+        assert_ne!(hers[0].id, his[0].id);
+        assert_eq!(names(&device.list(&alice).await), ["Desk", "Letters"]);
+        assert_eq!(device.list(&bob).await, his);
+        for refused in [device.show(&bob, "Letters").await, device.rename(&bob, "Letters", "Mine").await] {
+            assert!(refused.unwrap_err().contains("you have no drive called 'Letters'"));
         }
     }
 }

@@ -231,23 +231,32 @@ impl KottonClient {
 impl KottonClient {
     async fn drives(&mut self, request: UserRequest) -> io::Result<kotton_wire::note::Listed<kotton_wire::ipc::DriveDescriptor>> {
         match self.client.send(&request).await? {
-            UserResponse::Drives { drives, notes } => Ok(kotton_wire::note::Listed { rows: drives, notes }),
+            UserResponse::Drives { drives, notes, .. } => Ok(kotton_wire::note::Listed { rows: drives, notes }),
             UserResponse::Error { message } => Err(io::Error::other(message)),
             got => Err(crate::protocol::unexpected(got)),
         }
     }
 
-    /// `drive create <name> [--on <vault>]`: the drive made.
-    pub async fn drive_create(&mut self, user_id: &str, name: &str, on: Option<&str>) -> io::Result<Vec<kotton_wire::ipc::DriveDescriptor>> {
-        Ok(self.drives(UserRequest::DriveCreate { user_id: user_id.into(), name: name.into(), on: on.map(Into::into) })
-            .await?
-            .rows)
+    /// `drive create <name> --here | --on <storage>`: the drive made. With no
+    /// place the daemon refuses it and names the places there are.
+    pub async fn drive_create(&mut self, user_id: &str, name: &str, place: Option<kotton_wire::ipc::DrivePlace>) -> io::Result<Vec<kotton_wire::ipc::DriveDescriptor>> {
+        Ok(self.drives(UserRequest::DriveCreate { user_id: user_id.into(), name: name.into(), place }).await?.rows)
     }
 
-    /// `drive list`: every drive the person has, and a note for each vault of
-    /// theirs whose key is no key.
-    pub async fn drive_list(&mut self, user_id: &str) -> io::Result<kotton_wire::note::Listed<kotton_wire::ipc::DriveDescriptor>> {
-        self.drives(UserRequest::DriveList { user_id: user_id.into() }).await
+    /// `drive rename <drive> <name>`: the drive of this device's own under its new name.
+    pub async fn drive_rename(&mut self, user_id: &str, name: &str, to: &str) -> io::Result<Vec<kotton_wire::ipc::DriveDescriptor>> {
+        Ok(self.drives(UserRequest::DriveRename { user_id: user_id.into(), name: name.into(), to: to.into() }).await?.rows)
+    }
+
+    /// `drive list`: every drive the person has.
+    pub async fn drive_list(&mut self, user_id: &str) -> io::Result<DriveListed> {
+        match self.client.send(&UserRequest::DriveList { user_id: user_id.into() }).await? {
+            UserResponse::Drives { drives, own_unread, notes } => {
+                Ok(DriveListed { drives: kotton_wire::note::Listed { rows: drives, notes }, own_unread })
+            }
+            UserResponse::Error { message } => Err(io::Error::other(message)),
+            got => Err(crate::protocol::unexpected(got)),
+        }
     }
 
     /// `drive show <name>`: the drives called `name`.
@@ -265,6 +274,22 @@ impl KottonClient {
             UserResponse::Error { message } => Err(io::Error::other(message)),
             got => Err(crate::protocol::unexpected(got)),
         }
+    }
+}
+
+/// What `drive list` answered: the drives, with a note for each vault of the person's whose
+/// key is no key, and why this device's own are not among them where they could not be read.
+/// It reads as its drives.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DriveListed {
+    pub drives: kotton_wire::note::Listed<kotton_wire::ipc::DriveDescriptor>,
+    pub own_unread: Option<String>,
+}
+
+impl std::ops::Deref for DriveListed {
+    type Target = kotton_wire::note::Listed<kotton_wire::ipc::DriveDescriptor>;
+    fn deref(&self) -> &Self::Target {
+        &self.drives
     }
 }
 

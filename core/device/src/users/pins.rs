@@ -777,6 +777,19 @@ pub async fn set(
     if let PinScope::Drive { drive } | PinScope::Folder { drive, .. } = scope {
         let names = drive_names(db, user_id).await?;
         if !names.contains(drive) {
+            match store.own_drives() {
+                Ok(own) if own.iter().any(|d| d.name == *drive) => {
+                    return Ok(Err(format!(
+                        "'{drive}' is kept on this device alone, so all of it is here already and it takes no pin"
+                    )));
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    return Ok(Err(format!(
+                        "whether '{drive}' is a drive this device alone keeps could not be read: {e:#}"
+                    )));
+                }
+            }
             let has_vault = if names.is_empty() {
                 !kotton_peer::daemon::drives::list(db, user_id).await?.is_empty()
             } else {

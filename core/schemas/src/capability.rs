@@ -220,8 +220,37 @@ pub struct NamedDrive {
     pub name: String,
 }
 
+/// Every drive of the person's, as a permission says it.
+pub const ALL_MY_DRIVES: &str = "All my drives";
+
+/// `name` as a drive may be called by it: no space around it, and each run of white space in it
+/// one space. A name is said beside a permission and written before a path, so it is none of the
+/// words that say every drive, `<name>:/<path>` reads one way, and names that render alike are
+/// one name: a character that is not seen, or that changes how the rest reads, is in none.
+///
+/// # Errors
+///
+/// In words for the person.
+pub fn drive_name(name: &str) -> Result<String, String> {
+    let name = name.split_whitespace().collect::<Vec<_>>().join(" ");
+    if name.is_empty() {
+        return Err("a drive needs a name".to_owned());
+    }
+    if name == GrantDrive::ALL || name.eq_ignore_ascii_case(ALL_MY_DRIVES) {
+        return Err(format!("'{name}' says every drive of yours, so no drive is called it"));
+    }
+    let unseen = |c| crate::petname::is_hostile_char(c) || crate::petname::renders_blank(c);
+    if name.contains(":/") || name.chars().any(unseen) {
+        // Escaped whole where it is refused for a character that is not seen: `{:?}` leaves some.
+        let shown: String = name.chars().map(|c| if unseen(c) { c.escape_unicode().to_string() } else { c.to_string() }).collect();
+        return Err(format!("'{shown}' is not a drive's name: it holds ':/' or a character that is not seen"));
+    }
+    Ok(name)
+}
+
 /// Read `<drive>:/<path>` as a person writes it, the drive by its name among `drives`, or `*`
-/// for all of them. The longest name that fits is taken, since a name may hold a `:`.
+/// for all of them. The longest name that fits is taken, since a name may hold a `:`. A name
+/// that two of them share names neither.
 ///
 /// # Errors
 ///
@@ -233,15 +262,18 @@ pub fn drive_and_path(written: &str, drives: &[NamedDrive]) -> Result<(GrantDriv
     if let Some(path) = after(GrantDrive::ALL) {
         return Ok((GrantDrive::All, path));
     }
-    drives
+    let (drive, path) = drives
         .iter()
         .filter_map(|drive| Some((drive, after(&drive.name)?)))
         .max_by_key(|(drive, _)| drive.name.len())
-        .map(|(drive, path)| (GrantDrive::One(drive.id.clone()), path))
         .ok_or_else(|| {
             let names: Vec<_> = drives.iter().map(|drive| format!("'{}'", drive.name)).collect();
             format!("a place for files is written <drive>:/<path>, and the drive is one of yours: {}", names.join(", "))
-        })
+        })?;
+    if drives.iter().filter(|other| other.name == drive.name).count() > 1 {
+        return Err(format!("two of your drives are called '{}'; rename one, then name the one you mean", drive.name));
+    }
+    Ok((GrantDrive::One(drive.id.clone()), path))
 }
 
 /// What a person is told of a stored or imported grant that `e` says does not decode: in plain
@@ -374,7 +406,7 @@ impl CapabilityGrant {
         };
         let rw = if self.kind == CapabilityKind::Write { "write" } else { "read" };
         let name = match drive {
-            GrantDrive::All => "All my drives",
+            GrantDrive::All => ALL_MY_DRIVES,
             GrantDrive::One(id) => drives.iter().find(|d| d.id == *id).map_or("a drive with no name here", |d| &d.name),
         };
         format!("vfs.{rw}:{name}:{path}")
@@ -1262,6 +1294,49 @@ version = "0.1.0"
         assert!(words_for_unread_grant(&other).starts_with("a permission does not read: "));
         for (drive, written) in [(GrantDrive::One("d1".into()), r#"{"one":"d1"}"#), (GrantDrive::All, r#""all""#)] {
             assert_eq!(serde_json::to_string(&drive).unwrap(), written, "the bytes a device signs");
+        }
+    }
+
+    #[test]
+    fn a_name_two_drives_share_names_neither() {
+        let named = |names: &[&str]| -> Vec<NamedDrive> {
+            names.iter().enumerate().map(|(n, name)| NamedDrive { id: format!("d{n}"), name: (*name).into() }).collect()
+        };
+        let refused = drive_and_path("Photos:/a", &named(&["Photos", "home", "Photos"])).unwrap_err();
+        assert!(refused.contains("two of your drives are called 'Photos'"), "{refused}");
+        assert_eq!(
+            drive_and_path("home:/a", &named(&["Photos", "home", "Photos"])).unwrap(),
+            (GrantDrive::One("d1".into()), "/a".into())
+        );
+    }
+
+    #[test]
+    fn a_drive_is_called_nothing_that_says_every_drive_or_reads_as_a_path() {
+        for (name, why) in [
+            ("", "needs a name"),
+            (" \t", "needs a name"),
+            ("*", "every drive"),
+            (" * ", "every drive"),
+            ("All my drives", "every drive"),
+            ("all MY drives", "every drive"),
+            ("a:/b", "':/'"),
+            ("All my\u{a0}drives", "every drive"),
+            ("All  my\tdrives", "every drive"),
+            ("a\u{1b}[2J", "not seen"),
+            ("Desk\u{200b}", "not seen"),
+            ("\u{202e}ksed", "not seen"),
+            ("a\u{3164}b", "not seen"),
+            ("\u{3164}", "not seen"),
+        ] {
+            let refused = drive_name(name).unwrap_err();
+            let shown = |c| !crate::petname::is_hostile_char(c) && !crate::petname::renders_blank(c);
+            assert!(refused.contains(why) && refused.chars().all(shown), "{name:?}: {refused}");
+        }
+        for spaced in ["a  b", "a\u{a0}b", "a\nb", " a \t b "] {
+            assert_eq!(drive_name(spaced).unwrap(), "a b", "{spaced:?}");
+        }
+        for name in ["Photos", "a:b", "*s", "Fotos f\u{fc}r Oma"] {
+            assert_eq!(drive_name(&format!(" {name} ")).unwrap(), name);
         }
     }
 

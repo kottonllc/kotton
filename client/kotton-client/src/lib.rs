@@ -36,7 +36,7 @@ pub use record::{ImportFormat, Record};
 pub use records::{records_export, records_import, ImportReport};
 pub use surface::Surface;
 pub use store::Store;
-pub use sync::{DriveMoved, Sync};
+pub use sync::{DriveListed, DriveMoved, Sync};
 pub use net::{ForgottenCredential, InvitedMe, KeptCredential, LocalDoor, Net, NetworkStatusSummary};
 pub use kotton_wire::ipc::{
     ConfigItem, CustodyState, EventEntry, HandlerEntry, InstalledApp,
