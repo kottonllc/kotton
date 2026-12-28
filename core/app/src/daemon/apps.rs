@@ -3478,13 +3478,19 @@ pub async fn app_message(
     let body = AppBody::to_open(user_db, host.shipped_apps(), &app_id, false).await?;
     let (manifest_toml, manifest) = body.manifest(base, &app_id).await?;
     // As a launch does: a message that starts the app starts it with no `while_open` grant.
-    if !live_instances.lock().await.contains_key(&app_id) {
+    let starts = !live_instances.lock().await.contains_key(&app_id);
+    if starts {
         app_closed(&OpenApps { host, live: &live_instances, person: user_id.as_deref() }, user_db, &app_id).await;
     }
     let as_of = live_instances.taken_back(&app_id, user_id.as_deref());
     let approved = body.approved(user_db, &app_id).await?;
     let wasm_path = body.wasm_path;
     let (envelopes, revoked_ids) = envelopes_of(user_db, &app_id).await?;
+    if starts {
+        // Read, so that the app stays shut where one does not read. Which are good for a number
+        // of openings is not used: a message counts as none.
+        counted_of(user_db, &app_id, &envelopes).await?;
+    }
     let trusted_issuers: std::collections::HashSet<String> =
         grant_db::list_trusted_issuers(user_db)
             .await
@@ -8100,6 +8106,9 @@ desc    = "The folder this editor reads and saves files in."
         let host = a_host(tmp.path(), true);
         let refused = ask_for(LEDGER, &host, (tmp.path(), &db), &Arc::default(), vec![], OWNER, AskedBy::Terminal).await.unwrap_err();
         assert!(refused.to_string().contains("how long what you gave"), "{refused}");
+        assert!(!opened(&host));
+        let refused = app_message(&host, &db, tmp.path(), Arc::default(), LEDGER.into(), "hi".into(), Some(OWNER.into())).await.unwrap_err();
+        assert!(refused.to_string().contains("how long what you gave"), "by a message: {refused}");
         assert!(!opened(&host));
         assert_eq!(recorded(&db).await, stored);
 

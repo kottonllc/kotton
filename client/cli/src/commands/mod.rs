@@ -181,13 +181,13 @@ pub enum Commands {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, value_parser = verb_word)]
         args: Vec<String>,
     },
-    /// Your drives — create, list, show, move, enrol — the REPL's `drive`, one parser for both
+    /// Your drives — create, rename, list, show, move, enrol — the REPL's `drive`, one parser for both
     #[command(after_help = shell_help("drive"))]
     Drive {
         /// Identity to act as, before the verb's words (defaults to the active identity / KOTTON_USER)
         #[arg(long)]
         user: Option<String>,
-        /// Arguments: `create <name> [--on <vault>]` | `list [--json]` | `show <name> [--json]` | `move <name> --to <vault>` | `enrol <invite>`
+        /// Arguments: `create <name> --here|--on <storage>` | `rename <drive> <name>` | `list [--json]` | `show <name> [--json]` | `move <name> --to <storage>` | `enrol <invite>`
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, value_parser = verb_word)]
         args: Vec<String>,
     },

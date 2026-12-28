@@ -19,13 +19,13 @@ use crate::state::ShellState;
 ///   drive rename <drive> <name>
 ///   drive list [--json]
 ///   drive show <name> [--json]
-///   drive move <name> --to <vault> [--from <vault>]
+///   drive move <name> --to <storage> [--from <storage>]
 ///   drive enrol <invite>
 /// ```
 ///
 /// The command-tree decision's "Drives" line, but `export`, which waits on the vault's cut. The
-/// daemon asks the vaults (`kotton_device::users::drive_verbs`); this says what
-/// they answered. `enrol` is the tenant's side of a vault's invite, the ceremony `device admit`
+/// daemon asks the storages (`kotton_device::users::drive_verbs`); this says what
+/// they answered. `enrol` is the tenant's side of a storage's invite, the ceremony `device admit`
 /// named until the command-tree decision's table retired that word: `device admit` is now
 /// refused with a line naming this one (exit 2, before any session, in both doors). `drive
 /// enrol` sends the same request (`DeviceAdmit`), so the retirement moved no reach; the tree
@@ -36,7 +36,7 @@ use crate::state::ShellState;
 pub struct DriveCommand;
 
 const USAGE: &str = "usage: drive create <name> --here|--on <storage> | drive rename <drive> <name> | drive list [--json] | drive show <name> [--json] | \
-                     drive move <name> --to <vault> [--from <vault>] | drive enrol <invite>";
+                     drive move <name> --to <storage> [--from <storage>] | drive enrol <invite>";
 
 /// The verbs, the command-tree decision's "Drives" line less `export`.
 const VERBS: &[Verb] = &[
@@ -107,7 +107,7 @@ pub(super) fn parse(args: &[String]) -> Result<Line<'_>, CommandOutput> {
         ["move", name, "--to", to, "--from", from] | ["move", name, "--from", from, "--to", to] => {
             Ok(Line::Move { name, to, from: Some(from) })
         }
-        ["move", ..] => usage("drive move: needs --to <vault>"),
+        ["move", ..] => usage("drive move: needs --to <storage>"),
         ["enrol", rest @ ..] => match split_invite(rest.iter().map(|w| w.to_string())) {
             Some((invite, posture)) => Ok(Line::Enrol { invite, posture }),
             None => usage(ENROL_USAGE),
@@ -148,7 +148,7 @@ fn name_said(d: &DriveDescriptor) -> String {
 const ID_SHOWN: usize = 8;
 
 /// A drive's id as `drive show` prints it; `-` for a drive this device
-/// recorded before ids, until its vault's next listing.
+/// recorded before ids, until its storage's next listing.
 fn id_said(d: &DriveDescriptor) -> String {
     d.id.clone().unwrap_or_else(|| "-".to_string())
 }
@@ -176,7 +176,7 @@ fn table(drives: &[DriveDescriptor]) -> Out {
     }
 }
 
-/// What `drive move` says when the vault the drive left listed keys that are
+/// What `drive move` says when the storage the drive left listed keys that are
 /// not storage keys: the move refused them and carried everything else
 /// (kotton #274), and the person's event log names each, which `logs` reads
 /// (kotton #315; the daemon records them there as the move reads the listing,
@@ -185,15 +185,15 @@ fn table(drives: &[DriveDescriptor]) -> Out {
 fn refused_said(n: u32) -> String {
     let it = if n == 1 { "it" } else { "them" };
     format!(
-        "the vault the drive left listed {}; the move refused {it} and carried everything else. Your event log \
+        "the storage the drive left listed {}; the move refused {it} and carried everything else. Your event log \
          names {it}: `logs --level warn`",
         NotCanonical::counted(usize::try_from(n).unwrap_or(usize::MAX))
     )
 }
 
-/// The line of each vault `drives` live on, one per vault, as the recovery card prints it
+/// The line of each storage `drives` live on, one per storage, as the recovery card prints it
 /// ([`super::id::line_said`]), from the nodes paired here. A move's unfinished tree is not
-/// the drive, so it names no vault.
+/// the drive, so it names no storage.
 fn lines_said(drives: &[DriveDescriptor], nodes: &[PairedNode]) -> Vec<Out> {
     let mut keys: Vec<&str> = Vec::new();
     for key in drives.iter().filter(|d| !d.unfinished).filter_map(DriveDescriptor::storage_key) {
@@ -209,14 +209,14 @@ fn lines_said(drives: &[DriveDescriptor], nodes: &[PairedNode]) -> Vec<Out> {
 }
 
 /// What `drive list` says after its table: the line to keep under the recovery words, for
-/// each vault the drives live on.
+/// each storage the drives live on.
 fn list_lines_said(drives: &[DriveDescriptor], nodes: &[PairedNode]) -> Vec<Out> {
     let lines = lines_said(drives, nodes);
     if lines.is_empty() {
         return lines;
     }
     let mut out = vec![Out::Note(
-        "On paper with your recovery words, keep the line of each vault your drives live on:".to_string(),
+        "On paper with your recovery words, keep the line of each storage your drives live on:".to_string(),
     )];
     out.extend(lines);
     out
@@ -224,8 +224,8 @@ fn list_lines_said(drives: &[DriveDescriptor], nodes: &[PairedNode]) -> Vec<Out>
 
 /// What `drive move` says of the move's answer (`kotton::DriveMoved`): where
 /// the drive lives now; that the line on the person's recovery paper has changed, with the
-/// line of the vault it lives on now, from the nodes paired here; and, when the move
-/// refused any key the vault it left listed, a note counting them. No such note for none.
+/// line of the storage it lives on now, from the nodes paired here; and, when the move
+/// refused any key the storage it left listed, a note counting them. No such note for none.
 fn moved_said(name: &str, to: &str, moved: &kotton::DriveMoved, nodes: &[PairedNode]) -> Vec<Out> {
     let vault = moved.drives.first().and_then(DriveDescriptor::storage).unwrap_or(to);
     let mut out = vec![Out::Confirm {
@@ -237,7 +237,7 @@ fn moved_said(name: &str, to: &str, moved: &kotton::DriveMoved, nodes: &[PairedN
          words are the same. Write this line under them:"
     )));
     out.extend(lines_said(&moved.drives, nodes));
-    out.push(Out::Hint("`drive list` prints the line of each vault your drives live on".to_string()));
+    out.push(Out::Hint("`drive list` prints the line of each storage your drives live on".to_string()));
     if moved.keys_refused > 0 {
         out.push(Out::Note(refused_said(moved.keys_refused)));
     }
@@ -380,48 +380,48 @@ USAGE:
   drive create <name> --on <storage>   make a drive at a storage of yours
   drive rename <drive> <name>          give a drive this device alone keeps another name
   drive list [--json]                  every drive: its id, where it is kept, its size, which devices keep it whole;
-                                       and the line of each vault they live on, to keep with your recovery words
-  drive show <name> [--json]           one drive, on each vault it is kept on
-  drive move <name> --to <vault> [--from <vault>]
-                                       carry a drive, sealed, to another of your vaults
-  drive enrol <invite>                 take a vault's invite: the vault keeps drives for you
+                                       and the line of each storage they live on, to keep with your recovery words
+  drive show <name> [--json]           one drive, on each storage it is kept on
+  drive move <name> --to <storage> [--from <storage>]
+                                       carry a drive, sealed, to another of your storages
+  drive enrol <invite>                 take a storage's invite: the storage keeps drives for you
 
 You say where a drive is kept when you make it. One made with `--here` is kept
 on this device and nowhere else: it is one copy, and losing the device loses
 it. No storage and none of your other devices is told that it is there.
 
-A drive you make with `--on` is a sealed tree a vault keeps for you; a vault keeps as many as you
-make. Its name is sealed under your key: the vault cannot read it. Your first
-drive is `personal`: one drive, at one vault, made at the first vault you
-enrol, and the one this device's files sync with wherever it lives. A vault
-you enrol after that holds nothing of yours until a drive is made or moved
-there.
+A drive you make with `--on` is a sealed tree a storage keeps for you; a
+storage keeps as many as you make. Its name is sealed under your key: the
+storage cannot read it. Your first drive is `personal`: one drive, at one
+storage, made at the first storage you enrol, and the one this device's files
+sync with wherever it lives. A storage you enrol after that holds nothing of
+yours until a drive is made or moved there.
 
-A move copies every sealed object to the other vault under the same key, and
-retires the drive where it was only once the other vault holds all of it.
+A move copies every sealed object to the other storage under the same key, and
+retires the drive where it was only once the other storage holds all of it.
 Your other devices follow it at their next sync. A move that fails leaves the
-drive where it was; a copy the other vault would not take back is listed as an
+drive where it was; a copy the other storage would not take back is listed as an
 unfinished move, and moving the drive there again clears it. A move cut off
-after the other vault has the drive is finished by running it again. A key the
-vault lists that is not a storage key is refused, not carried, and noted in the
+after the other storage has the drive is finished by running it again. A key the
+storage lists that is not a storage key is refused, not carried, and noted in the
 move's answer; `logs --level warn` names it. `personal` moves like any drive,
 and every device's files follow it there.
 
 A machine that holds nothing of yours recovers with your words and the line of
-the vault your things live on, so a move changes the line and not the words:
+the storage your things live on, so a move changes the line and not the words:
 `move` prints the new line, and `list` prints the current ones at any time.
 
-`enrol` takes the invite a vault's landlord gave you (`vault invite <name>`
-at theirs): this device meets the vault at the invite's relay, and you type
-the six digits they read out. The vault keeps sealed what you put on a drive
+`enrol` takes the invite a storage's landlord gave you (`vault invite <name>`
+at theirs): this device meets the storage at the invite's relay, and you type
+the six digits they read out. The storage keeps sealed what you put on a drive
 there and can read none of it. It asks nothing else.
 
 FLAGS:
-  --here         keep the drive on this device alone
-  --on <storage> the storage to make the drive at: its label, DID or key
-  --to <vault>   the vault to move the drive to: its label, DID or key
-  --from <vault> the copy to move, where two drives of yours share a name
-  --json         `list` and `show`: what the vaults answered, as JSON on stdout
+  --here           keep the drive on this device alone
+  --on <storage>   the storage to make the drive at: its label, DID or key
+  --to <storage>   the storage to move the drive to: its label, DID or key
+  --from <storage> the copy to move, where two drives of yours share a name
+  --json           `list` and `show`: what the storages answered, as JSON on stdout
 
 Exit 0 when done, 1 when refused (the reason on stderr), 2 for a line that is
 not one of the above.

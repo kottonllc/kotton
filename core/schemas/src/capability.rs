@@ -223,25 +223,29 @@ pub struct NamedDrive {
 /// Every drive of the person's, as a permission says it.
 pub const ALL_MY_DRIVES: &str = "All my drives";
 
-/// `name` as a drive may be called by it, with no space around it. A name is said beside a
-/// permission and written before a path, so it is none of the words that say every drive, and
-/// `<name>:/<path>` reads one way.
+/// `name` as a drive may be called by it: no space around it, and each run of white space in it
+/// one space. A name is said beside a permission and written before a path, so it is none of the
+/// words that say every drive, `<name>:/<path>` reads one way, and names that render alike are
+/// one name: a character that is not seen, or that changes how the rest reads, is in none.
 ///
 /// # Errors
 ///
 /// In words for the person.
 pub fn drive_name(name: &str) -> Result<String, String> {
-    let name = name.trim();
+    let name = name.split_whitespace().collect::<Vec<_>>().join(" ");
     if name.is_empty() {
         return Err("a drive needs a name".to_owned());
     }
     if name == GrantDrive::ALL || name.eq_ignore_ascii_case(ALL_MY_DRIVES) {
         return Err(format!("'{name}' says every drive of yours, so no drive is called it"));
     }
-    if name.contains(":/") || name.chars().any(char::is_control) {
-        return Err(format!("{name:?} is not a drive's name: it holds ':/' or a control character"));
+    let unseen = |c| crate::petname::is_hostile_char(c) || crate::petname::renders_blank(c);
+    if name.contains(":/") || name.chars().any(unseen) {
+        // Escaped whole where it is refused for a character that is not seen: `{:?}` leaves some.
+        let shown: String = name.chars().map(|c| if unseen(c) { c.escape_unicode().to_string() } else { c.to_string() }).collect();
+        return Err(format!("'{shown}' is not a drive's name: it holds ':/' or a character that is not seen"));
     }
-    Ok(name.to_owned())
+    Ok(name)
 }
 
 /// Read `<drive>:/<path>` as a person writes it, the drive by its name among `drives`, or `*`
@@ -1316,11 +1320,20 @@ version = "0.1.0"
             ("All my drives", "every drive"),
             ("all MY drives", "every drive"),
             ("a:/b", "':/'"),
-            ("a\u{1b}[2J", "control character"),
-            ("a\nb", "control character"),
+            ("All my\u{a0}drives", "every drive"),
+            ("All  my\tdrives", "every drive"),
+            ("a\u{1b}[2J", "not seen"),
+            ("Desk\u{200b}", "not seen"),
+            ("\u{202e}ksed", "not seen"),
+            ("a\u{3164}b", "not seen"),
+            ("\u{3164}", "not seen"),
         ] {
             let refused = drive_name(name).unwrap_err();
-            assert!(refused.contains(why) && !refused.contains(char::is_control), "{name:?}: {refused}");
+            let shown = |c| !crate::petname::is_hostile_char(c) && !crate::petname::renders_blank(c);
+            assert!(refused.contains(why) && refused.chars().all(shown), "{name:?}: {refused}");
+        }
+        for spaced in ["a  b", "a\u{a0}b", "a\nb", " a \t b "] {
+            assert_eq!(drive_name(spaced).unwrap(), "a b", "{spaced:?}");
         }
         for name in ["Photos", "a:b", "*s", "Fotos f\u{fc}r Oma"] {
             assert_eq!(drive_name(&format!(" {name} ")).unwrap(), name);
