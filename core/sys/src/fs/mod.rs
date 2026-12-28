@@ -118,4 +118,18 @@ pub trait Filesystem: Send + Sync {
 
     /// Move/rename a file or directory
     async fn move_path(&self, src: &Path, dst: &Path) -> FilesystemResult<()>;
+
+    /// Put what is at `path` on the disk: a file's bytes, or the names a
+    /// directory holds
+    ///
+    /// `Ok` is that a loss of power leaves it as it is now. No other verb
+    /// promises that: a file written, renamed or deleted, and a directory
+    /// made, stands for every reader at once and may still be undone by a loss
+    /// of power until the file, and the directory that names it, are synced.
+    ///
+    /// Where a directory cannot be synced on its own (Windows, and a file
+    /// system that says it has no such call) this answers `Ok` for one, and
+    /// its names last from when the file system next writes them. A file that
+    /// cannot be synced is always an `Err`.
+    async fn sync(&self, path: &Path) -> FilesystemResult<()>;
 }

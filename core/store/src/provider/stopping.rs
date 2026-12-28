@@ -6,7 +6,7 @@
 //! stopped there; [`Stop::resume`] lets writes through again. Reads always go
 //! through, so a test reads exactly what a stopped call left behind. A write is
 //! anything that changes what is held: a put or a delete for the store; a
-//! write, create, delete, copy or move for the filesystem.
+//! write, create, delete, copy, move or sync for the filesystem.
 //!
 //! A store's writes, or its reads, can also be held: armed with
 //! [`Stop::hold_after`] (or [`Stop::hold_read_after`]), the next `n` go through
@@ -72,6 +72,11 @@ impl Stop {
     /// Let every write through again.
     pub fn resume(&self) {
         *self.0.lock().unwrap() = None;
+    }
+
+    /// Whether every write [`Self::after`] let through has been made.
+    pub fn is_spent(&self) -> bool {
+        *self.0.lock().unwrap() == Some(0)
     }
 
     /// Let the next `writes` store writes through, and hold the one after
@@ -300,5 +305,9 @@ impl<F: Filesystem> Filesystem for StoppingFs<F> {
     async fn move_path(&self, src: &Path, dst: &Path) -> FilesystemResult<()> {
         self.stop.fs_write()?;
         self.fs.move_path(src, dst).await
+    }
+    async fn sync(&self, path: &Path) -> FilesystemResult<()> {
+        self.stop.fs_write()?;
+        self.fs.sync(path).await
     }
 }

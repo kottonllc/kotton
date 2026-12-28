@@ -342,8 +342,7 @@ impl<S: ObjectStorage + 'static> ObjectStorage for BlindedObjectStorage<S> {
         let expected = key.to_string_lossy().replace('\\', "/");
         if stored_path != expected.trim_start_matches('/') {
             return Err(ObjectStorageError::BackendError(format!(
-                "object at {} carries path {stored_path:?}, expected {expected:?}",
-                key.display()
+                "object at {blinded} carries another path than the one it was asked for by"
             )));
         }
         Ok(Bytes::copy_from_slice(data))

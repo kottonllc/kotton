@@ -844,11 +844,10 @@ impl SyncEngine {
     /// of [`Self::maintain_one`], run without the other two. The caller holds
     /// the mount's lock.
     async fn pack_handed_over(&self, user_id: &str) {
-        let Some(store) = self
-            .resources
-            .user_store(user_id)
-            .and_then(|user_rt| user_rt.get_remote("local"))
-        else {
+        let Some(user_rt) = self.resources.user_store(user_id) else {
+            return;
+        };
+        let Some(store) = user_rt.get_remote("local") else {
             return;
         };
         match kotton_store::runtime::pack_mount(&*store, "local").await {
@@ -862,7 +861,7 @@ impl SyncEngine {
             // the loop each second. So a failed hand-over waits for the
             // clock's own pass — a limit of this unit, filed as
             // `TASK-a-hand-over-whose-pack-failed-waits-for-the-clock`.
-            Err(e) => tracing::warn!(user_id, error = %e, "maintenance: packing a hand-over failed"),
+            Err(e) => not_run_to_its_end(user_id, &user_rt, "packing a hand-over", &e),
         }
     }
 
@@ -892,13 +891,7 @@ impl SyncEngine {
         match store.remove_owed().await {
             Ok(0) => {}
             Ok(packs) => tracing::info!(user_id, packs, "maintenance: removed the bytes of deleted files"),
-            Err(e) => match kotton_store::runtime::failure_in_a_log(&e.into(), user_rt.base_dir()) {
-                Some(why) => tracing::warn!(user_id, error = %why, "maintenance: removing the bytes of deleted files failed"),
-                None => tracing::debug!(
-                    user_id,
-                    "maintenance: removing the bytes of deleted files stepped aside for a write in progress; the next pass runs it"
-                ),
-            },
+            Err(e) => not_run_to_its_end(user_id, user_rt, "removing the bytes of deleted files", &e.into()),
         }
     }
 
@@ -931,7 +924,7 @@ impl SyncEngine {
                 tracing::info!(user_id, packed = s.files_packed, "maintenance: packed loose objects")
             }
             Ok(_) => {}
-            Err(e) => tracing::warn!(user_id, error = %e, "maintenance: packing failed"),
+            Err(e) => not_run_to_its_end(user_id, &user_rt, "packing", &e),
         }
 
         self.let_go_in_data(user_id, &user_rt, now).await;
@@ -968,7 +961,7 @@ impl SyncEngine {
                 "maintenance: snapshotted the log"
             ),
             Ok(_) => {}
-            Err(e) => tracing::warn!(user_id, error = %e, "maintenance: snapshot failed"),
+            Err(e) => not_run_to_its_end(user_id, &user_rt, "snapshot", &e),
         }
 
         match kotton_store::runtime::compact_mount(&*store, "local").await {
@@ -976,13 +969,7 @@ impl SyncEngine {
                 tracing::info!(user_id, rewritten = s.packs_rewritten, "maintenance: compacted")
             }
             Ok(_) => {}
-            Err(e) => match kotton_store::runtime::failure_in_a_log(&e, user_rt.base_dir()) {
-                Some(why) => tracing::warn!(user_id, error = %why, "maintenance: compaction failed"),
-                None => tracing::debug!(
-                    user_id,
-                    "maintenance: compaction stepped aside for a write in progress; the next pass runs it"
-                ),
-            },
+            Err(e) => not_run_to_its_end(user_id, &user_rt, "compaction", &e),
         }
     }
 
@@ -1529,6 +1516,24 @@ pub fn records_for_a_pass(
     user_id: &str,
 ) -> anyhow::Result<Arc<kotton_record::SqliteRecordStore>> {
     Ok(Arc::new(resources.record_store(user_id)?.without_write_signal()))
+}
+
+/// Say of a maintenance `step` on `user_id`'s store what stopped it, whole and
+/// without where the store rests; one that only stepped aside for a write in
+/// progress is no warning ([`kotton_store::runtime::failure_in_a_log`]).
+fn not_run_to_its_end(
+    user_id: &str,
+    user_rt: &kotton_store::runtime::user::UserStore,
+    step: &str,
+    error: &anyhow::Error,
+) {
+    match kotton_store::runtime::failure_in_a_log(error, user_rt.base_dir()) {
+        Some(why) => tracing::warn!(user_id, error = %why, "maintenance: {step} failed"),
+        None => tracing::debug!(
+            user_id,
+            "maintenance: {step} stepped aside for a write in progress; the next pass runs it"
+        ),
+    }
 }
 
 /// Where `user_id`'s access log goes on a pass of `mount`: this device's own setting
@@ -2331,15 +2336,16 @@ mod maintenance_tests {
         fn exit(&self, _: &tracing::span::Id) {}
     }
 
-    /// **A compaction that fails says why, and one that steps aside for a write
-    /// is no warning** (kotton #1209).
+    /// **A pass that fails says why, and a compaction that steps aside for a
+    /// write is no warning** (kotton #1209, #1216).
     ///
     /// While a file is being written the pass steps aside, said at debug; the
     /// next pass, with the write done, says neither. Then the directory the
-    /// store rests in is taken away: the pass fails, and its warning carries the
-    /// cause beneath the pass's own words, and never where the directory was.
+    /// store rests in is taken away: packing, the snapshot and compaction each
+    /// fail, and the warning of each carries the cause beneath the pass's own
+    /// words, and never where the directory was.
     #[tokio::test]
-    async fn a_failed_compaction_says_why_and_one_that_stepped_aside_is_no_warning() {
+    async fn a_failed_pass_says_why_and_a_compaction_that_stepped_aside_is_no_warning() {
         let (dir, rt, unkeyed, resources) = engine().await;
         let user_rt = resources.user_store("alice").expect("user runtime");
         // Compaction comes after the snapshot, which opens alice's records, so
@@ -2374,11 +2380,17 @@ mod maintenance_tests {
 
         std::fs::remove_dir_all(user_rt.base_dir().join("data")).unwrap();
         engine.maintain_one("alice").await;
-        let said = logged.said(failed);
-        let [(tracing::Level::WARN, why)] = &said[..] else { panic!("{said:?}") };
-        assert!(why.starts_with("compaction pass on mount 'local': "), "{why}");
-        assert!(why.contains("the store's root is missing"), "the cause is not said: {why}");
-        assert!(!why.contains(&*dir.path().to_string_lossy()), "the line says where the store was: {why}");
+        for (message, begins) in [
+            ("maintenance: packing failed", "packing pass on mount 'local': "),
+            ("maintenance: snapshot failed", ""),
+            (failed, "compaction pass on mount 'local': "),
+        ] {
+            let said = logged.said(message);
+            let [(tracing::Level::WARN, why)] = &said[..] else { panic!("{message}: {said:?}") };
+            assert!(why.starts_with(begins), "{message}: {why}");
+            assert!(why.contains("the store's root is missing"), "{message}: the cause is not said: {why}");
+            assert!(!why.contains(&*dir.path().to_string_lossy()), "{message}: the line says where the store was: {why}");
+        }
     }
 
     /// Maintenance and sync must never hold one mount at once: a packing pass
