@@ -450,9 +450,14 @@ impl DeviceUsers for DeviceRuntime {
         let user_dir = self.base_dir().join("users").join(user_id);
         let keys = resolve_user_keys(self.secrets(), user_id, history_writer(self, user_id)?.as_deref())?;
         let user_runtime =
-            load_user_store(self.shelves(), user_id, &user_record.did, user_dir, keys)
-                .await
-                .with_context(|| format!("reload user runtime '{user_id}'"))?;
+            load_user_store(self.shelves(), user_id, &user_record.did, user_dir, keys).await.map_err(|e| {
+                // Said to a person as it is: a door prints the outermost words.
+                if e.is::<kotton_store::runtime::EarlierLayout>() {
+                    e
+                } else {
+                    e.context(format!("reload user runtime '{user_id}'"))
+                }
+            })?;
 
         Ok(Arc::new(user_runtime))
     }

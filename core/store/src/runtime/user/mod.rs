@@ -31,6 +31,7 @@
 //! question.
 
 pub mod files;
+pub mod own_drives;
 pub mod storage;
 pub mod sync;
 
@@ -61,6 +62,10 @@ pub struct UserStore {
     /// Where a pack this store's `local` mount does not hold is fetched from
     /// when read (`crate::fetch`): empty until the host lends a source.
     pub(crate) pack_slot: crate::fetch::PackSlot,
+    /// The drives of this device's own ([`own_drives`]). Apart from `remotes`,
+    /// so no mount name reaches one and nothing that resolves a mount can be
+    /// handed one.
+    own_drives: own_drives::Held,
     /// Told that removal of a deleted file's bytes may be owed
     /// ([`UserStore::on_removal_owed`]).
     removal_owed: std::sync::OnceLock<RemovalOwed>,
@@ -82,6 +87,7 @@ impl UserStore {
             mount_router: std::sync::RwLock::new(None),
             ctx,
             pack_slot: crate::fetch::PackSlot::default(),
+            own_drives: own_drives::none_opened(),
             removal_owed: std::sync::OnceLock::new(),
         }
     }
@@ -142,7 +148,8 @@ impl UserStore {
         }
 
         let slot = crate::fetch::PackSlot::default();
-        let shelves = crate::fetch::FetchingShelves { inner: shelves, slot: slot.clone() };
+        let device = shelves;
+        let shelves = crate::fetch::FetchingShelves { inner: device, slot: slot.clone() };
         let local = crate::stack::build_sealed_store(
             crate::stack::ArcStore(kotton_sys::store::Shelves::open(&shelves, user_id, "local", &data_dir)),
             &kotton_sys::store::Shelves::backing(&shelves, user_id, "local", &data_dir),
@@ -166,6 +173,7 @@ impl UserStore {
         );
 
         let config = UserConfig {
+            layout: super::LAYOUT,
             remotes: remote_configs,
             ..Default::default()
         };
@@ -173,7 +181,9 @@ impl UserStore {
             .with_keys(cek, path_key)
             .with_log(log);
 
-        Ok(Self { pack_slot: slot, ..Self::new(config, remotes, ctx) })
+        let store = Self { pack_slot: slot, ..Self::new(config, remotes, ctx) };
+        store.open_own_drives(device);
+        Ok(store)
     }
 
     /// Reopen an existing user's stores from disk.
@@ -185,6 +195,10 @@ impl UserStore {
     /// **The shelves are a parameter for the same reason they are in `create`:**
     /// instantiating remotes decides what objects are written through, and this
     /// domain must not choose a host OS.
+    ///
+    /// **A folder without this version's layout mark is refused**, with
+    /// [`super::EarlierLayout`], before a directory is made or a mount opened:
+    /// it is not migrated and nothing in it is changed.
     pub async fn load(
         user_id: &str,
         did: &str,
@@ -193,16 +207,19 @@ impl UserStore {
         shelves: &dyn kotton_sys::store::Shelves,
     ) -> Result<Self> {
         let UserKeys { cek, path_key, log } = keys;
-        let config = super::load_config(&base_dir)?;
+        let config = super::load_config_to_open(&base_dir)?;
         let slot = crate::fetch::PackSlot::default();
-        let shelves = crate::fetch::FetchingShelves { inner: shelves, slot: slot.clone() };
+        let device = shelves;
+        let shelves = crate::fetch::FetchingShelves { inner: device, slot: slot.clone() };
         let remotes =
             super::instantiate_remotes(&config, user_id, &shelves, cek, path_key, log.as_ref())
                 .await?;
         let ctx = kotton_context::UserContext::new(user_id, did, base_dir)
             .with_keys(cek, path_key)
             .with_log(log);
-        Ok(Self { pack_slot: slot, ..Self::new(config, remotes, ctx) })
+        let store = Self { pack_slot: slot, ..Self::new(config, remotes, ctx) };
+        store.open_own_drives(device);
+        Ok(store)
     }
 
     /// The key material this user's objects seal under, when this node holds it.

@@ -2188,6 +2188,22 @@ mod tests {
         assert_eq!(kotton_identity::provisioning::device_key_not_opened_here(&rt, "alice"), None, "her key opens");
     }
 
+    /// **A folder an earlier version made is refused at a reload in the store's words and no
+    /// others**, whatever door prints them.
+    #[tokio::test]
+    async fn a_reload_of_an_earlier_versions_folder_answers_the_stores_words() {
+        let temp = TempDir::new().unwrap();
+        let rt = make_runtime(&temp).await;
+        create_user(&rt, "alice", TEST_PASSPHRASE).await.unwrap();
+        let config = rt.base_dir().join("users/alice/config.toml");
+        let marked = std::fs::read_to_string(&config).unwrap();
+        std::fs::write(&config, marked.replacen("layout = 2\n", "", 1)).unwrap();
+
+        let refused = rt.reload_user_runtime("alice").await.err().expect("a folder without the mark was opened");
+        assert_eq!(refused.to_string(), kotton_store::runtime::EarlierLayout.to_string());
+        assert!(load_users_on_startup(&rt).await.unwrap().is_empty());
+    }
+
     /// **A person's removal drops what the last unlock found of their device key**: the
     /// runtime keeps no note of a person who is gone.
     #[tokio::test]
@@ -3947,7 +3963,7 @@ mod tests {
         std::fs::create_dir_all(user_dir.join("data")).unwrap();
 
         let config_content = format!(
-            "user_id = \"alice\"\ndid = \"{}\"\n\n[remotes.local.backend]\ntype = \"local\"\npath = \"{}\"\n",
+            "layout = 2\nuser_id = \"alice\"\ndid = \"{}\"\n\n[remotes.local.backend]\ntype = \"local\"\npath = \"{}\"\n",
             creation.did,
             user_dir.join("data").to_string_lossy().replace('\\', "\\\\")
         );
