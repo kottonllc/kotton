@@ -156,7 +156,8 @@ fn handle_of(req: &KuidRequest) -> Option<SurfaceHandle> {
         | KuidRequest::SurfaceSetTitle { handle, .. }
         | KuidRequest::SurfaceRaise { handle }
         | KuidRequest::SurfaceRestore { handle } => Some(*handle),
-        KuidRequest::PromptRaise { .. } | KuidRequest::PromptWithdraw { .. } | KuidRequest::PickRaise { .. } | KuidRequest::OutsideRaise { .. } => None,
+        KuidRequest::PromptRaise { .. } | KuidRequest::PromptWithdraw { .. } | KuidRequest::PickRaise { .. } => None,
+        KuidRequest::OutsideRaise { .. } | KuidRequest::OutsideStart { .. } => None,
     }
 }
 
@@ -186,6 +187,8 @@ struct Waiting {
     picks: HashMap<u64, oneshot::Sender<Result<Picked, NotShown>>>,
     /// The files the person is being asked to open outside, by id, answered as the prompts are.
     opens: HashMap<u64, oneshot::Sender<OutsideAnswer>>,
+    /// The cards of those the person chose Open on, of which nothing was started yet.
+    chosen: std::collections::HashSet<u64>,
 }
 
 type Shared = Arc<std::sync::Mutex<Waiting>>;
@@ -800,31 +803,58 @@ impl SurfaceProxy {
     }
 
     /// Ask the person, on the compositor's card over the window `handle` is, whether the file at
-    /// `file` in their tree may be opened in another program, and on their word have the computer open
-    /// `copy`, a place this daemon made. It waits as long as they take, and is
-    /// [`OutsideAnswer::NotShown`] where no card was shown or the compositor went with it up.
+    /// `file` in their tree may be opened in another program. It waits as long as they take, and
+    /// answers the card's id where they chose Open, for [`Self::start_outside`]. Otherwise it is
+    /// [`OutsideAnswer::Declined`], or [`OutsideAnswer::NotShown`] where no card was shown or the
+    /// compositor went with it up.
     ///
     /// The card is given the file's name as a person can read it ([`shown_name`]), and no folder. An
     /// answer that finds nobody waiting moves nothing.
-    pub async fn open_outside(&self, handle: SurfaceHandle, file: &str, copy: String) -> OutsideAnswer {
+    pub async fn ask_outside(&self, handle: SurfaceHandle, file: &str) -> Result<u64, OutsideAnswer> {
         if self.owner(handle).is_none() {
-            return OutsideAnswer::NotShown;
+            return Err(OutsideAnswer::NotShown);
         }
         let id = self.next_prompt.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        let raise = KuidRequest::OutsideRaise { id, handle, name: SecretText::new(shown_name(file)), how: OutsideHow::Default };
+        match self.answered_outside(id, raise, |_| true).await {
+            Some(OutsideAnswer::Open) => Ok(id),
+            Some(OutsideAnswer::Declined) => Err(OutsideAnswer::Declined),
+            _ => Err(OutsideAnswer::NotShown),
+        }
+    }
+
+    /// Have the computer open `copy`, a place this daemon wrote, for the card `id` that the person chose
+    /// Open on ([`Self::ask_outside`]). Whether a program was started, or `None` where the compositor that
+    /// showed the card is gone or has been asked to start it before: then nothing is sent.
+    pub async fn start_outside(&self, id: u64, copy: String) -> Option<bool> {
+        let start = KuidRequest::OutsideStart { id, path: SecretText::new(copy) };
+        match self.answered_outside(id, start, |waiting| waiting.chosen.remove(&id)).await? {
+            OutsideAnswer::Started => Some(true),
+            OutsideAnswer::NoProgram => Some(false),
+            _ => None,
+        }
+    }
+
+    /// Send `request`, where `may_send` says so of what waits on the compositor that is attached, and
+    /// wait for its answer about `id`.
+    async fn answered_outside(&self, id: u64, request: KuidRequest, may_send: impl FnOnce(&mut Waiting) -> bool) -> Option<OutsideAnswer> {
         let (tx, rx) = oneshot::channel();
         {
             let mut guard = self.conn.lock().await;
-            let Some(waiting) = guard.writer.as_ref().map(|writer| Arc::clone(&writer.waiting)) else {
-                return OutsideAnswer::NotShown;
-            };
-            waiting.lock().unwrap().opens.insert(id, tx);
-            let raise = KuidRequest::OutsideRaise { id, handle, name: SecretText::new(shown_name(file)), path: SecretText::new(copy), how: OutsideHow::Default };
-            if !matches!(guard.write_one(&raise).await, Wrote::Done) {
+            let waiting = guard.writer.as_ref().map(|writer| Arc::clone(&writer.waiting))?;
+            {
+                let mut waiting = waiting.lock().unwrap();
+                if !may_send(&mut waiting) {
+                    return None;
+                }
+                waiting.opens.insert(id, tx);
+            }
+            if !matches!(guard.write_one(&request).await, Wrote::Done) {
                 waiting.lock().unwrap().opens.remove(&id);
-                return OutsideAnswer::NotShown;
+                return None;
             }
         }
-        rx.await.unwrap_or(OutsideAnswer::NotShown)
+        rx.await.ok()
     }
 
     /// Send one request, or hold it until a compositor attaches.
@@ -922,7 +952,8 @@ impl Channel {
                     self.backlog.remove(idx);
                 }
             }
-            KuidRequest::PromptRaise { .. } | KuidRequest::PromptWithdraw { .. } | KuidRequest::PickRaise { .. } | KuidRequest::OutsideRaise { .. } => {
+            KuidRequest::PromptRaise { .. } | KuidRequest::PromptWithdraw { .. } | KuidRequest::PickRaise { .. }
+            | KuidRequest::OutsideRaise { .. } | KuidRequest::OutsideStart { .. } => {
                 unreachable!("a prompt has no handle and returned above")
             }
             KuidRequest::SurfaceCommit { .. } => {
@@ -1126,9 +1157,16 @@ async fn read_from_compositor(
                 }
             }
             FromCompositor::Event(CompositorEvent::OutsideAnswered { id, answer }) => {
-                match waiting.lock().unwrap().opens.remove(&id) {
+                let mut waiting = waiting.lock().unwrap();
+                match waiting.opens.remove(&id) {
                     Some(slot) => {
-                        let _ = slot.send(answer);
+                        // Before the asker is woken, so that it finds it.
+                        if answer == OutsideAnswer::Open {
+                            waiting.chosen.insert(id);
+                        }
+                        if slot.send(answer).is_err() {
+                            waiting.chosen.remove(&id);
+                        }
                     }
                     None => tracing::debug!(id, "SurfaceProxy: an answer about a file to open outside nobody is waiting on"),
                 }
@@ -1154,6 +1192,7 @@ async fn read_from_compositor(
     waiting.prompts.clear();
     waiting.picks.clear();
     waiting.opens.clear();
+    waiting.chosen.clear();
 }
 
 #[cfg(test)]
@@ -1832,12 +1871,14 @@ mod tests {
         }
     }
 
-    /// **What came of an ask to open a file outside reaches the one waiting for it, by its id**, as a
-    /// pick does, and two are asked at once. The card is sent the file's name without its folder, and
-    /// asks for the computer's own program. With no window, no desk, or a desk that went there is no
-    /// open. Where the copy is is not logged.
+    /// **A file is opened outside in two steps, each answered to the one waiting by its id**, as a pick is,
+    /// with two asked at once. The card is sent the file's name without its folder and no place, and asks
+    /// for the computer's own program. A place is sent only for a card the person chose Open on, once, and
+    /// to the compositor that showed it. With no window, no desk, or a desk that went there is no open.
+    /// Where the copy is is not logged.
     #[tokio::test]
-    async fn an_open_outside_is_answered_by_its_id() {
+    async fn an_open_outside_is_asked_and_then_started_by_its_id() {
+        use OutsideAnswer::{Declined, NoProgram, NotShown, Open, Started};
         let (logged, _logging) = Logged::everything();
         let proxy = SurfaceProxy::new();
         let (sink, mut drained) = mpsc::unbounded_channel();
@@ -1845,48 +1886,86 @@ mod tests {
         let (_, window) = handle();
         let spec = kotton_wire::SurfaceSpec { role: SurfaceRole::Window, edge: None, title: "Files".into(), width: 1, height: 1 };
         proxy.open(window, "sh.kotton.files", spec).await.unwrap();
-        let open = |copy: &str| {
-            let asked = proxy.open_outside(window, "/notes/a\u{202e}.pdf", copy.to_owned());
-            tokio::time::timeout(std::time::Duration::from_secs(5), asked)
+        let ask = || {
+            let asked = proxy.ask_outside(window, "/notes/a\u{202e}.pdf");
+            async { tokio::time::timeout(std::time::Duration::from_secs(5), asked).await.unwrap() }
         };
-        assert_eq!(open("/copy/0").await.unwrap(), OutsideAnswer::NotShown, "there is no desk");
+        let start = |id: u64| {
+            let started = proxy.start_outside(id, format!("/copy/{id}"));
+            async { tokio::time::timeout(std::time::Duration::from_secs(5), started).await.unwrap() }
+        };
+        assert_eq!(ask().await, Err(NotShown), "there is no desk");
         assert_eq!(proxy.conn.lock().await.backlog.len(), 1, "an ask was held beside the open");
 
-        let (mut kuid_read, daemon_write) = tokio::io::duplex(64 * 1024);
-        let (daemon_read, mut kuid_write) = tokio::io::duplex(64 * 1024);
-        // The first is answered once the second is asked, after an answer to neither. The third is
-        // never answered.
-        let kuid = tokio::spawn(async move {
-            let mut asked = Vec::new();
-            loop {
-                let mut len = [0u8; 4];
-                if kuid_read.read_exact(&mut len).await.is_err() {
-                    return;
-                }
-                let mut body = vec![0u8; u32::from_le_bytes(len) as usize];
-                kuid_read.read_exact(&mut body).await.unwrap();
-                let frame: serde_json::Value = serde_json::from_slice(&body).unwrap();
-                write_frame(&mut kuid_write, &FromCompositor::Response(KuidResponse::SurfaceOk)).await.unwrap();
-                let raise = &frame["OutsideRaise"];
-                let Some(id) = raise["id"].as_u64() else { continue };
-                assert_eq!((&raise["name"], &raise["how"]), (&"a\u{fffd}.pdf".into(), &"Default".into()));
-                asked.push((id, raise["path"] == "/copy/1"));
-                if let [(one, first), (two, _)] = asked[..] {
-                    let said = |first| if first { OutsideAnswer::Started } else { OutsideAnswer::NoProgram };
-                    for (id, answer) in [(one + 100, OutsideAnswer::Declined), (two, said(!first)), (one, said(first)), (one, OutsideAnswer::Declined)] {
+        // The first two cards are answered once both are up, after an answer to neither: Open on each. The
+        // third is declined, the fourth and the fifth are answered Open, and the sixth never. Of the
+        // starts the first has a program, the second none, and the fourth is never answered.
+        let compositor = |mut kuid_read: DuplexStream, mut kuid_write: DuplexStream| {
+            tokio::spawn(async move {
+                let (mut cards, mut starts) = (Vec::new(), Vec::new());
+                loop {
+                    let mut len = [0u8; 4];
+                    if kuid_read.read_exact(&mut len).await.is_err() {
+                        return starts;
+                    }
+                    let mut body = vec![0u8; u32::from_le_bytes(len) as usize];
+                    kuid_read.read_exact(&mut body).await.unwrap();
+                    let frame: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                    write_frame(&mut kuid_write, &FromCompositor::Response(KuidResponse::SurfaceOk)).await.unwrap();
+                    let mut answers = Vec::new();
+                    if let Some(raise) = frame.get("OutsideRaise") {
+                        let id = raise["id"].as_u64().unwrap();
+                        let card = serde_json::json!({ "id": id, "handle": window, "name": "a\u{fffd}.pdf", "how": "Default" });
+                        assert_eq!(*raise, card, "the card is told more, or less");
+                        cards.push(id);
+                        match cards[..] {
+                            [_, _, _] => answers.push((id, Declined)),
+                            [first, second] => answers.extend([(first + 100, Declined), (second, Open), (first, Open), (first, Started)]),
+                            [_, _, _, _] | [_, _, _, _, _] => answers.push((id, Open)),
+                            _ => {}
+                        }
+                    }
+                    if let Some(start) = frame.get("OutsideStart") {
+                        let id = start["id"].as_u64().unwrap();
+                        assert_eq!(*start, serde_json::json!({ "id": id, "path": format!("/copy/{id}") }));
+                        starts.push(id);
+                        match starts.len() {
+                            1 => answers.push((id, Started)),
+                            2 => answers.push((id, NoProgram)),
+                            _ => return starts,
+                        }
+                    }
+                    for (id, answer) in answers {
                         write_frame(&mut kuid_write, &FromCompositor::Event(CompositorEvent::OutsideAnswered { id, answer })).await.unwrap();
                     }
                 }
-            }
-        });
-        proxy.attach(daemon_write, daemon_read).await;
-        assert_eq!(proxy.open_outside(SurfaceHandle::mint(), "/notes/a.pdf", "/copy/0".into()).await, OutsideAnswer::NotShown, "nobody holds that window");
-        let (one, two) = tokio::join!(open("/copy/1"), open("/copy/2"));
-        assert_eq!((one.unwrap(), two.unwrap()), (OutsideAnswer::Started, OutsideAnswer::NoProgram));
-        tokio::join!(async { assert_eq!(open("/copy/3").await.unwrap(), OutsideAnswer::NotShown, "the desk went") }, async {
-            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-            kuid.abort();
-        });
+            })
+        };
+        let next = || {
+            let (kuid_read, daemon_write) = tokio::io::duplex(64 * 1024);
+            let (daemon_read, kuid_write) = tokio::io::duplex(64 * 1024);
+            (compositor(kuid_read, kuid_write), daemon_write, daemon_read)
+        };
+        let (kuid, write, read) = next();
+        proxy.attach(write, read).await;
+        assert_eq!(proxy.ask_outside(SurfaceHandle::mint(), "/notes/a.pdf").await, Err(NotShown), "nobody holds that window");
+        let (one, two) = tokio::join!(ask(), ask());
+        let (one, two) = (one.unwrap(), two.unwrap());
+        assert_eq!((start(one).await, start(two).await), (Some(true), Some(false)));
+        assert_eq!(start(one).await, None, "it was started twice");
+        assert_eq!(ask().await, Err(Declined));
+        assert_eq!(start(two + 1).await, None, "it was started on a no");
+        let (four, five) = (ask().await.unwrap(), ask().await.unwrap());
+        assert_eq!(start(four).await, None, "the desk went");
+        assert_eq!(kuid.await.unwrap(), [one, two, four], "another was started");
+        proxy.detach().await;
+
+        // The next compositor showed no card.
+        let (kuid, write, read) = next();
+        proxy.attach(write, read).await;
+        assert_eq!(start(five).await, None);
+        proxy.detach().await;
+        assert!(kuid.await.unwrap().is_empty(), "it was asked to start what it showed no card for");
         assert!(drained.try_recv().is_err(), "an answer went to the drain");
         let logged = logged.text();
         assert!(logged.contains("a file to open outside nobody is waiting on"), "nothing was logged: {logged}");

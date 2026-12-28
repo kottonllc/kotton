@@ -2910,7 +2910,13 @@ async fn answer_request(
             // For a name the device does not hold no lock is made and nothing
             // closed, and the answer is a locked person's, as for one here.
             match custody_window::lock_on_request(ctx.residence(), &user_id, &asking).await {
-                Ok(_) | Err(custody_window::Refused::NotHere) => Ok(UserResponse::CustodyLocked),
+                Ok(_) => {
+                    // Their keys are closed, and no copy of a file of theirs is on the computer once
+                    // this answers, but one that a program holds.
+                    live_instances.end_outside_of(&user_id).await;
+                    Ok(UserResponse::CustodyLocked)
+                }
+                Err(custody_window::Refused::NotHere) => Ok(UserResponse::CustodyLocked),
                 Err(refused) => Ok(refused.answer(&user_id)),
             }
         }

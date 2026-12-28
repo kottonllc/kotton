@@ -731,16 +731,35 @@ fn outside_args(name: &str) -> Vec<(String, String)> {
 }
 
 impl Saving {
-    /// Press a key, and answer the card it raises. What the window was sent, and where the copy is.
-    async fn opens_outside(&mut self, name: &str, answer: OutsideAnswer) -> (Value, std::path::PathBuf) {
+    /// Press a key, and say `answer` to the card it raises. The card's id. The card is told the file's
+    /// name and no place, and nothing is on the computer while it is up.
+    async fn answers_the_card(&mut self, answer: OutsideAnswer) -> u64 {
         press(&self.window, self.surface).await;
         let raised = self.window.next("OutsideRaise").await;
-        assert_eq!((&raised["handle"], &raised["how"]), (&json!(self.surface), &json!("Default")), "{raised}");
-        let copy = std::path::PathBuf::from(raised["path"].as_str().expect("a path"));
+        let id = raised["id"].as_u64().expect("an id");
+        assert_eq!(raised, json!({"id": id, "handle": self.surface, "name": NOTE, "how": "Default"}));
+        assert_eq!(self.copies_outside(), 0, "a copy was written before the person chose");
+        self.window.say(CompositorEvent::OutsideAnswered { id, answer }).await;
+        id
+    }
+
+    /// Press a key, choose Open on the card it raises, and answer the start with `answer`. Where the copy
+    /// is.
+    async fn opens_outside(&mut self, name: &str, answer: OutsideAnswer) -> std::path::PathBuf {
+        let id = self.answers_the_card(OutsideAnswer::Open).await;
+        let start = self.window.next("OutsideStart").await;
+        let copy = std::path::PathBuf::from(start["path"].as_str().expect("a path"));
+        assert_eq!(start, json!({"id": id, "path": copy}));
         let own = self.env.client.read_file(USER, &format!("/{name}")).await.expect("the person's own read");
-        assert_eq!(std::fs::read(&copy).expect("the copy is there before the card is answered"), own);
-        self.window.say(CompositorEvent::OutsideAnswered { id: raised["id"].as_u64().expect("an id"), answer }).await;
-        (raised, copy)
+        assert_eq!(std::fs::read(&copy).expect("the copy is there when it is to be opened"), own);
+        self.window.say(CompositorEvent::OutsideAnswered { id, answer }).await;
+        copy
+    }
+
+    /// The folders of copies in Kotton's folder for them, or 0 where there is no such folder.
+    fn copies_outside(&self) -> usize {
+        let folders = |at: &Path| std::fs::read_dir(at).into_iter().flatten().flatten().map(|entry| entry.path()).filter(|path| path.is_dir()).collect::<Vec<_>>();
+        folders(&self.env.base_dir.join("outside")).iter().map(|daemons| folders(daemons).len()).sum()
     }
 
     /// The one file the app says it asked for outside, once a frame has it as `is` says.
@@ -806,8 +825,7 @@ async fn a_file_opened_outside_brings_its_saves_back_and_keeps_the_version_befor
     let mut asking = asking_outside(&name).await;
     let launched = asking.reported().await;
     assert_eq!(launched["acts"][0]["names"], json!([]), "{launched}");
-    let (raised, copy) = asking.opens_outside(&name, OutsideAnswer::Started).await;
-    assert_eq!(raised["name"], NOTE);
+    let copy = asking.opens_outside(&name, OutsideAnswer::Started).await;
     let under = copy.strip_prefix(asking.env.base_dir.join("outside")).expect("it is in Kotton's own folder");
     assert_eq!(under.components().count(), 3, "{under:?}");
     assert_eq!(copy.file_name().unwrap(), NOTE);
@@ -842,7 +860,7 @@ async fn a_file_opened_outside_brings_its_saves_back_and_keeps_the_version_befor
     let folder = copy.parent().unwrap().file_name().unwrap().to_str().unwrap();
     let frames = asking.window.every_frame();
     let naming: Vec<_> = frames.iter().filter(|frame| frame.contains(folder)).collect();
-    assert!(matches!(naming[..], [raise] if raise.contains("OutsideRaise")), "{naming:?}");
+    assert!(matches!(naming[..], [start] if start.contains("OutsideStart")), "{naming:?}");
     assert!(!holds(&asking.env.base_dir, folder), "the daemon kept where");
 }
 
@@ -858,12 +876,16 @@ async fn a_file_that_was_not_opened_outside_leaves_no_copy_and_may_be_asked_for_
         (OutsideAnswer::NoProgram, "This computer has no program that opens this file."),
         (OutsideAnswer::NotShown, "Kotton could not ask you about this file, so it was not opened."),
     ] {
-        let (_, copy) = asking.opens_outside(&name, answer).await;
+        if answer == OutsideAnswer::NoProgram {
+            is_gone(&asking.opens_outside(&name, answer).await).await;
+        } else {
+            asking.answers_the_card(answer).await;
+        }
         let told = asking.outside(|file| file["trouble"] == words).await;
         assert_eq!(told["state"], "OutsideState::NotOpened", "{told}");
-        is_gone(&copy).await;
+        assert_eq!(asking.copies_outside(), 0, "{told}");
     }
-    let (_, copy) = asking.opens_outside(&name, OutsideAnswer::Started).await;
+    let copy = asking.opens_outside(&name, OutsideAnswer::Started).await;
     asking.outside(|file| file["state"] == "OutsideState::Open").await;
     std::fs::write(&copy, "the last save").unwrap();
     press(&asking.window, asking.surface).await;
@@ -886,7 +908,7 @@ async fn an_edit_outside_of_a_file_changed_meanwhile_is_kept_beside_it() {
     let name = format!("{GRANTED}/{NOTE}");
     let mut asking = asking_outside(&name).await;
     asking.reported().await;
-    let (_, copy) = asking.opens_outside(&name, OutsideAnswer::Started).await;
+    let copy = asking.opens_outside(&name, OutsideAnswer::Started).await;
     asking.outside(|file| file["state"] == "OutsideState::Open").await;
     asking.env.client.write_file(USER, &format!("/{name}"), b"from the phone").await.expect("the person's own write");
     std::fs::write(&copy, "from the program").unwrap();
@@ -906,7 +928,7 @@ async fn an_edit_outside_of_a_file_changed_meanwhile_is_kept_beside_it() {
 }
 
 /// **A grant taken back, an uninstall and a lock each end what the app has open outside**, and its copy
-/// is gone: when the first two answer, and at once after the third. The first two bring the last save
+/// is gone when each answers. The first two bring the last save
 /// back, beside a file that was changed in Kotton meanwhile.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn what_takes_the_app_or_the_person_away_removes_the_copy() {
@@ -914,7 +936,7 @@ async fn what_takes_the_app_or_the_person_away_removes_the_copy() {
         let name = format!("{GRANTED}/{NOTE}");
         let mut asking = asking_outside(&name).await;
         asking.reported().await;
-        let (_, copy) = asking.opens_outside(&name, OutsideAnswer::Started).await;
+        let copy = asking.opens_outside(&name, OutsideAnswer::Started).await;
         asking.outside(|file| file["state"] == "OutsideState::Open").await;
         let app_id = asking.app_id.clone();
         if ends == "uninstall" {
@@ -929,10 +951,7 @@ async fn what_takes_the_app_or_the_person_away_removes_the_copy() {
                 }
             }
             "uninstall" => asking.env.client.app_uninstall(&app_id).await.expect("it is uninstalled"),
-            _ => {
-                asking.env.client.lock_custody(USER).await.expect("they lock");
-                is_gone(&copy).await;
-            }
+            _ => asking.env.client.lock_custody(USER).await.expect("they lock"),
         }
         assert!(!copy.exists(), "{ends}: it answered with the copy there");
         match ends {

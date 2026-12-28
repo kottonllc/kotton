@@ -106,8 +106,12 @@ impl AppHost for DaemonAppHost<'_> {
         self.surface.pick(handle, pick, saving).await
     }
 
-    async fn surface_open_outside(&self, handle: kotton_wire::SurfaceHandle, file: &str, copy: String) -> kotton_wire::OutsideAnswer {
-        self.surface.open_outside(handle, file, copy).await
+    async fn surface_ask_outside(&self, handle: kotton_wire::SurfaceHandle, file: &str) -> Result<u64, kotton_wire::OutsideAnswer> {
+        self.surface.ask_outside(handle, file).await
+    }
+
+    async fn surface_start_outside(&self, card: u64, copy: String) -> Option<bool> {
+        self.surface.start_outside(card, copy).await
     }
 
     fn runner(&self) -> &Path {

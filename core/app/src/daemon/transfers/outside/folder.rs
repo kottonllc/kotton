@@ -41,6 +41,16 @@ fn random_name() -> String {
     uuid::Uuid::new_v4().simple().to_string()
 }
 
+/// Whether the folder of all copies is a folder, or nothing yet. A link in its place, or another file, is
+/// not followed: nothing is written through it and nothing removed.
+fn may_be_a_folder(all: &Path) -> io::Result<bool> {
+    match std::fs::symlink_metadata(all) {
+        Ok(is) => Ok(is.is_dir()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(true),
+        Err(e) => Err(e),
+    }
+}
+
 /// Make the folder `at`, which nothing is at.
 fn make(at: &Path) -> io::Result<()> {
     if create_dir_all_owner_only(at)? { Ok(()) } else { Err(io::ErrorKind::AlreadyExists.into()) }
@@ -60,6 +70,9 @@ impl Run {
     /// Make this daemon's folder under `base`, and hold it.
     pub(super) fn begin(base: &Path) -> io::Result<Self> {
         let all = base.join(OUTSIDE);
+        if !may_be_a_folder(&all)? {
+            return Err(io::ErrorKind::NotADirectory.into());
+        }
         create_dir_all_owner_only(&all)?;
         let _gate = gate(&all)?;
         let at = all.join(random_name());
@@ -101,6 +114,12 @@ impl Run {
 /// theirs is left: a program may still hold a copy.
 pub(super) fn sweep(base: &Path) -> bool {
     let all = base.join(OUTSIDE);
+    match may_be_a_folder(&all) {
+        Ok(true) => {}
+        // No daemon wrote there.
+        Ok(false) => return true,
+        Err(_) => return false,
+    }
     let found = match std::fs::read_dir(&all) {
         Ok(found) => found,
         Err(e) => return e.kind() == io::ErrorKind::NotFound,

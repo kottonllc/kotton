@@ -206,6 +206,13 @@ impl LiveInstances {
         self.outside.sweep_until_clear().await
     }
 
+    /// End every file `person` has open outside, with nothing more brought back. Their keys are closed
+    /// before this, so that none is opened after. The copy of each is removed when this returns, or a
+    /// program holds it and its removal is tried again.
+    pub async fn end_outside_of(&self, person: &str) {
+        self.outside.end(|whose, _| whose == person).await
+    }
+
     /// End every file open outside, for the daemon's own end. None is opened after.
     pub async fn end_all_outside(&self) {
         self.outside.end_all().await

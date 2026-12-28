@@ -159,14 +159,23 @@ pub trait AppHost: Send + Sync {
     }
 
     /// Ask the person, over the window `handle` is, whether the file at `file` in their tree may be
-    /// opened in another program, and on their word have the computer open `copy`. It waits as long as
-    /// they take. [`OutsideAnswer::NotShown`] from every host with no compositor. Dropping the future
-    /// moves nothing: the card stays, and an answer nobody waits for is dropped.
+    /// opened in another program. It waits as long as they take, and answers the card they chose Open on,
+    /// for [`Self::surface_start_outside`], or why there is none: [`OutsideAnswer::Declined`], or
+    /// [`OutsideAnswer::NotShown`], as from every host with no compositor. Dropping the future moves
+    /// nothing: the card stays, and an answer nobody waits for is dropped.
+    async fn surface_ask_outside(&self, handle: SurfaceHandle, file: &str) -> Result<u64, OutsideAnswer> {
+        let _ = (handle, file);
+        Err(OutsideAnswer::NotShown)
+    }
+
+    /// Have the computer open `copy`, which was written since the person chose Open on `card`. Whether it
+    /// has a program for it, or `None` where it was not asked: the compositor that showed the card is
+    /// gone.
     ///
     /// `copy` is a place on the computer: it goes to the compositor, to no app and to no log.
-    async fn surface_open_outside(&self, handle: SurfaceHandle, file: &str, copy: String) -> OutsideAnswer {
-        let _ = (handle, file, copy);
-        OutsideAnswer::NotShown
+    async fn surface_start_outside(&self, card: u64, copy: String) -> Option<bool> {
+        let _ = (card, copy);
+        None
     }
 
     /// The binary that runs an app — the sandbox, as a process.
