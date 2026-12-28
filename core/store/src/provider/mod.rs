@@ -19,6 +19,8 @@ pub mod s3;
 #[cfg(test)]
 pub mod contracts;
 #[cfg(test)]
+pub mod power;
+#[cfg(test)]
 pub mod stopping;
 
 pub use blinded::BlindedObjectStorage;

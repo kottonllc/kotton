@@ -303,6 +303,11 @@ impl Filesystem for MemoryFilesystem {
         g.files.insert(d, e);
         Ok(())
     }
+
+    /// Nothing to do: no disk is beneath this one.
+    async fn sync(&self, _path: &Path) -> FilesystemResult<()> {
+        Ok(())
+    }
 }
 
 #[cfg(test)]
