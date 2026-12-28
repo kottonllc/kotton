@@ -4,9 +4,9 @@
 //!
 //! Each is a sealed store of its own at `drives/<random name>` in the person's
 //! directory, built by the stack that builds `local`
-//! ([`crate::stack::build_sealed_store`]) under the keys their unlock brought.
-//! So a drive has its own deleted files, its own versions and its own history,
-//! and nothing of one is listed, put back or let go through another.
+//! ([`crate::stack::build_sealed_store`]). So a drive has its own deleted files,
+//! its own versions and its own history, and nothing of one is listed, put back
+//! or let go through another.
 //!
 //! **Nothing that carries bytes off this device can name one.** A pass, a
 //! peer, a mount table and the roots index take a mount's name and resolve it
@@ -20,10 +20,20 @@
 //! named by another random word: whoever lists the directories without the
 //! person's key learns how many there are and no name a drive is known by.
 //!
+//! **A store opens as the drive it was made for and as nothing else.** Its keys
+//! are made from the two the person's unlock brought and the drive's id
+//! ([`kotton_crypto::derive_own_drive_key`]), in this process each time it is
+//! opened, and written nowhere. What rests in one drive's directory opens
+//! neither as another drive nor as the tree in `data`. Each directory also
+//! holds [`BOUND`], sealed under its drive's key, which is read before the
+//! store is opened: where it does not open, the drive is refused in plain words
+//! and the person's others open.
+//!
 //! **What this device's disk says without the key**: how many directories there
 //! are under `drives/`, how many packs and loose objects each holds and their
 //! sizes and times, and the length of the record, which grows with the drives
-//! and their names. The directories' names are random and are not the ids.
+//! and their names. The directories' names are random and are not the ids, and
+//! [`BOUND`] is of one length in each.
 //!
 //! **The shelves must be this device's.** A drive is opened only where they
 //! rest it in its directory here; shelves that rest it elsewhere, as a
@@ -31,16 +41,24 @@
 
 use super::files::PersonTree;
 use super::UserStore;
+use crate::packed::DEFAULT_KEEP_FULL_SECS;
 use crate::runtime::roots::{new_root_id, write_durably};
 use anyhow::{anyhow, Context as _, Result};
-use kotton_sys::store::{Shelves, SyncableStore};
+use kotton_sys::store::{Shelves, SyncableStore, DELETED_KEPT_SECS};
 use serde::{Deserialize, Serialize};
+use std::path::Path;
 use std::sync::{Arc, Mutex, RwLock};
 
 /// The directory under a person's own that the drives' stores rest in.
 const DIR: &str = "drives";
 /// The sealed record of them, beside it.
 const RECORD: &str = "own-drives.sealed";
+/// The file in each drive's directory that opens under that drive's key alone.
+/// In the store's reserved `_` namespace, so it is no file of the person's
+/// (`crate::packed::kind`).
+const BOUND: &str = "_drive";
+/// What [`BOUND`] is sealed as: a domain of its own.
+const BOUND_DOMAIN: &[u8] = b"kotton/own-drive-bound/v1\0";
 /// What the record is sealed as: a domain of its own.
 const DOMAIN: &[u8] = b"kotton/own-drives/v1\0";
 /// The record's shape. Another is refused, never read as this one.
@@ -83,10 +101,11 @@ struct Record {
     drives: Vec<Recorded>,
 }
 
-/// A recorded drive and its open store.
+/// A recorded drive and its open store, or why its store is not opened: one
+/// drive's loss is that drive's alone.
 pub(super) struct Open {
     recorded: Recorded,
-    store: Arc<dyn SyncableStore>,
+    store: Result<Arc<dyn SyncableStore>, String>,
 }
 
 impl Open {
@@ -115,13 +134,58 @@ fn named(name: &str) -> Result<String> {
     }
 }
 
+/// Whether a change to `path`, relative to a person's directory, is one to a
+/// drive of this device's own or to the record of them. It is nothing a pass
+/// carries.
+pub fn is_of_an_own_drive(path: &Path) -> bool {
+    let first = path.components().next().map(|first| first.as_os_str().to_string_lossy().into_owned());
+    // The record is written beside itself first (`write_durably`).
+    first.is_some_and(|first| first == DIR || first == RECORD || first.starts_with(&format!(".{RECORD}.")))
+}
+
+/// Whether `dir` holds nothing but what a make writes before the record: no
+/// file, [`BOUND`], or one half written.
+fn holds_no_drive(dir: &Path) -> std::io::Result<bool> {
+    for entry in std::fs::read_dir(dir)? {
+        let name = entry?.file_name().to_string_lossy().into_owned();
+        if name != BOUND && !name.starts_with(&format!(".{BOUND}.")) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Have the names in `dir` on disk before anything that relies on them is.
+fn sync_names_in(dir: &Path) -> Result<()> {
+    // No other host opens a directory as a file.
+    #[cfg(unix)]
+    std::fs::File::open(dir).and_then(|dir| dir.sync_all()).with_context(|| format!("syncing {}", dir.display()))?;
+    #[cfg(not(unix))]
+    let _ = dir;
+    Ok(())
+}
+
 impl UserStore {
-    /// Open the drives the record names, over the device's own shelves.
+    /// Open the drives the record names, over the device's own shelves, and
+    /// remove the directories a make that was stopped left named by nothing.
     pub(super) fn open_own_drives(&self, shelves: &dyn Shelves) {
-        let opened = self.recorded().map(|recorded| {
-            recorded.into_iter().map(|recorded| Ok(Open { store: self.open_own(shelves, &recorded.dir)?, recorded })).collect()
-        });
-        let opened: Result<Vec<Open>> = opened.and_then(|opened| opened);
+        let opened: Result<Vec<Open>> = {
+            let _changing = CHANGING.lock().unwrap();
+            self.recorded().and_then(|recorded| {
+                self.sweep_unrecorded(&recorded);
+                recorded
+                    .into_iter()
+                    .map(|recorded| {
+                        let store = self.open_own(shelves, &recorded)?;
+                        let store = self.bound(&recorded).map(|()| store);
+                        if let Err(why) = &store {
+                            tracing::warn!(user_id = self.user_id(), dir = %recorded.dir, "a drive of this device's own was not opened: {why}");
+                        }
+                        Ok(Open { store, recorded })
+                    })
+                    .collect()
+            })
+        };
         if let Err(why) = &opened {
             // A store with no keys is the locked state every restart begins in.
             if self.sealing_keys().is_some() {
@@ -131,35 +195,78 @@ impl UserStore {
         *self.own_drives.write().unwrap() = opened.map_err(|why| format!("{why:#}"));
     }
 
-    /// The store of the drive that rests in `dir`: the sealed stack `local` is,
-    /// over the shelf `shelves` opens, with no fetch beneath it. Refused where
-    /// that shelf does not rest in `dir` on this device.
-    fn open_own(&self, shelves: &dyn Shelves, dir: &str) -> Result<Arc<dyn SyncableStore>> {
+    /// Remove each directory under `drives/` that `recorded` does not name and
+    /// that holds no drive ([`holds_no_drive`]). One that holds anything else is
+    /// left. The caller holds [`CHANGING`], so no make is part way.
+    fn sweep_unrecorded(&self, recorded: &[Recorded]) {
+        let Ok(entries) = std::fs::read_dir(self.base_dir().join(DIR)) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let named = recorded.iter().any(|drive| entry.file_name() == drive.dir.as_str());
+            if named || !entry.file_type().is_ok_and(|kind| kind.is_dir()) || !holds_no_drive(&entry.path()).unwrap_or(false) {
+                continue;
+            }
+            if let Err(e) = std::fs::remove_dir_all(entry.path()) {
+                tracing::warn!(user_id = self.user_id(), "a directory no drive was made in could not be removed: {e}");
+            }
+        }
+    }
+
+    /// Whether what rests in `drive`'s directory is `drive`'s, or why its store
+    /// is not opened, in words for its person.
+    fn bound(&self, drive: &Recorded) -> Result<(), String> {
+        let path = self.base_dir().join(DIR).join(&drive.dir);
+        if !path.is_dir() {
+            return Err("this drive's folder is gone from this device, so nothing in the drive can be opened".into());
+        }
+        let not_its_own = || "what is in this drive's folder on this device is not this drive's, so it was not opened. Nothing in it was changed".to_owned();
+        let sealed = match std::fs::read(path.join(BOUND)) {
+            Ok(sealed) => sealed,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(not_its_own()),
+            Err(e) => return Err(format!("this drive's folder on this device could not be read: {e}")),
+        };
+        let (cek, _) = self.own_keys(&drive.id).map_err(|e| e.to_string())?;
+        crate::provider::open_envelope(&cek, BOUND_DOMAIN, &sealed).map(|_| ()).map_err(|_| not_its_own())
+    }
+
+    /// The content and path keys of the drive whose id is `id`, made from the
+    /// person's in this process and kept by its open store alone.
+    fn own_keys(&self, id: &str) -> Result<([u8; 32], [u8; 32])> {
+        let keys = self.person_keys()?;
+        let derived = |key| kotton_crypto::derive_own_drive_key(key, id);
+        Ok((derived(keys.cek), derived(keys.path_key)))
+    }
+
+    /// The store of `drive`: the sealed stack `local` is, under the drive's own
+    /// keys, over the shelf `shelves` opens, with no fetch beneath it. Refused
+    /// where that shelf does not rest in the drive's directory on this device.
+    fn open_own(&self, shelves: &dyn Shelves, drive: &Recorded) -> Result<Arc<dyn SyncableStore>> {
+        let dir = drive.dir.as_str();
         let path = self.base_dir().join(DIR).join(dir);
         let backing = shelves.backing(self.user_id(), dir, &path);
         if backing != crate::shelf::dir_backing(&path) {
             return Err(anyhow!("a drive of this device's own is kept on this device, and this node keeps its files elsewhere"));
         }
-        let keys = self.sealing_keys();
+        let (cek, path_key) = self.own_keys(&drive.id)?;
         Ok(crate::stack::build_sealed_store(
             crate::stack::ArcStore(shelves.open(self.user_id(), dir, &path)),
             &backing,
-            keys.map(|k| *k.cek),
-            keys.map(|k| *k.path_key),
+            Some(cek),
+            Some(path_key),
             self.ctx.log_identity(),
             kotton_wire::remote::KeyFormat::Blinded,
         ))
     }
 
-    fn own_drives_key(&self) -> Result<&[u8; 32]> {
+    fn person_keys(&self) -> Result<kotton_context::SealingKeys<'_>> {
         let keys = self.sealing_keys();
-        let keys = keys.ok_or_else(|| anyhow!("this node holds no keys for {}, so it has no drive of its own open for them", self.user_id()))?;
-        Ok(keys.cek)
+        keys.ok_or_else(|| anyhow!("this node holds no keys for {}, so it has no drive of its own open for them", self.user_id()))
     }
 
     /// The drives in the record: none where there is no record yet.
     fn recorded(&self) -> Result<Vec<Recorded>> {
-        let key = self.own_drives_key()?;
+        let key = self.person_keys()?.cek;
         let sealed = match std::fs::read(self.base_dir().join(RECORD)) {
             Ok(sealed) => sealed,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -177,9 +284,17 @@ impl UserStore {
     /// Seal the record and write it, so that a crash leaves the old or the new.
     fn record(&self, drives: Vec<Recorded>) -> Result<()> {
         let plain = serde_json::to_vec(&Record { version: VERSION, drives })?;
-        let sealed = crate::provider::seal_envelope(self.own_drives_key()?, DOMAIN, &plain)
+        let sealed = crate::provider::seal_envelope(self.person_keys()?.cek, DOMAIN, &plain)
             .map_err(|e| anyhow!("sealing the record of this device's own drives: {e}"))?;
         write_durably(&self.base_dir().join(RECORD), &sealed)
+    }
+
+    /// Write in `path`, where `drive`'s store is to rest, what says it is `drive`'s.
+    fn bind(&self, drive: &Recorded, path: &Path) -> Result<()> {
+        let (cek, _) = self.own_keys(&drive.id)?;
+        let sealed = crate::provider::seal_envelope(&cek, BOUND_DOMAIN, b"")
+            .map_err(|e| anyhow!("sealing what binds a drive's folder to it: {e}"))?;
+        write_durably(&path.join(BOUND), &sealed)
     }
 
     /// Make a drive of this device's own called `name`, empty: its store, and
@@ -195,16 +310,23 @@ impl UserStore {
         let mut drives = self.recorded()?;
         let made = u64::try_from(kotton_common::time::now_secs()).unwrap_or(0);
         let new = Recorded { id: new_root_id(), name, dir: new_root_id(), made };
-        let store = self.open_own(shelves, &new.dir)?;
-        let path = self.base_dir().join(DIR).join(&new.dir);
+        let store = self.open_own(shelves, &new)?;
+        // A handle kept past the person's removal makes nothing of theirs again.
+        if !self.base_dir().is_dir() {
+            return Err(anyhow!("{} is no longer on this device, so no drive was made", self.user_id()));
+        }
+        let all = self.base_dir().join(DIR);
+        let path = all.join(&new.dir);
         kotton_common::fs::create_dir_all_owner_only(&path).with_context(|| format!("making {path:?}"))?;
         drives.push(new.clone());
-        if let Err(e) = self.record(drives) {
-            // Named by no record, and empty.
-            let _ = std::fs::remove_dir(&path);
+        // On disk whole before the record that names it.
+        let made = self.bind(&new, &path).and_then(|()| sync_names_in(&all)).and_then(|()| self.record(drives));
+        if let Err(e) = made {
+            // Named by no record, and holding no file of the person's.
+            let _ = std::fs::remove_dir_all(&path);
             return Err(e);
         }
-        let opened = Open { store, recorded: new };
+        let opened = Open { store: Ok(store), recorded: new };
         let said = opened.said();
         open.push(opened);
         Ok(said)
@@ -218,12 +340,14 @@ impl UserStore {
         Ok(held.as_ref().map_err(|why| anyhow!("{why}"))?.iter().map(Open::said).collect())
     }
 
-    /// The tree of the drive of this device's own whose id is `id`.
+    /// The tree of the drive of this device's own whose id is `id`. Refused,
+    /// with why, where that drive's store was not opened.
     pub fn own_drive(&self, id: &str) -> Result<PersonTree<'_>> {
         let held = self.own_drives.read().unwrap();
         let open = held.as_ref().map_err(|why| anyhow!("{why}"))?;
         let drive = open.iter().find(|drive| drive.recorded.id == id).ok_or_else(no_such_drive)?;
-        Ok(PersonTree::own(self, Arc::clone(&drive.store)))
+        let store = drive.store.as_ref().map_err(|why| anyhow!("{why}"))?;
+        Ok(PersonTree::own(self, Arc::clone(store)))
     }
 
     /// Call the drive of this device's own whose id is `id` by `name` from now
@@ -240,6 +364,73 @@ impl UserStore {
         open.recorded.name = name;
         Ok(())
     }
+
+    /// The upkeep of each drive of this device's own at `now`, seconds since the
+    /// Unix epoch: what is loose is packed, what [`Self::let_go_in_own_drives`]
+    /// lets go of goes, its history past [`DEFAULT_KEEP_FULL_SECS`] is made one
+    /// snapshot, and its packs are compacted: the passes `data` is given, in
+    /// their order, and none that carries anything. Compaction follows a pass
+    /// that packed something or made a snapshot, so a drive nobody has written
+    /// in is written to by none of this.
+    ///
+    /// Each step of each drive is done as far as it can be and logged where it
+    /// is not, so one drive's failure leaves the others' upkeep done.
+    pub async fn maintain_own_drives(&self, now: u64) {
+        for (dir, store) in self.own_stores() {
+            // `pack_mount` and `compact_mount` say what they did.
+            let packed = self.logged(&dir, "packing", crate::runtime::pack_mount(&*store, &dir).await).flatten();
+            self.let_go_in(&dir, &*store, now).await;
+            // No row: a drive of the device's own carries no record.
+            let history = store.snapshot(DEFAULT_KEEP_FULL_SECS, &[]).await;
+            let history = self.logged(&dir, "the snapshot of its history", history).flatten();
+            if packed.is_some_and(|s| s.files_packed > 0) || history.is_some_and(|s| s.segments_subsumed > 0) {
+                self.logged(&dir, "compaction", crate::runtime::compact_mount(&*store, &dir).await);
+            }
+        }
+    }
+
+    /// Let go of the deleted files each drive of this device's own has kept for
+    /// [`DELETED_KEPT_SECS`] at `now`, and remove the bytes of every file let go
+    /// of: the part of [`Self::maintain_own_drives`] that is not left to a quiet
+    /// hour.
+    pub async fn let_go_in_own_drives(&self, now: u64) {
+        for (dir, store) in self.own_stores() {
+            self.let_go_in(&dir, &*store, now).await;
+        }
+    }
+
+    async fn let_go_in(&self, dir: &str, store: &dyn SyncableStore, now: u64) {
+        let expired = self.logged(dir, "expiry of deleted files", store.expire_deleted(DELETED_KEPT_SECS, now).await);
+        let removed = self.logged(dir, "removing the bytes of deleted files", store.remove_owed().await);
+        if expired.is_some_and(|n| n > 0) || removed.is_some_and(|n| n > 0) {
+            tracing::info!(user_id = self.user_id(), %dir, expired, removed, "a drive of this device's own let go of deleted files");
+        }
+    }
+
+    /// What `done` answers, where `step` in the drive at `dir` was done. The log
+    /// names a drive by its directory, never by its id or its name.
+    fn logged<T, E: std::fmt::Display>(&self, dir: &str, step: &str, done: Result<T, E>) -> Option<T> {
+        done.inspect_err(|e| {
+            tracing::warn!(user_id = self.user_id(), %dir, "{step} in a drive of this device's own failed: {e:#}");
+        })
+        .ok()
+    }
+
+    /// The open drives' stores by directory, for their upkeep: none where this
+    /// handle opened none, and not one whose directory has gone since.
+    fn own_stores(&self) -> Vec<(String, Arc<dyn SyncableStore>)> {
+        let held = self.own_drives.read().unwrap();
+        let open = held.as_deref().unwrap_or_default().iter();
+        open.filter_map(|drive| Some((drive.recorded.dir.clone(), Arc::clone(drive.store.as_ref().ok()?))))
+            .filter(|(dir, _)| {
+                let there = self.base_dir().join(DIR).join(dir).is_dir();
+                if !there {
+                    tracing::warn!(user_id = self.user_id(), %dir, "the folder of a drive of this device's own is gone, so it has no upkeep");
+                }
+                there
+            })
+            .collect()
+    }
 }
 
 fn no_such_drive() -> anyhow::Error {
@@ -255,7 +446,6 @@ mod tests {
     use kotton_wire::ipc::SyncDirection;
     use kotton_wire::remote::{KeyFormat, RemoteBackend, RemoteConfig};
     use std::collections::BTreeMap;
-    use std::path::Path;
 
     const SHELVES: crate::LocalShelves<kotton_fs::OsFilesystem> = crate::LocalShelves(kotton_fs::OsFilesystem);
 
@@ -460,7 +650,8 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let store = made(temp.path());
         let ids = ["Desk", "Desk"].map(|name| store.make_own_drive(name, &SHELVES).unwrap().id);
-        let dirs: Vec<String> = everything(&temp.path().join(DIR)).into_keys().collect();
+        let all = everything(&temp.path().join(DIR)).into_iter();
+        let dirs: Vec<String> = all.filter(|(_, bytes)| bytes.is_none()).map(|(dir, _)| dir).collect();
         assert_eq!(dirs.len(), 2);
         assert!(ids[0] != ids[1] && ids.iter().all(|id| id.len() == 32 && !dirs.contains(id)), "{ids:?} {dirs:?}");
         #[cfg(unix)]
@@ -656,6 +847,211 @@ mod tests {
         assert!(again.make_own_drive("Shed", &SHELVES).is_err());
         assert_eq!(std::fs::read(&record).unwrap(), bytes);
         assert_eq!(again.read_file("/a.md").await.unwrap(), b"alpha");
+    }
+
+    /// What packing leaves loose in a drive: every file there of the person's.
+    fn loose(at: &Path) -> usize {
+        everything(at).into_iter().filter(|(path, bytes)| bytes.is_some() && !path.starts_with('_')).count()
+    }
+
+    fn dir_of(store: &UserStore, id: &str) -> std::path::PathBuf {
+        let recorded = store.recorded().unwrap().into_iter().find(|drive| drive.id == id).unwrap();
+        store.base_dir().join(DIR).join(recorded.dir)
+    }
+
+    /// **A store opens as the drive it was made for and as no other**: two
+    /// drives' directories exchanged, packed or loose, are each refused in plain
+    /// words and left as they were, while a third drive and `data` open; put
+    /// back, each opens again.
+    #[tokio::test]
+    async fn two_drives_directories_exchanged_are_refused() {
+        for packed in [true, false] {
+            let temp = tempfile::tempdir().unwrap();
+            let store = made(temp.path());
+            let [desk, shed, attic] = ["Desk", "Shed", "Attic"].map(|name| store.make_own_drive(name, &SHELVES).unwrap().id);
+            for id in [&desk, &shed, &attic] {
+                let tree = store.own_drive(id).unwrap();
+                tree.write_file("/a.md", id.as_bytes()).await.unwrap();
+                if packed {
+                    pack(&tree).await;
+                }
+            }
+            let (one, other, aside) = (dir_of(&store, &desk), dir_of(&store, &shed), temp.path().join("aside"));
+            drop(store);
+            let exchange = || {
+                for (from, to) in [(&one, &aside), (&other, &one), (&aside, &other)] {
+                    std::fs::rename(from, to).unwrap();
+                }
+            };
+            exchange();
+            let before = everything(temp.path());
+
+            let again = load(temp.path(), keys()).await.unwrap();
+            assert_eq!(again.own_drives().unwrap().len(), 3, "a drive that was not opened is not told of");
+            for id in [&desk, &shed] {
+                let refused = again.own_drive(id).err().expect("a drive opened on another's files").to_string();
+                assert!(refused.contains("is not this drive's, so it was not opened"), "{refused}");
+            }
+            again.maintain_own_drives(0).await;
+            assert_eq!(again.own_drive(&attic).unwrap().read_file("/a.md").await.unwrap(), attic.as_bytes());
+            let of = |all: BTreeMap<String, Option<Vec<u8>>>, dir: &Path| -> Vec<_> {
+                all.into_iter().filter(|(path, _)| temp.path().join(path).starts_with(dir)).collect()
+            };
+            for dir in [&one, &other] {
+                assert!(of(everything(temp.path()), dir) == of(before.clone(), dir), "a drive that was refused was changed");
+            }
+
+            exchange();
+            let back = load(temp.path(), keys()).await.unwrap();
+            assert_eq!(back.own_drive(&desk).unwrap().read_file("/a.md").await.unwrap(), desk.as_bytes());
+        }
+    }
+
+    /// **Nor as the tree in `data`, nor `data` as it**: of a drive's files resting
+    /// where `data`'s do none is listed or read, packed or loose, and `data`'s
+    /// files resting where a drive's do are refused.
+    #[tokio::test]
+    async fn a_drives_tree_in_data_does_not_open_as_data() {
+        for packed in [true, false] {
+            let temp = tempfile::tempdir().unwrap();
+            let store = made(temp.path());
+            store.write_file("/data.md", b"of data").await.unwrap();
+            let id = store.make_own_drive("Desk", &SHELVES).unwrap().id;
+            let tree = store.own_drive(&id).unwrap();
+            tree.write_file("/a.md", b"alpha").await.unwrap();
+            if packed {
+                pack(&tree).await;
+                pack(&store.tree_in_data()).await;
+            }
+            let (dir, data, aside) = (dir_of(&store, &id), temp.path().join("data"), temp.path().join("aside"));
+            drop(store);
+            for (from, to) in [(&dir, &aside), (&data, &dir), (&aside, &data)] {
+                std::fs::rename(from, to).unwrap();
+            }
+
+            let again = load(temp.path(), keys()).await.unwrap();
+            assert!(again.read_file("/a.md").await.is_err(), "packed {packed}: `data` read a drive's file");
+            // Packed, `data` is refused whole; loose, no name of the drive's is one of its.
+            let listed = again.list_children("/").await;
+            assert!(if packed { listed.is_err() } else { listed.unwrap().is_empty() }, "packed {packed}: a drive's tree listed as `data`");
+            assert!(again.own_drive(&id).is_err(), "packed {packed}: `data` opened as a drive");
+        }
+    }
+
+    /// **A directory a stopped make left is removed at the next open**: one with
+    /// nothing in it, and one with what binds it alone. One that holds anything
+    /// else is left, as is every recorded drive's.
+    #[tokio::test]
+    async fn a_directory_no_record_names_is_swept_where_it_holds_no_drive() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = made(temp.path());
+        let desk = store.make_own_drive("Desk", &SHELVES).unwrap().id;
+        let kept = dir_of(&store, &desk);
+        drop(store);
+        let at = |name: &str| temp.path().join(DIR).join(name);
+        for name in ["empty", "bound", "half", "holds"] {
+            std::fs::create_dir(at(name)).unwrap();
+        }
+        std::fs::write(at("bound").join(BOUND), b"sealed").unwrap();
+        std::fs::write(at("half").join(format!(".{BOUND}.0f.tmp")), b"sea").unwrap();
+        std::fs::write(at("holds").join("a"), b"sealed").unwrap();
+
+        // Without the keys the record does not read, so nothing is judged.
+        load(temp.path(), UserKeys::keyless()).await.unwrap();
+        assert!(at("empty").exists());
+        let again = load(temp.path(), keys()).await.unwrap();
+        for swept in ["empty", "bound", "half"] {
+            assert!(!at(swept).exists(), "{swept}");
+        }
+        assert!(at("holds").join("a").exists() && kept.exists());
+        again.own_drive(&desk).unwrap().write_file("/a.md", b"alpha").await.unwrap();
+    }
+
+    /// **A recorded drive whose directory is lost is refused, and is that
+    /// drive's loss alone**: lost while open or before the open, no verb answers
+    /// it as empty nor makes it again, and the others are kept up.
+    #[tokio::test]
+    async fn a_lost_drive_is_refused_and_the_others_are_kept_up() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = made(temp.path());
+        let [desk, shed] = ["Desk", "Shed"].map(|name| store.make_own_drive(name, &SHELVES).unwrap().id);
+        let (gone, stands) = (dir_of(&store, &desk), dir_of(&store, &shed));
+        std::fs::remove_dir_all(&gone).unwrap();
+
+        let tree = store.own_drive(&desk).unwrap();
+        assert!(tree.list_children("/").await.is_err() && tree.write_file("/a.md", b"alpha").await.is_err());
+        store.own_drive(&shed).unwrap().write_file("/a.md", b"alpha").await.unwrap();
+        store.maintain_own_drives(0).await;
+        assert_eq!(loose(&stands), 0, "a lost drive stopped the others' upkeep");
+
+        let again = load(temp.path(), keys()).await.unwrap();
+        let refused = again.own_drive(&desk).err().unwrap().to_string();
+        assert!(refused.contains("gone from this device"), "{refused}");
+        again.own_drive(&shed).unwrap().write_file("/b.md", b"bravo").await.unwrap();
+        again.maintain_own_drives(0).await;
+        assert_eq!(loose(&stands), 0);
+        assert!(!gone.exists(), "a lost drive was made again");
+    }
+
+    /// **Upkeep packs each drive and lets go of its deleted files at their
+    /// term**, and not a second before, their bytes with them: for a person with
+    /// no storage, and with sync off.
+    #[tokio::test]
+    async fn maintenance_lets_go_of_an_own_drives_deleted_files_at_their_term() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = made(temp.path());
+        store.config.write().unwrap().sync_enabled = false;
+        assert!(store.enrolled_targets().is_empty() && store.list_remotes().len() == 1, "the premise: no storage");
+        let ids = ["Desk", "Shed"].map(|name| store.make_own_drive(name, &SHELVES).unwrap().id);
+        let content = |id: &str| everything(&dir_of(&store, id)).into_keys().filter(|p| crate::packed::is_content_pack(p)).count();
+        let mut expires = 0;
+        for id in &ids {
+            let tree = store.own_drive(id).unwrap();
+            tree.write_file("/deleted.md", &[7; 100_000]).await.unwrap();
+            tree.delete_file("/deleted.md").await.unwrap();
+            tree.write_file("/kept.md", b"kept").await.unwrap();
+            expires = expires.max(tree.deleted_files().await.unwrap()[0].expires);
+        }
+
+        store.maintain_own_drives(expires - 10).await;
+        for id in &ids {
+            assert_eq!(loose(&dir_of(&store, id)), 0, "it was not packed");
+            assert_eq!(deleted(&store.own_drive(id).unwrap()).await.len(), 1, "let go of before its term");
+        }
+        let with_it = content(&ids[0]);
+        store.maintain_own_drives(expires).await;
+        for id in &ids {
+            let tree = store.own_drive(id).unwrap();
+            assert!(deleted(&tree).await.is_empty(), "still kept past its term");
+            assert_eq!(tree.read_file("/kept.md").await.unwrap(), b"kept");
+            assert!(content(id) < with_it, "its bytes are still here");
+        }
+    }
+
+    /// Upkeep of a drive nobody has written in since the last writes nothing.
+    #[tokio::test]
+    async fn upkeep_of_an_unchanged_drive_writes_nothing() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = made(temp.path());
+        let id = store.make_own_drive("Desk", &SHELVES).unwrap().id;
+        store.own_drive(&id).unwrap().write_file("/a.md", b"alpha").await.unwrap();
+        store.maintain_own_drives(0).await;
+        let kept = everything(&dir_of(&store, &id));
+        assert!(kept.keys().any(|path| crate::packed::is_content_pack(path)), "the premise: it is packed");
+        store.maintain_own_drives(0).await;
+        assert!(everything(&dir_of(&store, &id)) == kept, "upkeep wrote in a drive nothing had changed in");
+    }
+
+    /// A handle kept past the person's removal makes no drive and no directory
+    /// of theirs again.
+    #[test]
+    fn a_removed_persons_handle_makes_no_drive() {
+        let temp = tempfile::tempdir().unwrap();
+        let theirs = temp.path().join("alice");
+        let store = made(&theirs);
+        std::fs::remove_dir_all(&theirs).unwrap();
+        assert!(store.make_own_drive("Desk", &SHELVES).unwrap_err().to_string().contains("no longer on this device"));
+        assert!(!theirs.exists());
     }
 
     /// Shelves that rest each mount under a prefix of its own and pass over the
