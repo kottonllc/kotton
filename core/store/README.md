@@ -82,9 +82,12 @@ What that rests on, and where it ends:
 - **Windows, and a file system with no sync of a directory.** The copy is synced before the
   rename there too, so an object is whole or as it was; the rename and a delete last from when the
   file system next writes its own journal, and a loss of power before then may undo them, a put
-  that has returned among them. A file system that cannot sync a file refuses the put.
-- **The root's own name** is on the disk when whoever made the root has put it there; a put syncs
-  up to the root and not above it.
+  that has returned among them. So the two sentences above are not held there: after power is
+  lost such a store may open on neither generation, and a loose original that a pass has packed
+  may come back. A file system that cannot sync a file refuses the put.
+- **The root's own name** is not synced by anything here: whoever makes a shelf's root makes it
+  and does not sync the directory that names it, and a put syncs up to the root and not above
+  it. A root made just before power is lost may be gone, with everything put in it.
 - **A put costs one file sync and one directory sync**, and a delete one directory sync.
 
 An S3-compatible shelf answers for what it has accepted.
