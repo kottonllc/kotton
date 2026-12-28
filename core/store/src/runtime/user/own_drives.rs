@@ -408,10 +408,17 @@ impl UserStore {
     }
 
     /// What `done` answers, where `step` in the drive at `dir` was done. The log
-    /// names a drive by its directory, never by its id or its name.
-    fn logged<T, E: std::fmt::Display>(&self, dir: &str, step: &str, done: Result<T, E>) -> Option<T> {
-        done.inspect_err(|e| {
-            tracing::warn!(user_id = self.user_id(), %dir, "{step} in a drive of this device's own failed: {e:#}");
+    /// names a drive by its directory, never by its id or its name, and says of
+    /// a failure what [`failure_in_a_log`](crate::runtime::failure_in_a_log) does.
+    fn logged<T, E: Into<anyhow::Error>>(&self, dir: &str, step: &str, done: Result<T, E>) -> Option<T> {
+        done.map_err(|e| match crate::runtime::failure_in_a_log(&e.into(), self.base_dir()) {
+            Some(why) => {
+                tracing::warn!(user_id = self.user_id(), %dir, "{step} in a drive of this device's own failed: {why}")
+            }
+            None => tracing::debug!(
+                user_id = self.user_id(), %dir,
+                "{step} in a drive of this device's own stepped aside for a write in progress; the next pass runs it"
+            ),
         })
         .ok()
     }

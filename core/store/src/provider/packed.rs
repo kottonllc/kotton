@@ -1676,6 +1676,8 @@ impl<S: LooseObjectSource + 'static> PackedObjectStorage<S> {
     /// the freshly written packs are merely unreferenced, and the next pass
     /// sweeps them. Between 3 and 4 both copies exist and every read resolves
     /// through the committed manifest. Re-running converges either way.
+    /// (A crash of this process. What a loss of power leaves is the shelf's:
+    /// this crate's README, "When a pass is cut off".)
     ///
     /// This is the **only** operation in the pack layer that deletes user data.
     /// A liveness miscalculation loses it permanently, and git, restic and borg
@@ -1703,7 +1705,7 @@ impl<S: LooseObjectSource + 'static> PackedObjectStorage<S> {
     /// shelf once, and no content pack; a reconcile works from that same read.
     async fn run_compaction_pass(&self) -> ObjectStorageResult<CompactSummary> {
         let Ok(_alone) = self.sweep_lock.try_write() else {
-            return Err(ObjectStorageError::BackendError(
+            return Err(ObjectStorageError::WriteInProgress(
                 "compaction not run: a write on this backing has packs on the shelf no commit names yet; \
                  nothing was swept, and the next pass runs once it has committed"
                     .into(),
@@ -2007,11 +2009,11 @@ impl<S: LooseObjectSource + 'static> PackedObjectStorage<S> {
         // The liveness check against the failure mode that matters here.
         // If any surviving reference still points into a doomed pack, the
         // salvage was incomplete and the pass must not proceed.
-        for (path, entry) in &new_manifest.files {
+        for entry in new_manifest.files.values() {
             for r in &entry.chunks {
                 if to_retire.contains(&r.pack_id) {
                     return Err(ObjectStorageError::BackendError(format!(
-                        "compaction refused: {path} still references pack {} slated for \
+                        "compaction refused: a file still references pack {} slated for \
                          retirement; no pack retired",
                         r.pack_id
                     )));
@@ -2027,11 +2029,11 @@ impl<S: LooseObjectSource + 'static> PackedObjectStorage<S> {
                 )));
             }
         }
-        for (path, entries) in &new_manifest.versions {
+        for entries in new_manifest.versions.values() {
             for r in entries.iter().flat_map(|e| &e.chunks) {
                 if to_retire.contains(&r.pack_id) {
                     return Err(ObjectStorageError::BackendError(format!(
-                        "compaction refused: a kept version of {path} still references pack \
+                        "compaction refused: a kept version of a file still references pack \
                          {} slated for retirement; no pack retired",
                         r.pack_id
                     )));
@@ -2039,11 +2041,11 @@ impl<S: LooseObjectSource + 'static> PackedObjectStorage<S> {
             }
         }
 
-        for (path, kept) in &new_manifest.deleted {
+        for kept in new_manifest.deleted.values() {
             for r in kept.iter().flat_map(|d| &d.entry.chunks) {
                 if to_retire.contains(&r.pack_id) {
                     return Err(ObjectStorageError::BackendError(format!(
-                        "compaction refused: a deleted file kept from {path} still references \
+                        "compaction refused: a deleted file still kept references \
                          pack {} slated for retirement; no pack retired",
                         r.pack_id
                     )));
@@ -2082,8 +2084,12 @@ impl<S: LooseObjectSource + 'static> PackedObjectStorage<S> {
         let committed_key = commit_on_base(&*self.inner, &self.k_pack, &self.commit_lock, base_gen, manifest_ref)
             .await?
             .map_err(|moved| moved.refused("compaction", "no pack retired"))?;
+        // The state is this one from the superblock's write on, whatever
+        // becomes of the deletes below: one that fails ends the pass, and
+        // what it left the next pass sweeps.
+        cache_state(&self.manifest_cache, Some((generation, Arc::new(new_manifest))));
 
-        // 4. Durable; now — and only now — reclaim: what is dead to the base
+        // 4. Committed; now — and only now — reclaim: what is dead to the base
         //    and named by no generation this pass keeps. The packs salvaged
         //    out of, and the pack that held the base's manifest, are the
         //    base's, and the base is the fallback the commit just made stands
@@ -2097,8 +2103,6 @@ impl<S: LooseObjectSource + 'static> PackedObjectStorage<S> {
         if let Err(e) = retire_superseded(&*self.inner, &self.k_pack, &self.known, &committed_key, &reading).await {
             tracing::warn!(error = %e, "old superblock retirement failed; harmless, retried next pass");
         }
-
-        cache_state(&self.manifest_cache, Some((generation, Arc::new(new_manifest))));
 
         Ok(CompactSummary {
             packs_rewritten,
@@ -8926,6 +8930,107 @@ mod tests {
         assert!(matches!(again.get(Path::new("notes/b.md")).await, Err(ObjectStorageError::NotFound(_))));
     }
 
+    /// Every object at rest in `backing`, as it rests.
+    async fn at_rest(backing: &MemoryObjectStorage) -> BTreeMap<String, Vec<u8>> {
+        let (mut held, mut dirs) = (BTreeMap::new(), vec![String::new()]);
+        while let Some(dir) = dirs.pop() {
+            for m in backing.list(Path::new(&dir)).await.unwrap() {
+                if m.is_dir {
+                    dirs.push(m.key);
+                } else {
+                    let bytes = backing.get(Path::new(&m.key)).await.unwrap();
+                    held.insert(m.key, bytes.to_vec());
+                }
+            }
+        }
+        held
+    }
+
+    /// **Compaction stopped after any of its writes leaves every file whole**
+    /// (kotton #1209).
+    ///
+    /// One shelf is compacted without a stop, and what changed on it is each
+    /// pack put, the superblock put, and each pack and superblock deleted. Then
+    /// the same shelf is compacted once for each of those writes, with only the
+    /// writes before it let through. Every file reads whole, through the store
+    /// the pass ran in and through one opened anew, before the next pass and
+    /// after it. A pass whose superblock landed has moved the store it ran in
+    /// to that generation, though a delete after it failed.
+    #[tokio::test]
+    async fn compaction_stopped_after_any_of_its_writes_leaves_every_file_whole() {
+        let (built, shelf) = store_with_backing();
+        let kept: Vec<(String, Vec<u8>)> =
+            (0u8..3).map(|i| (format!("notes/{i}.bin"), noise(200 * 1024, i.into()).to_vec())).collect();
+        // One pack each, all sparse, and a packed file deleted since.
+        for (key, bytes) in &kept {
+            built.put(Path::new(key), bytes).await.unwrap();
+            built.pack_loose().await.unwrap();
+        }
+        built.put(Path::new("gone.bin"), b"deleted before the pass").await.unwrap();
+        built.pack_loose().await.unwrap();
+        built.delete(Path::new("gone.bin")).await.unwrap();
+        let base = built.pack_loose().await.unwrap().unwrap().generation.unwrap();
+        let before = at_rest(&shelf).await;
+        drop((built, shelf));
+
+        async fn all_whole<S: LooseObjectSource + 'static>(s: &PackedObjectStorage<S>, kept: &[(String, Vec<u8>)], at: &str) {
+            for (key, bytes) in kept {
+                let read = s.get(Path::new(key)).await.unwrap_or_else(|e| panic!("{at}: {key}: {e}"));
+                assert!(read.as_ref() == &bytes[..], "{at}: {key} is not what was written");
+            }
+            assert!(matches!(s.get(Path::new("gone.bin")).await, Err(ObjectStorageError::NotFound(_))), "{at}");
+        }
+        let on_a_copy = || async {
+            let backing = StoppingStore::default();
+            for (key, bytes) in &before {
+                backing.objects.put(Path::new(key), bytes).await.unwrap();
+            }
+            let s = PackedObjectStorage::new(sealed_over(backing.clone(), CEK), derive_pack_key(&CEK));
+            (s, backing)
+        };
+        let changed = |after: &BTreeMap<String, Vec<u8>>| {
+            let put = after.iter().filter(|(k, v)| before.get(*k) != Some(*v)).count();
+            let deleted = before.keys().filter(|k| !after.contains_key(*k)).count();
+            (put, deleted)
+        };
+
+        let (s, backing) = on_a_copy().await;
+        let summary = s.compact().await.unwrap().unwrap();
+        assert!(summary.packs_rewritten >= 2 && summary.packs_retired >= 1, "{summary:?}");
+        let (puts, deletes) = changed(&at_rest(&backing.objects).await);
+        assert_eq!(puts, summary.packs_written + 1, "the packs and the superblock");
+        assert!(deletes > summary.packs_retired, "no superblock was retired: {deletes}, {summary:?}");
+
+        for writes in 0..puts + deletes {
+            let at = format!("stopped after {writes} of {puts} puts and {deletes} deletes");
+            let (s, backing) = on_a_copy().await;
+            // A state read before the pass, as a store in use has.
+            all_whole(&s, &kept, &at).await;
+            backing.stop.after(writes);
+            let stopped = s.compact().await;
+            backing.stop.resume();
+            let (put, deleted) = changed(&at_rest(&backing.objects).await);
+            assert_eq!(put + deleted, writes, "{at}: {put} put and {deleted} deleted");
+            // Every pack is swept before a superblock is retired, and a
+            // superblock that stays is no failure of the pass.
+            assert_eq!(stopped.is_err(), writes < puts + summary.packs_retired, "{at}: {stopped:?}");
+
+            let committed = if writes < puts { base } else { base + 1 };
+            let held = match &*s.manifest_cache.lock().unwrap() {
+                CacheState::Loaded(Some((generation, _))) => *generation,
+                _ => panic!("{at}: the store holds no state"),
+            };
+            assert_eq!(held, committed, "{at}: the store is not at the generation on the shelf");
+            all_whole(&s, &kept, &at).await;
+
+            let again = PackedObjectStorage::new(sealed_over(backing.clone(), CEK), derive_pack_key(&CEK));
+            all_whole(&again, &kept, &format!("{at}, opened anew")).await;
+            again.compact().await.unwrap_or_else(|e| panic!("{at}: the next pass: {e}"));
+            all_whole(&again, &kept, &format!("{at}, after the next pass")).await;
+            all_whole(&s, &kept, &format!("{at}, after another store's pass")).await;
+        }
+    }
+
     #[tokio::test]
     async fn compaction_sweeps_crash_orphaned_packs() {
         let s = store();
@@ -14293,7 +14398,10 @@ mod tests {
         let shelf = backing.list(Path::new("")).await.unwrap().len();
         for (which, store) in [("this store", &first), ("another store over the backing", &second)] {
             let refused = store.compact().await;
-            assert!(refused.is_err(), "compaction through {which} ran beside the stream: {refused:?}");
+            assert!(
+                matches!(refused, Err(ObjectStorageError::WriteInProgress(_))),
+                "compaction through {which} did not step aside for the stream: {refused:?}"
+            );
         }
         assert_eq!(backing.list(Path::new("")).await.unwrap().len(), shelf, "a refused compaction swept or wrote");
 

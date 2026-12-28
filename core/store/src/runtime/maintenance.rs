@@ -6,7 +6,23 @@
 //! one mount should not be able to reach a second user's.
 
 use anyhow::{Context, Result};
-use kotton_sys::store::{CompactSummary, PackSummary, ScanRecovery, SyncableStore};
+use kotton_sys::store::{CompactSummary, ObjectStorageError, PackSummary, ScanRecovery, SyncableStore};
+use std::path::Path;
+
+/// What a log says of a pass that did not run to its end: every cause of
+/// `error`, outermost first, or `None` where the pass only stepped aside for a
+/// write in progress, which is no failure and which the next pass makes good.
+///
+/// `base_dir` is where the person's stores rest on this device
+/// ([`UserStore::base_dir`](crate::runtime::user::UserStore::base_dir)). A
+/// shelf's own errors name it, so it is taken out here: the line then names a
+/// shelf's object by its key, and never where this computer keeps it.
+pub fn failure_in_a_log(error: &anyhow::Error, base_dir: &Path) -> Option<String> {
+    if let Some(ObjectStorageError::WriteInProgress(_)) = error.downcast_ref() {
+        return None;
+    }
+    Some(format!("{error:#}").replace(&*base_dir.to_string_lossy(), "(the store)"))
+}
 
 /// Run one packing pass on a mount: fold loose objects into packs.
 ///
