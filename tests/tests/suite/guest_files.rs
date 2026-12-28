@@ -928,8 +928,8 @@ async fn an_edit_outside_of_a_file_changed_meanwhile_is_kept_beside_it() {
 }
 
 /// **A grant taken back, an uninstall and a lock each end what the app has open outside**, and its copy
-/// is gone when each answers. The first two bring the last save
-/// back, beside a file that was changed in Kotton meanwhile.
+/// is gone when each answers, with the last save brought back, beside a file that was changed in Kotton
+/// meanwhile.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn what_takes_the_app_or_the_person_away_removes_the_copy() {
     for ends in ["revoke", "uninstall", "lock"] {
@@ -960,8 +960,52 @@ async fn what_takes_the_app_or_the_person_away_removes_the_copy() {
                 asking.holds(&name, b"from the phone").await;
                 asking.holds(&beside(&name), b"the last save").await;
             }
-            _ => {}
+            _ => {
+                asking.env.client.unlock_with_pin(USER, TEST_PASSPHRASE).await.expect("they unlock");
+                asking.holds(&name, b"the last save").await;
+            }
         }
+    }
+}
+
+/// **A save made one second before a lock is in Kotton after the lock**, and so is one made a second
+/// before the keys' time runs out, and one made a second before a quit. Each is long before a save comes
+/// back by itself, and each leaves no copy.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_save_made_one_second_before_a_lock_is_in_kotton_after_it() {
+    for ends in ["lock", "time", "quit"] {
+        let name = format!("{GRANTED}/{NOTE}");
+        let mut asking = asking_outside(&name).await;
+        asking.reported().await;
+        let copy = asking.opens_outside(&name, OutsideAnswer::Started).await;
+        asking.outside(|file| file["state"] == "OutsideState::Open").await;
+        // Read through what was opened before the end, so that a quit has something to be read by.
+        let store = asking.env.users.get(USER).expect("they are resident");
+        std::fs::write(&copy, "the last save").unwrap();
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        match ends {
+            "lock" => {
+                asking.env.client.lock_custody(USER).await.expect("they lock");
+                assert!(!copy.exists(), "it answered with the copy there");
+            }
+            "time" => {
+                let now = kotton_common::time::now_secs();
+                assert!(asking.env.runtime.custody().set_open_until(USER, now - 1));
+                asking.env.daemon.close_expired_custody(now).await;
+                is_gone(&copy).await;
+            }
+            _ => {
+                asking.env.daemon.shutdown().await;
+                assert!(!copy.exists(), "it quit with the copy there");
+                assert_eq!(store.read_file(&format!("/{name}")).await.expect("it reads"), b"the last save", "{ends}");
+                continue;
+            }
+        }
+        drop(store);
+        assert!(asking.env.client.read_file(USER, &format!("/{name}")).await.is_err(), "{ends}: it reads with the keys closed");
+        asking.env.client.unlock_with_pin(USER, TEST_PASSPHRASE).await.expect("they unlock");
+        let own = asking.env.client.read_file(USER, &format!("/{name}")).await.expect("the person's own read");
+        assert_eq!(own, b"the last save", "{ends}");
     }
 }
 

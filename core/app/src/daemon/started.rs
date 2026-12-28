@@ -206,14 +206,29 @@ impl LiveInstances {
         self.outside.sweep_until_clear().await
     }
 
-    /// End every file `person` has open outside, with nothing more brought back. Their keys are closed
+    /// Look once more at every file `person` has open outside, and bring back each save that has
+    /// finished. Their keys are there still, and are closed after this. It returns within two seconds,
+    /// however many files there are and whatever a program does.
+    pub async fn look_once_more_outside_of(&self, person: &str) {
+        self.outside.look_once_more(|whose, _| whose == person).await
+    }
+
+    /// [`Self::look_once_more_outside_of`] everyone, within the same two seconds in all, for the daemon's
+    /// own end.
+    pub async fn look_once_more_outside(&self) {
+        self.outside.look_once_more(|_, _| true).await
+    }
+
+    /// End every file `person` has open outside, with nothing more brought back: what was saved before
+    /// is looked for ahead of this ([`Self::look_once_more_outside_of`]). Their keys are closed
     /// before this, so that none is opened after. The copy of each is removed when this returns, or a
     /// program holds it and its removal is tried again.
     pub async fn end_outside_of(&self, person: &str) {
         self.outside.end(|whose, _| whose == person).await
     }
 
-    /// End every file open outside, for the daemon's own end. None is opened after.
+    /// End every file open outside, for the daemon's own end, with nothing more brought back
+    /// ([`Self::look_once_more_outside`] is before it). None is opened after.
     pub async fn end_all_outside(&self) {
         self.outside.end_all().await
     }

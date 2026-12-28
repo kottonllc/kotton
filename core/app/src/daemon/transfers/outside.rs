@@ -15,9 +15,10 @@
 //!    has other content, the save is put beside it under a name nothing has, and where it is gone, in its
 //!    place. The later ones go over what was put there.
 //! 4. The open ends when the app says that the person is done or a grant of the app is taken back, and
-//!    then the last save is brought back first ([`Opens::take_back`]); or at a lock and at a quit, and
-//!    then nothing is ([`Opens::end`]). The copy is removed either way, and tried again where a program
-//!    holds it.
+//!    then the last save is brought back first ([`Opens::take_back`]); or at a lock and at a quit. While
+//!    the person's keys are still there each copy is then looked at once more, within a bound
+//!    ([`Opens::look_once_more`]), and after that nothing is brought back ([`Opens::end`]). The copy is
+//!    removed either way, and tried again where a program holds it.
 //!
 //! An open does not end with the app's window. It is kept with every other of the daemon's
 //! ([`Opens`]), by whose it is, which app asked, the mount and the path.
@@ -52,6 +53,7 @@ const NOT_ON_THIS_DEVICE: &str = "This file is not kept on this device, so Kotto
 const TOO_LARGE: &str = "This file is too large for Kotton to open in another program. Export it instead.";
 const NOT_WRITTEN: &str = "Kotton could not write a copy of this file on the computer, so it was not opened.";
 const STOPPED: &str = "Kotton stopped opening this file.";
+const NOT_STARTED: &str = "Kotton could not start a program for this file, so it was not opened.";
 const NOT_BROUGHT_BACK: &str = "A save of this file could not be brought back. Save it again, or save a copy somewhere else.";
 const TOO_LARGE_TO_BRING_BACK: &str = "A save of this file is too large to bring back. Save a copy somewhere else.";
 const KEPT_BESIDE: &str = "This file was changed in Kotton while it was open in another program, so what you save there is kept \
@@ -70,6 +72,10 @@ struct Limits {
     settled: Duration,
     /// How long until a removal that failed is tried again.
     again: Duration,
+    /// How long all of the files that close together are looked at once more before their keys do.
+    last: Duration,
+    /// How long the compositor's answer to a start is waited for.
+    start: Duration,
     /// The most bytes a file has, as it goes out and as it comes back.
     most: u64,
 }
@@ -77,7 +83,8 @@ struct Limits {
 impl Default for Limits {
     fn default() -> Self {
         let (look, settled, again) = (Duration::from_millis(500), Duration::from_secs(2), Duration::from_secs(5));
-        Self { look, settled, again, most: MAX_STREAMED_FILE_BYTES }
+        let (last, start) = (Duration::from_secs(2), Duration::from_secs(10));
+        Self { look, settled, again, last, start, most: MAX_STREAMED_FILE_BYTES }
     }
 }
 
@@ -98,7 +105,8 @@ enum End {
     Done,
     /// A grant of the app was taken back: the last save is the person's, and is brought back first.
     TakenBack,
-    /// Their keys closed, or the daemon ends: nothing more is brought back.
+    /// Their keys closed, or the daemon ends: nothing more is brought back. What was saved before is
+    /// looked for ahead of this ([`Opens::look_once_more`]).
     Over,
 }
 
@@ -107,6 +115,9 @@ struct Opened {
     place: Place,
     stands: std::sync::Mutex<RunnerOutsideFile>,
     end: watch::Sender<Option<End>>,
+    /// How many times it was asked to look at the copy once more, and how many of those it has done.
+    look: watch::Sender<u64>,
+    looked: watch::Sender<u64>,
     /// Whether its task has begun. Changed with [`Opens::open`] held. One that has not has no copy.
     begun: AtomicBool,
     /// Whether nothing of it is being done any more: its copy is removed, or its removal has failed and
@@ -122,6 +133,8 @@ impl Opened {
             place,
             stands: std::sync::Mutex::new(stands),
             end: watch::Sender::new(None),
+            look: watch::Sender::new(0),
+            looked: watch::Sender::new(0),
             begun: AtomicBool::new(false),
             left: watch::Sender::new(false),
         })
@@ -163,6 +176,31 @@ impl Opened {
         let mut end = self.end.subscribe();
         let ends = end.wait_for(Option::is_some).await.map(|end| *end);
         ends.ok().flatten().unwrap_or(End::Over)
+    }
+
+    /// Ask it to look at the copy once more. Which look that is, for [`Self::until_looked`].
+    fn ask_to_look(&self) -> u64 {
+        let mut asked = 0;
+        self.look.send_modify(|look| {
+            *look += 1;
+            asked = *look;
+        });
+        asked
+    }
+
+    /// Wait until more looks are asked for than the `done` that were made. How many are.
+    async fn until_asked_to_look(&self, done: u64) -> u64 {
+        // The sender is `self`'s, as above.
+        self.look.subscribe().wait_for(|asked| *asked > done).await.map_or(done, |asked| *asked)
+    }
+
+    /// Wait until the look `asked` is made, or nothing of the open is being done any more.
+    async fn until_looked(&self, asked: u64) {
+        let (mut looked, mut left) = (self.looked.subscribe(), self.left.subscribe());
+        tokio::select! {
+            _ = looked.wait_for(|looked| *looked >= asked) => {}
+            _ = left.wait_for(|left| *left) => {}
+        }
     }
 }
 
@@ -244,6 +282,24 @@ impl Opens {
         true
     }
 
+    /// Have the copy of every open whose person and app `which` names looked at once more, while their
+    /// keys are still there, and a save that has finished brought back. Each looks beside the others, and
+    /// this returns when all have, or after [`Limits::last`] whatever any of them is still doing. It
+    /// waits for no program and ends nothing.
+    pub(crate) async fn look_once_more(&self, which: impl Fn(&str, &str) -> bool) {
+        let looking: Vec<_> = {
+            let open = self.open.lock().unwrap();
+            let is_it = |one: &&Arc<Opened>| which(&one.place.person, &one.place.app_id) && one.stands().state == RunnerOutsideState::Open;
+            open.0.iter().flatten().filter(is_it).map(|one| (Arc::clone(one), one.ask_to_look())).collect()
+        };
+        let all = async {
+            for (one, asked) in &looking {
+                one.until_looked(*asked).await;
+            }
+        };
+        let _ = tokio::time::timeout(self.limits.last, all).await;
+    }
+
     /// End every open whose person and app `which` names, with nothing more brought back. The copy of
     /// each is removed when this returns, or a program holds it and its removal is tried again.
     pub(crate) async fn end(&self, which: impl Fn(&str, &str) -> bool) {
@@ -284,15 +340,27 @@ impl Opens {
         }
     }
 
-    /// A folder for one copy, to be named `name` there.
-    fn folder(&self, name: &str) -> io::Result<Folder> {
-        let base = self.base.as_ref().ok_or(io::ErrorKind::NotFound)?;
+    /// A folder for the copy of `opened`, to be named `name` there, or `None` where it is not to be
+    /// opened any more: nothing is made for one that was stopped, nor once the daemon ends.
+    fn folder(&self, opened: &Opened, name: &str) -> io::Result<Option<Folder>> {
+        let is_over = |open: &Which| open.0.is_none() || opened.is_stopped();
+        // Before `open`, and never after it. [`Self::end_all`] takes the run once `open` says that the
+        // daemon ends, so one begun here is seen by it.
         let mut run = self.run.lock().unwrap();
+        if is_over(&self.open.lock().unwrap()) {
+            return Ok(None);
+        }
         let run = match &mut *run {
             Some(run) => run,
-            none => none.insert(Run::begin(base)?),
+            // Another daemon may hold this up, so `open` is free meanwhile: a lock asks for it.
+            none => none.insert(Run::begin(self.base.as_ref().ok_or(io::ErrorKind::NotFound)?)?),
         };
-        run.folder(name)
+        // Held until the folder is there, as [`Self::begin`] holds it: an end is before this or after.
+        let open = self.open.lock().unwrap();
+        if is_over(&open) {
+            return Ok(None);
+        }
+        run.folder(name).map(Some)
     }
 }
 
@@ -556,8 +624,9 @@ impl Opening {
             Ok(content) => content,
             Err(why) => return self.becomes(changed, NotOpened, Some(why)),
         };
-        let folder = match self.opens().folder(&self.name) {
-            Ok(folder) => folder,
+        let folder = match self.opens().folder(self.opened(), &self.name) {
+            Ok(Some(folder)) => folder,
+            Ok(None) => return self.becomes(changed, NotOpened, Some(STOPPED)),
             Err(e) => {
                 tracing::warn!(app_id = %self.opened().place.app_id, kind = ?e.kind(), "no folder was made for a file to open outside");
                 return self.becomes(changed, NotOpened, Some(NOT_WRITTEN));
@@ -569,17 +638,20 @@ impl Opening {
         };
         let started = tokio::select! {
             biased;
-            () = self.opened().until_stopped() => None,
-            started = host.surface_start_outside(card, copy) => started,
+            () = self.opened().until_stopped() => Err(STOPPED),
+            // One not answered in time is not started. A program that comes up after finds no file.
+            started = tokio::time::timeout(self.opens().limits.start, host.surface_start_outside(card, copy)) => {
+                started.ok().flatten().ok_or(NOT_STARTED)
+            }
         };
         let why_not = match started {
-            Some(true) => {
+            Ok(true) => {
                 self.becomes(changed, Open, None);
                 let trouble = self.watch(host, &folder, known, changed).await;
                 return self.close(changed, folder, Closed, trouble).await;
             }
-            Some(false) => "This computer has no program that opens this file.",
-            None => STOPPED,
+            Ok(false) => "This computer has no program that opens this file.",
+            Err(why) => why,
         };
         self.close(changed, folder, NotOpened, Some(why_not)).await;
     }
@@ -620,6 +692,9 @@ impl Opening {
     /// Write the copy whole, of the one content `content` names.
     async fn write(&self, host: &dyn AppHost, folder: &Folder, content: String) -> Result<Known, &'static str> {
         let place = &self.opened().place;
+        if self.opened().is_stopped() {
+            return Err(STOPPED);
+        }
         let mut copy = folder.create().map_err(|_| NOT_WRITTEN)?;
         let mut hasher = blake3::Hasher::new();
         let mut offset = 0;
@@ -662,16 +737,18 @@ impl Opening {
         let limits = self.opens().limits;
         let mut seen: Option<(Stamp, Instant)> = None;
         let mut trouble = None;
+        let mut looked = 0;
         loop {
-            let ends = tokio::select! {
+            let (ends, asked) = tokio::select! {
                 biased;
-                end = self.opened().until_it_ends() => Some(end),
-                () = tokio::time::sleep(limits.look) => None,
+                end = self.opened().until_it_ends() => (Some(end), None),
+                asked = self.opened().until_asked_to_look(looked) => (None, Some(asked)),
+                () = tokio::time::sleep(limits.look) => (None, None),
             };
             if ends == Some(End::Over) {
                 return trouble;
             }
-            if ends.is_none() {
+            if ends.is_none() && asked.is_none() {
                 let now = folder.stamp().await.filter(|now| Some(*now) != known.read);
                 let settled = now.zip(seen).is_some_and(|(now, (was, since))| now == was && since.elapsed() >= limits.settled);
                 if !settled {
@@ -681,9 +758,17 @@ impl Opening {
                 seen = None;
             }
             let (was_told, before) = (known.unsaved, self.opened().stands());
-            let brought = match ends {
-                None => self.bring_back(host, folder, &mut known).await,
-                Some(_) => self.bring_the_last_back(host, folder, &mut known).await,
+            let brought = match (ends, asked) {
+                (Some(_), _) => self.bring_the_last_back(host, folder, &mut known).await,
+                (None, None) => self.bring_back(host, folder, &mut known).await,
+                (None, Some(asked)) => {
+                    let brought = self.look_once_more(host, folder, &mut known).await;
+                    looked = asked;
+                    self.opened().looked.send_replace(looked);
+                    let Some(brought) = brought else { continue };
+                    seen = None;
+                    brought
+                }
             };
             let not_back = match brought {
                 Ok(()) => None,
@@ -710,6 +795,30 @@ impl Opening {
                 self.opened().end.send_if_modified(|end| *end == Some(End::Done) && end.take().is_some());
             }
         }
+    }
+
+    /// Bring back a save that has finished, before the person's keys close: one look more, half a second
+    /// after the first, and [`Self::bring_back`] once where the copy is the same at both. `None`, with no
+    /// wait, where the copy is as it was when it was last read. A copy that is not the same is being
+    /// written, and is not brought back.
+    async fn look_once_more(&self, host: &dyn AppHost, folder: &Folder, known: &mut Known) -> Option<Result<(), NotBack>> {
+        let now = folder.stamp().await;
+        if now == known.read {
+            return None;
+        }
+        tokio::time::sleep(self.opens().limits.look).await;
+        let brought = if now.is_some() && folder.stamp().await == now {
+            self.bring_back(host, folder, known).await
+        } else {
+            Err(NotBack::NotNow)
+        };
+        let app_id = &self.opened().place.app_id;
+        match &brought {
+            Ok(()) => {}
+            Err(NotBack::NotNow) => tracing::warn!(%app_id, "a save under way at a lock or a quit was not brought back"),
+            Err(NotBack::For(why)) => tracing::warn!(%app_id, "the last save before a lock or a quit was not brought back: {why}"),
+        }
+        Some(brought)
     }
 
     /// [`Self::bring_back`] once no save is under way, and again where one began meanwhile.
@@ -889,12 +998,24 @@ mod tests {
                 look: Duration::from_millis(10),
                 settled: Duration::from_millis(60),
                 again: Duration::from_millis(20),
+                last: Duration::from_millis(200),
+                start: Duration::from_secs(10),
                 most: 40 * 1024 * 1024,
             };
             let live = Arc::new(LiveInstances::with(Opens { limits: quick, ..Opens::under(base.path()) }));
             let open = Open::among(live, &desk).await;
             let opens = Arc::clone(&open.started.opens);
             Self { desk, base, opens, open }
+        }
+
+        /// The same, with Kotton's own limits, and with the clock from here on moving only when nothing
+        /// is left to do but wait.
+        async fn by_the_real_limits(mut self) -> Self {
+            let live = Arc::new(LiveInstances::with(Opens::under(self.base.path())));
+            self.open = Open::among(live, &self.desk).await;
+            self.opens = Arc::clone(&self.open.started.opens);
+            tokio::time::pause();
+            self
         }
 
         fn asks(&self, path: &str) -> JoinHandle<()> {
@@ -1398,8 +1519,8 @@ mod tests {
     }
 
     /// **A lock, a quit and a grant taken back each end an open and remove its copy before they answer**,
-    /// one whose card is up and one whose app has closed among them. A lock and a quit bring nothing more
-    /// back, and nothing comes back of a file that was not opened. The open of another app, or of another
+    /// one whose card is up and one whose app has closed among them. The end a lock or a quit makes brings
+    /// nothing back itself, and nothing comes back of a file that was not opened. The open of another app, or of another
     /// person's, goes on.
     #[tokio::test]
     async fn what_ends_an_open_removes_its_copy() {
@@ -1458,6 +1579,242 @@ mod tests {
                 writing.opens.end_all().await;
             }
         }
+    }
+
+    /// **A save made one second before a lock is in Kotton after it**, long before it would have settled,
+    /// and one made just before is too. It goes where any save goes, and the file as it was opened is
+    /// kept once. A quit brings it back the same.
+    #[tokio::test]
+    async fn a_save_made_before_a_lock_or_a_quit_is_in_kotton_after_it() {
+        for (before, quits) in [(1000, false), (0, false), (1000, true)] {
+            let writing = Writing::where_they_say(Some(OutsideAnswer::Started)).await.by_the_real_limits().await;
+            let (running, card) = writing.opened(LETTER).await;
+            std::fs::write(&card.copy, "a last save").unwrap();
+            tokio::time::sleep(Duration::from_millis(before)).await;
+            assert_eq!(writing.holds(LETTER), b"dear", "it came back by itself");
+            let live = &writing.open.live;
+            if quits {
+                live.look_once_more_outside().await;
+                live.end_all_outside().await;
+            } else {
+                live.look_once_more_outside_of("bo").await;
+                assert_eq!(writing.holds(LETTER), b"dear", "it came back at the lock of another");
+                live.look_once_more_outside_of("ana").await;
+                live.end_outside_of("ana").await;
+            }
+            running.await.unwrap();
+            assert_eq!((writing.holds(LETTER), writing.copies()), (b"a last save".to_vec(), 0));
+            assert_eq!(writing.kept(), [(LETTER.to_owned(), b"dear".to_vec())]);
+            let told = writing.open.started.outside_status().pop().unwrap();
+            assert_eq!((told.saves, told.state, told.trouble), (1, RunnerOutsideState::Closed, None));
+            // The next one's database is waited for by the clock.
+            tokio::time::resume();
+        }
+    }
+
+    /// **An edit of a file that changed in Kotton meanwhile is kept beside it at a lock too.**
+    #[tokio::test]
+    async fn a_save_made_before_a_lock_goes_over_no_other_content() {
+        let writing = Writing::where_they_say(Some(OutsideAnswer::Started)).await.by_the_real_limits().await;
+        let (running, card) = writing.opened(LETTER).await;
+        writing.desk.files.files.lock().unwrap().insert(LETTER.into(), b"from the phone".to_vec());
+        std::fs::write(&card.copy, "a last save").unwrap();
+        writing.opens.look_once_more(|_, _| true).await;
+        writing.opens.end(|_, _| true).await;
+        running.await.unwrap();
+        assert_eq!((writing.holds(LETTER), writing.holds("/notes/letter (2).pdf")), (b"from the phone".to_vec(), b"a last save".to_vec()));
+    }
+
+    /// **A copy nothing was saved to costs a lock no wait**, one whose save has come back among them, and
+    /// neither does a person with nothing open.
+    #[tokio::test]
+    async fn a_lock_with_nothing_saved_waits_for_nothing() {
+        let writing = Writing::where_they_say(Some(OutsideAnswer::Started)).await.by_the_real_limits().await;
+        let looks = async || {
+            let began = Instant::now();
+            writing.opens.look_once_more(|_, _| true).await;
+            began.elapsed()
+        };
+        assert_eq!(looks().await, Duration::ZERO);
+        let (running, card) = writing.opened(LETTER).await;
+        assert_eq!(looks().await, Duration::ZERO);
+        std::fs::write(&card.copy, "dear ana").unwrap();
+        writing.saves(1).await;
+        assert_eq!(looks().await, Duration::ZERO);
+        writing.opens.end_all().await;
+        running.await.unwrap();
+    }
+
+    /// **A copy that is being written at a lock is not brought back, and is removed**, one that is not
+    /// there at a look among them. The log says that it was not, by no name and no place.
+    #[tokio::test]
+    async fn a_copy_being_written_at_a_lock_is_not_brought_back_and_is_removed() {
+        for is_there in [true, false] {
+            let (logged, _logging) = Logged::here();
+            let writing = Writing::where_they_say(Some(OutsideAnswer::Started)).await.by_the_real_limits().await;
+            let (running, card) = writing.opened(LETTER).await;
+            let copy = card.copy.clone();
+            let program = tokio::spawn(async move {
+                let mut written = vec![b'a'; 10];
+                loop {
+                    if is_there {
+                        written.push(b'a');
+                        std::fs::write(&copy, &written).unwrap();
+                    } else {
+                        let _ = std::fs::remove_file(&copy);
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            });
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            let began = Instant::now();
+            writing.opens.look_once_more(|_, _| true).await;
+            assert!(began.elapsed() < writing.opens.limits.last, "{:?}", began.elapsed());
+            // The program goes no further than the lock, so that what is removed is not made again.
+            program.abort();
+            writing.opens.end(|_, _| true).await;
+            running.await.unwrap();
+            assert_eq!((writing.holds(LETTER), writing.copies()), (b"dear".to_vec(), 0));
+            let logged = logged.said();
+            assert!(logged.contains("a save under way at a lock or a quit was not brought back"), "{logged}");
+            assert!(!logged.contains("letter") && !logged.contains(card.copy.parent().unwrap().to_str().unwrap()), "{logged}");
+            // The next one's database is waited for by the clock.
+            tokio::time::resume();
+        }
+    }
+
+    /// **The look takes two seconds at most for all the files together**, with eight open: six that have
+    /// settled are back, one that is being written is not, and one the store is slow to take is not
+    /// waited for, and does not come back once the lock has ended it.
+    #[tokio::test]
+    async fn the_last_look_keeps_its_bound_with_eight_files_open() {
+        const SLOW: &str = "/notes/0.pdf";
+        let mut writing = Writing::where_they_say(Some(OutsideAnswer::Started)).await;
+        let paths: Vec<_> = (0..OUTSIDE_OPEN_MAX).map(|n| format!("/notes/{n}.pdf")).collect();
+        let files: Vec<_> = paths.iter().map(|path| (&path[..], &b"dear"[..])).collect();
+        let mut tree = holding(&files);
+        (tree.streams, tree.waits_at) = (true, Some(SLOW.into()));
+        writing.desk = Arc::new(Desk { files: Arc::new(tree), opens: Some(OutsideAnswer::Started), ..Default::default() });
+        let writing = writing.by_the_real_limits().await;
+        assert_eq!(writing.opens.limits.last, Duration::from_secs(2), "the page says two seconds");
+        let (mut running, mut copies) = (Vec::new(), Vec::new());
+        for path in &paths {
+            let (runs, card) = writing.opened(path).await;
+            running.push(runs);
+            copies.push(card.copy);
+        }
+        // Of more than one piece, so that the store is met with the first already taken.
+        std::fs::write(&copies[0], vec![b'a'; MAX_FILE_READ + 1]).unwrap();
+        for copy in &copies[1..] {
+            std::fs::write(copy, "a last save").unwrap();
+        }
+        let being_written = copies[7].clone();
+        let program = tokio::spawn(async move {
+            for n in 0.. {
+                std::fs::write(&being_written, vec![b'a'; 20 + n]).unwrap();
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        });
+        let began = Instant::now();
+        writing.opens.look_once_more(|_, _| true).await;
+        let took = began.elapsed();
+        assert!((Duration::from_secs(2)..Duration::from_millis(2010)).contains(&took), "it took {took:?}");
+        program.abort();
+        for path in &paths[1..7] {
+            assert_eq!(writing.holds(path), b"a last save", "{path}");
+        }
+
+        let ending = writing.opens.end(|_, _| true);
+        let store = async {
+            tokio::task::yield_now().await;
+            writing.desk.files.go.notify_one();
+        };
+        tokio::join!(ending, store);
+        for runs in running {
+            runs.await.unwrap();
+        }
+        assert_eq!((writing.holds(SLOW), writing.holds(&paths[7]), writing.copies()), (b"dear".to_vec(), b"dear".to_vec(), 0));
+    }
+
+    /// **The look keeps its bound while another daemon holds up the folder of copies**, and an open that was
+    /// ended meanwhile makes no folder of its own.
+    // One thread more than the three that wait where this does not hold, so that it is told and does not hang.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_last_look_waits_for_no_folder_that_is_held_up() {
+        let writing = Writing::where_they_say(Some(OutsideAnswer::Started)).await;
+        let all = writing.base.path().join(OUTSIDE);
+        std::fs::create_dir(&all).unwrap();
+        let gate = std::fs::File::create(all.join("lock")).unwrap();
+        gate.lock().unwrap();
+        let running = writing.asks(LETTER);
+        let waits = async {
+            while writing.opens.run.try_lock().is_ok() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(30), waits).await.expect("it comes to the folder");
+        let opens = Arc::clone(&writing.opens);
+        let looks = tokio::spawn(async move { opens.look_once_more(|_, _| true).await });
+        let looked = tokio::time::timeout(writing.opens.limits.last * 5, looks).await;
+        let opens = Arc::clone(&writing.opens);
+        let ends = tokio::spawn(async move { opens.end(|_, _| true).await });
+        let stopped = async {
+            while !writing.open.started.outside.lock().unwrap().0[0].is_stopped() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        let stopped = tokio::time::timeout(Duration::from_secs(5), stopped).await;
+        // Let go before anything is held to, so that a failure is told and not waited for.
+        drop(gate);
+        looked.expect("the look waited for the folder").unwrap();
+        stopped.expect("the end waited for the folder");
+        ends.await.unwrap();
+        running.await.unwrap();
+        assert_eq!((writing.copies(), writing.desk.cards.lock().unwrap().len()), (0, 0));
+        assert_eq!(writing.stands(|_| true).await.trouble.as_deref(), Some(STOPPED));
+    }
+
+    /// **A program that was not started leaves no copy, and the app is told**: where the start is answered
+    /// neither way, and where it is not answered in ten seconds.
+    #[tokio::test]
+    async fn a_start_that_is_not_answered_is_not_waited_for() {
+        for (opens, start_unanswered, waits) in [(OutsideAnswer::Open, false, 0), (OutsideAnswer::Started, true, 10)] {
+            let mut writing = Writing::where_they_say(None).await;
+            let files = Arc::clone(&writing.desk.files);
+            writing.desk = Arc::new(Desk { files, opens: Some(opens), start_unanswered, ..Default::default() });
+            let writing = writing.by_the_real_limits().await;
+            let began = Instant::now();
+            writing.asks(LETTER).await.unwrap();
+            assert_eq!(began.elapsed().as_secs(), waits);
+            let told = writing.stands(|_| true).await;
+            assert_eq!((told.state, told.trouble.as_deref()), (RunnerOutsideState::NotOpened, Some(NOT_STARTED)));
+            assert_eq!((writing.desk.cards.lock().unwrap().len(), writing.copies()), (1, 0));
+            // The next one's database is waited for by the clock.
+            tokio::time::resume();
+        }
+    }
+
+    /// **An end between the person's answer and the copy leaves nothing on the computer**, no folder among
+    /// it, and none is made once the daemon has ended.
+    #[tokio::test]
+    async fn an_end_after_the_card_and_before_the_copy_makes_no_folder() {
+        let writing = Writing::where_they_say(Some(OutsideAnswer::Started)).await;
+        let opens = Arc::clone(&writing.opens);
+        // The file is asked for its size before the card and again after it.
+        *writing.desk.files.at_stamp.lock().unwrap() = Some(Box::new(move |before| {
+            if before == 1 {
+                opens.of("ana", APP)[0].end.send_replace(Some(End::Over));
+            }
+        }));
+        writing.asks(LETTER).await.unwrap();
+        let told = writing.stands(|_| true).await;
+        assert_eq!((told.state, told.trouble.as_deref()), (RunnerOutsideState::NotOpened, Some(STOPPED)));
+        assert_eq!(writing.desk.asked.lock().unwrap().len(), 1, "the card was up");
+        assert!(!writing.base.path().join(OUTSIDE).exists(), "a folder was made");
+
+        writing.opens.end_all().await;
+        assert!(writing.opens.folder(&standing(LETTER, RunnerOutsideState::Asking), "letter.pdf").unwrap().is_none());
+        assert!(!writing.base.path().join(OUTSIDE).exists(), "a folder was made after the daemon's end");
     }
 
     /// **An ask on either side of an end is refused or is ended**: one taken before and not yet begun

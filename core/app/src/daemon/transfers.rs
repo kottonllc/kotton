@@ -723,7 +723,10 @@ mod tests {
         pub(super) locked: bool,
         /// What comes of the card that asks to open a file outside, or `None` where the person does not
         /// answer it. They chose Open where a program was started, and where there was none to start.
+        /// `Open` is a start answered neither that one was started nor that there is none.
         pub(super) opens: Option<kotton_wire::OutsideAnswer>,
+        /// Whether a start is never answered.
+        pub(super) start_unanswered: bool,
         /// The cards that were up: over which window, and for which file.
         pub(super) asked: std::sync::Mutex<Vec<(SurfaceHandle, String)>>,
         /// Those the computer was asked to start a program for.
@@ -739,6 +742,8 @@ mod tests {
         /// What the copy held then.
         pub(super) held: Option<Vec<u8>>,
     }
+
+    pub(super) type AtStamp = Box<dyn Fn(u64) + Send>;
 
     #[derive(Default)]
     pub(super) struct Tree {
@@ -757,6 +762,8 @@ mod tests {
         /// A file that is written between one ask for its stamp and the next.
         pub(super) written: Option<String>,
         pub(super) stamps: std::sync::atomic::AtomicU64,
+        /// What is done at each ask for a stamp, given how many there were before it.
+        pub(super) at_stamp: std::sync::Mutex<Option<AtStamp>>,
         pub(super) began: tokio::sync::Notify,
         pub(super) go: tokio::sync::Notify,
     }
@@ -844,6 +851,9 @@ mod tests {
         }
         async fn stamp(&self, path: &str) -> Result<Option<(u64, Option<u64>)>, String> {
             let asks = self.stamps.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if let Some(at_stamp) = &*self.at_stamp.lock().unwrap() {
+                at_stamp(asks);
+            }
             let size = self.files.lock().unwrap().get(path).map_or(1, |bytes| bytes.len() as u64);
             Ok(Some((size, Some(if self.written.as_deref() == Some(path) { asks } else { 0 }))))
         }
@@ -921,7 +931,10 @@ mod tests {
             let held = std::fs::read(&copy).ok();
             let (over, file) = self.asked.lock().unwrap()[card as usize - 1].clone();
             self.cards.lock().unwrap().push(Card { over, file, copy: copy.into(), held });
-            Some(self.opens == Some(OutsideAnswer::Started))
+            if self.start_unanswered {
+                std::future::pending::<()>().await;
+            }
+            (self.opens != Some(OutsideAnswer::Open)).then_some(self.opens == Some(OutsideAnswer::Started))
         }
         fn keys_loaded(&self, _: &str) -> bool {
             true

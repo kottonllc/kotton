@@ -278,7 +278,9 @@ pub enum KuidRequest {
     ///
     /// Answered by [`CompositorEvent::OutsideAnswered`] with the same `id`: [`OutsideAnswer::Started`]
     /// or [`OutsideAnswer::NoProgram`]. The compositor starts only an `id` whose card the person chose
-    /// Open on, by that card's [`OutsideHow`], and each once; it starts nothing for any other. The ids
+    /// Open on, by that card's [`OutsideHow`], and each once. For any other, one whose card the person did
+    /// not choose Open on or that it started before, it answers [`OutsideAnswer::NotShown`] and starts
+    /// nothing. The daemon waits ten seconds for the answer, and then takes it as not started. The ids
     /// begin again with the daemon, and a compositor lives no longer than its daemon does. The
     /// compositor passes `path` to the call that starts the program, and reads and logs none of it.
     OutsideStart { id: u64, path: SecretText },
@@ -307,7 +309,7 @@ pub enum OutsideAnswer {
     /// before the person has chosen Open.
     NoProgram,
     /// To a raise: no card was shown, or the card went before the person answered: a card goes with its
-    /// window.
+    /// window. To a start: nothing was started for this `id`.
     NotShown,
 }
 

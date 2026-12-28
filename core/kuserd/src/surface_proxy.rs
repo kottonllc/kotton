@@ -185,10 +185,17 @@ struct Waiting {
     /// The computer's dialogs that are open, by id, answered as the prompts are. One whose asker
     /// went is here until it is answered: it is open on the glass until then.
     picks: HashMap<u64, oneshot::Sender<Result<Picked, NotShown>>>,
-    /// The files the person is being asked to open outside, by id, answered as the prompts are.
-    opens: HashMap<u64, oneshot::Sender<OutsideAnswer>>,
+    /// What was asked of the files to open outside, by id, answered as the prompts are.
+    opens: HashMap<u64, (AskedOutside, oneshot::Sender<OutsideAnswer>)>,
     /// The cards of those the person chose Open on, of which nothing was started yet.
     chosen: std::collections::HashSet<u64>,
+}
+
+/// Which of the two an answer about a file to open outside is waited on for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AskedOutside {
+    Raise,
+    Start,
 }
 
 type Shared = Arc<std::sync::Mutex<Waiting>>;
@@ -816,7 +823,7 @@ impl SurfaceProxy {
         }
         let id = self.next_prompt.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
         let raise = KuidRequest::OutsideRaise { id, handle, name: SecretText::new(shown_name(file)), how: OutsideHow::Default };
-        match self.answered_outside(id, raise, |_| true).await {
+        match self.answered_outside(id, AskedOutside::Raise, raise, |_| true).await {
             Some(OutsideAnswer::Open) => Ok(id),
             Some(OutsideAnswer::Declined) => Err(OutsideAnswer::Declined),
             _ => Err(OutsideAnswer::NotShown),
@@ -824,11 +831,12 @@ impl SurfaceProxy {
     }
 
     /// Have the computer open `copy`, a place this daemon wrote, for the card `id` that the person chose
-    /// Open on ([`Self::ask_outside`]). Whether a program was started, or `None` where the compositor that
-    /// showed the card is gone or has been asked to start it before: then nothing is sent.
+    /// Open on ([`Self::ask_outside`]). Whether a program was started. `None` where the compositor answers
+    /// neither, and where the one that showed the card is gone or has been asked to start it before: then
+    /// nothing is sent.
     pub async fn start_outside(&self, id: u64, copy: String) -> Option<bool> {
         let start = KuidRequest::OutsideStart { id, path: SecretText::new(copy) };
-        match self.answered_outside(id, start, |waiting| waiting.chosen.remove(&id)).await? {
+        match self.answered_outside(id, AskedOutside::Start, start, |waiting| waiting.chosen.remove(&id)).await? {
             OutsideAnswer::Started => Some(true),
             OutsideAnswer::NoProgram => Some(false),
             _ => None,
@@ -837,7 +845,13 @@ impl SurfaceProxy {
 
     /// Send `request`, where `may_send` says so of what waits on the compositor that is attached, and
     /// wait for its answer about `id`.
-    async fn answered_outside(&self, id: u64, request: KuidRequest, may_send: impl FnOnce(&mut Waiting) -> bool) -> Option<OutsideAnswer> {
+    async fn answered_outside(
+        &self,
+        id: u64,
+        asked: AskedOutside,
+        request: KuidRequest,
+        may_send: impl FnOnce(&mut Waiting) -> bool,
+    ) -> Option<OutsideAnswer> {
         let (tx, rx) = oneshot::channel();
         {
             let mut guard = self.conn.lock().await;
@@ -847,7 +861,7 @@ impl SurfaceProxy {
                 if !may_send(&mut waiting) {
                     return None;
                 }
-                waiting.opens.insert(id, tx);
+                waiting.opens.insert(id, (asked, tx));
             }
             if !matches!(guard.write_one(&request).await, Wrote::Done) {
                 waiting.lock().unwrap().opens.remove(&id);
@@ -1159,9 +1173,9 @@ async fn read_from_compositor(
             FromCompositor::Event(CompositorEvent::OutsideAnswered { id, answer }) => {
                 let mut waiting = waiting.lock().unwrap();
                 match waiting.opens.remove(&id) {
-                    Some(slot) => {
-                        // Before the asker is woken, so that it finds it.
-                        if answer == OutsideAnswer::Open {
+                    Some((asked, slot)) => {
+                        // Before the asker is woken, so that it finds it. To a start it says nothing.
+                        if (asked, answer) == (AskedOutside::Raise, OutsideAnswer::Open) {
                             waiting.chosen.insert(id);
                         }
                         if slot.send(answer).is_err() {
@@ -1898,8 +1912,8 @@ mod tests {
         assert_eq!(proxy.conn.lock().await.backlog.len(), 1, "an ask was held beside the open");
 
         // The first two cards are answered once both are up, after an answer to neither: Open on each. The
-        // third is declined, the fourth and the fifth are answered Open, and the sixth never. Of the
-        // starts the first has a program, the second none, and the fourth is never answered.
+        // third is declined, and the three after it are answered Open. Of the starts the first has a
+        // program, the second none, the third is answered Open, and the fourth is never answered.
         let compositor = |mut kuid_read: DuplexStream, mut kuid_write: DuplexStream| {
             tokio::spawn(async move {
                 let (mut cards, mut starts) = (Vec::new(), Vec::new());
@@ -1921,7 +1935,7 @@ mod tests {
                         match cards[..] {
                             [_, _, _] => answers.push((id, Declined)),
                             [first, second] => answers.extend([(first + 100, Declined), (second, Open), (first, Open), (first, Started)]),
-                            [_, _, _, _] | [_, _, _, _, _] => answers.push((id, Open)),
+                            [_, _, _, _] | [_, _, _, _, _] | [_, _, _, _, _, _] => answers.push((id, Open)),
                             _ => {}
                         }
                     }
@@ -1932,6 +1946,7 @@ mod tests {
                         match starts.len() {
                             1 => answers.push((id, Started)),
                             2 => answers.push((id, NoProgram)),
+                            3 => answers.push((id, Open)),
                             _ => return starts,
                         }
                     }
@@ -1955,15 +1970,17 @@ mod tests {
         assert_eq!(start(one).await, None, "it was started twice");
         assert_eq!(ask().await, Err(Declined));
         assert_eq!(start(two + 1).await, None, "it was started on a no");
-        let (four, five) = (ask().await.unwrap(), ask().await.unwrap());
-        assert_eq!(start(four).await, None, "the desk went");
-        assert_eq!(kuid.await.unwrap(), [one, two, four], "another was started");
+        let (four, five, six) = (ask().await.unwrap(), ask().await.unwrap(), ask().await.unwrap());
+        assert_eq!(start(four).await, None, "Open is no answer to a start");
+        assert_eq!(start(four).await, None, "that answer had it started again");
+        assert_eq!(start(five).await, None, "the desk went");
+        assert_eq!(kuid.await.unwrap(), [one, two, four, five], "another was started");
         proxy.detach().await;
 
         // The next compositor showed no card.
         let (kuid, write, read) = next();
         proxy.attach(write, read).await;
-        assert_eq!(start(five).await, None);
+        assert_eq!(start(six).await, None);
         proxy.detach().await;
         assert!(kuid.await.unwrap().is_empty(), "it was asked to start what it showed no card for");
         assert!(drained.try_recv().is_err(), "an answer went to the drain");

@@ -2911,7 +2911,7 @@ async fn answer_request(
             // closed, and the answer is a locked person's, as for one here.
             match custody_window::lock_on_request(ctx.residence(), &user_id, &asking).await {
                 Ok(_) => {
-                    // Their keys are closed, and no copy of a file of theirs is on the computer once
+                    // A save that had finished came back before their keys closed. No copy of a file of theirs is on the computer once
                     // this answers, but one that a program holds.
                     live_instances.end_outside_of(&user_id).await;
                     Ok(UserResponse::CustodyLocked)
