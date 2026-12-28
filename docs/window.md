@@ -275,7 +275,9 @@ daemon has the compositor ask the person, on a card of its own over the app's wi
 daemon write the file on the computer, and then it asks for the program (`OutsideStart`, with where the
 copy is). The compositor starts it, and never a runner, and answers `Started`, or `NoProgram` where the
 computer has none for the file, and nothing else of the program. It starts only a card the person chose
-**Open** on, once each; the ids begin again with the daemon. What the program saves is brought back to
+**Open** on, once each; the ids begin again with the daemon. For a card it will not start it answers
+`NotShown`, and a start not answered in ten seconds is taken as not started: the copy is removed, and a
+program that comes up after finds no file. What the program saves is brought back to
 the file. The app is told how the file stands and is not told which program it was or where on the
 computer the copy is. A card goes with its window, and one that went before the person answered is
 answered as not shown. This holds the clause *never weaken capability confinement*.
@@ -342,10 +344,20 @@ leaves the file open with the reason, and a close after that removes the copy.
 **What else ends an open.** A grant of the app taken back ends all that it has open, and so does an
 uninstall. The last save is the person's own, so it is brought back first, and the copy is removed
 before either answers. One that cannot be brought back goes with the copy, and the log says that it was
-not, by no name and no place. A lock and the daemon's own quit bring nothing back: what was saved in the
-last two seconds or so is not in the file. A lock a person asks for answers once the copies are removed.
-Where their keys close because their time ran out, the copies are removed just after. The program may
-still be running, and what it saves after an end reaches nothing of Kotton's. A copy the computer will not
+not, by no name and no place. The program may still be running, and what it saves after an end reaches
+nothing of Kotton's.
+
+**A lock and the daemon's own quit look once more first.** While the person's keys are still there, each
+copy of theirs that has changed since it was last read is looked at again half a second later. One that
+is the same at both looks and reads the same twice is brought back as any save is, so a save made a second
+before a lock is in Kotton after it. One that is not is being written: it is not brought back, it is
+removed with the rest, and the log says so by no name and no place. All of it takes two seconds at most
+for all the files that close together, and waits for no program; what has not come back by then does not.
+Then the keys close and the copies are removed. A lock a person asks for answers once the copies are
+removed. Where their keys close because their time ran out the same look is made, and the copies are
+removed just after.
+
+**A copy that is held is removed later.** A copy the computer will not
 remove because a program holds it is said as one that could not be removed, and is tried again until it
 goes. At its start, before it serves anyone, a daemon removes every copy an earlier one left, and reads
 none of them.
@@ -526,8 +538,9 @@ grants, where it was. Its first opening is then behind it, whatever was installe
   was declined or not shown; that saves in place and by a rename come back; that the
   version from before is in Trash once after three saves; that where the file changed meanwhile, each save
   is kept beside it and it stays as it was; that a close removes the copy, and that a grant taken back, an
-  uninstall and a lock each have removed it when they answer, with the last save brought back by all but the
-  lock; that an ask at a message or a launch is refused with no card; and that where the copy was is in
+  uninstall and a lock each have removed it when they answer, with the last save brought back by each; that a
+  save made one second before a lock, before the keys' time runs out and before a quit is in Kotton after;
+  that an ask at a message or a launch is refused with no card; and that where the copy was is in
   nothing the app is told and no file of the daemon's. The daemon's own tests hold each refusal and the two
   caps, that an edit of a file deleted meanwhile returns where it was, that a file past the
   size bound neither goes out nor comes back, that Import and Export go on beside an open, that nothing is
@@ -536,7 +549,7 @@ grants, where it was. Its first opening is then behind it, whatever was installe
   access its parent gives it and no narrower one. None of this has been run on Windows or macOS, with the
   real compositor or with a real program. The compositor in `kotton-compositor` has to follow
   `OutsideRaise` without a place, `Open` and `OutsideStart` before the two open a file together.
-- Not built for a file open outside: choosing which program opens it; a last bring-back at a lock;
+- Not built for a file open outside: choosing which program opens it;
   telling the person, after a lock, a quit or a stop of the daemon, that a file's open was closed; taking
   away the card of an ask that ended while it was up, whose answer then moves nothing; and opening a file
   from a mounted drive. An open standing on a grant that ends by time or by count is not ended by that

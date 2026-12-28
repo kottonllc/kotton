@@ -67,6 +67,7 @@
 use crate::db::user_db::{UserDbMap, UserDbSlot};
 use crate::event_log::{stop_user_log, EventLogTasks};
 use crate::residency::{RecordStores, UserRegistry};
+use kotton_app::daemon::started::LiveInstances;
 use kotton_common::time::now_secs;
 use kotton_device::users::DeviceUsers as _;
 use kotton_device::DeviceRuntime;
@@ -506,10 +507,13 @@ pub struct Residence<'a> {
     pub gates: &'a PersonGates,
     /// How a person comes to stand, for an unlock ([`open_person`]).
     pub stands: &'a super::standing::Stands,
+    /// What is open for each person, whose files open outside a close looks at once more.
+    pub live: &'a LiveInstances,
 }
 
 /// Start the sweep ([`sweep`]) on the daemon's clock: a tick every
 /// [`sweep_interval`], each carrying the time it was read.
+#[allow(clippy::too_many_arguments)]
 pub fn spawn(
     runtime: Arc<DeviceRuntime>,
     users: UserRegistry,
@@ -518,6 +522,7 @@ pub fn spawn(
     event_log_tasks: EventLogTasks,
     gates: PersonGates,
     stands: super::standing::Stands,
+    live: Arc<LiveInstances>,
 ) {
     let (tick, ticks) = tokio::sync::mpsc::channel(1);
     tokio::spawn(async move {
@@ -528,7 +533,7 @@ pub fn spawn(
             }
         }
     });
-    let resident = Resident { runtime, users, user_dbs, record_stores, event_log_tasks, gates, stands };
+    let resident = Resident { runtime, users, user_dbs, record_stores, event_log_tasks, gates, stands, live };
     tokio::spawn(sweep(resident, ticks));
 }
 
@@ -542,6 +547,7 @@ struct Resident {
     event_log_tasks: EventLogTasks,
     gates: PersonGates,
     stands: super::standing::Stands,
+    live: Arc<LiveInstances>,
 }
 
 impl Resident {
@@ -554,6 +560,7 @@ impl Resident {
             event_log_tasks: &self.event_log_tasks,
             gates: &self.gates,
             stands: &self.stands,
+            live: &self.live,
         }
     }
 }
@@ -628,6 +635,7 @@ fn start_closes(
 /// The rebuild is what makes the close real. Without it the roots are gone
 /// and every read still succeeds, because the store derived what it needed
 /// while they were there — a lock that changes nothing observable.
+#[allow(clippy::too_many_arguments)]
 pub async fn close_expired(
     runtime: &Arc<DeviceRuntime>,
     users: &UserRegistry,
@@ -635,6 +643,7 @@ pub async fn close_expired(
     record_stores: &RecordStores,
     event_log_tasks: &EventLogTasks,
     gates: &PersonGates,
+    live: &Arc<LiveInstances>,
     now: i64,
 ) -> Vec<String> {
     let ending = runtime.custody().ending(now);
@@ -649,6 +658,7 @@ pub async fn close_expired(
         gates: gates.clone(),
         // A close stands nobody.
         stands: super::standing::Stands::default(),
+        live: Arc::clone(live),
     };
     let mut closes = tokio::task::JoinSet::new();
     for user_id in ending {
@@ -712,12 +722,27 @@ async fn close_person(residence: Residence<'_>, user_id: &str, end: End) -> bool
 }
 
 /// [`close_person`]'s close, for a caller that holds the person's lock.
+///
+/// Where there is an end to take, the files the person has open outside are looked at once more before
+/// it is taken, while their keys are there still
+/// ([`LiveInstances::look_once_more_outside_of`]): two seconds at most. Where there is none, as
+/// at most reads of the unlock state, nothing is looked at.
 async fn close_held(held: &mut PersonHeld, residence: Residence<'_>, end: End) -> bool {
     let user_id = held.user_id.clone();
     let user_id = user_id.as_str();
     #[cfg(test)]
     held.at(holds::CLOSE_TAKING).await;
     let custody = residence.runtime.custody();
+    let closes = match end {
+        // Asked without taking it: a read of the unlock state comes here with nothing due.
+        End::Due(now) => custody.ending(now).iter().any(|ending| ending == user_id),
+        End::OnRequest => true,
+    };
+    if closes {
+        #[cfg(test)]
+        held.at(holds::CLOSE_LOOKING).await;
+        residence.live.look_once_more_outside_of(user_id).await;
+    }
     let taken = match end {
         End::Due(now) => custody.take_end(user_id, now),
         End::OnRequest => custody.lock_identity(user_id),
@@ -755,7 +780,8 @@ async fn leave_and_close_stores(held: &mut PersonHeld, residence: Residence<'_>)
 /// closed — that end is closed here, at once, and no pass names it again.
 /// Locking an already-locked identity is routine and changes nothing.
 ///
-/// **Under the person's lock, in this order:** the lock is taken, the person's
+/// **Under the person's lock, in this order:** the lock is taken, the files the
+/// person has open outside are looked at once more ([`close_held`]), the person's
 /// roots and any pending end are taken from custody, the person leaves their
 /// standing, then the store is rebuilt cold and the open databases forgotten,
 /// and the lock is let go. So a lock
@@ -1230,6 +1256,9 @@ pub(crate) mod holds {
     pub const CREATE_INSTALLED: &str = "create-installed";
     /// A close, holding the person's lock, before it takes their end.
     pub const CLOSE_TAKING: &str = "close-taking";
+    /// A close that has an end to take, before the person's files open outside are looked at
+    /// once more.
+    pub const CLOSE_LOOKING: &str = "close-looking";
     /// A request on a session, once the gate has passed it, before its verb.
     pub const ANSWERING: &str = "answering";
     /// One hold: reached once, then waits for its release.
@@ -1756,6 +1785,7 @@ mod tests {
                 &ctx.record_stores,
                 &ctx.event_log_tasks,
                 &ctx.gates,
+                &ctx.live_instances,
                 now,
             )
             .await
@@ -2204,6 +2234,7 @@ mod tests {
                 event_log_tasks: Arc::clone(&ctx.event_log_tasks),
                 gates: ctx.gates.clone(),
                 stands: ctx.stands.clone(),
+                live: Arc::clone(&ctx.live_instances),
             };
             let sweeping = tokio::spawn(sweep(resident, ticks));
             let alices_close = waits(&ctx, "alice") + 1;

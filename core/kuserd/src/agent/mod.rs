@@ -279,6 +279,7 @@ impl AgentContext {
             event_log_tasks: &self.event_log_tasks,
             gates: &self.gates,
             stands: &self.stands,
+            live: &self.live_instances,
         }
     }
 }
@@ -1105,6 +1106,7 @@ impl DeviceDaemon {
             &self.record_stores,
             &self.event_log_tasks,
             &self.gates,
+            &self.live_instances,
             now,
         )
         .await
@@ -1124,6 +1126,7 @@ impl DeviceDaemon {
             event_log_tasks: &self.event_log_tasks,
             gates: &self.gates,
             stands: &self.stands,
+            live: &self.live_instances,
         };
         custody_window::lock_now(residence, user_id).await
     }
@@ -1193,7 +1196,9 @@ impl DeviceDaemon {
     /// When it returns the registry holds no store and the table no person.
     pub async fn shutdown(&self) {
         let locked = self.gates.close();
-        // First, so that no copy of a person's file is on the computer once their stores close.
+        // First, while everyone's keys are there still: a save that has finished comes back, and then
+        // no copy of a person's file is on the computer once their stores close.
+        self.live_instances.look_once_more_outside().await;
         self.live_instances.end_all_outside().await;
         // Everyone the daemon could hold anything for: a person with a lock, a
         // person who stands and a person resident. Read after the locks closed,
@@ -1342,6 +1347,7 @@ impl DeviceDaemon {
             Arc::clone(&this.event_log_tasks),
             this.gates.clone(),
             this.stands.clone(),
+            Arc::clone(&this.live_instances),
         );
         // The vault's doors: topped up and picked up on a timer.
         vault_doors::spawn(

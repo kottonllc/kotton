@@ -531,3 +531,50 @@ async fn that_nothing_is_kept_is_said_only_to_the_persons_own_session() {
         );
     }
 }
+
+/// **The files a person has open outside are looked at once more before their keys close, once a
+/// close.** A read of the unlock state with nothing due asks for no look. A lock on request comes to
+/// the look with custody holding her and her store keyed, and so does a close by time, once
+/// each; neither comes to it again before it returns.
+#[tokio::test]
+async fn a_close_looks_once_more_while_the_keys_are_there_and_a_read_does_not() {
+    let temp = a_base();
+    let daemon = created_then_booted(temp.path(), &["alice"]).await;
+    let ctx = daemon.agent_context();
+    for by_time in [false, true] {
+        drop(unlocked(&ctx, "alice").await);
+        let looking = ctx.gates.holds.hold(holds::CLOSE_LOOKING, "alice");
+        let read = tokio::select! {
+            read = custody_window::answered_after_close(ctx.residence(), "alice") => read,
+            () = looking.reached() => panic!("a read with nothing due came to the look"),
+        };
+        assert!(read.is_ok_and(|(open_until, _)| open_until.is_some()), "she is open");
+
+        let mut closing = if by_time {
+            let now = kotton_common::time::now_secs();
+            assert!(ctx.runtime.custody().set_open_until("alice", now - 1));
+            let ctx = ctx.clone();
+            tokio::spawn(async move { custody_window::answered_after_close(ctx.residence(), "alice").await.map(|(open, _)| open.is_none()) })
+        } else {
+            spawn_lock(&ctx, "alice")
+        };
+        reached(&looking, &mut closing).await;
+        assert!(keyed(&ctx, "alice"), "by time: {by_time}: her store was closed before the look");
+        if !by_time {
+            assert!(ctx.runtime.custody().is_unlocked_for("alice"), "custody was closed before the look");
+        }
+        let again = ctx.gates.holds.hold(holds::CLOSE_LOOKING, "alice");
+        looking.release();
+        tokio::select! {
+            closed = closing => assert_eq!(closed.unwrap(), Ok(true)),
+            () = again.reached() => panic!("one close looked twice"),
+        }
+        closed(&ctx, "alice");
+        tokio::select! {
+            read = custody_window::answered_after_close(ctx.residence(), "alice") => {
+                assert!(read.is_ok_and(|(open_until, _)| open_until.is_none()), "she is closed");
+            }
+            () = again.reached() => panic!("a read of somebody closed came to the look"),
+        }
+    }
+}
