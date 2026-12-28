@@ -16,7 +16,7 @@
 use crate::common::{connect_when_ready, enroll_streamed_as, init_crypto};
 use crate::vault::{enrol_vault_from, spawn_device, spawn_vault, RunningDevice, RunningVault};
 use kotton_schemas::membership::Posture;
-use kotton_wire::ipc::{PinNotice, PinScope, PinValue, FIRST_DRIVE_ID, FIRST_DRIVE_NAME};
+use kotton_wire::ipc::{DrivePlace, PinNotice, PinScope, PinValue, FIRST_DRIVE_ID, FIRST_DRIVE_NAME};
 
 const USER: &str = "alice";
 
@@ -247,7 +247,7 @@ async fn a_made_drive_is_kept_whole_by_no_device_yet_and_status_says_so() {
     init_crypto();
     let vault = spawn_vault("vault").await;
     let (a, mut client_a, _b, mut client_b, _node_b) = alice_with_two_devices(&vault).await;
-    let made = client_a.drive_create(USER, "photos", None).await.expect("drive create on A");
+    let made = client_a.drive_create(USER, "photos", Some(DrivePlace::On("vault".into()))).await.expect("drive create on A");
     assert!(made[0].pinned_whole.is_empty(), "a device is said to keep a drive no device can keep yet: {made:?}");
     let photos_unkept = |notices: &[PinNotice]| notices.iter().any(|n| matches!(n, PinNotice::NoWholeDevice { drive } if drive == "photos"));
     assert!(photos_unkept(&client_a.status(USER).await.expect("A's status").notices), "A is not told only the vault holds photos");
@@ -280,8 +280,8 @@ async fn every_device_names_a_drive_by_one_id_and_two_drives_by_two() {
     init_crypto();
     let vault = spawn_vault("vault").await;
     let (a, mut client_a, b, client_b, _node_b) = alice_with_two_devices(&vault).await;
-    client_a.drive_create(USER, "photos", None).await.expect("drive create photos on A");
-    client_a.drive_create(USER, "work", None).await.expect("drive create work on A");
+    client_a.drive_create(USER, "photos", Some(DrivePlace::On("vault".into()))).await.expect("drive create photos on A");
+    client_a.drive_create(USER, "work", Some(DrivePlace::On("vault".into()))).await.expect("drive create work on A");
     let (token_a, token_b) = (
         client_a.session_token.clone().expect("A's session"),
         client_b.session_token.clone().expect("B's session"),
@@ -343,7 +343,7 @@ async fn a_device_publishes_only_its_claim_and_a_withdrawal_in_the_same_second_r
             synced(client_b, "B").await;
             synced(client_a, "A").await;
             let drives = client_a.drive_list(USER).await.expect("A's drive list");
-            let read = drives.into_iter().find(|d| d.name == FIRST_DRIVE_NAME).expect("personal").pinned_whole;
+            let read = drives.iter().find(|d| d.name == FIRST_DRIVE_NAME).expect("personal").pinned_whole.clone();
             if read.len() == wanted {
                 assert!(read.contains(&"this device".to_string()), "{read:?}");
                 return;

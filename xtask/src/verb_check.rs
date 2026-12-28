@@ -584,7 +584,8 @@ mod tests {
 
 ### What a person can do
 
-**Drives.** `drive create <name> [--on <vault>]` · `list` (where each lives) · `show` · `move <drive> --to <vault>`
+**Drives.** `drive create <name> --on <storage> | --here | --device-only` · `rename <drive> <name>` · `list` (where
+each is kept) · `show` · `move <drive> --to <storage>`
 (under the same key) · `export <drive> <path>` · `enrol <line>`
 (accept a host's vault).
 
@@ -630,7 +631,7 @@ whole` is \"collect all my things\". `sync` syncs this device's drives, now.
     #[test]
     fn the_decision_is_read_noun_by_noun() {
         let rfc = Rfc::parse(DECISION);
-        assert_eq!(rfc.decision("drive"), set(&["create", "list", "show", "move", "export", "enrol"]));
+        assert_eq!(rfc.decision("drive"), set(&["create", "rename", "list", "show", "move", "export", "enrol"]));
         assert_eq!(rfc.decision("pin"), set(&["default", "<drive>", "list"]));
         assert_eq!(rfc.decision("sync"), set(&[""]));
         assert_eq!(rfc.decision("record"), set(&["list", "get", "put", "rm", "import", "export"]));

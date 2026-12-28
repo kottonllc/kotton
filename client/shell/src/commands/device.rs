@@ -619,7 +619,7 @@ async fn kept_at(client: &KottonClient, user: &str, node: &kotton_wire::peer::Pa
     let at: String = node.public_key.iter().map(|b| format!("{b:02x}")).collect();
     let listed = client.drive_list_beside(user).await.ok()?;
     let personal_anywhere = listed.iter().any(|d| !d.unfinished && d.name == kotton_wire::ipc::FIRST_DRIVE_NAME);
-    let mut here: Vec<String> = listed.into_iter().filter(|d| d.vault_key == at && !d.unfinished).map(|d| d.name).collect();
+    let mut here: Vec<String> = listed.into_iter().filter(|d| d.storage_key() == Some(at.as_str()) && !d.unfinished).map(|d| d.name).collect();
     here.dedup();
     Some(Kept { here, personal_anywhere })
 }
@@ -1901,7 +1901,7 @@ mod tests {
                     assert_eq!(read[0], "drive", "`{typed}`");
                     use crate::commands::drive::Line;
                     match crate::commands::drive::parse(&read[1..]) {
-                        Ok(Line::Create { name: "photos", on: Some(on) }) => assert_eq!(on, DID, "`{typed}`"),
+                        Ok(Line::Create { name: "photos", place: Some(kotton_wire::ipc::DrivePlace::On(on)) }) => assert_eq!(on, DID, "`{typed}`"),
                         Ok(Line::Move { name: "photos", to, from: None }) => assert_eq!(to, DID, "`{typed}`"),
                         other => panic!("`{typed}` reads as {other:?}"),
                     }
@@ -2200,7 +2200,7 @@ mod tests {
                                     assert_eq!(read[0], "drive", "`{typed}`");
                                     use crate::commands::drive::Line;
                                     match crate::commands::drive::parse(&read[1..]) {
-                                        Ok(Line::Create { name: "photos", on: Some(on) }) => assert_eq!(on, DID, "`{typed}`"),
+                                        Ok(Line::Create { name: "photos", place: Some(kotton_wire::ipc::DrivePlace::On(on)) }) => assert_eq!(on, DID, "`{typed}`"),
                                         Ok(Line::Move { name: "photos", to, from: None }) => assert_eq!(to, DID, "`{typed}`"),
                                         other => panic!("`{typed}` reads as {other:?}"),
                                     }

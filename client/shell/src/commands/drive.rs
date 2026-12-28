@@ -3,7 +3,7 @@ use anyhow::Result;
 use async_trait::async_trait;
 use kotton_schemas::membership::Posture;
 use kotton_sys::store::key::NotCanonical;
-use kotton_wire::ipc::DriveDescriptor;
+use kotton_wire::ipc::{DriveDescriptor, DriveKeeper, DrivePlace};
 use kotton_wire::peer::PairedNode;
 
 use super::device::ENROL_POSTURES;
@@ -15,7 +15,8 @@ use crate::state::ShellState;
 ///
 /// Usage:
 /// ```text
-///   drive create <name> [--on <vault>]
+///   drive create <name> --here | --on <storage>
+///   drive rename <drive> <name>
 ///   drive list [--json]
 ///   drive show <name> [--json]
 ///   drive move <name> --to <vault> [--from <vault>]
@@ -34,12 +35,13 @@ use crate::state::ShellState;
 /// words after the noun (`kotton_cli::bridge`), and the REPL hands it the same.
 pub struct DriveCommand;
 
-const USAGE: &str = "usage: drive create <name> [--on <vault>] | drive list [--json] | drive show <name> [--json] | \
+const USAGE: &str = "usage: drive create <name> --here|--on <storage> | drive rename <drive> <name> | drive list [--json] | drive show <name> [--json] | \
                      drive move <name> --to <vault> [--from <vault>] | drive enrol <invite>";
 
 /// The verbs, the command-tree decision's "Drives" line less `export`.
 const VERBS: &[Verb] = &[
     Verb::current("create"),
+    Verb::current("rename"),
     Verb::current("list"),
     Verb::current("show"),
     Verb::current("move"),
@@ -49,7 +51,9 @@ const VERBS: &[Verb] = &[
 /// A line of `drive`, parsed.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum Line<'a> {
-    Create { name: &'a str, on: Option<&'a str> },
+    /// `place` is `None` where the line says none, which the daemon refuses, naming the places.
+    Create { name: &'a str, place: Option<DrivePlace> },
+    Rename { name: &'a str, to: &'a str },
     List { json: bool },
     Show { name: &'a str, json: bool },
     Move { name: &'a str, to: &'a str, from: Option<&'a str> },
@@ -91,9 +95,12 @@ pub(super) fn parse(args: &[String]) -> Result<Line<'_>, CommandOutput> {
         return usage("drive: `--json` is for `drive list` and `drive show`");
     }
     match words.as_slice() {
-        ["create", name] => Ok(Line::Create { name, on: None }),
-        ["create", name, "--on", on] => Ok(Line::Create { name, on: Some(on) }),
+        ["create", name] => Ok(Line::Create { name, place: None }),
+        ["create", name, "--here"] => Ok(Line::Create { name, place: Some(DrivePlace::Here) }),
+        ["create", name, "--on", on] => Ok(Line::Create { name, place: Some(DrivePlace::On(on.to_string())) }),
         ["create", ..] => usage("drive create: unexpected words"),
+        ["rename", name, to] => Ok(Line::Rename { name, to }),
+        ["rename", ..] => usage("drive rename: needs the drive and its new name"),
         ["list"] => Ok(Line::List { json }),
         ["show", name] => Ok(Line::Show { name, json }),
         ["move", name, "--to", to] => Ok(Line::Move { name, to, from: None }),
@@ -109,9 +116,22 @@ pub(super) fn parse(args: &[String]) -> Result<Line<'_>, CommandOutput> {
     }
 }
 
-/// A size as a person reads it; `?` when the vault did not answer.
-fn size_said(size: Option<u64>) -> String {
-    size.map_or_else(|| "?".to_string(), |b| format!("{b} bytes"))
+/// A size as a person reads it; `?` when the storage did not answer, and `-` for a drive kept
+/// here, which is not measured.
+fn size_said(d: &DriveDescriptor) -> String {
+    match (&d.kept_by, d.size) {
+        (_, Some(b)) => format!("{b} bytes"),
+        (DriveKeeper::ThisDevice, None) => "-".to_string(),
+        (DriveKeeper::Storage { .. }, None) => "?".to_string(),
+    }
+}
+
+/// What a person reads of a drive this device alone keeps.
+const KEPT_HERE: &str = "one copy, on this device";
+
+/// Where a drive is kept.
+fn kept_said(d: &DriveDescriptor) -> String {
+    d.storage().unwrap_or(KEPT_HERE).to_string()
 }
 
 /// A drive's name as the person reads it, a move's unfinished tree marked.
@@ -140,15 +160,15 @@ fn id_short(d: &DriveDescriptor) -> String {
 
 fn table(drives: &[DriveDescriptor]) -> Out {
     Out::Table {
-        columns: vec!["drive".into(), "id".into(), "vault".into(), "size".into(), "kept whole on".into()],
+        columns: vec!["drive".into(), "id".into(), "kept at".into(), "size".into(), "kept whole on".into()],
         rows: drives
             .iter()
             .map(|d| {
                 vec![
                     name_said(d),
                     id_short(d),
-                    d.vault.clone(),
-                    size_said(d.size),
+                    kept_said(d),
+                    size_said(d),
                     if d.pinned_whole.is_empty() { "-".to_string() } else { d.pinned_whole.join(", ") },
                 ]
             })
@@ -176,9 +196,9 @@ fn refused_said(n: u32) -> String {
 /// the drive, so it names no vault.
 fn lines_said(drives: &[DriveDescriptor], nodes: &[PairedNode]) -> Vec<Out> {
     let mut keys: Vec<&str> = Vec::new();
-    for d in drives.iter().filter(|d| !d.unfinished) {
-        if !keys.contains(&d.vault_key.as_str()) {
-            keys.push(&d.vault_key);
+    for key in drives.iter().filter(|d| !d.unfinished).filter_map(DriveDescriptor::storage_key) {
+        if !keys.contains(&key) {
+            keys.push(key);
         }
     }
     let hex_of = |n: &PairedNode| -> String { n.public_key.iter().map(|b| format!("{b:02x}")).collect() };
@@ -207,7 +227,7 @@ fn list_lines_said(drives: &[DriveDescriptor], nodes: &[PairedNode]) -> Vec<Out>
 /// line of the vault it lives on now, from the nodes paired here; and, when the move
 /// refused any key the vault it left listed, a note counting them. No such note for none.
 fn moved_said(name: &str, to: &str, moved: &kotton::DriveMoved, nodes: &[PairedNode]) -> Vec<Out> {
-    let vault = moved.drives.first().map(|d| d.vault.clone()).unwrap_or_else(|| to.to_string());
+    let vault = moved.drives.first().and_then(DriveDescriptor::storage).unwrap_or(to);
     let mut out = vec![Out::Confirm {
         action: format!("drive moved to '{vault}'; your other devices follow it there at their next sync"),
         subject: name.to_string(),
@@ -224,6 +244,15 @@ fn moved_said(name: &str, to: &str, moved: &kotton::DriveMoved, nodes: &[PairedN
     out
 }
 
+/// What `drive create` says of the drive it made, and where it is kept.
+fn made_said(d: &DriveDescriptor) -> Out {
+    let action = match d.storage() {
+        Some(storage) => format!("drive made on '{storage}'"),
+        None => format!("drive made: {KEPT_HERE}"),
+    };
+    Out::Confirm { action, subject: d.name.clone() }
+}
+
 /// What `--json` prints: the descriptors the daemon answered, as they cross, a
 /// payload on stdout.
 fn json(drives: &[DriveDescriptor]) -> Result<CommandOutput> {
@@ -236,23 +265,25 @@ async fn run(line: Line<'_>, state: &mut ShellState) -> Result<CommandOutput> {
     let client = std::sync::Arc::clone(&state.client);
     let said = |verb: &str, e: std::io::Error| anyhow::anyhow!("drive {verb}: {e}");
     match line {
-        Line::Create { name, on } => {
-            let drives = client.lock().await.drive_create(&user_id, name, on).await.map_err(|e| said("create", e))?;
-            let vault = drives.first().map(|d| d.vault.clone()).unwrap_or_default();
-            Ok(CommandOutput::shapes(vec![Out::Confirm {
-                action: format!("drive made on '{vault}'"),
-                subject: name.to_string(),
-            }]))
+        Line::Create { name, place } => {
+            let drives = client.lock().await.drive_create(&user_id, name, place).await.map_err(|e| said("create", e))?;
+            Ok(CommandOutput::shapes(drives.iter().map(made_said).collect()))
+        }
+        Line::Rename { name, to } => {
+            let drives = client.lock().await.drive_rename(&user_id, name, to).await.map_err(|e| said("rename", e))?;
+            let to = drives.first().map_or(to, |d| d.name.as_str());
+            Ok(CommandOutput::shapes(vec![Out::Confirm { action: format!("drive renamed to '{to}'"), subject: name.to_string() }]))
         }
         Line::List { json: as_json } => {
             let drives = client.lock().await.drive_list(&user_id).await.map_err(|e| said("list", e))?;
             if as_json {
                 return json(&drives);
             }
-            let noted = super::device::notes_said(&drives.notes);
+            let mut noted = super::device::notes_said(&drives.notes);
+            noted.extend(drives.own_unread.iter().map(|why| Out::Note(format!("the drives this device keeps are not listed: {why}"))));
             if drives.is_empty() {
                 let mut shapes = vec![Out::Note(
-                    "you keep no drive yet — your things live on a drive; `vault invite --me` makes one".into(),
+                    "you keep no drive yet — your things live on a drive; `drive create <name> --here` makes one on this device".into(),
                 )];
                 shapes.extend(noted);
                 return Ok(CommandOutput::shapes(shapes));
@@ -275,9 +306,9 @@ async fn run(line: Line<'_>, state: &mut ShellState) -> Result<CommandOutput> {
                         Out::Record(vec![
                             ("drive".into(), name_said(d)),
                             ("id".into(), id_said(d)),
-                            ("vault".into(), d.vault.clone()),
-                            ("vault key".into(), d.vault_key.clone()),
-                            ("size".into(), size_said(d.size)),
+                            ("kept at".into(), kept_said(d)),
+                            ("storage key".into(), d.storage_key().unwrap_or("-").to_string()),
+                            ("size".into(), size_said(d)),
                             (
                                 "kept whole on".into(),
                                 if d.pinned_whole.is_empty() { "-".into() } else { d.pinned_whole.join(", ") },
@@ -325,7 +356,7 @@ impl Command for DriveCommand {
     }
 
     fn flags(&self) -> Vec<&'static str> {
-        vec!["--on", "--to", "--from", "--json"]
+        vec!["--here", "--on", "--to", "--from", "--json"]
     }
 
     fn help_text(&self) -> &'static str {
@@ -345,15 +376,21 @@ pub(crate) const HELP: &str = "\
 drive — your drives: where your things live
 
 USAGE:
-  drive create <name> [--on <vault>]   make a drive on one of your vaults
-  drive list [--json]                  every drive: its id, where it lives, its size, which devices keep it whole;
+  drive create <name> --here           make a drive this device alone keeps
+  drive create <name> --on <storage>   make a drive at a storage of yours
+  drive rename <drive> <name>          give a drive this device alone keeps another name
+  drive list [--json]                  every drive: its id, where it is kept, its size, which devices keep it whole;
                                        and the line of each vault they live on, to keep with your recovery words
   drive show <name> [--json]           one drive, on each vault it is kept on
   drive move <name> --to <vault> [--from <vault>]
                                        carry a drive, sealed, to another of your vaults
   drive enrol <invite>                 take a vault's invite: the vault keeps drives for you
 
-A drive is a sealed tree a vault keeps for you; a vault keeps as many as you
+You say where a drive is kept when you make it. One made with `--here` is kept
+on this device and nowhere else: it is one copy, and losing the device loses
+it. No storage and none of your other devices is told that it is there.
+
+A drive you make with `--on` is a sealed tree a vault keeps for you; a vault keeps as many as you
 make. Its name is sealed under your key: the vault cannot read it. Your first
 drive is `personal`: one drive, at one vault, made at the first vault you
 enrol, and the one this device's files sync with wherever it lives. A vault
@@ -380,8 +417,8 @@ the six digits they read out. The vault keeps sealed what you put on a drive
 there and can read none of it. It asks nothing else.
 
 FLAGS:
-  --on <vault>   the vault to make the drive on: its label, DID or key
-                 (needed when you keep drives on more than one)
+  --here         keep the drive on this device alone
+  --on <storage> the storage to make the drive at: its label, DID or key
   --to <vault>   the vault to move the drive to: its label, DID or key
   --from <vault> the copy to move, where two drives of yours share a name
   --json         `list` and `show`: what the vaults answered, as JSON on stdout
@@ -390,8 +427,9 @@ Exit 0 when done, 1 when refused (the reason on stderr), 2 for a line that is
 not one of the above.
 
 EXAMPLES:
-  drive create photos                  # on your one vault
-  drive create work --on office-vault  # on the vault labelled office-vault
+  drive create photos --here           # on this device alone
+  drive create work --on office-vault  # at the storage labelled office-vault
+  drive rename photos pictures
   drive list
   drive show photos
   drive move photos --to office-vault
@@ -413,6 +451,7 @@ mod tests {
     fn every_declared_verb_parses() {
         for (verb, line) in [
             ("create", "create photos --on office"),
+            ("rename", "rename photos pictures"),
             ("list", "list"),
             ("show", "show photos"),
             ("move", "move photos --to office"),
@@ -421,7 +460,7 @@ mod tests {
             assert!(VERBS.iter().any(|v| v.word == verb), "{verb} is not declared");
             assert!(parse(&words(line)).is_ok(), "`drive {line}` did not parse");
         }
-        assert_eq!(VERBS.len(), 5, "a verb was declared that this test does not parse");
+        assert_eq!(VERBS.len(), 6, "a verb was declared that this test does not parse");
     }
 
     #[test]
@@ -518,8 +557,7 @@ mod tests {
         let described = |id: Option<String>| DriveDescriptor {
             id,
             name: "photos".into(),
-            vault: "home".into(),
-            vault_key: "00".repeat(32),
+            kept_by: DriveKeeper::Storage { name: "home".into(), key: "00".repeat(32) },
             size: None,
             pinned_whole: vec![],
             unfinished: false,
@@ -546,8 +584,7 @@ mod tests {
             drives: vec![DriveDescriptor {
                 id: None,
                 name: "photos".into(),
-                vault: "vault-2".into(),
-                vault_key: "00".repeat(32),
+                kept_by: DriveKeeper::Storage { name: "vault-2".into(), key: "00".repeat(32) },
                 size: None,
                 pinned_whole: vec![],
                 unfinished: false,
@@ -595,8 +632,7 @@ mod tests {
         let drive = |name: &str, n: u8, unfinished| DriveDescriptor {
             id: None,
             name: name.into(),
-            vault: format!("vault-{n}"),
-            vault_key: format!("{n:02x}").repeat(32),
+            kept_by: DriveKeeper::Storage { name: format!("vault-{n}"), key: format!("{n:02x}").repeat(32) },
             size: None,
             pinned_whole: vec![],
             unfinished,
@@ -618,6 +654,35 @@ mod tests {
         let drives = [drive("personal", 2, false), drive("photos", 1, false), drive("work", 2, false), drive("old", 3, true)];
         assert_eq!(printed(&list_lines_said(&drives, &nodes)), [line(2), line(1)]);
         assert!(list_lines_said(&[], &nodes).is_empty());
+    }
+
+    /// **A drive this device alone keeps is said to be one copy, on this device**, where it is
+    /// made and where it is listed, and it has no storage's line to keep on paper. A line that
+    /// says no place still parses: the daemon refuses it and names the places.
+    #[test]
+    fn a_drive_kept_here_is_said_to_be_one_copy_on_this_device() {
+        for (line, place) in [
+            ("create photos", None),
+            ("create photos --here", Some(DrivePlace::Here)),
+            ("create photos --on home", Some(DrivePlace::On("home".into()))),
+        ] {
+            assert_eq!(parse(&words(line)).unwrap(), Line::Create { name: "photos", place }, "{line}");
+        }
+        assert!(parse(&words("create photos --here --on home")).is_err());
+        assert!(parse(&words("rename photos")).is_err());
+
+        let here = DriveDescriptor {
+            id: Some("ab".repeat(16)),
+            name: "photos".into(),
+            kept_by: DriveKeeper::ThisDevice,
+            size: None,
+            pinned_whole: vec!["this device".into()],
+            unfinished: false,
+        };
+        assert!(matches!(made_said(&here), Out::Confirm { action, .. } if action == "drive made: one copy, on this device"));
+        let Out::Table { rows, .. } = table(std::slice::from_ref(&here)) else { panic!("drive list is a table") };
+        assert_eq!(rows[0][2..], ["one copy, on this device", "-", "this device"]);
+        assert!(lines_said(&[here], &[]).is_empty());
     }
 
     #[test]

@@ -2,7 +2,7 @@
 # Regenerate with `cargo xtask wire-surface`; `cargo xtask wire-check` gates it.
 # Variants sorted by name; fields in declaration order, which is the order
 # serde writes them. See xtask/src/wire_check.rs for why this file exists.
-# variants: 185
+# variants: 188
 AddRecoveryPhrase
     user_id: String
 AppGetBundlePath
@@ -141,7 +141,7 @@ DriveCreate
     user_id: String
     name: String
     #[serde(default)]
-    on: Option<String>
+    place: Option<crate::ipc::DrivePlace>
 DriveList
     user_id: String
 DriveMove
@@ -150,6 +150,16 @@ DriveMove
     to: String
     #[serde(default)]
     from: Option<String>
+DriveNameAnswer
+    user_id: String
+    #[serde(default)]
+    name: Option<String>
+DriveNameAsk
+    user_id: String
+DriveRename
+    user_id: String
+    name: String
+    to: String
 DriveShow
     user_id: String
     name: String

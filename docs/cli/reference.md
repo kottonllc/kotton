@@ -883,15 +883,21 @@ Your drives — create, list, show, move, enrol — the REPL's `drive`, one pars
 drive — your drives: where your things live
 
 USAGE:
-  drive create <name> [--on <vault>]   make a drive on one of your vaults
-  drive list [--json]                  every drive: its id, where it lives, its size, which devices keep it whole;
+  drive create <name> --here           make a drive this device alone keeps
+  drive create <name> --on <storage>   make a drive at a storage of yours
+  drive rename <drive> <name>          give a drive this device alone keeps another name
+  drive list [--json]                  every drive: its id, where it is kept, its size, which devices keep it whole;
                                        and the line of each vault they live on, to keep with your recovery words
   drive show <name> [--json]           one drive, on each vault it is kept on
   drive move <name> --to <vault> [--from <vault>]
                                        carry a drive, sealed, to another of your vaults
   drive enrol <invite>                 take a vault's invite: the vault keeps drives for you
 
-A drive is a sealed tree a vault keeps for you; a vault keeps as many as you
+You say where a drive is kept when you make it. One made with `--here` is kept
+on this device and nowhere else: it is one copy, and losing the device loses
+it. No storage and none of your other devices is told that it is there.
+
+A drive you make with `--on` is a sealed tree a vault keeps for you; a vault keeps as many as you
 make. Its name is sealed under your key: the vault cannot read it. Your first
 drive is `personal`: one drive, at one vault, made at the first vault you
 enrol, and the one this device's files sync with wherever it lives. A vault
@@ -918,8 +924,8 @@ the six digits they read out. The vault keeps sealed what you put on a drive
 there and can read none of it. It asks nothing else.
 
 FLAGS:
-  --on <vault>   the vault to make the drive on: its label, DID or key
-                 (needed when you keep drives on more than one)
+  --here         keep the drive on this device alone
+  --on <storage> the storage to make the drive at: its label, DID or key
   --to <vault>   the vault to move the drive to: its label, DID or key
   --from <vault> the copy to move, where two drives of yours share a name
   --json         `list` and `show`: what the vaults answered, as JSON on stdout
@@ -928,8 +934,9 @@ Exit 0 when done, 1 when refused (the reason on stderr), 2 for a line that is
 not one of the above.
 
 EXAMPLES:
-  drive create photos                  # on your one vault
-  drive create work --on office-vault  # on the vault labelled office-vault
+  drive create photos --here           # on this device alone
+  drive create work --on office-vault  # at the storage labelled office-vault
+  drive rename photos pictures
   drive list
   drive show photos
   drive move photos --to office-vault

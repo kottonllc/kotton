@@ -447,11 +447,17 @@ of the person's drives, and `--bind <id>=<drive>:/<path>` picks another place. T
 `kotton app grants` say a drive by the person's name for it, and every drive as "All my drives". A
 grant that an earlier build wrote names no drive: it is not used, the app it was for does not open,
 and what is said is to give it again. An app does not open when its approval, or the record
-of what was taken back from it, cannot be read. A guest session that does not read is ended.
+of what was taken back from it or of how long what it was given lasts, cannot be read, and it is
+given nothing by that opening. A guest session that does not read is ended.
 
-A person has one drive that a grant can name today, `personal`, the tree in `data`, and an app's
-files are answered from it alone: a grant to another drive reaches nothing there. A handle for each
-drive is not built.
+A grant can name `personal`, the tree in `data`, which is offered first, and each drive this device
+alone keeps. `kotton drive create <name> --here` makes one, `drive rename` gives it another name, and
+`drive list` says it is one copy, on this device. No storage and no other device is told of it. A
+device shows no two drives under one name, and no drive's name is empty, `*` or "All my drives", or
+holds `:/` or a control character. An app's files are answered from `personal` alone: a grant to
+another drive reaches nothing yet, and a handle for each drive is not built. The daemon keeps that a
+person was asked what to call a drive of the device's own, so that they are asked once; nothing in the
+window asks it yet.
 
 **Taking a grant back closes the app that held it.** An app holds what it was opened with, so
 every instance of it that is open for the person ends, and its windows close, before

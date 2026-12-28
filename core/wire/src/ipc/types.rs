@@ -947,9 +947,34 @@ pub struct TenantDrive {
     pub held: u64,
 }
 
+/// Where a making of a drive says it is kept.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum DrivePlace {
+    /// On this device alone.
+    Here,
+    /// At a storage of the person's, by its label, its DID or its key.
+    On(String),
+}
+
+/// Who keeps a drive: the one place that always holds all of it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum DriveKeeper {
+    /// This device, and nowhere else: one copy, by what such a drive is.
+    ThisDevice,
+    /// A storage of the person's.
+    Storage {
+        /// As the person's paired node for it is labelled.
+        name: String,
+        /// Its key, hex: what tells two storages shown under one label apart.
+        key: String,
+    },
+}
+
 /// A drive, as a person's device describes it to its person (the drive
-/// decision's types): its id, its name, the vault that keeps this copy of it,
-/// its size as that vault last said, the devices that claim it whole, and
+/// decision's types): its id, its name, who keeps this copy of it,
+/// its size as a storage last said, the devices that claim it whole, and
 /// whether it is a move's unfinished tree. A drive kept at several vaults is
 /// one descriptor per vault, all carrying the one id.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -965,12 +990,11 @@ pub struct DriveDescriptor {
     pub id: Option<String>,
     /// The person's name for it.
     pub name: String,
-    /// The vault it lives on, as the person's paired node for it is labelled.
-    pub vault: String,
-    /// The vault's key, hex: what tells two vaults shown under one label apart.
-    pub vault_key: String,
-    /// Sealed bytes the vault holds for it, as the vault last said; `None` when
-    /// the vault did not answer this time.
+    /// Who keeps it.
+    pub kept_by: DriveKeeper,
+    /// Sealed bytes a storage holds for it, as it last said; `None` when it did
+    /// not answer this time, and for a drive of this device's own, which is not
+    /// measured.
     pub size: Option<u64>,
     /// The person's devices that keep it whole, by name: each device whose
     /// whole-keeper claim is in the drive and which is still in the person's
@@ -983,6 +1007,24 @@ pub struct DriveDescriptor {
     /// is still where it was. Not a drive; `drive list` shows it so the person
     /// can see it, and the next move of that drive to that vault retires it.
     pub unfinished: bool,
+}
+
+impl DriveDescriptor {
+    /// The key of the storage that keeps it, hex, or `None` for one kept here.
+    pub fn storage_key(&self) -> Option<&str> {
+        match &self.kept_by {
+            DriveKeeper::Storage { key, .. } => Some(key),
+            DriveKeeper::ThisDevice => None,
+        }
+    }
+
+    /// The label of the storage that keeps it, or `None` for one kept here.
+    pub fn storage(&self) -> Option<&str> {
+        match &self.kept_by {
+            DriveKeeper::Storage { name, .. } => Some(name),
+            DriveKeeper::ThisDevice => None,
+        }
+    }
 }
 
 // -- What each device keeps of the person's drives (kotton #55) --------------
@@ -1389,8 +1431,7 @@ mod made_drive_tests {
         let described = DriveDescriptor {
             id: Some("cd".repeat(16)),
             name: "photos".into(),
-            vault: "home".into(),
-            vault_key: "00".repeat(32),
+            kept_by: DriveKeeper::Storage { name: "home".into(), key: "00".repeat(32) },
             size: Some(9),
             pinned_whole: vec![],
             unfinished: false,

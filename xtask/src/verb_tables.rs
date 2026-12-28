@@ -22,6 +22,7 @@ pub fn tables() -> BTreeMap<String, Vec<(String, Is)>> {
         "drive".to_string(),
         table(&[
             ("create", Is::Current),
+            ("rename", Is::Current),
             ("list", Is::Current),
             ("show", Is::Current),
             ("move", Is::Current),

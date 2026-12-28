@@ -14,9 +14,9 @@
 //! verbs return nothing, so a caller cannot mistake delivery for a guarantee.
 
 use crate::surface_proxy::SurfaceProxy;
-use kotton_app::daemon::apps::{AppHost, MAX_FILE_PATH};
+use kotton_app::daemon::apps::{first_drive, AppHost, MAX_FILE_PATH};
 use kotton_app::daemon::transfers::{NotShown, Picked};
-use kotton_schemas::is_the_record_of_what_is_kept;
+use kotton_schemas::{is_the_record_of_what_is_kept, NamedDrive};
 use kotton_diag::service::EventBus;
 use kotton_wire::runner::{RootsUnread, RunnerRoot};
 use kotton_wire::GrantEnvelope;
@@ -52,6 +52,19 @@ pub struct DaemonAppHost<'a> {
     ///
     /// [`HandOverSignal`]: kotton_sync::engine::HandOverSignal
     pub hand_overs: kotton_sync::engine::HandOverSignal,
+}
+
+/// The drives a grant can name for the person whose open store is `store`: the tree in `data`,
+/// then this device's own in the order they were made. Where those could not be read, or no
+/// store is open, the first alone, so what is offered is never nothing.
+fn drives_of(store: Option<&kotton_store::runtime::user::UserStore>) -> Vec<NamedDrive> {
+    let mut drives = vec![first_drive()];
+    match store.map(|store| store.own_drives()) {
+        Some(Ok(own)) => drives.extend(own.into_iter().map(|drive| NamedDrive { id: drive.id, name: drive.name })),
+        Some(Err(why)) => tracing::warn!("this device's own drives are not among those an app can be given: {why:#}"),
+        None => {}
+    }
+    drives
 }
 
 #[async_trait::async_trait]
@@ -168,6 +181,10 @@ impl AppHost for DaemonAppHost<'_> {
         own_aid: &str,
     ) -> Result<Vec<RunnerRoot>, RootsUnread> {
         roots_of(self.users, user_id, own_aid)
+    }
+
+    fn drives(&self, user_id: &str) -> Vec<NamedDrive> {
+        drives_of(self.users.get(user_id).as_deref())
     }
 
     fn keys_loaded(&self, user_id: &str) -> bool {
@@ -1519,6 +1536,28 @@ mod tests {
         let mount = tree.store.get_remote("local").unwrap();
         kotton_store::runtime::pack_mount(&*mount, "local").await.unwrap().expect("it packs");
         assert_eq!(tree.read("/film", 7, 5).await.unwrap(), b"bytes");
+    }
+
+    /// **The drives a grant can name are the tree in `data` first, then this device's own** in
+    /// the order they were made and by the names they have now; the first alone where no store
+    /// is open or its own drives could not be read.
+    #[tokio::test]
+    async fn the_drives_a_grant_can_name_are_the_first_and_then_the_devices_own() {
+        let temp = tempfile::tempdir().unwrap();
+        let shelves = kotton_store::LocalShelves(kotton_fs::OsFilesystem);
+        let store = |keys| UserStore::create("alice", "did:key:z6MkAliceDevice", temp.path().join("alice"), keys, &shelves).unwrap();
+        let named = |store: Option<&UserStore>| -> Vec<(String, String)> {
+            super::drives_of(store).into_iter().map(|drive| (drive.id, drive.name)).collect()
+        };
+        let first = (kotton_schemas::FIRST_DRIVE_ID.to_string(), "personal".to_string());
+        assert_eq!(named(None), std::slice::from_ref(&first));
+
+        let alice = store(UserKeys::new(Some([7u8; 32])));
+        let (desk, shed) = (alice.make_own_drive("Desk", &shelves).unwrap(), alice.make_own_drive("Shed", &shelves).unwrap());
+        alice.rename_own_drive(&desk.id, "Study").unwrap();
+        assert_eq!(named(Some(&alice)), [first.clone(), (desk.id, "Study".into()), (shed.id, "Shed".into())]);
+
+        assert_eq!(named(Some(&store(UserKeys::new(None)))), [first]);
     }
 
     /// **An app's read or listing of a mount that cannot bound what it costs is refused**, and the
