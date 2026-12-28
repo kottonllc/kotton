@@ -2617,6 +2617,8 @@ async fn handle_peer_request(
                 // `/shared/../../etc/identity` (traversal) and `/shared-private`
                 // (sibling prefix) — a network-facing confinement break (audit H3).
                 let requested = CapabilityTarget::Vfs {
+                    // The tree a peer's request is answered from.
+                    drive: kotton_schemas::GrantDrive::first(),
                     path: req_path.to_string(),
                 };
                 if !CapabilitySet::new(session.grant.grants.clone()).allows(&req_kind, &requested) {

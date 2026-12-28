@@ -342,7 +342,7 @@ mod tests {
     use super::super::{Moves, NotShown, Transfer};
     use super::*;
     use crate::daemon::apps::PersonalReach;
-    use kotton_schemas::{CapabilityGrant, CapabilityKind};
+    use kotton_schemas::{CapabilityGrant, CapabilityKind, GrantDrive};
     use kotton_wire::runner::{RunnerTransferAsk, RunnerTransferState, TransferDirection, LEFT_OUT_NAMED};
     #[cfg(unix)]
     use kotton_wire::ComputerPick;
@@ -352,7 +352,7 @@ mod tests {
     /// A start of an app that ana lets write `folder`.
     async fn may_write(desk: &Desk, folder: &str) -> Open {
         let mut open = Open::on(desk).await;
-        open.reach = PersonalReach::granting("ana", vec![CapabilityGrant::vfs(CapabilityKind::Write, folder)]);
+        open.reach = PersonalReach::granting("ana", vec![CapabilityGrant::vfs(CapabilityKind::Write, GrantDrive::first(), folder)]);
         open
     }
 

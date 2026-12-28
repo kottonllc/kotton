@@ -193,7 +193,7 @@ impl Drop for Runner {
 
 /// Read on `/notes`, for a person.
 fn may_read_notes(input: &mut RunnerInput) {
-    input.approved = vec![CapabilityGrant::vfs(CapabilityKind::Read, "/notes")];
+    input.approved = vec![CapabilityGrant::vfs(CapabilityKind::Read, kotton_schemas::GrantDrive::first(), "/notes")];
     input.for_a_person = true;
 }
 

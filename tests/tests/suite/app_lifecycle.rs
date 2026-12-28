@@ -271,22 +271,22 @@ async fn a_bound_path_is_said_to_be_the_persons_in_the_receipt_and_in_app_grants
     let both_ways = "the app's, or one you bound";
 
     let bound = a_shaped_app(&apps.path().join("bound"), "bound");
-    let (exit, preview) = typed(&env, &["app", "sideload", &bound, "--bind", "home=/journal"]).await;
+    let (exit, preview) = typed(&env, &["app", "sideload", &bound, "--bind", "home=personal:/journal"]).await;
     assert_eq!(exit, kotton_shell::ExitCode::Success, "{preview}");
-    assert!(preview.contains("  read + write files at a path you bound\n"), "{preview}");
+    assert!(preview.contains("  read + write files at a path you bound, in your drive \"personal\"\n"), "{preview}");
     assert!(preview.contains("  | a path you bound: \"/journal\"\n"), "{preview}");
     assert!(
         preview.contains(&format!(
-            "To install:  app sideload {} --bind home=/journal --approve\n",
+            "To install:  app sideload {} --bind home=personal:/journal --approve\n",
             kotton_shell::typed_back(&bound)
         )),
         "{preview}"
     );
-    let (exit, receipt) = typed(&env, &["app", "sideload", &bound, "--bind", "home=/journal", "--approve"]).await;
+    let (exit, receipt) = typed(&env, &["app", "sideload", &bound, "--bind", "home=personal:/journal", "--approve"]).await;
     assert_eq!(exit, kotton_shell::ExitCode::Success, "{receipt}");
     for kind in ["read", "write"] {
         assert!(
-            receipt.contains(&format!("  {kind} your files under this path\n  | a path you bound: \"/journal\"")),
+            receipt.contains(&format!("  {kind} your files under this path, in your drive \"personal\"\n  | a path you bound: \"/journal\"")),
             "{receipt}"
         );
     }
@@ -302,7 +302,7 @@ async fn a_bound_path_is_said_to_be_the_persons_in_the_receipt_and_in_app_grants
     let unbound = a_shaped_app(&apps.path().join("unbound"), "unbound");
     let (exit, preview) = typed(&env, &["app", "sideload", &unbound]).await;
     assert_eq!(exit, kotton_shell::ExitCode::Success, "{preview}");
-    assert!(preview.contains("  read + write files at a place the app suggests\n"), "{preview}");
+    assert!(preview.contains("  read + write files at a place the app suggests, in your drive \"personal\"\n"), "{preview}");
     assert!(
         preview.contains(&format!("To install:  app sideload {} --approve\n", kotton_shell::typed_back(&unbound))),
         "{preview}"
@@ -335,11 +335,11 @@ async fn a_bound_path_is_said_to_be_the_persons_in_the_receipt_and_in_app_grants
     .unwrap();
     let cross = dir.to_str().unwrap().to_string();
     let held = [
-        "  read your files under this path\n  | a path you bound: \"/private\"\n  \
-         write your files under this path\n  | a path you bound: \"/private\"\n  \
-         read your files under this path\n  | the app's path: \"/private\"",
+        "  read your files under this path, in your drive \"personal\"\n  | a path you bound: \"/private\"\n  \
+         write your files under this path, in your drive \"personal\"\n  | a path you bound: \"/private\"\n  \
+         read your files under this path, in your drive \"personal\"\n  | the app's path: \"/private\"",
     ];
-    let (exit, receipt) = typed(&env, &["app", "sideload", &cross, "--bind", "notes=/private", "--approve"]).await;
+    let (exit, receipt) = typed(&env, &["app", "sideload", &cross, "--bind", "notes=personal:/private", "--approve"]).await;
     assert_eq!(exit, kotton_shell::ExitCode::Success, "{receipt}");
     assert!(receipt.contains(held[0]), "{receipt}");
     let (exit, grants) = typed(&env, &["app", "grants", "com.example.cross"]).await;

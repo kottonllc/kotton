@@ -439,6 +439,20 @@ the grant cannot be signed or the manifest asks what no app is given, the app do
 the answer or the daemon's log says why. An app a person installed is given nothing by opening
 it.
 
+**A grant to files names its drive.** It covers a path in one drive of the person's, or that path in
+all of them, those made later among them. A manifest asks for all with `drives = "all"` on a
+`[[capabilities]]` entry; any app may, and it is approved, shown and taken back as every permission
+is. Every other entry is bound to one drive when the app is approved: the terminal offers the first
+of the person's drives, and `--bind <id>=<drive>:/<path>` picks another place. The approval and
+`kotton app grants` say a drive by the person's name for it, and every drive as "All my drives". A
+grant that an earlier build wrote names no drive: it is not used, the app it was for does not open,
+and what is said is to give it again. An app does not open when its approval, or the record
+of what was taken back from it, cannot be read. A guest session that does not read is ended.
+
+A person has one drive that a grant can name today, `personal`, the tree in `data`, and an app's
+files are answered from it alone: a grant to another drive reaches nothing there. A handle for each
+drive is not built.
+
 **Taking a grant back closes the app that held it.** An app holds what it was opened with, so
 every instance of it that is open for the person ends, and its windows close, before
 `kotton grant revoke` answers. The person sees the window go. The rest of what they gave the app

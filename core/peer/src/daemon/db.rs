@@ -1160,6 +1160,9 @@ pub(crate) async fn insert_ephemeral_session(
     Ok(())
 }
 
+/// The sessions recorded for a person. One that does not read admits nobody
+/// ([`find_ephemeral_session_by_guest_did`]), so it is recorded as ended and left out, and the
+/// others are answered.
 pub(crate) async fn list_ephemeral_sessions(
     db: &Arc<SqlitePool>,
     user_id: &str,
@@ -1175,26 +1178,36 @@ pub(crate) async fn list_ephemeral_sessions(
 
     let mut sessions = Vec::with_capacity(rows.len());
     for row in rows {
-        let guest_did: String = row.get("guest_did");
-        let pk_bytes: Vec<u8> = row.get("guest_pubkey");
-        let grant_json: String = row.get("grant_json");
-        let revoked: i64 = row.get("revoked");
-
-        let public_key: [u8; 32] = pk_bytes
-            .try_into()
-            .map_err(|_| io::Error::other("corrupt guest_pubkey in ephemeral_sessions"))?;
-
-        sessions.push(EphemeralSession {
-            id: row.get("id"),
-            guest_did: Did::parse(&guest_did).map_err(did_err)?,
-            guest_public_key: public_key,
-            grant: serde_json::from_str::<GrantEnvelope>(&grant_json).map_err(json_err)?,
-            issued_at: row.get("issued_at"),
-            revoked: revoked != 0,
-            wrapped_deks: std::collections::HashMap::new(),
-        });
+        match ephemeral_session_of(&row) {
+            Ok(session) => sessions.push(session),
+            Err(e) => {
+                let id: String = row.get("id");
+                tracing::warn!(session = %id, "a guest session does not read, so it is ended: {e}");
+                revoke_session(db, user_id, &id).await?;
+            }
+        }
     }
     Ok(sessions)
+}
+
+/// The session a row of `ephemeral_sessions` holds.
+fn ephemeral_session_of(row: &sqlx::sqlite::SqliteRow) -> io::Result<EphemeralSession> {
+    let guest_did: String = row.get("guest_did");
+    let pk_bytes: Vec<u8> = row.get("guest_pubkey");
+    let grant_json: String = row.get("grant_json");
+    let revoked: i64 = row.get("revoked");
+    Ok(EphemeralSession {
+        id: row.get("id"),
+        guest_did: Did::parse(&guest_did).map_err(did_err)?,
+        guest_public_key: pk_bytes
+            .try_into()
+            .map_err(|_| io::Error::other("corrupt guest_pubkey in ephemeral_sessions"))?,
+        grant: serde_json::from_str::<GrantEnvelope>(&grant_json)
+            .map_err(|e| io::Error::other(kotton_schemas::words_for_unread_grant(&e)))?,
+        issued_at: row.get("issued_at"),
+        revoked: revoked != 0,
+        wrapped_deks: std::collections::HashMap::new(),
+    })
 }
 
 /// Return the active (non-revoked) ephemeral session for a given guest DID and
@@ -1235,7 +1248,7 @@ pub async fn find_ephemeral_session_by_guest_did(
                 id: row.get("id"),
                 guest_did: Did::parse(&guest_did_str).map_err(did_err)?,
                 guest_public_key: public_key,
-                grant: serde_json::from_str::<GrantEnvelope>(&grant_json).map_err(json_err)?,
+                grant: serde_json::from_str::<GrantEnvelope>(&grant_json).map_err(|e| io::Error::other(kotton_schemas::words_for_unread_grant(&e)))?,
                 issued_at: row.get("issued_at"),
                 revoked: revoked != 0,
                 wrapped_deks: std::collections::HashMap::new(),
@@ -1359,4 +1372,48 @@ pub(crate) async fn delete_mount(
     .await
     .map_err(db_err)?;
     Ok(result.rows_affected() > 0)
+}
+
+#[cfg(test)]
+mod guest_sessions {
+    use super::*;
+    use kotton_schemas::{CapabilityGrant, CapabilityKind, GrantDrive};
+
+    /// **A stored session that does not read is ended, and the rest are answered**: it is in no
+    /// list, and one begun since is.
+    #[tokio::test]
+    async fn a_session_that_does_not_read_is_ended_and_the_others_are_listed() {
+        let dir = tempfile::tempdir().unwrap();
+        let options = sqlx::sqlite::SqliteConnectOptions::new().filename(dir.path().join("agent.db")).create_if_missing(true);
+        let db = Arc::new(SqlitePool::connect_with(options).await.unwrap());
+        sqlx::migrate!("../device/migrations").run(&*db).await.unwrap();
+        let guest = "did:key:z6MkeXBLjYiSvqnhFb6D7sHm8yKm4jV45wwBFRaatf1cfZ76";
+        let did = Did::parse(guest).unwrap();
+        let grant = GrantEnvelope {
+            id: "new".into(),
+            issuer_did: did.clone(),
+            subject_did: did,
+            node_did: None,
+            grants: vec![CapabilityGrant::vfs(CapabilityKind::Read, GrantDrive::first(), "/notes")],
+            issued_at: 1,
+            expires_at: None,
+            app_id: None,
+            issuer_signature: String::new(),
+            log_event: None,
+        };
+        let reads = serde_json::to_string(&grant).unwrap();
+        let names_no_drive = reads.replace("\"drive\":{\"one\":\"first\"},", "");
+        assert_ne!(reads, names_no_drive);
+        for (id, grant, at) in [("old", &names_no_drive, 1), ("new", &reads, 2)] {
+            insert_ephemeral_session(&db, id, "alice", guest, &[7; 32], grant, at).await.unwrap();
+        }
+
+        for _ in 0..2 {
+            let listed = list_ephemeral_sessions(&db, "alice").await.unwrap();
+            assert_eq!(listed.iter().map(|s| (s.id.as_str(), s.revoked)).collect::<Vec<_>>(), [("new", false)]);
+        }
+        assert_eq!(list_revoked_session_ids(&db).await.unwrap(), HashSet::from(["old".to_owned()]));
+        let found = find_ephemeral_session_by_guest_did(&db, guest, "alice").await.unwrap();
+        assert_eq!(found.expect("the one that reads").id, "new");
+    }
 }

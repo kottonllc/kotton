@@ -1089,14 +1089,14 @@ mod tests {
     use super::folder::{HELD, OUTSIDE};
     use super::*;
     use crate::daemon::started::OpenApps;
-    use kotton_schemas::CapabilityGrant;
+    use kotton_schemas::{CapabilityGrant, GrantDrive};
     use kotton_wire::runner::RunnerTransferAsk;
     use tokio::task::JoinHandle;
 
     const LETTER: &str = "/notes/letter.pdf";
 
     fn that_writes(path: &str) -> PersonalReach {
-        PersonalReach::granting("ana", vec![CapabilityGrant::vfs(CapabilityKind::Write, path)])
+        PersonalReach::granting("ana", vec![CapabilityGrant::vfs(CapabilityKind::Write, GrantDrive::first(), path)])
     }
 
     fn asks(desk: &Desk, open: &Open, reach: &PersonalReach, may_ask: bool, path: &str) -> bool {
@@ -1730,7 +1730,7 @@ mod tests {
         std::fs::write(from.path().join("new.txt"), "new").unwrap();
         let mut writing = Writing::where_they_say(Some(OutsideAnswer::Started)).await;
         let (_running, card) = writing.opened(LETTER).await;
-        let grants = [CapabilityKind::Read, CapabilityKind::Write].map(|kind| CapabilityGrant::vfs(kind, "/notes"));
+        let grants = [CapabilityKind::Read, CapabilityKind::Write].map(|kind| CapabilityGrant::vfs(kind, GrantDrive::first(), "/notes"));
         writing.open.reach = PersonalReach::granting("ana", grants.to_vec());
         for (ask, pick) in [
             (RunnerTransferAsk::BringingIn { folder: "/notes".into() }, from.path().join("new.txt")),

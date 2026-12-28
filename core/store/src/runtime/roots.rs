@@ -1435,9 +1435,13 @@ impl RootSet {
     /// the grant is placed in a root, and the answer has no arm that could add
     /// anybody to [`Root::members`].
     pub fn meaning_of_vfs_grant(&self, grant: &kotton_schemas::CapabilityGrant) -> GrantMeaning {
-        let kotton_schemas::CapabilityTarget::Vfs { path } = &grant.target else {
+        let kotton_schemas::CapabilityTarget::Vfs { drive, path } = &grant.target else {
             return GrantMeaning::OutsideEveryRoot;
         };
+        // The roots' tree is the one in `data`, which is the person's first drive.
+        if !drive.covers(&kotton_schemas::GrantDrive::first()) {
+            return GrantMeaning::OutsideEveryRoot;
+        }
         match self.root_of_vfs_path(path) {
             Some(root) => GrantMeaning::AppCapabilityInside(root.id),
             None => GrantMeaning::OutsideEveryRoot,
@@ -1515,7 +1519,7 @@ pub(crate) fn new_root_id() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use kotton_schemas::{CapabilityGrant, CapabilityKind};
+    use kotton_schemas::{CapabilityGrant, CapabilityKind, GrantDrive};
 
     const AID: &str = "did:kel:z6MkPersonsOwnAid";
     const VAULT: &str = "did:key:z6MkDropletVault";
@@ -2505,7 +2509,7 @@ mod tests {
         let personal = set.personal().unwrap();
         let members_before = set.members_of(&personal.id).unwrap();
 
-        let grant = CapabilityGrant::vfs(CapabilityKind::Read, "/notes");
+        let grant = CapabilityGrant::vfs(CapabilityKind::Read, GrantDrive::first(), "/notes");
         let meaning = set.meaning_of_vfs_grant(&grant);
 
         assert_eq!(
@@ -2525,12 +2529,14 @@ mod tests {
         );
         // A write grant to a deeper path is the same kind of thing: still a
         // capability, still not a member, and it does not partition the root.
-        let deeper = CapabilityGrant::vfs(CapabilityKind::Write, "/notes/2026/trip.md");
+        let deeper = CapabilityGrant::vfs(CapabilityKind::Write, GrantDrive::first(), "/notes/2026/trip.md");
         assert_eq!(
             set.meaning_of_vfs_grant(&deeper),
             GrantMeaning::AppCapabilityInside(personal.id.clone())
         );
         assert_eq!(set.members_of(&personal.id).unwrap(), members_before);
+        let elsewhere = CapabilityGrant::vfs(CapabilityKind::Read, GrantDrive::One("another".into()), "/notes");
+        assert_eq!(set.meaning_of_vfs_grant(&elsewhere), GrantMeaning::OutsideEveryRoot, "another drive's files");
 
         // What this test does NOT falsify, said plainly so the next reader does
         // not mistake a green run for more than it is: `root_of_vfs_path`
@@ -2592,7 +2598,7 @@ mod tests {
         // and a residency change are each applied and the plan is unchanged —
         // there is no per-path rule in the model for any of them to reach.
         let before = set.replication_plan();
-        let _ = set.meaning_of_vfs_grant(&CapabilityGrant::vfs(CapabilityKind::Write, "/notes"));
+        let _ = set.meaning_of_vfs_grant(&CapabilityGrant::vfs(CapabilityKind::Write, GrantDrive::first(), "/notes"));
         for root in set.roots.iter_mut() {
             root.name = format!("{} (renamed)", root.name);
             root.residency = Residency::OnDemand;

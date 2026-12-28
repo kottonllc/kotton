@@ -1130,6 +1130,9 @@ pub enum UserResponse {
         /// The VFS resources the app declared, each bindable to a path the user
         /// chooses. Pass the ones they changed back as `AppInstall { bindings }`.
         shapes: Vec<kotton_schemas::CapabilityShape>,
+        /// The person's drives a shape may be bound to, by the names they know them by. The
+        /// first is the one offered, which `requested` names for a shape that asks for one.
+        drives: Vec<kotton_schemas::NamedDrive>,
         /// True when the publisher's signature over the manifest and the code
         /// together verified (`kotton_app::app_signature`). `false` means the
         /// app is unsigned, or its signature does not check — worth saying out
@@ -1168,6 +1171,8 @@ pub enum UserResponse {
         /// anyone's.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         approved_bound: Option<Vec<bool>>,
+        /// The person's drives, for the names of those the grants here name.
+        drives: Vec<kotton_schemas::NamedDrive>,
         /// The signed envelopes backing this app's grants, if any.
         ///
         /// Separate from `approved` because they answer different questions: the

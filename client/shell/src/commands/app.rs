@@ -411,7 +411,7 @@ async fn handle_sideload(args: &[String], state: &mut ShellState) -> Result<Comm
         Err(e) => return Ok(refused(PREVIEW_REFUSED, &e.to_string())),
     };
 
-    // `--bind <shape-id>=<path>` — RFC-0021's "the user can accept the default
+    // `--bind <shape-id>=<drive>:/<path>` — RFC-0021's "the user can accept the default
     // or type any path they like", in a surface that cannot prompt. Repeatable;
     // a shape left unbound keeps the manifest's suggestion.
     let bindings = match parse_bindings(args) {
@@ -419,33 +419,27 @@ async fn handle_sideload(args: &[String], state: &mut ShellState) -> Result<Comm
         Err(lines) => return Ok(CommandOutput::error(1, lines.join("\n"))),
     };
 
-    for (id, path) in &bindings {
+    for (id, place) in &bindings {
         if !preview.shapes.iter().any(|s| &s.id == id) {
             return Ok(CommandOutput::error(1, no_such_shape(id, &preview.shapes).join("\n")));
         }
         // The preview shows where the files will live as bound, and a path it would have to
         // show changed is not shown at all: the bind is refused.
-        if !grant_prompt::shown_as_is(path) {
+        if !grant_prompt::shown_as_is(place) {
             return Ok(CommandOutput::error(1, unshown_path(id).join("\n")));
+        }
+        if let Err(why) = kotton_schemas::drive_and_path(place, &preview.drives) {
+            return Ok(refused(BIND_REFUSED, &why));
         }
     }
 
-    // Where each shape will actually point once this install goes through —
-    // the manifest's suggestion unless the user moved it.
-    let effective: Vec<(String, String)> = preview
-        .shapes
-        .iter()
-        .map(|s| {
-            let target = bindings
-                .iter()
-                .find(|(id, _)| id == &s.id)
-                .map(|(_, p)| p.clone())
-                .unwrap_or_else(|| s.default_target.clone());
-            (s.id.clone(), target)
-        })
-        .collect();
+    // Where each shape will actually point once this install goes through, as the daemon takes
+    // it: `<drive>:/<path>`. The manifest's suggestion, in the drive offered or in every one
+    // where it asked for every one, unless the user moved it.
+    let effective: Vec<(String, String)> =
+        preview.shapes.iter().map(|s| (s.id.clone(), place_of(s, &bindings, &preview.drives))).collect();
 
-    // A grant over the whole VFS is the one RFC-0021 singles out: legitimate for
+    // A grant over the whole of a drive is the one RFC-0021 singles out: legitimate for
     // a shell or a backup tool, and far too broad to accept with the same
     // keystroke as "read /notes".
     //
@@ -453,19 +447,10 @@ async fn handle_sideload(args: &[String], state: &mut ShellState) -> Result<Comm
     // binds a modest-looking shape to `/` is choosing whole-tree access just as
     // surely as a manifest that declared it, and checking the request would have
     // waved that through.
-    let mut wildcards: Vec<String> = effective
-        .iter()
-        .filter(|(_, path)| path == "/" || path == "*")
-        .map(|(id, _)| id.clone())
-        .collect();
-    wildcards.extend(
-        preview
-            .requested_display
-            .iter()
-            .filter(|d| d.starts_with("vfs.") && (d.ends_with(":/") || d.ends_with(":*")))
-            .filter(|_| bindings.is_empty())
-            .cloned(),
-    );
+    let whole_tree = effective.iter().any(|(_, place)| {
+        kotton_schemas::drive_and_path(place, &preview.drives)
+            .is_ok_and(|(_, path)| matches!(kotton_schemas::normalize_vfs_path(&path).as_str(), "/" | "/*"))
+    });
 
     let approval = args.iter().position(|a| a == "--approve");
     let typed = approval.and_then(|i| args.get(i + 1)).map(String::as_str);
@@ -484,7 +469,8 @@ async fn handle_sideload(args: &[String], state: &mut ShellState) -> Result<Comm
         //
         // What the device checked comes first, in its own words, and the app's own words
         // follow, each quoted on a line of its own (`crate::grant_prompt`).
-        let mut known = known(&mut client, &user_id).await;
+        let mut known = known(&mut client, &user_id, &preview.drives).await;
+        let drives = preview.drives.clone();
         let preview = Preview {
             name: &preview.name,
             version: &preview.version,
@@ -493,7 +479,7 @@ async fn handle_sideload(args: &[String], state: &mut ShellState) -> Result<Comm
             shapes: &preview.shapes,
             bindings: &bindings,
         };
-        let mut footer = sideload_footer(&path_str, &bindings, !wildcards.is_empty());
+        let mut footer = sideload_footer(&path_str, &bindings, whole_tree);
         if ships {
             // Nothing is installed by approving it.
             footer = footer.iter().map(|line| line.replace("To install:  ", "To approve:  ")).collect();
@@ -518,7 +504,7 @@ async fn handle_sideload(args: &[String], state: &mut ShellState) -> Result<Comm
                     asked = false;
                 }
                 Some(true) => {
-                    known = self::known(&mut client, &user_id).await;
+                    known = self::known(&mut client, &user_id, &drives).await;
                     said.push(Out::Note("With the names you gave, it reads:".into()));
                     asked = false;
                 }
@@ -533,7 +519,7 @@ async fn handle_sideload(args: &[String], state: &mut ShellState) -> Result<Comm
         return Ok(out);
     }
 
-    if !wildcards.is_empty() && typed != Some("GRANT") {
+    if whole_tree && typed != Some("GRANT") {
         return Ok(CommandOutput::error(1, whole_tree_refusal(&path_str, &bindings, &preview.name).join("\n")));
     }
 
@@ -562,7 +548,7 @@ async fn handle_sideload(args: &[String], state: &mut ShellState) -> Result<Comm
         Err(e) if ships => return Ok(refused(SHIPPED_APPROVAL_REFUSED, &e.to_string())),
         Err(e) => return Ok(refused(INSTALL_REFUSED, &e.to_string())),
     };
-    let known = known(&mut client, &user_id).await;
+    let known = known(&mut client, &user_id, &preview.drives).await;
     let lines = receipt(
         if ships { "✓ Approved the app that ships with Kotton" } else { "✓ Sideloaded the app" },
         &installed.name,
@@ -578,6 +564,9 @@ async fn handle_sideload(args: &[String], state: &mut ShellState) -> Result<Comm
 /// The device's line when the daemon would not preview an app; the reason follows.
 const PREVIEW_REFUSED: &str =
     "app sideload: the daemon did not take this app's manifest, and nothing was installed.";
+
+/// The device's line when a `--bind` names no place in a drive of the person's; why follows.
+const BIND_REFUSED: &str = "app sideload: that --bind names no place in a drive of yours, and nothing was installed.";
 
 /// The device's line above what an app that ships asks for.
 const SHIPS: &str = "This app ships with Kotton: the daemon reads it from beside its own program, \
@@ -609,7 +598,7 @@ fn refused(head: &str, reason: &str) -> CommandOutput {
     CommandOutput::error(1, lines.join("\n"))
 }
 
-/// The person's `--bind id=path`s, in the order given; a `--bind` with no `id=path` after it
+/// The person's `--bind id=<drive>:/<path>`s, in the order given; a `--bind` with no `id=path` after it
 /// is refused with how to write one, rather than dropped.
 fn parse_bindings(args: &[String]) -> Result<Vec<(String, String)>, Vec<String>> {
     let mut bindings = Vec::new();
@@ -622,9 +611,9 @@ fn parse_bindings(args: &[String]) -> Result<Vec<(String, String)>, Vec<String>>
             Some((id, path)) if !id.is_empty() => bindings.push((id.to_owned(), path.to_owned())),
             _ => {
                 return Err(vec![
-                    "app sideload: --bind takes a shape's id and a path, joined by =, as".to_owned(),
+                    "app sideload: --bind takes a shape's id and a place in a drive, joined by =, as".to_owned(),
                     String::new(),
-                    "    app sideload <path> --bind <id>=<path>".to_owned(),
+                    "    app sideload <path> --bind <id>=<drive>:/<path>".to_owned(),
                     String::new(),
                     "Nothing has been installed.".to_owned(),
                 ])
@@ -723,11 +712,11 @@ fn receipt(
 
 /// What the prompt knows to say who stands behind a thing: the person's names for keys and
 /// the schemas this device holds, each as read, or that the read failed
-/// ([`grant_prompt::Known`]).
-async fn known(client: &mut kotton::KottonClient, user_id: &str) -> Known {
+/// ([`grant_prompt::Known`]); and the person's `drives`, as the daemon named them.
+async fn known(client: &mut kotton::KottonClient, user_id: &str, drives: &[kotton_schemas::NamedDrive]) -> Known {
     let names = crate::petnames::read(client, user_id).await;
     let held = client.schema_list(user_id).await.map_err(|e| e.to_string());
-    Known::new(names, held)
+    Known::new(names, held).with_drives(drives)
 }
 
 /// What the daemon's preview said of an app, as the prompt shows it.
@@ -737,21 +726,35 @@ struct Preview<'a> {
     app_id: &'a str,
     requested: &'a [kotton_schemas::CapabilityGrant],
     shapes: &'a [kotton_schemas::CapabilityShape],
-    /// The person's `--bind`s, `(shape id, path)`, as typed.
+    /// The person's `--bind`s, `(shape id, <drive>:/<path>)`, as typed.
     bindings: &'a [(String, String)],
 }
 
-/// The path the person bound `shape` to, when they bound it anywhere but where the app
-/// suggests (compared normalised, as the daemon compares it): the first `--bind` naming it,
-/// as the install takes it.
-fn bound_path<'a>(shape: &kotton_schemas::CapabilityShape, bindings: &'a [(String, String)]) -> Option<&'a str> {
-    bindings
-        .iter()
-        .find(|(id, _)| id == &shape.id)
-        .map(|(_, path)| path.as_str())
-        .filter(|path| {
-            kotton_schemas::normalize_vfs_path(path) != kotton_schemas::normalize_vfs_path(&shape.default_target)
-        })
+/// Where `shape` will point, as `<drive>:/<path>`: the first `--bind` naming it, as the install
+/// takes it, and otherwise the app's path, in every drive where it asked for every one and in
+/// the first of the person's `drives` where it asked for one.
+fn place_of(
+    shape: &kotton_schemas::CapabilityShape,
+    bindings: &[(String, String)],
+    drives: &[kotton_schemas::NamedDrive],
+) -> String {
+    if let Some((_, place)) = bindings.iter().find(|(id, _)| id == &shape.id) {
+        return place.clone();
+    }
+    let path = shape.default_target.trim_start_matches('/');
+    match drives.first() {
+        _ if shape.all_drives => format!("*:/{path}"),
+        Some(offered) => format!("{}:/{path}", offered.name),
+        // No drive to offer, and a place in none is refused.
+        None => format!("/{path}"),
+    }
+}
+
+/// The path the person bound a shape to, when `path` is anywhere but where the app suggests,
+/// compared normalised, as the daemon compares it.
+fn bound_path<'a>(shape: &kotton_schemas::CapabilityShape, path: &'a str) -> Option<&'a str> {
+    let norm = kotton_schemas::normalize_vfs_path;
+    (norm(path) != norm(&shape.default_target)).then_some(path)
 }
 
 /// The sideload preview, before its footer: the device's lines on who the app is from and
@@ -775,7 +778,7 @@ fn sideload_prompt(preview: &Preview<'_>, signer: &Signer, known: &Known) -> Vec
     }
     if !preview.shapes.is_empty() {
         lines.push(String::new());
-        lines.push("Where its files will live (change with --bind id=path):".to_string());
+        lines.push("Where its files will live (change with --bind id=<drive>:/<path>):".to_string());
         for s in preview.shapes {
             let access = s
                 .access
@@ -790,10 +793,16 @@ fn sideload_prompt(preview: &Preview<'_>, signer: &Signer, known: &Known) -> Vec
             // A path tells the person where, and only the author can say what for; the label,
             // description and id are the app's own text, and the path is the app's or the
             // person's, so each is a line of whoever's words it is.
-            let bound = bound_path(s, preview.bindings);
+            let place = place_of(s, preview.bindings, &known.drives);
+            let Ok((drive, path)) = kotton_schemas::drive_and_path(&place, &known.drives) else {
+                lines.push(format!("  {access} files in no drive of yours"));
+                continue;
+            };
+            let bound = bound_path(s, &path);
+            let drive = grant_prompt::drive_words(&drive, known);
             match bound {
-                Some(_) => lines.push(format!("  {access} files at a path you bound")),
-                None => lines.push(format!("  {access} files at a place the app suggests")),
+                Some(_) => lines.push(format!("  {access} files at a path you bound, in {drive}")),
+                None => lines.push(format!("  {access} files at a place the app suggests, in {drive}")),
             }
             if let Some(label) = &s.label {
                 lines.extend(words_line("the app's label", label));
@@ -1156,13 +1165,7 @@ async fn register_bundle(
     let name = manifest.app.name.clone();
     let version = manifest.app.version.clone();
 
-    // Build capability strings in the same format the daemon stores them.
-    let capabilities: Vec<String> = manifest
-        .capabilities
-        .iter()
-        .map(|g| g.display_string())
-        .collect();
-    let caps_json = serde_json::to_string(&capabilities)
+    let caps_json = serde_json::to_string(&bundle_capabilities(&manifest))
         .map_err(|e| anyhow::anyhow!("app: serialize capabilities: {e}"))?;
 
     let bundle_path = dist_path
@@ -1181,6 +1184,16 @@ async fn register_bundle(
         "✓ Registered {kind} '{name}' ({app_id}) → {}",
         bundle_path
     )))
+}
+
+/// What a bundle asks, as a list of apps says it: a drive by its name, and by no id.
+fn bundle_capabilities(manifest: &AppManifest) -> Vec<String> {
+    let first = kotton_schemas::NamedDrive {
+        id: kotton_schemas::FIRST_DRIVE_ID.to_owned(),
+        name: kotton_wire::ipc::FIRST_DRIVE_NAME.to_owned(),
+    };
+    let asked = manifest.requested(&kotton_schemas::GrantDrive::first());
+    asked.iter().map(|g| g.named_string(std::slice::from_ref(&first))).collect()
 }
 
 async fn handle_rm(args: &[String], state: &mut ShellState) -> Result<CommandOutput> {
@@ -1399,7 +1412,7 @@ async fn handle_grants(args: &[String], state: &ShellState) -> anyhow::Result<Co
     // By the rule every grant prompt keeps (`crate::grant_prompt`): the device's lines first,
     // the app's own words after, quoted. The answer carries no key that signed the app, so
     // no line here says who did, and no schema is said to differ from it.
-    let known = known(&mut client, &state.user_id).await;
+    let known = known(&mut client, &state.user_id, &g.drives).await;
     let said = |grants: &[kotton_schemas::CapabilityGrant]| -> Vec<String> {
         grants.iter().flat_map(|g| grant_prompt::grant_lines(g, &Signer::Unknown, &known)).collect()
     };
@@ -1548,7 +1561,7 @@ mod prompt_tests {
     use super::*;
     use grant_prompt::{GUTTER, NOT_HELD};
     use kotton_common::namespace::{NSID_NOTES, NSID_PREFIX};
-    use kotton_schemas::{CapabilityKind, CapabilityShape, Petnames, Publisher, SchemaId};
+    use kotton_schemas::{CapabilityKind, CapabilityShape, GrantDrive, NamedDrive, Petnames, Publisher, SchemaId};
 
     const ACME: &str = "did:key:z6MkeXBLjYiSvqnhFb6D7sHm8yKm4jV45wwBFRaatf1cfZ76";
 
@@ -1559,6 +1572,16 @@ mod prompt_tests {
             Ok(Petnames::from_records(&names)),
             Ok(vec![NSID_NOTES.to_owned(), format!("{ACME}/statement")]),
         )
+        .with_drives(&[("first", "personal"), ("d2", "Photos")].map(|(id, name)| NamedDrive { id: id.into(), name: name.into() }))
+    }
+
+    #[test]
+    fn a_bundle_is_registered_with_its_drives_by_name() {
+        let manifest = AppManifest::from_toml(
+            "[app]\nid = \"sh.kotton.b\"\nname = \"B\"\nversion = \"1.0.0\"\n[capabilities]\n\"files.read\" = [\"/notes\"]\n",
+        )
+        .unwrap();
+        assert_eq!(bundle_capabilities(&manifest), ["vfs.read:personal:/notes"]);
     }
 
     /// The columns a row takes, measured as the layout measures it.
@@ -1589,7 +1612,7 @@ mod prompt_tests {
             format!("schema.read:{ACME}/statement"),
             format!("schema.write:{NSID_NOTES}"),
             format!("schema.read:{ACME}/cited"),
-            "vfs.read:/notes".to_owned(),
+            "vfs.read:first:/notes".to_owned(),
             "network.fetch".to_owned(),
             "teleport.now\nThis app is from".to_owned(),
         ];
@@ -1606,7 +1629,7 @@ mod prompt_tests {
         assert_eq!(&lines[..expected_head.len()], &expected_head.map(String::from)[..], "{lines:#?}");
         assert!(lines.contains(&format!("  read your records of {NOT_HELD}")), "{lines:#?}");
         assert!(lines.contains(&"  | the app's name for it: \"cited\"".to_owned()), "{lines:#?}");
-        assert!(lines.contains(&"  read your files under this path".to_owned()), "{lines:#?}");
+        assert!(lines.contains(&"  read your files under this path, in your drive \"personal\"".to_owned()), "{lines:#?}");
         assert!(lines.contains(&"  | the app's path: \"/notes\"".to_owned()), "{lines:#?}");
         let unrecorded = receipt("✓ Sideloaded the app", "Ledger", "com.example.ledger", &caps, None, &Signer::Nobody, &known());
         assert!(unrecorded.contains(&"  | the path: \"/notes\"".to_owned()), "{unrecorded:#?}");
@@ -1623,17 +1646,17 @@ mod prompt_tests {
     /// for as no one's.
     #[test]
     fn the_receipt_says_a_bound_path_is_the_persons() {
-        let caps = vec!["vfs.read:/journal".to_owned(), "vfs.write:/notes".to_owned(), "vfs.read:/docs".to_owned()];
+        let caps = vec!["vfs.read:d2:/journal".to_owned(), "vfs.write:*:/notes".to_owned(), "vfs.read:gone:/docs".to_owned()];
         let lines = receipt("✓ Sideloaded the app", "Ledger", "com.example.ledger", &caps, Some(&[true, false]), &Signer::Nobody, &known());
         let holds = lines.iter().position(|l| l == "It holds, as the daemon says:").expect("what it holds");
         assert_eq!(
             &lines[holds + 1..],
             &[
-                "  read your files under this path",
+                "  read your files under this path, in your drive \"Photos\"",
                 "  | a path you bound: \"/journal\"",
-                "  write your files under this path",
+                "  write your files under this path, in All my drives",
                 "  | the app's path: \"/notes\"",
-                "  read your files under this path",
+                "  read your files under this path, in a drive this device has no name for",
                 "  | the path: \"/docs\"",
             ]
             .map(String::from)[..],
@@ -1647,7 +1670,7 @@ mod prompt_tests {
         [CapabilityShape {
             id: "home".into(),
             access: vec![CapabilityKind::Read, CapabilityKind::Write],
-            default_target: "/notes".into(),
+            default_target: "/notes".into(), all_drives: false,
             label: Some("Your notes".into()),
             desc: None,
         }]
@@ -1658,25 +1681,27 @@ mod prompt_tests {
     /// suggests, at the app's path.
     #[test]
     fn the_preview_shows_a_shape_where_it_is_bound() {
-        let shapes = home();
-        let preview = |bindings: &[(String, String)]| {
+        let mut shapes = home();
+        let said = |shapes: &[CapabilityShape], bindings: &[(String, String)]| {
             let preview = Preview {
                 name: "Ledger",
                 version: "1.0.0",
                 app_id: "com.example.ledger",
                 requested: &[],
-                shapes: &shapes,
+                shapes,
                 bindings,
             };
             let lines = sideload_prompt(&preview, &Signer::Nobody, &known());
             let at = lines.iter().position(|l| l.starts_with("Where its files will live")).expect("where");
             lines[at + 1..].to_vec()
         };
-        let bound = [("home".to_owned(), "/journal".to_owned())];
+        let one_drive = home();
+        let preview = |bindings: &[(String, String)]| said(&one_drive, bindings);
+        let bound = [("home".to_owned(), "Photos:/journal".to_owned())];
         assert_eq!(
             preview(&bound),
             [
-                "  read + write files at a path you bound",
+                "  read + write files at a path you bound, in your drive \"Photos\"",
                 "  | the app's label: \"Your notes\"",
                 "  | a path you bound: \"/journal\"",
                 "  | the id for it (for --bind): \"home\"",
@@ -1684,14 +1709,16 @@ mod prompt_tests {
             .map(String::from)
         );
         let unbound = [
-            "  read + write files at a place the app suggests",
+            "  read + write files at a place the app suggests, in your drive \"personal\"",
             "  | the app's label: \"Your notes\"",
             "  | the app's path: \"/notes\"",
             "  | the id for it (for --bind): \"home\"",
         ]
         .map(String::from);
         assert_eq!(preview(&[]), unbound);
-        assert_eq!(preview(&[("home".to_owned(), "/notes".to_owned())]), unbound);
+        assert_eq!(preview(&[("home".to_owned(), "personal:/notes".to_owned())]), unbound);
+        shapes[0].all_drives = true;
+        assert_eq!(said(&shapes, &[])[0], "  read + write files at a place the app suggests, in All my drives");
     }
 
     /// **The line to type repeats every `--bind`**, in the order given, each quoted so the
@@ -1762,8 +1789,8 @@ mod prompt_tests {
             &["sideload", "./x", "--bind", "--approve"],
         ] {
             let refusal = parse_bindings(&words(bad)).expect_err("a bind with no id=path");
-            assert_eq!(refusal[0], "app sideload: --bind takes a shape's id and a path, joined by =, as", "{bad:?}");
-            assert!(refusal.contains(&"    app sideload <path> --bind <id>=<path>".to_owned()));
+            assert_eq!(refusal[0], "app sideload: --bind takes a shape's id and a place in a drive, joined by =, as", "{bad:?}");
+            assert!(refusal.contains(&"    app sideload <path> --bind <id>=<drive>:/<path>".to_owned()));
             assert_eq!(refusal.last().unwrap(), "Nothing has been installed.");
         }
     }
@@ -1790,13 +1817,15 @@ mod prompt_tests {
     #[test]
     fn a_cross_shape_bind_is_shown_as_the_persons() {
         let shapes = [
-            CapabilityShape { id: "notes".into(), access: vec![CapabilityKind::Read, CapabilityKind::Write], default_target: "/notes".into(), label: None, desc: None },
-            CapabilityShape { id: "private".into(), access: vec![CapabilityKind::Read], default_target: "/private".into(), label: None, desc: None },
+            CapabilityShape { id: "notes".into(), access: vec![CapabilityKind::Read, CapabilityKind::Write], default_target: "/notes".into(), all_drives: false, label: None, desc: None },
+            CapabilityShape { id: "private".into(), access: vec![CapabilityKind::Read], default_target: "/private".into(), all_drives: false, label: None, desc: None },
         ];
-        let bindings = [("notes".to_owned(), "/private".to_owned())];
-        assert_eq!(bound_path(&shapes[0], &bindings), Some("/private"));
-        assert_eq!(bound_path(&shapes[1], &bindings), None);
-        assert_eq!(bound_path(&shapes[0], &[("notes".to_owned(), "/notes/".to_owned())]), None);
+        let bindings = [("notes".to_owned(), "Photos:/private".to_owned())];
+        assert_eq!(place_of(&shapes[0], &bindings, &known().drives), "Photos:/private");
+        assert_eq!(place_of(&shapes[1], &bindings, &known().drives), "personal:/private");
+        assert_eq!(bound_path(&shapes[0], "/private"), Some("/private"));
+        assert_eq!(bound_path(&shapes[1], "/private"), None);
+        assert_eq!(bound_path(&shapes[0], "/notes/"), None);
     }
 
     /// **The whole-tree refusal says the device's sentence first**, and the app's name
@@ -1827,7 +1856,7 @@ mod prompt_tests {
         let shapes = [CapabilityShape {
             id: "home\n  read your records".into(),
             access: vec![CapabilityKind::Read],
-            default_target: "/notes".into(),
+            default_target: "/notes".into(), all_drives: false,
             label: None,
             desc: None,
         }];
@@ -1840,7 +1869,7 @@ mod prompt_tests {
             .map(|i| CapabilityShape {
                 id: format!("shape-{i}"),
                 access: vec![CapabilityKind::Read],
-                default_target: "/x".into(),
+                default_target: "/x".into(), all_drives: false,
                 label: None,
                 desc: None,
             })
@@ -1873,12 +1902,12 @@ mod prompt_tests {
         let requested = [
             CapabilityGrant::schema(CapabilityKind::Read, SchemaId::parse(format!("{ACME}/statement")).unwrap()),
             CapabilityGrant::schema(CapabilityKind::Read, SchemaId::parse(format!("{NSID_PREFIX}/{}", "z".repeat(60))).unwrap()),
-            CapabilityGrant::vfs(CapabilityKind::Read, quotes.clone()),
+            CapabilityGrant::vfs(CapabilityKind::Read, GrantDrive::first(), quotes.clone()),
         ];
         let shapes = [CapabilityShape {
             id: wide.clone(),
             access: vec![CapabilityKind::Read, CapabilityKind::Write],
-            default_target: format!("/{}", "\u{3164}".repeat(64)),
+            default_target: format!("/{}", "\u{3164}".repeat(64)), all_drives: false,
             label: Some(quotes.clone()),
             desc: Some(format!("{}\n{}", "w".repeat(200), wide)),
         }];

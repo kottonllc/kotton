@@ -36,6 +36,7 @@ use super::read_mark_host::read_marks;
 use super::{ConnSessionData, UserRequest, UserResponse};
 use hex;
 use kotton_app::daemon::db::app_registry_db;
+use kotton_app::daemon::apps::AppHost;
 use kotton_app::daemon::started::OpenApps;
 use kotton_device::users::DeviceUsers as _;
 use kotton_device::DeviceRuntime;
@@ -2504,15 +2505,16 @@ async fn answer_request(
 
         // -- App lifecycle ----------------------------------------------------
         UserRequest::AppGrants { app_id } => {
+            let drives = AppHost::drives(&host(), handed(&session_user)?.as_str());
             let user_db =
                 session_db().await?;
-            kotton_app::daemon::apps::app_grants(&user_db, base, &ctx.shipped_apps, app_id).await
+            kotton_app::daemon::apps::app_grants(&user_db, base, &ctx.shipped_apps, drives, app_id).await
         }
         UserRequest::AppInstallPreview {
+            user_id,
             manifest_toml,
             wasm_bytes,
-            ..
-        } => kotton_app::daemon::apps::app_install_preview(&manifest_toml, &wasm_bytes),
+        } => kotton_app::daemon::apps::app_install_preview(&manifest_toml, &wasm_bytes, AppHost::drives(&host(), &user_id)),
         UserRequest::AppInstall {
             user_id,
             manifest_toml,
@@ -2532,7 +2534,7 @@ async fn answer_request(
             };
             // The bindings travel with the approval, and `app_install` keeps them beside
             // it: the record of which paths the person chose.
-            let approved = kotton_app::daemon::apps::approval_of(&manifest_toml, approved, &bindings)?;
+            let approved = kotton_app::daemon::apps::approval_of(&manifest_toml, approved, &bindings, &AppHost::drives(&host(), &user_id))?;
             // An app reaches what a person approved for it: an instance that is live holds the
             // body and the reach it started with, so an update ends it, as an uninstall does.
             kotton_app::daemon::apps::app_install(
@@ -2549,9 +2551,10 @@ async fn answer_request(
             .await
         }
         UserRequest::AppShippedPreview { app_id } => {
+            let drives = AppHost::drives(&host(), handed(&session_user)?.as_str());
             let user_db =
                 session_db().await?;
-            kotton_app::daemon::apps::app_shipped_preview(&user_db, &ctx.shipped_apps, &app_id).await
+            kotton_app::daemon::apps::app_shipped_preview(&user_db, &ctx.shipped_apps, drives, &app_id).await
         }
         UserRequest::AppShippedApprove {
             app_id,

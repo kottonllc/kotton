@@ -987,7 +987,7 @@ mod tests {
             let started = live.start(desk, APP, Some("ana"), 0).unwrap();
             let window = SurfaceHandle::mint();
             started.held().await.unwrap().push(window);
-            let grants = vec![kotton_schemas::CapabilityGrant::vfs(CapabilityKind::Read, "/notes")];
+            let grants = vec![kotton_schemas::CapabilityGrant::vfs(CapabilityKind::Read, kotton_schemas::GrantDrive::first(), "/notes")];
             let reach = PersonalReach::granting("ana", grants);
             let one = sqlx::sqlite::SqlitePoolOptions::new().max_connections(1);
             let db = one.connect("sqlite::memory:").await.unwrap();
