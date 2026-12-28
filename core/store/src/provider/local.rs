@@ -18,8 +18,9 @@ use kotton_sys::fs::{Filesystem, FilesystemError};
 use kotton_sys::store::{
     ObjectMetadata, ObjectStorage, ObjectStorageError, ObjectStorageResult, SealedObjectAccess,
 };
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 /// Local filesystem object storage
 pub struct LocalObjectStorage {
@@ -27,6 +28,9 @@ pub struct LocalObjectStorage {
     base_path: PathBuf,
     /// Platform filesystem implementation
     filesystem: Arc<dyn Filesystem>,
+    /// The directories below the root this store has synced the names of, with
+    /// every one above them ([`Self::sync_directories`])
+    on_the_disk: Mutex<HashSet<PathBuf>>,
 }
 
 impl LocalObjectStorage {
@@ -35,6 +39,7 @@ impl LocalObjectStorage {
         Self {
             base_path,
             filesystem: Arc::new(filesystem),
+            on_the_disk: Mutex::default(),
         }
     }
 
@@ -156,6 +161,29 @@ impl LocalObjectStorage {
                  is not written under it"
             ))),
         }
+    }
+
+    /// Sync `dir`, where a put has just renamed its copy into place, and every
+    /// directory above it, up to the root, whose own name this store has not
+    /// seen to the disk.
+    ///
+    /// A directory another put made a moment ago is as much this put's as one
+    /// it made itself: its name may not be on the disk yet, and the object
+    /// under it is only as lasting as that name. So what is asked is not "did
+    /// this put make it" but "has this store synced it", and the first put
+    /// under a directory syncs up to the root while every later one syncs `dir`
+    /// alone. The root's own name is its maker's (`Self::root_is_there`).
+    async fn sync_directories(&self, dir: &Path) -> Result<(), FilesystemError> {
+        let mut synced = Vec::new();
+        for above in dir.ancestors() {
+            self.filesystem.sync(above).await?;
+            if above == self.base_path || self.on_the_disk.lock().unwrap().contains(above) {
+                break;
+            }
+            synced.push(above.to_path_buf());
+        }
+        self.on_the_disk.lock().unwrap().extend(synced);
+        Ok(())
     }
 
     /// Convert filesystem error to object storage error.
@@ -307,17 +335,35 @@ impl ObjectStorage for LocalObjectStorage {
         }
     }
 
+    /// Returns once the object is on the disk: the copy written and synced,
+    /// renamed into place, and the directory that names it synced, with any
+    /// directory above it whose name is not on the disk yet. A put refused
+    /// because a directory could not be synced may have replaced the object
+    /// for every reader already; what is refused is that it lasts.
+    ///
+    /// The file is synced before the rename, so its name never lasts without
+    /// its bytes: after a loss of power an object is whole, or it is what was
+    /// there before.
     async fn put(&self, key: &Path, data: &[u8]) -> ObjectStorageResult<()> {
         let abs_path = self.resolve_key(key)?;
 
         // The root is there or the write is refused; only the parents below it
         // are made here (kotton #415).
         self.root_is_there(key).await?;
-        if let Some(parent) = abs_path.parent() {
-            self.filesystem
-                .create_dir_all(parent)
-                .await
-                .map_err(|e| Self::map_error(e, key.to_str().unwrap_or("")))?;
+        let failed = |e| Self::map_error(e, key.to_str().unwrap_or(""));
+        let parent = abs_path.parent().unwrap_or(&self.base_path);
+        let mut missing = None;
+        for above in parent.ancestors() {
+            if self.filesystem.dir_exists(above).await.map_err(failed)? {
+                break;
+            }
+            missing = Some(above);
+        }
+        if let Some(highest) = missing {
+            // Had one of these been here and gone, it is made anew, and its
+            // name is not on the disk for having been there once.
+            self.on_the_disk.lock().unwrap().retain(|dir| !dir.starts_with(highest));
+            self.filesystem.create_dir_all(parent).await.map_err(failed)?;
         }
 
         // Written beside the object under a name no key resolves to, then
@@ -327,26 +373,34 @@ impl ObjectStorage for LocalObjectStorage {
         // whole of a listing the blinded layer took, and left a person who had
         // just learned a contact's new key with no door for anyone.
         let in_flight = in_flight_beside(&abs_path);
-        let written = match self.filesystem.write_file(&in_flight, data).await {
-            Ok(()) => self.filesystem.move_path(&in_flight, &abs_path).await,
-            Err(e) => Err(e),
+        let written = async {
+            self.filesystem.write_file(&in_flight, data).await?;
+            self.filesystem.sync(&in_flight).await?;
+            self.filesystem.move_path(&in_flight, &abs_path).await
         };
-        if let Err(e) = written {
+        if let Err(e) = written.await {
             // The in-flight copy is this put's litter, so it is this put's to
             // sweep; left behind it would sit beside the object holding bytes
             // nobody's listing will ever name.
             let _ = self.filesystem.delete_file(&in_flight).await;
-            return Err(Self::map_error(e, key.to_str().unwrap_or("")));
+            return Err(failed(e));
         }
-        Ok(())
+        self.sync_directories(parent).await.map_err(failed)
     }
 
+    /// Returns once the object's going is on the disk, its directory synced.
+    ///
+    /// The packed layer reads a loose object before the pack that replaced it,
+    /// so one that came back after a loss of power would stand in front of a
+    /// newer version written straight into packs, or of a delete.
     async fn delete(&self, key: &Path) -> ObjectStorageResult<()> {
         let abs_path = self.resolve_key(key)?;
-        match self.filesystem.delete_file(&abs_path).await {
-            Ok(()) => Ok(()),
-            Err(e) => Err(self.answer(Self::map_error(e, key.to_str().unwrap_or(""))).await),
+        let failed = |e| Self::map_error(e, key.to_str().unwrap_or(""));
+        if let Err(e) = self.filesystem.delete_file(&abs_path).await {
+            return Err(self.answer(failed(e)).await);
         }
+        let parent = abs_path.parent().unwrap_or(&self.base_path);
+        self.filesystem.sync(parent).await.map_err(failed)
     }
 
     /// The objects and directories directly under `prefix`, each by the key
@@ -464,6 +518,8 @@ impl SealedObjectAccess for LocalObjectStorage {
 mod tests {
     use super::*;
     use crate::contracts;
+    use crate::power::{Cut, PowerFs};
+    use crate::stopping::{Stop, StoppingFs};
     use kotton_fs::OsFilesystem;
     use tempfile::TempDir;
 
@@ -492,6 +548,98 @@ mod tests {
         // Delete
         storage.delete(key).await.unwrap();
         assert!(!storage.exists(key).await.unwrap());
+    }
+
+    /// **A put syncs its copy, renames it into place, and syncs the names it
+    /// stands on, in that order** (kotton #1216). The first put under a
+    /// directory syncs every one above it up to the root; the next syncs its
+    /// own directory alone; and one made since is synced with the directory
+    /// that names it. A delete syncs the directory it was made in.
+    #[tokio::test]
+    async fn a_put_syncs_its_copy_before_the_rename_and_the_directory_after() {
+        let root = Path::new("shelf");
+        let fs = PowerFs::with_root(root);
+        let storage = LocalObjectStorage::new(root.to_path_buf(), fs.clone());
+        // What a put did, its copy named alike whatever it was called.
+        let done = || -> Vec<(&str, PathBuf)> {
+            let named = |p: PathBuf| if is_in_flight(&p) { p.with_file_name("the copy") } else { p };
+            fs.take_done().into_iter().map(|(verb, p)| (verb, named(p))).collect()
+        };
+        let (a, b, c) = (root.join("a"), root.join("a").join("b"), root.join("a").join("c"));
+
+        storage.put(Path::new("a/b/one"), b"1").await.unwrap();
+        assert_eq!(
+            done(),
+            [
+                ("make", b.clone()),
+                ("write", b.join("the copy")),
+                ("sync", b.join("the copy")),
+                ("rename", b.join("one")),
+                ("sync", b.clone()),
+                ("sync", a.clone()),
+                ("sync", root.to_path_buf()),
+            ]
+        );
+        storage.put(Path::new("a/b/two"), b"2").await.unwrap();
+        assert_eq!(
+            done(),
+            [
+                ("write", b.join("the copy")),
+                ("sync", b.join("the copy")),
+                ("rename", b.join("two")),
+                ("sync", b.clone()),
+            ]
+        );
+        storage.put(Path::new("a/c/three"), b"3").await.unwrap();
+        assert_eq!(
+            done(),
+            [
+                ("make", c.clone()),
+                ("write", c.join("the copy")),
+                ("sync", c.join("the copy")),
+                ("rename", c.join("three")),
+                ("sync", c.clone()),
+                ("sync", a.clone()),
+            ]
+        );
+        storage.delete(Path::new("a/c/three")).await.unwrap();
+        assert_eq!(done(), [("delete", c.join("three")), ("sync", c.clone())]);
+    }
+
+    /// **An object is on the disk when its put returns, and whole or as it was
+    /// before that** (kotton #1216): the power is cut after each step of a put
+    /// over an object, of a put into a directory the store makes, and of one
+    /// into a directory another made and never synced.
+    #[tokio::test]
+    async fn a_put_cut_at_any_step_leaves_the_object_whole_or_as_it_was() {
+        let root = Path::new("shelf");
+        for key in ["held/object", "made/anew/object", "made-by-another/object"] {
+            let key = Path::new(key);
+            let before = PowerFs::with_root(root);
+            LocalObjectStorage::new(root.to_path_buf(), before.clone())
+                .put(Path::new("held/object"), b"as it was")
+                .await
+                .unwrap();
+            before.create_dir_all(&root.join("made-by-another")).await.unwrap();
+            let was = LocalObjectStorage::new(root.to_path_buf(), before.copy()).get(key).await.ok();
+
+            for steps in 0.. {
+                let (fs, stop) = (before.copy(), Stop::default());
+                let storage = LocalObjectStorage::new(root.to_path_buf(), StoppingFs { fs: fs.clone(), stop: stop.clone() });
+                stop.after(steps);
+                let put = storage.put(key, b"written over it").await;
+                for cut in Cut::EACH {
+                    let left = LocalObjectStorage::new(root.to_path_buf(), fs.after_a_cut(cut)).get(key).await.ok();
+                    let at = format!("{key:?}, {steps} steps, {cut:?}: {left:?}");
+                    let written = left.as_deref() == Some(b"written over it".as_slice());
+                    assert!(written || (put.is_err() && left == was), "{at}");
+                }
+                if !stop.is_spent() {
+                    put.unwrap();
+                    break;
+                }
+            }
+        }
     }
 
     /// A put that stopped between its write and its rename leaves an in-flight

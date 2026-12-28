@@ -16,12 +16,18 @@ use std::path::Path;
 /// `base_dir` is where the person's stores rest on this device
 /// ([`UserStore::base_dir`](crate::runtime::user::UserStore::base_dir)). A
 /// shelf's own errors name it, so it is taken out here: the line then names a
-/// shelf's object by its key, and never where this computer keeps it.
+/// shelf's object by its key, and never where this computer keeps it. An empty
+/// `base_dir` names no place, and nothing is taken out for it.
 pub fn failure_in_a_log(error: &anyhow::Error, base_dir: &Path) -> Option<String> {
     if let Some(ObjectStorageError::WriteInProgress(_)) = error.downcast_ref() {
         return None;
     }
-    Some(format!("{error:#}").replace(&*base_dir.to_string_lossy(), "(the store)"))
+    let said = format!("{error:#}");
+    let base_dir = base_dir.to_string_lossy();
+    if base_dir.is_empty() {
+        return Some(said);
+    }
+    Some(said.replace(&*base_dir, "(the store)"))
 }
 
 /// Run one packing pass on a mount: fold loose objects into packs.
@@ -114,4 +120,27 @@ pub async fn recover_mount(
         );
     }
     Ok(recovery)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A failure is said with every cause and without the store's directory;
+    /// an empty directory takes nothing out, and a pass that stepped aside is
+    /// no failure.
+    #[test]
+    fn a_failure_is_said_whole_and_without_the_stores_directory() {
+        let failed = anyhow::Error::new(ObjectStorageError::IoError("/home/alice/data: gone".into())).context("a pass");
+        assert_eq!(
+            failure_in_a_log(&failed, Path::new("/home/alice")).as_deref(),
+            Some("a pass: I/O error: (the store)/data: gone")
+        );
+        assert_eq!(
+            failure_in_a_log(&failed, Path::new("")).as_deref(),
+            Some("a pass: I/O error: /home/alice/data: gone")
+        );
+        let aside = anyhow::Error::new(ObjectStorageError::WriteInProgress("a stream".into())).context("a pass");
+        assert_eq!(failure_in_a_log(&aside, Path::new("/home/alice")), None);
+    }
 }

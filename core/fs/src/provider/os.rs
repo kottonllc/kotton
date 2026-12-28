@@ -212,6 +212,44 @@ impl Filesystem for OsFilesystem {
             .map_err(|e| map_io_error(e, src))?;
         Ok(())
     }
+
+    async fn sync(&self, path: &Path) -> FilesystemResult<()> {
+        let is_dir = fs::metadata(path)
+            .await
+            .map_err(|e| map_io_error(e, path))?
+            .is_dir();
+        // `std` opens no directory on Windows, so there is none to flush; its
+        // names go to the disk with the file system's own journal.
+        if cfg!(windows) && is_dir {
+            return Ok(());
+        }
+        // Windows flushes only through a handle that may write; Unix opens a
+        // directory only for reading.
+        let mut how = fs::OpenOptions::new();
+        if is_dir {
+            how.read(true);
+        } else {
+            how.write(true);
+        }
+        let synced = match how.open(path).await {
+            Ok(file) => file.sync_all().await,
+            Err(e) => Err(e),
+        };
+        match synced {
+            // A file system that has no sync of a directory says so in one of
+            // these two ways (EINVAL, or "not supported").
+            Err(e)
+                if is_dir
+                    && matches!(
+                        e.kind(),
+                        std::io::ErrorKind::InvalidInput | std::io::ErrorKind::Unsupported
+                    ) =>
+            {
+                Ok(())
+            }
+            other => other.map_err(|e| map_io_error(e, path)),
+        }
+    }
 }
 
 /// Map std::io::Error to FilesystemError with path context
@@ -300,6 +338,22 @@ mod tests {
         fs.move_path(&dst, &moved).await.unwrap();
         assert!(!fs.file_exists(&dst).await.unwrap());
         assert!(fs.file_exists(&moved).await.unwrap());
+    }
+
+    /// A file and a directory are each synced by the one verb, which changes
+    /// neither, and what is not there is `NotFound`. (That the bytes are then
+    /// on the disk only a loss of power could show.)
+    #[tokio::test]
+    async fn a_file_and_a_directory_are_synced_and_what_is_absent_is_not_found() {
+        let (fs, temp_dir) = setup().await;
+        let dir = temp_dir.path().join("d");
+        let file = dir.join("f");
+        fs.write_file(&file, b"kept").await.unwrap();
+        fs.sync(&file).await.unwrap();
+        fs.sync(&dir).await.unwrap();
+        assert_eq!(&fs.read_file(&file).await.unwrap()[..], b"kept");
+        let absent = fs.sync(&dir.join("nope")).await;
+        assert!(matches!(absent, Err(FilesystemError::NotFound(_))), "{absent:?}");
     }
 
     /// A path whose parent is a regular file fails with ENOTDIR, which is a

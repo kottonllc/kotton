@@ -65,26 +65,32 @@ the commit ends the pass with an error: the store is already at the new generati
 on the shelf, and the pack that stayed is swept later. A pass that finds a write in progress
 steps aside, having changed nothing.
 
-**A loss of power is not held to that yet.** On a directory shelf a pack and a superblock are
-each written beside their place and renamed into it, and neither is synced to the disk
-(`kotton-fs`, `OsFilesystem`), so the order they were written in is not the order the disk is
-sure to keep, and the read-back may be answered from memory. What a cut in the seconds after a
-pass can leave:
+**A loss of power is held to the same.** What a directory shelf has accepted is on the disk
+(`provider/local.rs`). A put returns once it has written its copy beside the object, synced it,
+renamed it into place, and synced the directory that names it, with any directory above it, up to
+the shelf's root, whose own name is not on the disk yet. A delete returns once its directory is
+synced. So packs are on the disk before the superblock that names them is written, that superblock
+is on the disk before anything is deleted, and a loose original that a pass has packed does not
+come back in front of a newer version. A superblock is whole or absent, and after power is lost a
+store opens on the new generation or on the one before, never on neither. A test cuts the power
+after every step of a packing pass and of a compaction, a sync among them, and reads every file.
 
-- the new superblock absent or torn: the store opens on the generation before, whose packs were
-  all kept, only if that generation had itself reached the disk: maintenance commits a packing
-  pass, a snapshot and a compaction seconds apart, and only two superblocks are kept;
-- the superblock whole and the pack holding its manifest torn: the store does not open, and says
-  so, with the generation before and its packs still on the shelf;
-- both of those whole and a content pack torn: the store opens, and a file whose bytes were moved
-  into that pack is refused, never answered wrong. The packs they were moved from stay only until
-  a compaction that follows one more commit.
+What that rests on, and where it ends:
 
-The same holds of a packing pass, and after one the loose originals are gone, so a pack of it
-that is torn leaves the files in it unreadable on that shelf. An S3-compatible shelf answers for
-what it has accepted.
+- **The disk does what it is asked.** A sync that the drive answers before it has kept the bytes
+  keeps nothing. On macOS a sync is the one that asks the drive itself (`F_FULLFSYNC`).
+- **Windows, and a file system with no sync of a directory.** The copy is synced before the
+  rename there too, so an object is whole or as it was; the rename and a delete last from when the
+  file system next writes its own journal, and a loss of power before then may undo them, a put
+  that has returned among them. So the two sentences above are not held there: after power is
+  lost such a store may open on neither generation, and a loose original that a pass has packed
+  may come back. A file system that cannot sync a file refuses the put.
+- **The root's own name** is not synced by anything here: whoever makes a shelf's root makes it
+  and does not sync the directory that names it, and a put syncs up to the root and not above
+  it. A root made just before power is lost may be gone, with everything put in it.
+- **A put costs one file sync and one directory sync**, and a delete one directory sync.
 
-The guarantee that what a directory shelf has accepted is on the disk is built in kotton #1216.
+An S3-compatible shelf answers for what it has accepted.
 
 ## What a vault can read
 
