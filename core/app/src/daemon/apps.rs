@@ -25,7 +25,7 @@ use kotton_wire::runner::{
 };
 use kotton_wire::{GrantEnvelope, GrantLifetime};
 use kotton_wire::{RunnerInput, RunnerMessage, RunnerOp, RunnerOutput};
-use kotton_wire::{ComputerPick, CopiesAsked, SurfaceHandle, SurfaceRole, MAX_SURFACES_PER_INSTANCE};
+use kotton_wire::{ComputerPick, CopiesAsked, OutsideAnswer, SurfaceHandle, SurfaceRole, MAX_SURFACES_PER_INSTANCE};
 use sqlx::SqlitePool;
 use std::future::Future;
 use std::io;
@@ -156,6 +156,26 @@ pub trait AppHost: Send + Sync {
     async fn surface_pick(&self, handle: SurfaceHandle, pick: ComputerPick, saving: Option<CopiesAsked>) -> Result<Picked, NotShown> {
         let _ = (handle, pick, saving);
         Err(NotShown::NoWindow)
+    }
+
+    /// Ask the person, over the window `handle` is, whether the file at `file` in their tree may be
+    /// opened in another program. It waits as long as they take, and answers the card they chose Open on,
+    /// for [`Self::surface_start_outside`], or why there is none: [`OutsideAnswer::Declined`], or
+    /// [`OutsideAnswer::NotShown`], as from every host with no compositor. Dropping the future moves
+    /// nothing: the card stays, and an answer nobody waits for is dropped.
+    async fn surface_ask_outside(&self, handle: SurfaceHandle, file: &str) -> Result<u64, OutsideAnswer> {
+        let _ = (handle, file);
+        Err(OutsideAnswer::NotShown)
+    }
+
+    /// Have the computer open `copy`, which was written since the person chose Open on `card`. Whether it
+    /// has a program for it, or `None` where it was not asked: the compositor that showed the card is
+    /// gone.
+    ///
+    /// `copy` is a place on the computer: it goes to the compositor, to no app and to no log.
+    async fn surface_start_outside(&self, card: u64, copy: String) -> Option<bool> {
+        let _ = (card, copy);
+        None
     }
 
     /// The binary that runs an app — the sandbox, as a process.
@@ -613,11 +633,14 @@ fn listing<T: serde::Serialize>(
 ///   boundary, which fails loudly rather than being serviced.
 ///
 /// `tree` is how a person's tree is found — [`AppHost::personal_tree`] in the
-/// daemon — passed as a lookup so a test can hand one in without a host.
+/// daemon — passed as a lookup so a test can hand one in without a host. `done_outside` says that the
+/// person is done with a file, and answers whether this app has it open outside
+/// ([`Started::done_outside`]).
 pub(crate) async fn service_files_call(
     verb: RunnerFileVerb,
     reach: Option<&PersonalReach>,
     tree: &(dyn Fn(&str) -> Option<Arc<dyn PersonalTree>> + Sync),
+    done_outside: &(dyn Fn(&str) -> bool + Sync),
 ) -> io::Result<RunnerHostReply> {
     let Some(reach) = reach else {
         return Err(io::Error::other(
@@ -758,7 +781,8 @@ pub(crate) async fn service_files_call(
             Err(message) => RunnerHostReply::FileFailed { message },
         },
         RunnerFileVerb::DeleteNow { ids } => done(tree.delete_now(&ids).await),
-        // No file is opened outside yet.
+        // Closed after this is answered: the last save may be long in coming back, and every app would wait.
+        RunnerFileVerb::CloseOutside { .. } if done_outside(&path) => RunnerHostReply::FileDone,
         RunnerFileVerb::CloseOutside { .. } => return refused("not open outside".to_string()),
         RunnerFileVerb::TransferStatus { .. } | RunnerFileVerb::OutsideStatus => unreachable!("answered above"),
     })
@@ -3736,7 +3760,7 @@ pub async fn app_input_event(
                 None => None,
             };
             let outside = match outside {
-                Some(ask) => transfers::outside::accept(host, &started, reach, may_ask, ask)?,
+                Some(ask) => transfers::outside::accept(host, &started, reach, surface, may_ask, ask)?,
                 None => None,
             };
             instances.insert(app_id.clone(), instance);
@@ -4144,8 +4168,13 @@ async fn drain_until_result(
             // surface verbs are.
             RunnerHostCall::Files { verb } => {
                 let _answering = started.answering().await?;
-                service_files_call(verb, instance.personal.as_ref(), &|uid| host.personal_tree(uid))
-                    .await?
+                service_files_call(
+                    verb,
+                    instance.personal.as_ref(),
+                    &|uid| host.personal_tree(uid),
+                    &|path| started.done_outside(path),
+                )
+                .await?
             }
             call => service_host_call(call, desk).await?,
         };
@@ -8483,7 +8512,7 @@ mod files_call_tests {
         spy: &Arc<Spy>,
     ) -> std::io::Result<RunnerHostReply> {
         let tree = Arc::clone(spy) as Arc<dyn PersonalTree>;
-        service_files_call(verb, reach, &move |_| Some(Arc::clone(&tree))).await
+        service_files_call(verb, reach, &move |_| Some(Arc::clone(&tree)), &|_| false).await
     }
 
     /// What an app granted reading and writing on `path` reaches.
@@ -9049,7 +9078,7 @@ mod files_call_tests {
             &input(vec![CapabilityGrant::vfs(CapabilityKind::Read, "/")], vec![]),
         )
         .unwrap();
-        let answer = service_files_call(RunnerFileVerb::Read { path: "/a".into(), offset: 0, length: 99 }, Some(&reach), &|_| None)
+        let answer = service_files_call(RunnerFileVerb::Read { path: "/a".into(), offset: 0, length: 99 }, Some(&reach), &|_| None, &|_| false)
             .await
             .unwrap();
         assert!(matches!(answer, RunnerHostReply::FileFailed { .. }), "{answer:?}");

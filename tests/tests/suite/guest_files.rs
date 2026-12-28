@@ -25,7 +25,7 @@ use std::time::Duration;
 
 use base64::prelude::{Engine as _, BASE64_STANDARD};
 use kotton_wire::ipc::SecretText;
-use kotton_wire::{CompositorEvent, PromptAnswer, SurfaceHandle};
+use kotton_wire::{CompositorEvent, OutsideAnswer, PromptAnswer, SurfaceHandle};
 use serde_json::{json, Value};
 
 use crate::common::cli::{said, Cli};
@@ -715,14 +715,91 @@ async fn an_ask_that_answers_no_act_of_the_persons_raises_no_dialog() {
     assert_eq!(pressed["asked"], json!([null]));
 }
 
+/// The probe given all of the person's files to read and to change, where each key asks to open `name`
+/// outside and then says that they are done with it. It lists what was deleted at its launch.
+async fn asking_outside(name: &str) -> Saving {
+    let everything = |manifest: String| {
+        let folder = r#""files.read" = ["/Notebook"]"#;
+        assert!(manifest.contains(folder), "{manifest}");
+        manifest.replace(folder, "\"files.read\" = [\"/\"]\n\"files.write\" = [\"/\"]")
+    };
+    Saving::launched(a_person_whose_probe_asks(everything).await, outside_args(name), "").await
+}
+
+fn outside_args(name: &str) -> Vec<(String, String)> {
+    [("open", name), ("close", name), ("deleted", "")].map(|(asked, name)| (asked.to_string(), name.to_string())).to_vec()
+}
+
+impl Saving {
+    /// Press a key, and say `answer` to the card it raises. The card's id. The card is told the file's
+    /// name and no place, and nothing is on the computer while it is up.
+    async fn answers_the_card(&mut self, answer: OutsideAnswer) -> u64 {
+        press(&self.window, self.surface).await;
+        let raised = self.window.next("OutsideRaise").await;
+        let id = raised["id"].as_u64().expect("an id");
+        assert_eq!(raised, json!({"id": id, "handle": self.surface, "name": NOTE, "how": "Default"}));
+        assert_eq!(self.copies_outside(), 0, "a copy was written before the person chose");
+        self.window.say(CompositorEvent::OutsideAnswered { id, answer }).await;
+        id
+    }
+
+    /// Press a key, choose Open on the card it raises, and answer the start with `answer`. Where the copy
+    /// is.
+    async fn opens_outside(&mut self, name: &str, answer: OutsideAnswer) -> std::path::PathBuf {
+        let id = self.answers_the_card(OutsideAnswer::Open).await;
+        let start = self.window.next("OutsideStart").await;
+        let copy = std::path::PathBuf::from(start["path"].as_str().expect("a path"));
+        assert_eq!(start, json!({"id": id, "path": copy}));
+        let own = self.env.client.read_file(USER, &format!("/{name}")).await.expect("the person's own read");
+        assert_eq!(std::fs::read(&copy).expect("the copy is there when it is to be opened"), own);
+        self.window.say(CompositorEvent::OutsideAnswered { id, answer }).await;
+        copy
+    }
+
+    /// The folders of copies in Kotton's folder for them, or 0 where there is no such folder.
+    fn copies_outside(&self) -> usize {
+        let folders = |at: &Path| std::fs::read_dir(at).into_iter().flatten().flatten().map(|entry| entry.path()).filter(|path| path.is_dir()).collect::<Vec<_>>();
+        folders(&self.env.base_dir.join("outside")).iter().map(|daemons| folders(daemons).len()).sum()
+    }
+
+    /// The one file the app says it asked for outside, once a frame has it as `is` says.
+    async fn outside(&mut self, is: impl Fn(&Value) -> bool) -> Value {
+        loop {
+            let report = self.reported().await;
+            if let Some(told) = report.get("told") {
+                assert_eq!(*told, json!({"kind": "kotton:outside-changed", "body": null}), "{report}");
+            }
+            if is(&report["outside"][0]) {
+                return report["outside"][0].clone();
+            }
+        }
+    }
+
+    /// Wait until the person's own read of `name` answers `bytes`.
+    async fn holds(&mut self, name: &str, bytes: &[u8]) {
+        let read = async {
+            while self.env.client.read_file(USER, &format!("/{name}")).await.expect("the person's own read") != bytes {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(60), read).await.expect("the save comes back");
+    }
+}
+
+async fn is_gone(copy: &Path) {
+    let gone = async {
+        while copy.parent().expect("it is in a folder").exists() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(60), gone).await.expect("the copy is removed");
+}
+
 /// **An app asks for a file to be opened outside in answer to the person**, through the real runner,
-/// and at a message or its launch is refused. None is opened yet: the app is sent the constant frame,
-/// and is told so by its own name for the file, and the window is asked nothing.
+/// and at a message or its launch is refused, with no card.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_file_asked_for_outside_is_not_opened_yet_and_the_app_is_told() {
-    let may_write = |manifest| format!("{manifest}\"files.write\" = [\"/{GRANTED}\"]\n");
-    let args = [("open", "run.exe"), ("open", NOTE), ("close", NOTE)].map(|(asked, name)| (asked.to_string(), name.to_string()));
-    let mut asking = Saving::launched(a_person_whose_probe_asks(may_write).await, args.to_vec(), "").await;
+async fn an_ask_to_open_outside_that_answers_nobody_shows_no_card() {
+    let mut asking = asking_outside("run.exe").await;
     let launched = asking.reported().await;
     asking.env.client.app_message(&asking.app_id, "ask".into()).await.expect("it is delivered");
     for report in [launched, asking.reported().await] {
@@ -730,22 +807,162 @@ async fn a_file_asked_for_outside_is_not_opened_yet_and_the_app_is_told() {
         assert!(words.starts_with("permission denied: "), "{report}");
         assert_eq!(report["outside"], json!([]), "{report}");
     }
-
     press(&asking.window, asking.surface).await;
     let pressed = asking.reported().await;
-    assert_eq!((&pressed["asked"][1], &pressed["asked"][2]), (&Value::Null, &json!("not open outside")), "{pressed}");
     assert!(pressed["asked"][0].as_str().is_some_and(|words| words.contains("this kind of file")), "{pressed}");
-    let told = asking.reported().await;
-    assert_eq!(told["told"], json!({"kind": "kotton:outside-changed", "body": null}), "{told}");
-    assert_eq!(
-        told["outside"],
-        json!([{
-            "path": NOTE, "state": "OutsideState::NotOpened", "saves": 0, "kept-before": false, "beside": null,
-            "trouble": "Kotton cannot open a file in another program yet. Export it instead.",
-        }]),
-        "{told}"
-    );
+    assert_eq!(pressed["asked"][1], "not open outside", "{pressed}");
     assert!(!asking.window.every_frame().iter().any(|frame| frame.contains("OutsideRaise")), "the window was asked");
+    assert!(!asking.env.base_dir.join("outside").exists(), "something was written");
+}
+
+/// **A person opens a file in another program and its saves come back**, through the real runner and
+/// into the sealed store. The file as it was when it was opened is in Trash, once, after more than one
+/// save. The open outlives the app's window, and the app's next start closes it. The copy is gone then,
+/// and where it was is in nothing the app was told or drew.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_file_opened_outside_brings_its_saves_back_and_keeps_the_version_before_once() {
+    let name = format!("{GRANTED}/{NOTE}");
+    let mut asking = asking_outside(&name).await;
+    let launched = asking.reported().await;
+    assert_eq!(launched["acts"][0]["names"], json!([]), "{launched}");
+    let copy = asking.opens_outside(&name, OutsideAnswer::Started).await;
+    let under = copy.strip_prefix(asking.env.base_dir.join("outside")).expect("it is in Kotton's own folder");
+    assert_eq!(under.components().count(), 3, "{under:?}");
+    assert_eq!(copy.file_name().unwrap(), NOTE);
+    let told = asking.outside(|file| file["state"] == "OutsideState::Open").await;
+    assert_eq!((&told["path"], &told["saves"], &told["trouble"]), (&json!(name), &json!(0), &Value::Null), "{told}");
+
+    std::fs::write(&copy, "saved once").unwrap();
+    let told = asking.outside(|file| file["saves"] == 1).await;
+    assert_eq!((&told["kept-before"], &told["trouble"]), (&json!(true), &Value::Null), "{told}");
+    asking.holds(&name, b"saved once").await;
+    let new = copy.with_extension("tmp");
+    std::fs::write(&new, "saved twice").unwrap();
+    std::fs::rename(&new, &copy).unwrap();
+    asking.outside(|file| file["saves"] == 2).await;
+
+    asking.window.say(CompositorEvent::SurfaceClosed { handle: asking.surface }).await;
+    std::fs::write(&copy, "saved after its window closed").unwrap();
+    asking.holds(&name, b"saved after its window closed").await;
+    // Launched before the daemon has read that its window closed, it is raised and not started.
+    let opened = loop {
+        asking.env.client.app_launch(&asking.app_id, outside_args(&name)).await.expect("it starts again");
+        if let Some(opened) = asking.window.next_within("SurfaceOpen", Duration::from_secs(1)).await {
+            break opened;
+        }
+    };
+    asking.surface = serde_json::from_value(opened["handle"].clone()).expect("a handle");
+    let relaunched = asking.reported().await;
+    assert_eq!(relaunched["acts"][0]["names"], json!([name]), "{relaunched}");
+    assert_eq!(relaunched["asked"][1], Value::Null, "it closes what the earlier start opened: {relaunched}");
+    is_gone(&copy).await;
+
+    let folder = copy.parent().unwrap().file_name().unwrap().to_str().unwrap();
+    let frames = asking.window.every_frame();
+    let naming: Vec<_> = frames.iter().filter(|frame| frame.contains(folder)).collect();
+    assert!(matches!(naming[..], [start] if start.contains("OutsideStart")), "{naming:?}");
+    assert!(!holds(&asking.env.base_dir, folder), "the daemon kept where");
+}
+
+/// **A card the person declines leaves no copy**, and the app is told that the file was not opened. It
+/// may be asked for again, and an app's done closes it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_file_that_was_not_opened_outside_leaves_no_copy_and_may_be_asked_for_again() {
+    let name = format!("{GRANTED}/{NOTE}");
+    let mut asking = asking_outside(&name).await;
+    asking.reported().await;
+    for (answer, words) in [
+        (OutsideAnswer::Declined, "You chose not to open this file in another program."),
+        (OutsideAnswer::NoProgram, "This computer has no program that opens this file."),
+        (OutsideAnswer::NotShown, "Kotton could not ask you about this file, so it was not opened."),
+    ] {
+        if answer == OutsideAnswer::NoProgram {
+            is_gone(&asking.opens_outside(&name, answer).await).await;
+        } else {
+            asking.answers_the_card(answer).await;
+        }
+        let told = asking.outside(|file| file["trouble"] == words).await;
+        assert_eq!(told["state"], "OutsideState::NotOpened", "{told}");
+        assert_eq!(asking.copies_outside(), 0, "{told}");
+    }
+    let copy = asking.opens_outside(&name, OutsideAnswer::Started).await;
+    asking.outside(|file| file["state"] == "OutsideState::Open").await;
+    std::fs::write(&copy, "the last save").unwrap();
+    press(&asking.window, asking.surface).await;
+    let told = asking.outside(|file| file["state"] == "OutsideState::Closed").await;
+    assert_eq!((&told["saves"], &told["trouble"]), (&json!(1), &Value::Null), "{told}");
+    is_gone(&copy).await;
+    asking.holds(&name, b"the last save").await;
+}
+
+/// `name` as the first beside it is named.
+fn beside(name: &str) -> String {
+    let (stem, end) = name.rsplit_once('.').expect("it has an extension");
+    format!("{stem} (2).{end}")
+}
+
+/// **An edit of a file that changed in Kotton while it was open outside is kept beside it**, and so is
+/// each later save, the last one among them. The app is told the name and why.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_edit_outside_of_a_file_changed_meanwhile_is_kept_beside_it() {
+    let name = format!("{GRANTED}/{NOTE}");
+    let mut asking = asking_outside(&name).await;
+    asking.reported().await;
+    let copy = asking.opens_outside(&name, OutsideAnswer::Started).await;
+    asking.outside(|file| file["state"] == "OutsideState::Open").await;
+    asking.env.client.write_file(USER, &format!("/{name}"), b"from the phone").await.expect("the person's own write");
+    std::fs::write(&copy, "from the program").unwrap();
+    let told = asking.outside(|file| file["saves"] == 1).await;
+    assert_eq!(told["beside"], beside(NOTE), "{told}");
+    assert!(told["trouble"].as_str().is_some_and(|words| words.contains("kept beside it")), "{told}");
+    asking.holds(&beside(&name), b"from the program").await;
+    std::fs::write(&copy, "a second save").unwrap();
+    asking.outside(|file| file["saves"] == 2).await;
+    asking.holds(&beside(&name), b"a second save").await;
+    std::fs::write(&copy, "the last save").unwrap();
+    press(&asking.window, asking.surface).await;
+    asking.outside(|file| file["state"] == "OutsideState::Closed").await;
+    is_gone(&copy).await;
+    asking.holds(&beside(&name), b"the last save").await;
+    asking.holds(&name, b"from the phone").await;
+}
+
+/// **A grant taken back, an uninstall and a lock each end what the app has open outside**, and its copy
+/// is gone when each answers. The first two bring the last save
+/// back, beside a file that was changed in Kotton meanwhile.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_takes_the_app_or_the_person_away_removes_the_copy() {
+    for ends in ["revoke", "uninstall", "lock"] {
+        let name = format!("{GRANTED}/{NOTE}");
+        let mut asking = asking_outside(&name).await;
+        asking.reported().await;
+        let copy = asking.opens_outside(&name, OutsideAnswer::Started).await;
+        asking.outside(|file| file["state"] == "OutsideState::Open").await;
+        let app_id = asking.app_id.clone();
+        if ends == "uninstall" {
+            asking.env.client.write_file(USER, &format!("/{name}"), b"from the phone").await.expect("the person's own write");
+        }
+        std::fs::write(&copy, "the last save").unwrap();
+        match ends {
+            "revoke" => {
+                let held = asking.env.client.app_grants(&app_id).await.expect("what it holds");
+                for envelope in &held.envelopes {
+                    asking.env.client.grant_revoke(USER, &envelope.id).await.expect("it is revoked");
+                }
+            }
+            "uninstall" => asking.env.client.app_uninstall(&app_id).await.expect("it is uninstalled"),
+            _ => asking.env.client.lock_custody(USER).await.expect("they lock"),
+        }
+        assert!(!copy.exists(), "{ends}: it answered with the copy there");
+        match ends {
+            "revoke" => asking.holds(&name, b"the last save").await,
+            "uninstall" => {
+                asking.holds(&name, b"from the phone").await;
+                asking.holds(&beside(&name), b"the last save").await;
+            }
+            _ => {}
+        }
+    }
 }
 
 /// **A second ask while the dialog is open is refused to the app, raises no dialog, and holds up

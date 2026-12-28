@@ -270,14 +270,15 @@ answered as cut short, once, and removed.
 **An app asks that a file be opened in the computer's own program for its kind, and the person is
 asked first.** `open-outside` names one file under a directory the app was granted, for writing. The
 daemon has the compositor ask the person, on a card of its own over the app's window
-(`OutsideRaise`), and only on **Open** is the program started, by the compositor and never by a
-runner. What the program saves is brought back to the file. The app is told how the file stands and
-is not told which program it was or where on the computer the copy is. The compositor says that the
-program was started, that the person declined, that the computer has no program for the file or that
-no card was shown (`OutsideAnswered`), and nothing else of the program. That there is no program is
-answered only after the person chose **Open** on the card. A card goes with its window, and one that
-went before the person answered is answered as not shown. This holds the clause *never weaken
-capability confinement*.
+(`OutsideRaise`, with the file's name and no place), and the compositor answers what they chose
+(`OutsideAnswered`): `Open`, `Declined`, or `NotShown` where no card was shown. Only on `Open` does the
+daemon write the file on the computer, and then it asks for the program (`OutsideStart`, with where the
+copy is). The compositor starts it, and never a runner, and answers `Started`, or `NoProgram` where the
+computer has none for the file, and nothing else of the program. It starts only a card the person chose
+**Open** on, once each; the ids begin again with the daemon. What the program saves is brought back to
+the file. The app is told how the file stands and is not told which program it was or where on the
+computer the copy is. A card goes with its window, and one that went before the person answered is
+answered as not shown. This holds the clause *never weaken capability confinement*.
 
 **An ask is served in answer to the person, or not at all.** It goes to the daemon with the app's
 answer to an input, as an ask to save copies does, for the same three inputs and once in a call. The
@@ -289,8 +290,8 @@ refused: what comes back is a write. A file that is open is not asked for again 
 **The kinds opened are a list**, `OUTSIDE_KINDS` in `core/wire/src/runner.rs`: documents, pictures,
 sound and film, by the end of the name, which is what the computer picks a program by. A kind the
 computer runs, or opens as a page with script, is not on it, and neither is an office kind named for
-its macros or an old one whose name does not say whether it holds any. What is not on the list is
-refused.
+its macros or one whose name does not say whether it holds any, `doc` and `odt`
+among them. What is not on the list is refused.
 
 **How a file stands is asked, and what is sent says only to ask.** `outside-status` of a directory
 answers from the daemon's memory, for each file the app asked for through that directory since it
@@ -305,10 +306,49 @@ removed. The app is sent `{"kind":"kotton:outside-changed","body":null}`, always
 when any of that changes. An open is not a transfer: one to save copies or to bring files in goes on
 beside it.
 
+**The program is given a copy.** The daemon writes it, whole, once the person chose **Open** and before
+it asks for the program, and removes it where none was started. Nothing of the file is on the computer
+while the card is up, or after an answer that is not `Open`. The daemon asks all that it holds an ask to
+before the card, and the file's size and place again after it. Only the person's own store on this device is
+opened from, one file at a time, of 8 GiB at most. The copy has the file's name, made one that every
+computer takes: a dot or a space at the end is left off, a character or a device's name that Windows
+does not take is changed, and the end is one of the kinds, in small letters. The kind is judged on
+that name, which is the one the computer picks the program by. The copy is in a folder made for that
+open, under `outside/` in Kotton's own data folder and under no person's. The folders' names are
+random and say neither who opened it nor in which app, and on Linux and macOS only the person's
+account on the computer can read them. Where it is goes to the compositor and to nothing else: not to
+an app, a log or the store. The compositor starts the program, and is itself started with none of
+Kotton's environment variables but its own, which begin `KUID_`.
+
+**What is saved comes back once it has settled.** The daemon looks at the copy every half second. One
+that has changed and then stayed the same for two seconds is written to the file through the store's
+own door, as any app's write is, so it is sealed and synced as one. A program that saves by writing
+another file and renaming it over the copy is brought back the same. The first save keeps the
+file as it was before in Trash, and the later ones of that open keep nothing more.
+
+**A file that changed in Kotton meanwhile is not written over, and the edit is kept beside it.** A save
+goes only over the content the open last knew. Where the file holds something else, the save is put in the
+same folder under the next name that nothing has, `letter (2).pdf`, as a file that is brought in is.
+`outside-status` answers that name and says why in words. Where the file was deleted meanwhile, the save
+returns where it was, or beside what is there by then. The open goes on with the file the save made:
+later saves go over it, and beside again where it was changed too. A save that could not be
+read or written stays in the copy, and is said in words.
+
 **The person says when they are done.** No computer Kotton runs on says that a program closed a file.
-`close-outside` says it for them: the last save is brought back and the copy is removed. What else
-ends an open, and what is done then with a save that has not come back, is written here when it is
-built.
+`close-outside` says it for them: the last save is brought back and the copy is removed. An open is
+the app's and outlives its window, so its next start may close it. A last save that cannot come back
+leaves the file open with the reason, and a close after that removes the copy.
+
+**What else ends an open.** A grant of the app taken back ends all that it has open, and so does an
+uninstall. The last save is the person's own, so it is brought back first, and the copy is removed
+before either answers. One that cannot be brought back goes with the copy, and the log says that it was
+not, by no name and no place. A lock and the daemon's own quit bring nothing back: what was saved in the
+last two seconds or so is not in the file. A lock a person asks for answers once the copies are removed.
+Where their keys close because their time ran out, the copies are removed just after. The program may
+still be running, and what it saves after an end reaches nothing of Kotton's. A copy the computer will not
+remove because a program holds it is said as one that could not be removed, and is tried again until it
+goes. At its start, before it serves anyone, a daemon removes every copy an earlier one left, and reads
+none of them.
 
 ## Before unlock
 
@@ -480,12 +520,27 @@ grants, where it was. Its first opening is then behind it, whatever was installe
   draws and no file of the daemon's. The daemon's own tests hold the rest: each refusal, each reason a
   file is left out, and that no line of the log says where. On Windows a picked link is refused by
   other calls, which have not been run.
-- No file is opened outside yet. An app's ask is taken from the real runner and held to all that is
-  said above, and one that may be made is answered as not opened, with the words that Kotton cannot do it
-  yet; `close-outside` answers `not open outside`. The integration suite holds that an ask at a click
-  is told so by the constant frame, that one at a message is refused, and that the window is asked
-  nothing. The daemon's own tests hold each refusal and the two caps, and that the compositor's answer
-  reaches the one waiting for it. The copy, the program and what it saves are not built.
+- A file is opened outside, and its saves come back, through a real daemon and the real runner, with a
+  test playing the compositor and the program. The integration suite holds that the copy is the file
+  byte for byte when the program is asked for, and that no copy is there while the card is up or after it
+  was declined or not shown; that saves in place and by a rename come back; that the
+  version from before is in Trash once after three saves; that where the file changed meanwhile, each save
+  is kept beside it and it stays as it was; that a close removes the copy, and that a grant taken back, an
+  uninstall and a lock each have removed it when they answer, with the last save brought back by all but the
+  lock; that an ask at a message or a launch is refused with no card; and that where the copy was is in
+  nothing the app is told and no file of the daemon's. The daemon's own tests hold each refusal and the two
+  caps, that an edit of a file deleted meanwhile returns where it was, that a file past the
+  size bound neither goes out nor comes back, that Import and Export go on beside an open, that nothing is
+  written through a link in place of the folder of copies, that a copy that is held is tried again, that a start
+  removes what was left without reading it, and that no line of the log says where. On Windows the folder has the
+  access its parent gives it and no narrower one. None of this has been run on Windows or macOS, with the
+  real compositor or with a real program. The compositor in `kotton-compositor` has to follow
+  `OutsideRaise` without a place, `Open` and `OutsideStart` before the two open a file together.
+- Not built for a file open outside: choosing which program opens it; a last bring-back at a lock;
+  telling the person, after a lock, a quit or a stop of the daemon, that a file's open was closed; taking
+  away the card of an ask that ended while it was up, whose answer then moves nothing; and opening a file
+  from a mounted drive. An open standing on a grant that ends by time or by count is not ended by that
+  end; nothing makes such a grant.
 - Not built: bringing in or saving a folder; replacing a file by one that comes in; a count while
   copying; and a way to stop but closing the window.
 - An app that is open for a person is raised when it is asked for again, and restored if it was

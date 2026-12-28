@@ -252,22 +252,22 @@ impl Asked {
 }
 
 /// Do `read` where it may wait on the computer's disk.
-async fn reading<T: Send + 'static>(read: impl FnOnce() -> Result<T, LeftOutReason> + Send + 'static) -> Result<T, LeftOutReason> {
+pub(super) async fn reading<T: Send + 'static>(read: impl FnOnce() -> Result<T, LeftOutReason> + Send + 'static) -> Result<T, LeftOutReason> {
     tokio::task::spawn_blocking(read).await.unwrap_or(Err(LeftOutReason::NotReadable))
 }
 
 /// A picked file, open, and what it was when it was opened.
-struct Source {
+pub(super) struct Source {
     file: File,
-    size: u64,
+    pub(super) size: u64,
     modified: Option<SystemTime>,
-    read: u64,
+    pub(super) read: u64,
 }
 
 impl Source {
     /// Open the file at `picked` itself: a link there is left out, and so is what is no ordinary
     /// file. A path that is not absolute names no place, and none is guessed for it.
-    fn open(picked: &Path) -> Result<Self, LeftOutReason> {
+    pub(super) fn open(picked: &Path) -> Result<Self, LeftOutReason> {
         let unread = |_| LeftOutReason::NotReadable;
         if !picked.is_absolute() {
             return Err(LeftOutReason::NotReadable);
@@ -286,7 +286,7 @@ impl Source {
 
     /// The next bytes, at most `most`, and none at the end. One byte past the size it had is the
     /// most that is read of it.
-    fn next(&mut self, most: usize) -> Result<Vec<u8>, LeftOutReason> {
+    pub(super) fn next(&mut self, most: usize) -> Result<Vec<u8>, LeftOutReason> {
         let left = (self.size + 1).saturating_sub(self.read).min(most as u64);
         let mut piece = Vec::with_capacity(left as usize);
         (&self.file).take(left).read_to_end(&mut piece).map_err(|_| LeftOutReason::NotReadable)?;
@@ -295,13 +295,13 @@ impl Source {
     }
 
     /// Whether what was read is all of the file, and it was not written meanwhile.
-    fn is_as_it_was(&self) -> bool {
+    pub(super) fn is_as_it_was(&self) -> bool {
         let now = self.file.metadata();
         self.read == self.size && now.is_ok_and(|now| now.len() == self.size && now.modified().ok() == self.modified)
     }
 
     /// Read it from its start again.
-    fn again(&mut self) -> io::Result<()> {
+    pub(super) fn again(&mut self) -> io::Result<()> {
         self.read = 0;
         self.file.rewind()
     }

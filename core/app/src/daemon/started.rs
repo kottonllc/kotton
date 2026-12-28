@@ -10,12 +10,13 @@
 //! A grant taken back ends its app the same way ([`OpenApps::taking_back`]).
 
 use super::apps::{terminate_long_lived_instance, AppHost, LongLivedInstance};
-use super::transfers::outside::Outside;
+use super::transfers::outside::{Opens, Outside};
 use super::transfers::Standing;
 use kotton_wire::{SurfaceHandle, SurfaceSpec};
 use std::collections::HashMap;
 use std::future::Future;
 use std::io;
+use std::path::Path;
 use std::sync::{Arc, OnceLock};
 use tokio::sync::{watch, MappedMutexGuard, Mutex, MutexGuard};
 
@@ -43,10 +44,17 @@ pub struct Started {
     pub(super) closed: watch::Sender<()>,
     pub(super) transfer: std::sync::Mutex<Standing>,
     pub(super) outside: std::sync::Mutex<Outside>,
+    /// Every file open outside, which this is a part of ([`LiveInstances::outside`]).
+    pub(super) opens: Arc<Opens>,
 }
 
 impl Started {
+    #[cfg(test)]
     pub(crate) fn new(app_id: &str, person: Option<&str>) -> Arc<Self> {
+        Self::beside(app_id, person, Arc::default())
+    }
+
+    fn beside(app_id: &str, person: Option<&str>, opens: Arc<Opens>) -> Arc<Self> {
         Arc::new(Self {
             app_id: app_id.to_owned(),
             person: person.map(str::to_owned),
@@ -58,6 +66,7 @@ impl Started {
             closed: watch::Sender::new(()),
             transfer: Default::default(),
             outside: Default::default(),
+            opens,
         })
     }
 
@@ -171,9 +180,44 @@ pub struct LiveInstances {
     taken_back: std::sync::Mutex<HashMap<(String, Option<String>), u64>>,
     /// Held by a launch from its asking whether its app is open until its own window is.
     pub(crate) opening: Arc<Mutex<()>>,
+    /// The files apps have open outside. One does not end with its app's window, so it is not the
+    /// [`Started`]'s.
+    outside: Arc<Opens>,
 }
 
 impl LiveInstances {
+    /// Nothing started yet, where a file an app opens outside is copied under `base`.
+    pub fn copying_outside_under(base: &Path) -> Self {
+        Self::with(Opens::under(base))
+    }
+
+    pub(crate) fn with(opens: Opens) -> Self {
+        Self { outside: Arc::new(opens), ..Default::default() }
+    }
+
+    /// Remove the copies of files open outside that an earlier daemon left, unread. Whether none is
+    /// left: a program may still hold one.
+    pub async fn remove_copies_left_outside(&self) -> bool {
+        self.outside.sweep().await
+    }
+
+    /// [`Self::remove_copies_left_outside`], again and again until none is left.
+    pub async fn keep_removing_copies_left_outside(&self) {
+        self.outside.sweep_until_clear().await
+    }
+
+    /// End every file `person` has open outside, with nothing more brought back. Their keys are closed
+    /// before this, so that none is opened after. The copy of each is removed when this returns, or a
+    /// program holds it and its removal is tried again.
+    pub async fn end_outside_of(&self, person: &str) {
+        self.outside.end(|whose, _| whose == person).await
+    }
+
+    /// End every file open outside, for the daemon's own end. None is opened after.
+    pub async fn end_all_outside(&self) {
+        self.outside.end_all().await
+    }
+
     /// The running instances, waiting for whatever one of them is answering. None in it is over:
     /// one that is leaves here, its runner ended on a task of its own.
     pub async fn lock(&self) -> MutexGuard<'_, HashMap<String, LongLivedInstance>> {
@@ -199,7 +243,7 @@ impl LiveInstances {
     /// Refused for somebody whose keys are not loaded: a lock closes their keys and then ends
     /// what is recorded here, so a start on either side of it is refused or is ended.
     pub(crate) fn start(&self, host: &dyn AppHost, app_id: &str, person: Option<&str>, as_of: u64) -> io::Result<Arc<Started>> {
-        let new = Started::new(app_id, person);
+        let new = Started::beside(app_id, person, Arc::clone(&self.outside));
         {
             let mut started = self.started.lock().unwrap();
             if self.taken_back(app_id, person) != as_of {
@@ -240,16 +284,21 @@ impl LiveInstances {
     ///
     /// The close of each surface has been written when this returns, and no app is waited for:
     /// what one was answering is dropped, and its runner with it. One that was answering nothing
-    /// is asked to end ([`terminate_long_lived_instance`]) on a task of its own.
+    /// is asked to end ([`terminate_long_lived_instance`]) on a task of its own. Each file of theirs
+    /// open outside has ended too, with nothing more brought back ([`Opens::end`]).
     pub async fn end_what_is_over(self: &Arc<Self>, host: &dyn AppHost, is_over: impl Fn(&str) -> bool) -> Vec<Arc<Started>> {
         let ended = self.started.lock().unwrap().extract_if(.., |one| one.person().is_some_and(&is_over)).collect();
-        self.end_each(host, ended).await
+        let ended = self.end_each(host, ended).await;
+        // Of an app whose window closed before, too.
+        self.outside.end(|person, _| is_over(person)).await;
+        ended
     }
 
     /// End every start of `app_id` for `person`, one that is still starting among them, as
     /// [`Self::end_what_is_over`] ends what it ends, and refuse each that read what it holds
     /// before this ([`Self::start`]). Nothing any of them asked of the person's files is still
-    /// being done when this returns.
+    /// being done when this returns, and each file the app opened outside has ended, its last save brought
+    /// back first ([`Opens::take_back`]).
     async fn end_the_app(self: &Arc<Self>, host: &dyn AppHost, app_id: &str, person: Option<&str>) {
         let ended = {
             let mut started = self.started.lock().unwrap();
@@ -260,6 +309,7 @@ impl LiveInstances {
             drop(one.answering.lock().await);
             tracing::info!(%app_id, "a grant of it was taken back, so it ends");
         }
+        self.outside.take_back(|whose, app| Some(whose) == person && app == app_id).await;
     }
 
     /// End each of `ended`, and answer them.

@@ -266,16 +266,26 @@ pub enum KuidRequest {
         saving: Option<CopiesAsked>,
     },
     /// Ask the person, on a card of the compositor's own, whether `name` may be opened in
-    /// another program, and on Open start the computer's program for `path`.
+    /// another program. Nothing is written for it before they choose Open, and nothing is started by it.
     ///
     /// Answered by [`CompositorEvent::OutsideAnswered`] with the same `id`, however long the person
-    /// takes. The card is over the window `handle`. `name` is as [`shown_name`] makes one. `path` is a
-    /// place the daemon made: the compositor passes it to the call that starts the program, and reads
-    /// and logs none of it. Each is a [`SecretText`], so a `{:?}` of the request prints neither.
-    OutsideRaise { id: u64, handle: SurfaceHandle, name: SecretText, path: SecretText, how: OutsideHow },
+    /// takes: [`OutsideAnswer::Open`], [`OutsideAnswer::Declined`] or [`OutsideAnswer::NotShown`]. The
+    /// card is over the window `handle`. `name` is as [`shown_name`] makes one, and is a [`SecretText`],
+    /// so a `{:?}` of the request does not print it.
+    OutsideRaise { id: u64, handle: SurfaceHandle, name: SecretText, how: OutsideHow },
+    /// Start the computer's program for the file at `path`, which the daemon has written since the
+    /// person chose Open on the card `id`.
+    ///
+    /// Answered by [`CompositorEvent::OutsideAnswered`] with the same `id`: [`OutsideAnswer::Started`]
+    /// or [`OutsideAnswer::NoProgram`]. The compositor starts only an `id` whose card the person chose
+    /// Open on, by that card's [`OutsideHow`], and each once; it starts nothing for any other. The ids
+    /// begin again with the daemon, and a compositor lives no longer than its daemon does. The
+    /// compositor passes `path` to the call that starts the program, and reads and logs none of it.
+    OutsideStart { id: u64, path: SecretText },
 }
 
-/// Which program a [`KuidRequest::OutsideRaise`] starts.
+/// Which program the person is asked about by a [`KuidRequest::OutsideRaise`], for its
+/// [`KuidRequest::OutsideStart`] to start.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum OutsideHow {
     /// The one the computer uses for the file's kind.
@@ -284,16 +294,20 @@ pub enum OutsideHow {
     Choose,
 }
 
-/// What became of a [`KuidRequest::OutsideRaise`].
+/// What became of a [`KuidRequest::OutsideRaise`] or a [`KuidRequest::OutsideStart`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum OutsideAnswer {
-    /// The person chose Open, and the computer was asked to open the file.
+    /// To a raise: the person chose Open. Nothing is started yet.
+    Open,
+    /// To a start: the computer was asked to open the file.
     Started,
+    /// To a raise.
     Declined,
-    /// The person chose Open, and the computer has no program for the file. It is answered at no
-    /// other time, so a computer with no program is not told of before the person has answered.
+    /// To a start: the computer has no program for the file. A computer with no program is not told of
+    /// before the person has chosen Open.
     NoProgram,
-    /// No card was shown, or the card went before the person answered: a card goes with its window.
+    /// To a raise: no card was shown, or the card went before the person answered: a card goes with its
+    /// window.
     NotShown,
 }
 
@@ -620,6 +634,7 @@ impl KuidRequest {
             Self::PromptWithdraw { .. } => "PromptWithdraw",
             Self::PickRaise { .. } => "PickRaise",
             Self::OutsideRaise { .. } => "OutsideRaise",
+            Self::OutsideStart { .. } => "OutsideStart",
         }
     }
 }
@@ -663,7 +678,7 @@ mod tests {
             KuidRequest::SurfaceRaise { handle: h },
             KuidRequest::SurfaceRestore { handle: h },
             KuidRequest::PickRaise { id: 7, handle: h, pick: ComputerPick::SaveInto, saving: None },
-            KuidRequest::OutsideRaise { id: 7, handle: h, name: SecretText::new("a.pdf"), path: SecretText::new("/a.pdf"), how: OutsideHow::Default },
+            KuidRequest::OutsideRaise { id: 7, handle: h, name: SecretText::new("a.pdf"), how: OutsideHow::Default },
         ];
         for req in requests {
             let name = req.variant_name();
@@ -940,20 +955,25 @@ mod tests {
     fn an_open_outside_and_its_answer_cross_as_written() {
         let handle = crate::surface::SurfaceHandle::from_uuid(uuid::Uuid::nil());
         for (how, wire) in [(OutsideHow::Default, "Default"), (OutsideHow::Choose, "Choose")] {
-            let raise = KuidRequest::OutsideRaise { id: 7, handle, name: SecretText::new("a.pdf"), path: SecretText::new("/o/5f/a.pdf"), how };
+            let raise = KuidRequest::OutsideRaise { id: 7, handle, name: SecretText::new("a.pdf"), how };
             let wire = serde_json::json!({ "OutsideRaise": {
-                "id": 7, "handle": "00000000-0000-0000-0000-000000000000", "name": "a.pdf", "path": "/o/5f/a.pdf", "how": wire,
+                "id": 7, "handle": "00000000-0000-0000-0000-000000000000", "name": "a.pdf", "how": wire,
             } });
             let printed = format!("{raise:?}");
-            assert!(!printed.contains("a.pdf") && !printed.contains("/o/5f"), "{printed}");
-            assert!(printed.contains("name: <redacted>, path: <redacted>"), "{printed}");
+            assert!(!printed.contains("a.pdf") && printed.contains("name: <redacted>"), "{printed}");
             assert_eq!(serde_json::to_value(raise).unwrap(), wire);
             let KuidRequest::OutsideRaise { how: back, .. } = serde_json::from_value(wire).unwrap() else {
                 panic!("the raise did not arrive as itself")
             };
             assert_eq!(back, how);
         }
+        let start = KuidRequest::OutsideStart { id: 7, path: SecretText::new("/o/5f/a.pdf") };
+        assert_eq!(format!("{start:?}"), "OutsideStart { id: 7, path: <redacted> }");
+        let wire = serde_json::json!({ "OutsideStart": { "id": 7, "path": "/o/5f/a.pdf" } });
+        assert_eq!(serde_json::to_value(start).unwrap(), wire);
+        assert!(matches!(serde_json::from_value(wire).unwrap(), KuidRequest::OutsideStart { id: 7, path } if path.expose() == "/o/5f/a.pdf"));
         for (answer, wire) in [
+            (OutsideAnswer::Open, "Open"),
             (OutsideAnswer::Started, "Started"),
             (OutsideAnswer::Declined, "Declined"),
             (OutsideAnswer::NoProgram, "NoProgram"),

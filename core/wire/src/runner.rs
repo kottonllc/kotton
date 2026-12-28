@@ -570,10 +570,11 @@ pub const OUTSIDE_TOLD_MAX: usize = 64;
 ///
 /// The computer picks the program by this end, so it says what an open does. A kind the computer
 /// runs, or opens as a page with script, is not here, `svg` and `html` among them; nor is an office
-/// kind that is named for its macros, or an old one whose name does not say whether it holds any.
+/// kind that is named for its macros, or one whose name does not say whether it holds any, as `doc`
+/// and `odt` do not.
 /// What is not named here is not opened.
 pub const OUTSIDE_KINDS: &[&str] = &[
-    "pdf", "txt", "md", "rtf", "csv", "docx", "xlsx", "pptx", "odt", "ods", "odp", //
+    "pdf", "txt", "md", "rtf", "csv", "docx", "xlsx", "pptx", //
     "png", "jpg", "jpeg", "gif", "webp", "bmp", "tif", "tiff", "heic", "heif", "avif", //
     "mp3", "m4a", "aac", "wav", "flac", "ogg", "opus", "aif", "aiff", //
     "mp4", "m4v", "mov", "mkv", "webm", "avi", "mpg", "mpeg",
@@ -1691,7 +1692,7 @@ mod outside_tests {
             assert!(is_opened_outside(path), "{path}");
         }
         for path in [
-            "/", "", "/a", "/pdf", "/.pdf", "/a.pdf/", "/a.pdf/b", "/a.", "/a.pdf.", "/a.pdf ", "/a.pdf\u{202e}", "/a.docm", "/a.doc",
+            "/", "", "/a", "/pdf", "/.pdf", "/a.pdf/", "/a.pdf/b", "/a.", "/a.pdf.", "/a.pdf ", "/a.pdf\u{202e}", "/a.docm", "/a.doc", "/a.odt", "/a.ods", "/a.odp",
             "/a.exe", "/a.pdf.exe", "/a.bat", "/a.cmd", "/a.ps1", "/a.sh", "/a.py", "/a.js", "/a.vbs", "/a.lnk", "/a.url", "/a.desktop",
             "/a.command", "/a.app", "/a.jar", "/a.msi", "/a.scr", "/a.html", "/a.htm", "/a.xhtml", "/a.svg", "/a.xml", "/a.zip",
         ] {
