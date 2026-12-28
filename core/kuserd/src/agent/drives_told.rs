@@ -30,7 +30,6 @@ fn may_change_drives(request: &UserRequest) -> bool {
         request,
         UserRequest::DriveCreate { .. }
             | UserRequest::DriveRename { .. }
-            | UserRequest::DriveNameAnswer { .. }
             // Each keeps what the storages answered of the person's drives.
             | UserRequest::DriveList { .. }
             | UserRequest::DriveShow { .. }

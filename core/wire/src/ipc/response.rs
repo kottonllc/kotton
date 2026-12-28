@@ -664,8 +664,8 @@ pub enum UserResponse {
         device_did: String,
         for_secs: u32,
     },
-    /// Answer to `DriveCreate`, `DriveRename`, `DriveNameAnswer`, `DriveList` and
-    /// `DriveShow`: the drives the verb is about, each as its descriptor.
+    /// Answer to `DriveCreate`, `DriveRename`, `DriveList` and `DriveShow`:
+    /// the drives the verb is about, each as its descriptor.
     Drives {
         drives: Vec<crate::ipc::DriveDescriptor>,
         /// `drive list` only: why this device's own drives are not among `drives`,
@@ -680,12 +680,6 @@ pub enum UserResponse {
         /// second bound). Left off the wire when there is none.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         notes: Vec<crate::note::RowNote>,
-    },
-    /// Answer to `DriveNameAsk`: whether to ask the person what to call a drive of
-    /// this device's own, and what to offer: the device's name, a prefill alone.
-    DriveNameQuestion {
-        ask: bool,
-        offered: String,
     },
     /// Answer to `DriveMove` (kotton #314): the drive where it now lives, as its
     /// descriptor, and what the move refused. Its own answer, as `SyncComplete`
@@ -1509,7 +1503,7 @@ variant_names!(UserResponse {
     SyncComplete, NodePaired, NodeList, NodeRelayResult, OperatorMinted, OperatorMints,
     OperatorHeld, OperatorForgotten, OperatorEnrolled, OperatorEnrolledLines, RelayRule,
     RelayInvite, Introduced, VaultCapacityResult, TenantDrivesResult, DriveHold, DriveHeld, Drives,
-    DriveNameQuestion, DriveMoved, Pins, Status, VaultFull, VaultKeepsAlready, NotPairedAs, VaultTenants, InviteDigits,
+    DriveMoved, Pins, Status, VaultFull, VaultKeepsAlready, NotPairedAs, VaultTenants, InviteDigits,
     TenantDropped, NodeRevoked, PairingComplete, PairAdvertising, PairConnecting, PairConnected,
     PairShowCode, PairAwaitingPeer, PairTransferring, PairFailed, PairConfirmAck, DeviceNameInfo,
     SyncStarted, SyncOutcomeMsg, SyncJobFailed, SyncJobTimeout, SyncConfigured, SyncRuleList,

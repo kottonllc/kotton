@@ -130,8 +130,6 @@ const DOMAINS: &[(&str, &[&str])] = &[
             "TenantDriveLetGo",
             "DriveCreate",
             "DriveRename",
-            "DriveNameAsk",
-            "DriveNameAnswer",
             "DriveList",
             "DriveShow",
             "DriveMove",

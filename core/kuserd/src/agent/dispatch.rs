@@ -865,8 +865,6 @@ kinds! {
     TenantDriveLetGo => WritesNothing,
     DriveCreate => RunsToItsEnd("holds the drive's mount across its writes and lets it go at the end"),
     DriveRename => RunsToItsEnd("writes the record of this device's own drives beside its name, then renames it over it"),
-    DriveNameAsk => RunsToItsEnd("records that the person was asked, and said again it answers otherwise"),
-    DriveNameAnswer => RunsToItsEnd("records that the person was asked, then makes the drive they named"),
     DriveList => ReadRunsToItsEnd("asks each vault the drives it holds and keeps what it answered, and may move this device's pin settings first"),
     DriveShow => ReadRunsToItsEnd("asks each vault the drives it holds and keeps what it answered, and may move this device's pin settings first"),
     DriveMove => RunsToItsEnd("holds the drive's mount across its writes and lets it go at the end"),
@@ -1882,20 +1880,6 @@ async fn answer_request(
                 return Ok(UserResponse::Error { message: format!("user runtime '{user_id}' is not loaded") });
             };
             kotton_device::users::drive_verbs::rename(runtime, &store, db, &user_id, &name, &to).await
-        }
-        UserRequest::DriveNameAsk { user_id } => {
-            let Some(store) = users.get(&user_id) else {
-                return Ok(UserResponse::Error { message: format!("user runtime '{user_id}' is not loaded") });
-            };
-            let offered = kotton_device::config::ops::resolve_device_name(device_db).await;
-            kotton_device::users::drive_verbs::ask_name(&store, &*session_db().await?, offered).await
-        }
-        UserRequest::DriveNameAnswer { user_id, name } => {
-            let Some(store) = users.get(&user_id) else {
-                return Ok(UserResponse::Error { message: format!("user runtime '{user_id}' is not loaded") });
-            };
-            let user_db = session_db().await?;
-            kotton_device::users::drive_verbs::answer_name(runtime, &store, db, &user_db, &user_id, name.as_deref()).await
         }
         UserRequest::DriveList { user_id } => {
             let (store, records) = match resident_with_records(runtime, users, record_stores, &user_id) {
@@ -3719,7 +3703,7 @@ mod kinds_tests {
             BTreeSet::from([
                 "WriteFile", "DeleteFile", "ResolveConflict", "PurgeFile", "OperatorMint",
                 "OperatorForget", "OperatorEnrol", "OperatorEnrolLines", "AsOperator",
-                "DriveCreate", "DriveRename", "DriveNameAsk", "DriveNameAnswer", "DriveMove", "PinSet", "WriteSealed", "RemoteAdd", "RemoteRemove",
+                "DriveCreate", "DriveRename", "DriveMove", "PinSet", "WriteSealed", "RemoteAdd", "RemoteRemove",
                 "StorageReload", "SyncMount", "PairNodeEphemeral", "NodeRevoke", "PeerAdd",
                 "SyncDrives", "SessionEnd", "RendezvousSet", "RelayStand", "ModelAdd",
                 "ModelWeights", "ModelRemove", "ModelUse", "LocalDoor", "QuicGatewaySet",

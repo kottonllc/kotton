@@ -975,46 +975,6 @@ pub async fn rename(runtime: &DeviceRuntime, store: &UserStore, db: &Arc<SqliteP
     }
 }
 
-/// Whether `user_id` is to be asked what to call a drive of this device's own, `offered` with
-/// it. They are asked once on a device, whether or not they answer: where they have such a
-/// drive already they are not asked, now or later. `user_db` is the person's own.
-pub async fn ask_name(store: &UserStore, user_db: &SqlitePool, offered: String) -> io::Result<UserResponse> {
-    let has_one = match store.own_drives() {
-        Ok(own) => !own.is_empty(),
-        // Not asked while an answer could make nothing, and not recorded as asked.
-        Err(why) => return refused(format!("{why:#}")),
-    };
-    let first = record_asked(user_db).await?;
-    Ok(UserResponse::DriveNameQuestion { ask: first && !has_one, offered })
-}
-
-/// What the person answered ([`ask_name`]): a name, and the drive is made as `drive create
-/// --here` makes one, or none, and nothing is made. A name that is refused can be answered again.
-pub async fn answer_name(
-    runtime: &DeviceRuntime,
-    store: &UserStore,
-    db: &Arc<SqlitePool>,
-    user_db: &SqlitePool,
-    user_id: &str,
-    name: Option<&str>,
-) -> io::Result<UserResponse> {
-    record_asked(user_db).await?;
-    match name.map(name_said) {
-        None => Ok(UserResponse::Ok),
-        Some(Ok(name)) => create_here(runtime, store, db, user_id, &name).await,
-        Some(Err(e)) => refused(e),
-    }
-}
-
-/// Record that this person was asked, and whether they had not been before.
-async fn record_asked(user_db: &SqlitePool) -> io::Result<bool> {
-    let recorded = sqlx::query("INSERT OR IGNORE INTO drive_name_asked (once) VALUES (1)")
-        .execute(user_db)
-        .await
-        .map_err(|e| io::Error::other(format!("recording that a drive's name was asked: {e}")))?;
-    Ok(recorded.rows_affected() == 1)
-}
-
 /// What `drive create` says where it was not told where the drive is kept: the places there are.
 async fn places_said(db: &Arc<SqlitePool>, user_id: &str, name: &str) -> io::Result<String> {
     let storages: Vec<String> = record::list(db, user_id).await?.into_iter().map(|v| v.node.id).collect();
@@ -3151,8 +3111,8 @@ mod tests {
         }
     }
 
-    /// A runtime at `temp` with its machine database, and for each of `people` their store,
-    /// their records and their own database's table of what they were asked.
+    /// A runtime at `temp` with its machine database, and for each of `people` their store
+    /// and their records.
     struct AtADevice {
         rt: DeviceRuntime,
         db: Arc<SqlitePool>,
@@ -3163,7 +3123,6 @@ mod tests {
         id: &'static str,
         store: Arc<UserStore>,
         records: SqliteRecordStore,
-        user_db: SqlitePool,
     }
 
     impl AtADevice {
@@ -3182,9 +3141,7 @@ mod tests {
             use crate::users::DeviceUsers as _;
             let (_, store) = self.rt.create_user(id, "canyon-orbit-velvet-fish-hospital").await.unwrap();
             let records = kotton_record::open::user_record_store(self.rt.base_dir(), id, self.rt.secrets()).unwrap();
-            let user_db = sqlx::sqlite::SqlitePoolOptions::new().max_connections(1).connect("sqlite::memory:").await.unwrap();
-            sqlx::raw_sql(include_str!("../../../kuserd/migrations_user/0018_drive_name_asked.sql")).execute(&user_db).await.unwrap();
-            Person { id, store, records, user_db }
+            Person { id, store, records }
         }
 
         async fn create(&self, who: &Person, name: &str, place: Option<DrivePlace>) -> Result<Vec<DriveDescriptor>, String> {
@@ -3326,46 +3283,6 @@ mod tests {
                 assert!(refused.contains(why), "{refused}");
             }
         }
-    }
-
-    /// **A person is asked once what to call a drive of the device's own**: not again where they
-    /// gave no name, and not at all where they have made one. A name that is refused can be
-    /// answered again.
-    #[tokio::test]
-    async fn the_name_is_asked_once() {
-        let device = AtADevice::new().await;
-        let asked = |who: &Person| {
-            let (store, user_db) = (Arc::clone(&who.store), who.user_db.clone());
-            async move {
-                match ask_name(&store, &user_db, "laptop".into()).await.unwrap() {
-                    UserResponse::DriveNameQuestion { ask, offered } => {
-                        assert_eq!(offered, "laptop");
-                        ask
-                    }
-                    other => panic!("{}", unasked(&other)),
-                }
-            }
-        };
-        let (alice, bob, carol) = (device.person("alice").await, device.person("bob").await, device.person("carol").await);
-        let answer = |who: Arc<UserStore>, user_db: SqlitePool, id: &'static str, name: Option<&'static str>| {
-            let (rt, db) = (&device.rt, &device.db);
-            async move { answered(answer_name(rt, &who, db, &user_db, id, name).await) }
-        };
-
-        assert!(asked(&alice).await);
-        assert!(!asked(&alice).await, "asked again before an answer");
-        assert!(answer(Arc::clone(&alice.store), alice.user_db.clone(), "alice", None).await.unwrap().is_empty());
-        assert!(!asked(&alice).await, "asked again after no name was given");
-        assert!(alice.store.own_drives().unwrap().is_empty(), "a drive was made with no name given");
-
-        assert!(asked(&bob).await, "what one person was asked was said for another");
-        answer(Arc::clone(&bob.store), bob.user_db.clone(), "bob", Some("*")).await.unwrap_err();
-        let made = answer(Arc::clone(&bob.store), bob.user_db.clone(), "bob", Some("Desk")).await.unwrap();
-        assert_eq!(names(&made), ["Desk"]);
-        assert!(!asked(&bob).await);
-
-        device.create(&carol, "Desk", Some(DrivePlace::Here)).await.unwrap();
-        assert!(!asked(&carol).await, "asked for a drive they have made");
     }
 
     /// **Two people at one device each see their own drives and nothing of the other's**

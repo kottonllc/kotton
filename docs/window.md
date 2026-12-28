@@ -463,8 +463,7 @@ No two drives are under one name on this device, its own and a storage's alike; 
 the person's may keep one of its own under the same name. Names that render alike are one name:
 white space in a name is read as one space, and a character that is not seen is refused. No drive's
 name is empty, `*` or "All my drives", or holds `:/`. All of a drive kept here is here, so it takes
-no pin. The daemon keeps that a person was asked what to call a drive of the device's own, so that
-they are asked once; nothing in the window asks it yet.
+no pin.
 
 **An app is handed one directory for each drive it reaches and path it was given there.** Every call is of
 the drive of the directory it is made on, and no call names a drive: what was deleted, a transfer and an
