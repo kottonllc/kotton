@@ -477,24 +477,24 @@ async fn a_user_can_bind_a_shape_to_a_path_of_their_own() {
             RW_MANIFEST.to_string(),
             STUB_WASM.to_vec(),
             vec![],
-            vec![(shape.id.clone(), "/journal".to_owned())],
+            vec![(shape.id.clone(), "personal:/journal".to_owned())],
         )
         .await
         .expect("binding a declared shape to a chosen path must be accepted");
 
     let grants = env.client.app_grants(&app_id).await.expect("app_grants");
     assert!(
-        grants.approved_display.iter().any(|d| d == "vfs.read:/journal"),
+        grants.approved_display.iter().any(|d| d == "vfs.read:first:/journal"),
         "the app must hold what the user chose, got {:?}",
         grants.approved_display
     );
     assert!(
-        !grants.approved_display.iter().any(|d| d == "vfs.read:/notes"),
+        !grants.approved_display.iter().any(|d| d == "vfs.read:first:/notes"),
         "and not what the manifest suggested: {:?}",
         grants.approved_display
     );
     assert!(
-        grants.requested_display.iter().any(|d| d == "vfs.read:/notes"),
+        grants.requested_display.iter().any(|d| d == "vfs.read:first:/notes"),
         "while the request is still reported as made"
     );
 }

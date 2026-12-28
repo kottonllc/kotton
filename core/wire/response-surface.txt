@@ -19,6 +19,7 @@ AppGrants
     approved_display: Vec<String>
     #[serde(default, skip_serializing_if = "Option::is_none")]
     approved_bound: Option<Vec<bool>>
+    drives: Vec<kotton_schemas::NamedDrive>
     envelopes: Vec<AppGrantEnvelope>
 AppInstallPreview
     app_id: String
@@ -28,6 +29,7 @@ AppInstallPreview
     requested: Vec<CapabilityGrant>
     requested_display: Vec<String>
     shapes: Vec<kotton_schemas::CapabilityShape>
+    drives: Vec<kotton_schemas::NamedDrive>
     publisher_verified: bool
 AppInstalled
     app_id: String

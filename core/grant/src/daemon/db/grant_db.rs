@@ -54,7 +54,7 @@ pub async fn get_envelopes_for_app(
     rows.into_iter()
         .map(|(json,)| {
             serde_json::from_str::<GrantEnvelope>(&json)
-                .map_err(|e| io::Error::other(format!("envelope deserialize: {e}")))
+                .map_err(|e| io::Error::other(kotton_schemas::words_for_unread_grant(&e)))
         })
         .collect()
 }
@@ -214,7 +214,7 @@ pub async fn get_imported_envelopes(
     rows.into_iter()
         .map(|(json,)| {
             serde_json::from_str::<GrantEnvelope>(&json)
-                .map_err(|e| io::Error::other(format!("envelope deserialize: {e}")))
+                .map_err(|e| io::Error::other(kotton_schemas::words_for_unread_grant(&e)))
         })
         .collect()
 }

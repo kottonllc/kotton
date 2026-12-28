@@ -43,7 +43,7 @@ impl Command for SessionCommand {
                             .grants
                             .iter()
                             .filter_map(|g| {
-                                if let CapabilityTarget::Vfs { path } = &g.target {
+                                if let CapabilityTarget::Vfs { path, .. } = &g.target {
                                     Some(path.as_str())
                                 } else {
                                     None

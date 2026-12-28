@@ -38,7 +38,7 @@
 
 use kotton_schemas::petname::{is_combining_mark, is_hostile_char, renders_blank};
 use kotton_schemas::{
-    CapabilityGrant, CapabilityKind, CapabilityTarget, Petnames, Publisher, SchemaId,
+    CapabilityGrant, CapabilityKind, CapabilityTarget, GrantDrive, NamedDrive, Petnames, Publisher, SchemaId,
 };
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
@@ -211,6 +211,8 @@ pub struct Known {
     pub names: Option<Petnames>,
     /// The schemas this device holds; `None` when it could not say.
     pub held: Option<Vec<SchemaId>>,
+    /// The person's drives, as the daemon names them.
+    pub drives: Vec<NamedDrive>,
 }
 
 impl Known {
@@ -224,7 +226,13 @@ impl Known {
         Self {
             names: names.ok(),
             held,
+            drives: Vec::new(),
         }
+    }
+
+    /// This, knowing the person's `drives`.
+    pub fn with_drives(self, drives: &[NamedDrive]) -> Self {
+        Self { drives: drives.to_vec(), ..self }
     }
 
     fn holds(&self, schema: &SchemaId) -> bool {
@@ -520,6 +528,20 @@ fn verb(kind: &CapabilityKind) -> &'static str {
     }
 }
 
+/// Every drive of the person's, as a permission says it.
+pub const ALL_MY_DRIVES: &str = "All my drives";
+
+/// The drive a grant covers, by the person's name for it, and never by its id.
+pub fn drive_words(drive: &GrantDrive, known: &Known) -> String {
+    match drive {
+        GrantDrive::All => ALL_MY_DRIVES.to_owned(),
+        GrantDrive::One(id) => match known.drives.iter().find(|drive| drive.id == *id) {
+            Some(drive) => format!("your drive {}", quoted(&drive.name)),
+            None => "a drive this device has no name for".to_owned(),
+        },
+    }
+}
+
 /// The lines a grant takes in a prompt, as indented as they are printed.
 ///
 /// A schema grant: the device's lines first, saying whose schema it is ([`who`]) when this
@@ -584,8 +606,8 @@ pub fn held_lines(grant: &CapabilityGrant, bound: Option<bool>, signer: &Signer,
             lines.extend(words_line("the key the app cites for it", nsid.publisher().as_str()));
             lines
         }
-        CapabilityTarget::Vfs { path } => with(
-            format!("  {rw} your files under this path"),
+        CapabilityTarget::Vfs { drive, path } => with(
+            format!("  {rw} your files under this path, in {}", drive_words(drive, known)),
             match bound {
                 Some(true) => YOUR_PATH,
                 Some(false) => APPS_PATH,
@@ -955,7 +977,7 @@ mod tests {
             "1.0.0\nThis app is from",
             "com.bank.ledger",
         ));
-        let path = CapabilityGrant::vfs(CapabilityKind::Read, format!("/notes\n{padded}"));
+        let path = CapabilityGrant::vfs(CapabilityKind::Read, GrantDrive::first(), format!("/notes\n{padded}"));
         lines.extend(grant_lines(&path, &Signer::Nobody, &known));
         let label_line = words_line(
             "its label",
@@ -1021,7 +1043,7 @@ mod tests {
         let mut lines = Vec::new();
         for text in [&quotes, &wide, &blank, &long, &toned, &lam_alef, &shy] {
             lines.extend(app_words(text, text, text));
-            let path = CapabilityGrant::vfs(CapabilityKind::Read, text.as_str());
+            let path = CapabilityGrant::vfs(CapabilityKind::Read, GrantDrive::first(), text.as_str());
             lines.extend(grant_lines(&path, &Signer::Nobody, &nothing_named()));
             lines.extend(words_line("the id for it (for --bind) and a label long enough to fill most of a row, written out", text));
         }
@@ -1248,19 +1270,19 @@ mod tests {
     /// always the app's; a grant with no path reads the same every way.
     #[test]
     fn a_path_is_said_as_the_persons_or_the_apps() {
-        let path = CapabilityGrant::vfs(CapabilityKind::Write, "/journal");
+        let path = CapabilityGrant::vfs(CapabilityKind::Write, GrantDrive::first(), "/journal");
         let known = nothing_named();
         assert_eq!(
             held_lines(&path, Some(true), &Signer::Nobody, &known),
-            vec!["  write your files under this path", "  | a path you bound: \"/journal\""]
+            vec!["  write your files under this path, in a drive this device has no name for", "  | a path you bound: \"/journal\""]
         );
         assert_eq!(
             held_lines(&path, Some(false), &Signer::Nobody, &known),
-            vec!["  write your files under this path", "  | the app's path: \"/journal\""]
+            vec!["  write your files under this path, in a drive this device has no name for", "  | the app's path: \"/journal\""]
         );
         assert_eq!(
             held_lines(&path, None, &Signer::Nobody, &known),
-            vec!["  write your files under this path", "  | the path: \"/journal\""]
+            vec!["  write your files under this path, in a drive this device has no name for", "  | the path: \"/journal\""]
         );
         assert_eq!(grant_lines(&path, &Signer::Nobody, &known), held_lines(&path, Some(false), &Signer::Nobody, &known));
         let plain = CapabilityGrant::action(CapabilityTarget::Network);

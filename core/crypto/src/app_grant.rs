@@ -49,7 +49,7 @@ pub fn verify(envelope: &GrantEnvelope, device: &VerifyingKey) -> bool {
 mod tests {
     use super::*;
     use crate::ed25519::verifying_key;
-    use kotton_schemas::{CapabilityGrant, CapabilityKind};
+    use kotton_schemas::{CapabilityGrant, CapabilityKind, GrantDrive};
     use kotton_wire::did::Did;
 
     /// The vector: the device key of seed `07` 32 times, at an event whose digest is `0b` 32
@@ -60,12 +60,12 @@ mod tests {
         "\x0b\x0b\x0b\x0b\x0b\x0b\x0b\x0b\x0b\x0b\x0b\x0b\x0b\x0b\x0b\x0b",
         "\x0b\x0b\x0b\x0b\x0b\x0b\x0b\x0b\x0b\x0b\x0b\x0b\x0b\x0b\x0b\x0b",
         r#"{"app_id":"com.example.notes","expires_at":null"#,
-        r#","grants":[{"kind":"read","target":{"path":"/notes","resource":"vfs"}}]"#,
+        r#","grants":[{"kind":"read","target":{"drive":{"one":"first"},"path":"/notes","resource":"vfs"}}]"#,
         r#","id":"00000000-0000-4000-8000-000000000001""#,
         r#","issued_at":1700000000,"issuer_did":"did:kel:zExamplePerson""#,
         r#","node_did":null,"subject_did":"did:kel:zExamplePerson"}"#,
     );
-    const SIGNATURE: &str = "8XsAEG3R9ui5EQ5Rw_ULCwulzblDHbJ-qn9rOOTV_H4WSuM1cWpNMAqGglris3zJjlcLoYA0hmEqkYjJFb9yBQ";
+    const SIGNATURE: &str = "aiCcIr2RWtw6Nd3DIIyPqp3WUKAKaX4feGXocmftOiqcV_xjGUL9WPwSGEmU6w8TaAbOf-G2Uac-A7vCYPVRBw";
 
     fn device() -> SigningKey {
         SigningKey::from_bytes(&[7; 32])
@@ -78,7 +78,7 @@ mod tests {
             issuer_did: person.clone(),
             subject_did: person,
             node_did: None,
-            grants: vec![CapabilityGrant::vfs(CapabilityKind::Read, "/notes")],
+            grants: vec![CapabilityGrant::vfs(CapabilityKind::Read, GrantDrive::first(), "/notes")],
             issued_at: 1_700_000_000,
             expires_at: None,
             app_id: Some("com.example.notes".into()),

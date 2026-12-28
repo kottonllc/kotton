@@ -1689,7 +1689,9 @@ pub enum UserRequest {
         /// *where* a declared shape points. Grants listed here are taken as-is
         /// and must still be a subset of what the manifest requested.
         approved: Vec<CapabilityGrant>,
-        /// Where the user put each declared VFS shape: `(shape id, path)`.
+        /// Where the user put each declared VFS shape: `(shape id, <drive>:/<path>)`, the drive
+        /// by the name the preview gave it, or `*` for every drive where the shape asked for
+        /// every one.
         ///
         /// RFC-0021's ceremony — "the user can accept the default or type any
         /// path they like". The daemon builds the grant from **its own** reading
@@ -1697,9 +1699,9 @@ pub enum UserRequest {
         /// cannot add a capability the app never declared: there would be no
         /// shape to name. Shape ids come from `AppInstallPreview`'s `shapes`.
         ///
-        /// A shape left unbound keeps the manifest's suggestion. Empty means
-        /// "accept every suggestion", which is what install did before binding
-        /// existed — so an older client keeps working unchanged.
+        /// Once any shape is bound, one that asks for a single drive and is left out is
+        /// refused: nobody chose its drive. Empty means the file grants are those in
+        /// `approved`, each naming its drive.
         #[serde(default)]
         bindings: Vec<(String, String)>,
     },

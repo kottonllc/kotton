@@ -14,7 +14,9 @@ use chrono::Utc;
 use hex;
 use kotton_diag::service::{Event, EventBus, EventCategory, EventLevel, EventScope};
 use kotton_grant::daemon::db::grant_db;
-use kotton_schemas::{AppKind, AppManifest, ApprovedCapabilities, CapabilityGrant, CapabilityKind, CapabilityTarget};
+use kotton_schemas::{
+    AppKind, AppManifest, ApprovedCapabilities, CapabilityGrant, CapabilityKind, CapabilityTarget, GrantDrive, NamedDrive,
+};
 use kotton_wire::did::Did;
 use kotton_wire::ipc::{unasked, UserResponse};
 use kotton_wire::note::quoted_cut;
@@ -236,6 +238,22 @@ pub trait AppHost: Send + Sync {
     /// device, or a host with no store at all — a guest asking then is told its
     /// files are not open here, never handed a directory to write around them.
     fn personal_tree(&self, user_id: &str) -> Option<Arc<dyn PersonalTree>>;
+
+    /// The person's drives on this device that a grant can name, by the names they know them
+    /// by. The first is offered to an app that asks for one. Every person has the first drive,
+    /// the tree [`Self::personal_tree`] answers, and a host that keeps more for them says so.
+    fn drives(&self, user_id: &str) -> Vec<NamedDrive> {
+        let _ = user_id;
+        vec![NamedDrive {
+            id: kotton_schemas::FIRST_DRIVE_ID.to_owned(),
+            name: kotton_wire::ipc::FIRST_DRIVE_NAME.to_owned(),
+        }]
+    }
+}
+
+/// The drive offered to an app that asks for one: the first of the person's.
+fn offered(drives: &[NamedDrive]) -> GrantDrive {
+    drives.first().map_or_else(GrantDrive::first, |drive| GrantDrive::One(drive.id.clone()))
 }
 
 /// A person's own tree, as the sealed store answers it — the daemon's half of
@@ -530,7 +548,9 @@ impl PersonalReach {
         };
         let grants = grants
             .into_iter()
-            .filter(|g| matches!(g.target, kotton_schemas::CapabilityTarget::Vfs { .. }))
+            // The tree a frame is answered from is the person's first drive, so what this
+            // instance holds of another drive reaches nothing here.
+            .filter(|g| matches!(&g.target, CapabilityTarget::Vfs { drive, .. } if drive.covers(&GrantDrive::first())))
             .collect();
         Some(Self {
             user_id,
@@ -553,6 +573,7 @@ impl PersonalReach {
         self.granted.allows(
             kind,
             &kotton_schemas::CapabilityTarget::Vfs {
+                drive: GrantDrive::first(),
                 path: path.to_string(),
             },
         )
@@ -562,7 +583,7 @@ impl PersonalReach {
     /// inside it.
     fn is_granted_itself(&self, path: &str) -> bool {
         self.granted.grants_slice().iter().any(|grant| match &grant.target {
-            CapabilityTarget::Vfs { path: granted } => format!("/{}", kotton_schemas::to_object_key(granted)) == path,
+            CapabilityTarget::Vfs { path: granted, .. } => format!("/{}", kotton_schemas::to_object_key(granted)) == path,
             _ => false,
         })
     }
@@ -572,7 +593,7 @@ impl PersonalReach {
     /// so a path is refused at one length whatever folder the person chose.
     pub(crate) fn longest_path(&self) -> usize {
         let root = |grant: &CapabilityGrant| match &grant.target {
-            CapabilityTarget::Vfs { path } => match kotton_schemas::to_object_key(path).len() {
+            CapabilityTarget::Vfs { path, .. } => match kotton_schemas::to_object_key(path).len() {
                 0 => "/".len(),
                 key => "/".len() + key + "/".len(),
             },
@@ -1519,6 +1540,7 @@ pub async fn app_grants(
     user_db: &Arc<SqlitePool>,
     base: &Path,
     shipped_apps: &Path,
+    drives: Vec<NamedDrive>,
     app_id: String,
 ) -> io::Result<UserResponse> {
     let body = AppBody::of(user_db, shipped_apps, &app_id).await?;
@@ -1527,7 +1549,7 @@ pub async fn app_grants(
         .await
         .map_err(|e| io::Error::other(format!("manifest of '{app_id}': {e}")))?;
 
-    let requested: Vec<CapabilityGrant> = manifest.capabilities.iter().cloned().collect();
+    let requested = manifest.requested(&offered(&drives));
     let requested_display = requested.iter().map(|g| g.display_string()).collect();
 
     let approved: Option<Vec<CapabilityGrant>> = if body.ships_in.is_some() {
@@ -1573,6 +1595,7 @@ pub async fn app_grants(
         approved,
         approved_display,
         approved_bound,
+        drives,
         envelopes,
     })
 }
@@ -1585,36 +1608,38 @@ pub async fn app_grants(
 /// Each file grant is attributed to the shape it was built from, as
 /// [`ApprovedCapabilities::from_bindings`] builds them: one target per shape, in declaration
 /// order, one grant per kind the shape carries, each grant taking the first such slot its
-/// kind and path fill. `None` when a file grant answers to no slot, since nothing then says
-/// whose its path is.
+/// kind, drive and path fill. `None` when a file grant answers to no slot, since nothing then
+/// says whose its path is.
 fn bound_from_record(
     shapes: &[kotton_schemas::CapabilityShape],
     grants: &[CapabilityGrant],
     record: &[(String, String)],
 ) -> Option<Vec<bool>> {
     let norm = kotton_schemas::normalize_vfs_path;
-    // (kind, target, bound, taken), in the order `from_bindings` builds the grants.
-    let mut slots: Vec<(CapabilityKind, String, bool, bool)> = Vec::new();
+    // (kind, drive, target, bound, taken), in the order `from_bindings` builds the grants.
+    let mut slots: Vec<(CapabilityKind, GrantDrive, String, bool, bool)> = Vec::new();
     for shape in shapes {
-        let given = record.iter().find(|(id, _)| id == &shape.id).map(|(_, p)| p.as_str());
-        let target = norm(given.unwrap_or(&shape.default_target));
-        let bound = given.is_some_and(|p| norm(p) != norm(&shape.default_target));
+        let given = record.iter().find(|(id, _)| id == &shape.id).and_then(|(_, at)| GrantDrive::read_spelled(at));
+        let Some((drive, path)) = given else {
+            continue;
+        };
+        let bound = norm(path) != norm(&shape.default_target);
         for kind in &shape.access {
-            slots.push((kind.clone(), target.clone(), bound, false));
+            slots.push((kind.clone(), drive.clone(), norm(path), bound, false));
         }
     }
     grants
         .iter()
         .map(|grant| {
-            let CapabilityTarget::Vfs { path } = &grant.target else {
+            let CapabilityTarget::Vfs { drive, path } = &grant.target else {
                 return Some(false);
             };
             let path = norm(path);
             let slot = slots
                 .iter_mut()
-                .find(|(kind, target, _, taken)| !*taken && *kind == grant.kind && *target == path)?;
-            slot.3 = true;
-            Some(slot.2)
+                .find(|(kind, of, target, _, taken)| !*taken && *kind == grant.kind && of == drive && *target == path)?;
+            slot.4 = true;
+            Some(slot.3)
         })
         .collect()
 }
@@ -1632,7 +1657,7 @@ fn bound_from_record(
 /// accurately. [`app_install`] still refuses to install it.
 ///
 /// [`IDEA-install-consent-gate`]: https://kotton.sh/records/IDEA-install-consent-gate
-pub fn app_install_preview(manifest_toml: &str, wasm_bytes: &[u8]) -> io::Result<UserResponse> {
+pub fn app_install_preview(manifest_toml: &str, wasm_bytes: &[u8], drives: Vec<NamedDrive>) -> io::Result<UserResponse> {
     let manifest = AppManifest::from_toml(manifest_toml)
         .map_err(|e| io::Error::other(format!("manifest parse error: {e}")))?;
 
@@ -1646,7 +1671,7 @@ pub fn app_install_preview(manifest_toml: &str, wasm_bytes: &[u8]) -> io::Result
         _ => false,
     };
 
-    let requested: Vec<CapabilityGrant> = manifest.capabilities.iter().cloned().collect();
+    let requested = manifest.requested(&offered(&drives));
     let requested_display = requested.iter().map(|g| g.display_string()).collect();
 
     Ok(UserResponse::AppInstallPreview {
@@ -1657,6 +1682,7 @@ pub fn app_install_preview(manifest_toml: &str, wasm_bytes: &[u8]) -> io::Result
         wasm_hash,
         requested,
         requested_display,
+        drives,
         publisher_verified,
     })
 }
@@ -1667,11 +1693,20 @@ pub fn app_install_preview(manifest_toml: &str, wasm_bytes: &[u8]) -> io::Result
 /// shapes and paths; the grants are built here, so a capability the app never declared has no
 /// way in: there is no shape to name. An approval made without binding records none, and is
 /// held to what the manifest requested where it is signed ([`refuse_a_wider_approval`]).
+/// `drives` are the person's, and no grant is made for one that is not.
 pub fn approval_of(
     manifest_toml: &str,
     approved: Vec<CapabilityGrant>,
     bindings: &[(String, String)],
+    drives: &[NamedDrive],
 ) -> io::Result<ApprovedCapabilities> {
+    let theirs = |grant: &CapabilityGrant| match &grant.target {
+        CapabilityTarget::Vfs { drive: GrantDrive::One(id), .. } => drives.iter().any(|drive| drive.id == *id),
+        _ => true,
+    };
+    if !approved.iter().all(theirs) {
+        return Err(io::Error::other("a permission to files names a drive that is not one of yours"));
+    }
     if bindings.is_empty() {
         return Ok(ApprovedCapabilities::approved_by_user(approved));
     }
@@ -1679,7 +1714,7 @@ pub fn approval_of(
         .map_err(|e| io::Error::other(format!("manifest parse error: {e}")))?;
     let non_vfs: Vec<_> =
         approved.into_iter().filter(|g| !matches!(g.target, CapabilityTarget::Vfs { .. })).collect();
-    ApprovedCapabilities::from_bindings(&manifest.vfs_shapes(), bindings, non_vfs).map_err(io::Error::other)
+    ApprovedCapabilities::from_bindings(&manifest.vfs_shapes(), bindings, drives, non_vfs).map_err(io::Error::other)
 }
 
 /// Refuse an approval of anything `manifest` does not ask: the approval channel may narrow
@@ -1740,11 +1775,12 @@ async fn shipped_to_give(user_db: &Arc<SqlitePool>, apps: &Path, app_id: &str) -
 pub async fn app_shipped_preview(
     user_db: &Arc<SqlitePool>,
     shipped_apps: &Path,
+    drives: Vec<NamedDrive>,
     app_id: &str,
 ) -> io::Result<UserResponse> {
     let dir = shipped_to_give(user_db, shipped_apps, app_id).await?;
     let (manifest_toml, _) = shipped_manifest(&dir, app_id).await?;
-    let mut preview = app_install_preview(&manifest_toml, &fs::read(dir.join("app.wasm")).await?)?;
+    let mut preview = app_install_preview(&manifest_toml, &fs::read(dir.join("app.wasm")).await?, drives)?;
     if let UserResponse::AppInstallPreview { publisher_verified, .. } = &mut preview {
         *publisher_verified = false;
     }
@@ -1770,7 +1806,7 @@ pub async fn app_shipped_approve(
     let _installing = INSTALLING.lock().await;
     let dir = shipped_to_give(user_db, shipped_apps, &app_id).await?;
     let (manifest_toml, manifest) = shipped_manifest(&dir, &app_id).await?;
-    let approved = approval_of(&manifest_toml, approved, &bindings)?;
+    let approved = approval_of(&manifest_toml, approved, &bindings, &open.host.drives(user_id))?;
     let given = give_shipped(open.host, user_db, base, user_id, &manifest, &approved, GivenBy::Approval);
     open.taking_back(&app_id, given).await?;
     Ok(UserResponse::AppInstalled {
@@ -1821,7 +1857,7 @@ async fn give_at_first_opening(
     if ardb::shipped_was_given(user_db, manifest.app_id()).await? {
         return Ok(());
     }
-    let asked = ApprovedCapabilities::approved_by_user(manifest.capabilities.iter().cloned().collect());
+    let asked = ApprovedCapabilities::approved_by_user(manifest.requested(&offered(&host.drives(user_id))));
     give_shipped(host, user_db, base, user_id, manifest, &asked, GivenBy::Opening).await
 }
 
@@ -1976,11 +2012,13 @@ pub async fn app_install(
 
     // Capability strings for display. These describe what the app **holds** —
     // the approved set — not what it asked for. `manifest.toml` is written to
-    // disk beside the binary and remains the record of the request.
+    // disk beside the binary and remains the record of the request. A list of apps answers
+    // them to a person's browser too, so a drive is said by its name and never by its id.
+    let drives = open.host.drives(user_id);
     let caps: Vec<String> = approved
         .grants()
         .iter()
-        .map(|g| g.display_string())
+        .map(|g| g.named_string(&drives))
         .collect();
     let caps_json = serde_json::to_string(&caps)
         .map_err(|e| io::Error::other(format!("capability serialization: {e}")))?;
@@ -2057,7 +2095,7 @@ pub async fn app_install(
     Ok(UserResponse::AppInstalled {
         app_id,
         name,
-        capabilities: caps,
+        capabilities: approved.grants().iter().map(|g| g.display_string()).collect(),
         bound,
     })
 }
@@ -2413,8 +2451,8 @@ async fn hand_over_picked_file(
     }
 
     let grants = vec![
-        CapabilityGrant::vfs(CapabilityKind::Read, vfs_path.clone()),
-        CapabilityGrant::vfs(CapabilityKind::Write, vfs_path.clone()),
+        CapabilityGrant::vfs(CapabilityKind::Read, GrantDrive::first(), vfs_path.clone()),
+        CapabilityGrant::vfs(CapabilityKind::Write, GrantDrive::first(), vfs_path.clone()),
     ];
     let Some(envelope) = build_signed_envelope(
         host,
@@ -2898,9 +2936,9 @@ async fn prepare_launch(
     }
 
     // Load grant enforcement snapshots from the daemon DB.
-    let envelopes = grant_db::get_envelopes_for_app(user_db, &app_id)
-        .await
-        .unwrap_or_default();
+    // One that does not read is not taken for none: with none, the app would be held to its
+    // approval alone, and what the person took back since is said only by the envelopes.
+    let envelopes = grant_db::get_envelopes_for_app(user_db, &app_id).await?;
     let revoked_ids = {
         let mut set = std::collections::HashSet::new();
         for env in &envelopes {
@@ -3432,9 +3470,9 @@ pub async fn app_message(
     let as_of = live_instances.taken_back(&app_id, user_id.as_deref());
     let approved = body.approved(user_db, &app_id).await;
     let wasm_path = body.wasm_path;
-    let envelopes = grant_db::get_envelopes_for_app(user_db, &app_id)
-        .await
-        .unwrap_or_default();
+    // One that does not read is not taken for none: with none, the app would be held to its
+    // approval alone, and what the person took back since is said only by the envelopes.
+    let envelopes = grant_db::get_envelopes_for_app(user_db, &app_id).await?;
     let revoked_ids = {
         let mut set = std::collections::HashSet::new();
         for env in &envelopes {
@@ -5817,6 +5855,10 @@ mod desk_tests {
             .execute(&pool)
             .await
             .expect("create app_roles");
+        sqlx::query("CREATE TABLE app_grant_envelopes (id TEXT PRIMARY KEY, app_id TEXT NOT NULL, envelope_json TEXT NOT NULL)")
+            .execute(&pool)
+            .await
+            .expect("create app_grant_envelopes");
         Arc::new(pool)
     }
 
@@ -6268,6 +6310,7 @@ desc    = "The folder this editor reads and saves files in."
         let caps = CapabilitySet::new(envelopes[0].grants.clone());
 
         let it = CapabilityTarget::Vfs {
+            drive: GrantDrive::first(),
             path: "/photos/trip-notes.md".to_owned(),
         };
         assert!(
@@ -6278,6 +6321,7 @@ desc    = "The folder this editor reads and saves files in."
 
         for beside in ["/photos/receipts.md", "/photos", "/documents", "/"] {
             let other = CapabilityTarget::Vfs {
+                drive: GrantDrive::first(),
                 path: beside.to_owned(),
             };
             assert!(
@@ -6481,7 +6525,7 @@ desc    = "The folder this editor reads and saves files in."
         let envelopes = grant_db::get_envelopes_for_app(&db, EDITOR).await.expect("read");
         assert_eq!(envelopes.len(), 1, "one file, one grant");
         let caps = CapabilitySet::new(envelopes[0].grants.clone());
-        let at = |path: &str| CapabilityTarget::Vfs { path: path.to_owned() };
+        let at = |path: &str| CapabilityTarget::Vfs { drive: GrantDrive::first(), path: path.to_owned() };
         assert!(caps.allows(&CapabilityKind::Read, &at("/photos/trip-notes.md")));
         assert!(
             !caps.allows(&CapabilityKind::Read, &at("/photos/receipts.md")),
@@ -6845,7 +6889,7 @@ desc    = "The folder this editor reads and saves files in."
         let db = Arc::new(SqlitePool::connect("sqlite::memory:").await.unwrap());
         let tmp = tempfile::tempdir().unwrap();
         let host = a_host_with(Some(Arc::new(TooMuch(0))));
-        let both = [CapabilityKind::Read, CapabilityKind::Write].map(|kind| CapabilityGrant::vfs(kind, "/notes"));
+        let both = [CapabilityKind::Read, CapabilityKind::Write].map(|kind| CapabilityGrant::vfs(kind, GrantDrive::first(), "/notes"));
 
         let pointer = |action| Input::Pointer { x: 0.0, y: 0.0, button_pressed: true, action };
         let dom = |kind: &str| Input::Dom { element_id: 1, event_type: kind.to_owned(), x: 0.0, y: 0.0, value: None };
@@ -6982,7 +7026,7 @@ desc    = "The folder this editor reads and saves files in."
         ));
         instance.personal = Some(PersonalReach {
             user_id: OWNER.to_owned(),
-            granted: kotton_schemas::CapabilitySet::new(vec![CapabilityGrant::vfs(CapabilityKind::Read, "/")]),
+            granted: kotton_schemas::CapabilitySet::new(vec![CapabilityGrant::vfs(CapabilityKind::Read, GrantDrive::first(), "/")]),
         });
         let host = a_host_with(Some(Arc::new(TooMuch(MAX_RUNNER_STDIN))));
         let ended = drain_until_result(&mut instance, &host, None).await.expect("the op goes on");
@@ -7216,7 +7260,7 @@ desc    = "The folder this editor reads and saves files in."
                 }
                 "a bundle" => {
                     bundle(&db, tmp.path(), "1.0.0", false).await.expect("registered");
-                    let grants = vec![CapabilityGrant::vfs(CapabilityKind::Read, "/notes")];
+                    let grants = vec![CapabilityGrant::vfs(CapabilityKind::Read, GrantDrive::first(), "/notes")];
                     let held = build_signed_envelope(&a_host(tmp.path(), true), tmp.path(), OWNER, LEDGER, grants, GrantLifetime::UntilRevoked);
                     grant_db::store_envelope(db.as_ref(), LEDGER, &held.unwrap()).await.unwrap();
                 }
@@ -7248,7 +7292,7 @@ desc    = "The folder this editor reads and saves files in."
                     update.await.expect("updated");
                 }
                 "an approval" => {
-                    let (beside, at) = (tmp.path().join("beside/apps"), vec![("home".to_owned(), "/journal".to_owned())]);
+                    let (beside, at) = (tmp.path().join("beside/apps"), vec![("home".to_owned(), "personal:/journal".to_owned())]);
                     let approve = app_shipped_approve(&open, &db, tmp.path(), &beside, OWNER, LEDGER.into(), vec![], at);
                     approve.await.expect("approved");
                 }
@@ -7324,7 +7368,7 @@ desc    = "The folder this editor reads and saves files in."
         let verb = RunnerFileVerb::Read { path: "/a".to_owned(), offset: 0, length: 1 };
         let asks = serde_json::to_string(&RunnerOutput::HostCall { call: RunnerHostCall::Files { verb } }).unwrap();
         let mut instance = launched_for_ana(an_instance_running(&format!("echo '{asks}'; echo '{asks}'; exec sleep 600")));
-        let grants = vec![CapabilityGrant::vfs(CapabilityKind::Read, "/")];
+        let grants = vec![CapabilityGrant::vfs(CapabilityKind::Read, GrantDrive::first(), "/")];
         instance.personal =
             Some(PersonalReach { user_id: "ana".to_owned(), granted: kotton_schemas::CapabilitySet::new(grants) });
         let live = Arc::new(LiveInstances::default());
@@ -7427,7 +7471,7 @@ desc    = "The folder this editor reads and saves files in."
     /// Install `manifest` and `code` for the person, who approves reading `at`.
     async fn install_at(base: &Path, db: &Arc<SqlitePool>, manifest: String, code: &[u8], at: &str) -> io::Result<UserResponse> {
         let shapes = AppManifest::from_toml(&manifest).unwrap().vfs_shapes();
-        let approved = ApprovedCapabilities::from_bindings(&shapes, &[("home".into(), at.into())], vec![]).unwrap();
+        let approved = ApprovedCapabilities::from_bindings(&shapes, &[("home".into(), format!("personal:{at}"))], &a_host(base, true).drives(OWNER), vec![]).unwrap();
         let open = nothing_open(base);
         app_install(&open.of(OWNER), db, base, &base.join("beside/apps"), OWNER, manifest, code.to_vec(), None, approved).await
     }
@@ -7497,7 +7541,7 @@ desc    = "The folder this editor reads and saves files in."
             let before = (files(tmp.path()), recorded(&db).await);
             assert_eq!((before.1 .0.len(), before.1 .1.len()), (installed.into(), installed.into()));
             let manifest = ledger("2.0.0", b"two", Some(1));
-            let asked = AppManifest::from_toml(&manifest).unwrap().capabilities.iter().cloned().collect();
+            let asked = AppManifest::from_toml(&manifest).unwrap().requested(&GrantDrive::first());
             let approved = ApprovedCapabilities::approved_by_user(asked);
             let beside = tmp.path().join("beside/apps");
             let refused = app_install(&none, &db, tmp.path(), &beside, OWNER, manifest, b"two".to_vec(), None, approved);
@@ -7684,7 +7728,7 @@ desc    = "The folder this editor reads and saves files in."
         for dev in [false, true] {
             let (tmp, db) = a_person_and_their_database().await;
             bundle(&db, tmp.path(), "1.0.0", dev).await.expect("registered");
-            let grants = vec![CapabilityGrant::vfs(CapabilityKind::Read, "/notes")];
+            let grants = vec![CapabilityGrant::vfs(CapabilityKind::Read, GrantDrive::first(), "/notes")];
             let envelope =
                 build_signed_envelope(&a_host(tmp.path(), true), tmp.path(), OWNER, LEDGER, grants, GrantLifetime::UntilRevoked).unwrap();
             grant_db::store_envelope(db.as_ref(), LEDGER, &envelope).await.unwrap();
@@ -7749,7 +7793,7 @@ desc    = "The folder this editor reads and saves files in."
         install_at(tmp.path(), &db, ledger("1.0.0", b"one", None), b"one", "/notes").await.expect("installed");
         ardb::insert_app(&db, EDITOR, "Editor", "1", "[]", "/x", "t", "", "[]", None).await.unwrap();
         for app_id in [LEDGER, EDITOR] {
-            let grants = vec![CapabilityGrant::vfs(CapabilityKind::Read, "/notes")];
+            let grants = vec![CapabilityGrant::vfs(CapabilityKind::Read, GrantDrive::first(), "/notes")];
             let envelope = build_signed_envelope(&a_host(tmp.path(), true), tmp.path(), OWNER, app_id, grants, GrantLifetime::Uses(2)).unwrap();
             ardb::give_shipped(&db, app_id, &envelope).await.unwrap();
             grant_db::set_lifetime(&db, app_id, &envelope.id, GrantLifetime::Uses(2)).await.unwrap();
@@ -7791,7 +7835,7 @@ desc    = "The folder this editor reads and saves files in."
 
     /// Give the ledger that ships what the person approves: to read `at`.
     async fn give_at(base: &Path, db: &Arc<SqlitePool>, at: &str, device: Option<ed25519_dalek::SigningKey>) -> io::Result<UserResponse> {
-        let bindings = vec![("home".to_owned(), at.to_owned())];
+        let bindings = vec![("home".to_owned(), format!("personal:{at}"))];
         let open = Open { host: LaunchHost { device, ..a_host(base, true) }, live: Arc::default() };
         app_shipped_approve(&open.of(OWNER), db, base, &base.join("beside/apps"), OWNER, LEDGER.into(), vec![], bindings).await
     }
@@ -7806,10 +7850,10 @@ desc    = "The folder this editor reads and saves files in."
         a_chain_for_the_person(tmp.path());
         let dir = the_ledger_ships(tmp.path());
         let said = |grants: Vec<CapabilityGrant>| grants.iter().map(|g| g.display_string()).collect::<Vec<_>>();
-        let reads = |at: &str| said(vec![CapabilityGrant::vfs(CapabilityKind::Read, at)]);
+        let reads = |at: &str| said(vec![CapabilityGrant::vfs(CapabilityKind::Read, GrantDrive::first(), at)]);
         let shipped_apps = tmp.path().join("beside/apps");
         let held = || async {
-            match app_grants(&db, tmp.path(), &shipped_apps, LEDGER.into()).await.expect("it answers") {
+            match app_grants(&db, tmp.path(), &shipped_apps, a_host(tmp.path(), true).drives(OWNER), LEDGER.into()).await.expect("it answers") {
                 UserResponse::AppGrants { approved, requested, .. } => {
                     assert_eq!(requested.len(), 1, "what it asks is read from beside the daemon");
                     approved.map(said)
@@ -7874,6 +7918,133 @@ desc    = "The folder this editor reads and saves files in."
         let (sent, _) = sent_on_launch(tmp.path(), &db, LEDGER, Some(OWNER), true).await;
         assert!(sent.approved.is_empty() && sent.envelopes.is_empty(), "{sent:?}");
         assert_eq!(recorded(&db).await, (vec![], vec![]), "what was taken back was given again");
+    }
+
+    /// The ledger's manifest, asking to read all of every drive.
+    fn asks_for_all_drives() -> String {
+        ledger("1.0.0", b"ships", None).replace("default = \"/notes\"", "default = \"/\"\ndrives = \"all\"")
+    }
+
+    /// **An app that ships and asks for all the person's drives starts with them**, one made
+    /// later among them, and once that is taken back no opening gives it again.
+    #[tokio::test]
+    async fn a_shipped_app_starts_with_all_drives_and_is_not_given_them_again_after_a_take_back() {
+        let (tmp, db) = a_person_and_their_database().await;
+        std::fs::write(the_ledger_ships(tmp.path()).join("manifest.toml"), asks_for_all_drives()).unwrap();
+        let (sent, _) = sent_on_launch(tmp.path(), &db, LEDGER, Some(OWNER), true).await;
+        let held = kotton_schemas::CapabilitySet::new(sent.envelopes[0].grants.clone());
+        let later = CapabilityTarget::Vfs { drive: GrantDrive::One("made-later".into()), path: "/a".into() };
+        assert!(held.allows(&CapabilityKind::Read, &later) && !held.allows(&CapabilityKind::Write, &later), "{held:?}");
+
+        grant_db::revoke_envelope(&db, &sent.envelopes[0].id).await.unwrap();
+        let (sent, _) = sent_on_launch(tmp.path(), &db, LEDGER, Some(OWNER), true).await;
+        assert!(sent.approved.is_empty() && sent.envelopes.len() == 1, "what was taken back was given again: {sent:?}");
+    }
+
+    /// **An app a person installs is offered one drive**, the first of theirs, and holds the one
+    /// they pick. A drive that is not theirs, a path in none, and every drive where one was
+    /// asked are each refused.
+    #[test]
+    fn an_installed_app_is_offered_one_drive() {
+        let manifest = ledger("1.0.0", b"one", None);
+        let drives = [("d1", "Laptop"), ("d2", "Photos")].map(|(id, name)| NamedDrive { id: id.into(), name: name.into() });
+        let UserResponse::AppInstallPreview { requested_display, drives: said, .. } =
+            app_install_preview(&manifest, b"one", drives.to_vec()).unwrap()
+        else {
+            panic!("no preview");
+        };
+        assert_eq!((requested_display, said), (vec!["vfs.read:d1:/notes".to_owned()], drives.to_vec()));
+
+        let bound = |at: &str| approval_of(&manifest, vec![], &[("home".into(), at.into())], &drives);
+        let held = |approved: ApprovedCapabilities| approved.grants().iter().map(|g| g.display_string()).collect::<Vec<_>>();
+        assert_eq!(held(bound("Photos:/notes").unwrap()), ["vfs.read:d2:/notes"]);
+        for refused in ["/notes", "Music:/notes", "d2:/notes", "*:/notes"] {
+            assert!(bound(refused).is_err(), "{refused}");
+        }
+
+        let read = |drive| vec![CapabilityGrant::vfs(CapabilityKind::Read, drive, "/notes")];
+        assert!(approval_of(&manifest, read(GrantDrive::One("d3".into())), &[], &drives).is_err(), "no drive of theirs");
+        let every = approval_of(&manifest, read(GrantDrive::All), &[], &drives).unwrap();
+        let parsed = AppManifest::from_toml(&manifest).unwrap();
+        assert!(refuse_a_wider_approval(&parsed, &every, GivenBy::Approval).is_err(), "it asked for one drive");
+    }
+
+    /// **A list of apps says a drive by its name and never by its id**: it is answered to the
+    /// person's browser, beyond this device.
+    #[tokio::test]
+    async fn a_list_of_apps_names_no_drive_by_its_id() {
+        let (tmp, db) = a_person_and_their_database().await;
+        let installed = install_at(tmp.path(), &db, ledger("1.0.0", b"one", None), b"one", "/notes").await.expect("installed");
+        let UserResponse::AppInstalled { capabilities, .. } = installed else { panic!("{installed:?}") };
+        assert_eq!(capabilities, ["vfs.read:first:/notes"], "the receipt, on this device, reads back as the grant");
+        let listed = ardb::list_apps(&db).await.unwrap();
+        assert_eq!(listed[0].capabilities, ["vfs.read:personal:/notes"]);
+    }
+
+    /// **A manifest that names a path twice asks for it once.**
+    #[tokio::test]
+    async fn a_path_asked_for_twice_is_given_once() {
+        let (tmp, db) = a_person_and_their_database().await;
+        let twice = format!(
+            "[app]\nid = \"{LEDGER}\"\nname = \"Ledger\"\nversion = \"1\"\n\n\
+             [capabilities]\n\"files.read\" = [\"/notes\", \"/notes\"]\n"
+        );
+        std::fs::write(the_ledger_ships(tmp.path()).join("manifest.toml"), twice).unwrap();
+        let (sent, _) = sent_on_launch(tmp.path(), &db, LEDGER, Some(OWNER), true).await;
+        assert_eq!(sent.envelopes[0].grants.len(), 1, "{sent:?}");
+    }
+
+    /// **What an app holds of one drive reaches no other's files.** The tree a frame is answered
+    /// from is the first drive's.
+    #[test]
+    fn a_grant_to_another_drive_reaches_nothing_in_the_first() {
+        let reach = |drive: GrantDrive| {
+            let run = RunnerInput {
+                manifest_toml: String::new(),
+                wasm_path: String::new(),
+                envelopes: vec![],
+                approved: vec![CapabilityGrant::vfs(CapabilityKind::Read, drive, "/")],
+                revoked_ids: vec![],
+                trusted_issuers: vec![],
+                kel_keys: vec![],
+                own_device_key: None,
+                for_a_person: true,
+                occupant: false,
+                roots: None,
+                op: RunnerOp::Message { msg: String::new() },
+            };
+            let reach = PersonalReach::of(LEDGER, Some(OWNER), &run).unwrap();
+            (reach.allows(&CapabilityKind::Read, "/notes"), reach.is_granted_itself("/"))
+        };
+        assert_eq!(reach(GrantDrive::first()), (true, true));
+        assert_eq!(reach(GrantDrive::All), (true, true));
+        assert_eq!(reach(GrantDrive::One("d2".into())), (false, false));
+    }
+
+    /// **An app whose stored grant names no drive does not open, and is told why**, whatever its
+    /// approval says, until it is given again.
+    #[tokio::test]
+    async fn a_stored_grant_that_names_no_drive_opens_nothing_and_says_so() {
+        let (tmp, db) = a_person_and_their_database().await;
+        a_chain_for_the_person(tmp.path());
+        install_at(tmp.path(), &db, ledger("1.0.0", b"one", Some(1)), b"one", "/notes").await.expect("installed");
+        let done = sqlx::query("UPDATE app_grant_envelopes SET envelope_json = replace(envelope_json, '\"drive\":{\"one\":\"first\"},', '')")
+            .execute(db.as_ref())
+            .await
+            .unwrap();
+        assert_eq!(done.rows_affected(), 1);
+        let live = Arc::new(LiveInstances::default());
+        let host = a_host(tmp.path(), true);
+        let opening = ask_for(LEDGER, &host, (tmp.path(), &db), &live, vec![], OWNER, AskedBy::Terminal).await.unwrap_err();
+        let message = app_message(&host, &db, tmp.path(), live, LEDGER.into(), "hi".into(), Some(OWNER.into())).await.unwrap_err();
+        for why in [opening, message] {
+            assert!(why.to_string().contains("does not say which drive"), "{why}");
+        }
+        assert!(!opened(&host));
+
+        install_at(tmp.path(), &db, ledger("1.0.1", b"two", Some(1)), b"two", "/notes").await.expect("given again");
+        let _no_runner = ask_for(LEDGER, &host, (tmp.path(), &db), &Arc::default(), vec![], OWNER, AskedBy::Terminal).await;
+        assert!(opened(&host), "given again, it opens");
     }
 
     /// **An opening another app asks for gives nothing and records nothing**, so the first the
@@ -7948,8 +8119,7 @@ desc    = "The folder this editor reads and saves files in."
     }
 
     /// **A first opening that cannot give what the manifest asks fails, says why, and records
-    /// nothing**: where the approval would refuse what is asked, where no app may ask it, where
-    /// there is no key to sign with, and where the record of the giving cannot be written. The
+    /// nothing**: where no app may ask it, where there is no key to sign with, and where the record of the giving cannot be written. The
     /// next opening is still the first.
     #[tokio::test]
     async fn a_first_opening_that_cannot_give_what_is_asked_fails_and_records_nothing() {
@@ -7957,7 +8127,6 @@ desc    = "The folder this editor reads and saves files in."
         let manifest = the_ledger_ships(tmp.path()).join("manifest.toml");
         let live = Arc::new(LiveInstances::default());
         let app = format!("[app]\nid = \"{LEDGER}\"\nname = \"Ledger\"\nversion = \"1\"\n\n[capabilities]\n");
-        let twice = format!("{app}\"files.read\" = [\"/notes\", \"/notes\"]\n");
         let kept = kotton_schemas::CoreSchema::all().iter().find(|schema| schema.is_kept_from_apps()).unwrap().id();
         let kept = format!("{app}\"schema.read\" = [\"{kept}\"]\n");
         let good = std::fs::read_to_string(&manifest).unwrap();
@@ -7965,7 +8134,6 @@ desc    = "The folder this editor reads and saves files in."
         let no_key = || LaunchHost { device: None, ..a_host(tmp.path(), true) };
         let any = || a_host(tmp.path(), true);
         for (toml, host, stuck, why) in [
-            (&twice, any(), false, "opening refused: the manifest of"),
             (&kept, any(), false, "kept from every app"),
             (&good, no_key(), false, "your key is not here"),
             (&good, any(), true, "stuck"),
@@ -8030,10 +8198,10 @@ desc    = "The folder this editor reads and saves files in."
 
         let other = dir.with_file_name("com.example.other");
         std::fs::rename(&dir, &other).unwrap();
-        let named = app_shipped_preview(&db, &shipped_apps, "com.example.other").await.unwrap_err();
+        let named = app_shipped_preview(&db, &shipped_apps, vec![], "com.example.other").await.unwrap_err();
         assert!(named.to_string().contains("and not of com.example.other"), "{named}");
         for nothing in [LEDGER, "../desk", "desk"] {
-            let none = app_shipped_preview(&db, &shipped_apps, nothing).await.unwrap_err();
+            let none = app_shipped_preview(&db, &shipped_apps, vec![], nothing).await.unwrap_err();
             assert!(none.to_string().contains("no app ships with Kotton"), "{none}");
         }
     }
@@ -8091,7 +8259,7 @@ desc    = "The folder this editor reads and saves files in."
         let (sent, _) = sent_on_launch(tmp.path(), &db, LEDGER, Some(OWNER), true).await;
         assert_eq!(PathBuf::from(&sent.wasm_path), dir.join("app.wasm"));
         let held: Vec<_> = sent.approved.iter().map(|g| g.display_string()).collect();
-        let asks = CapabilityGrant::vfs(CapabilityKind::Read, "/notes").display_string();
+        let asks = CapabilityGrant::vfs(CapabilityKind::Read, GrantDrive::first(), "/notes").display_string();
         assert_eq!((held, sent.envelopes.len()), (vec![asks], 1), "the installed one's grants outlived it");
         let before = recorded(&db).await;
 
@@ -8229,19 +8397,24 @@ desc    = "The folder this editor reads and saves files in."
 #[cfg(test)]
 mod bound_from_record_tests {
     use super::{ardb, bound_from_record};
-    use kotton_schemas::{ApprovedCapabilities, CapabilityGrant, CapabilityKind, CapabilityShape};
+    use kotton_schemas::{ApprovedCapabilities, CapabilityGrant, CapabilityKind, CapabilityShape, GrantDrive, NamedDrive};
     use std::sync::Arc;
 
     fn shape(id: &str, access: &[CapabilityKind], default: &str) -> CapabilityShape {
-        CapabilityShape { id: id.into(), access: access.to_vec(), default_target: default.into(), label: None, desc: None }
+        CapabilityShape { id: id.into(), access: access.to_vec(), default_target: default.into(), all_drives: false, label: None, desc: None }
     }
 
-    /// What an install through binding grants, and whose each path is said to be.
+    /// What an install through binding grants, and whose each path is said to be: every shape's
+    /// place is sent, as the shell sends them, one not in `record` at its default.
     fn bound(shapes: &[CapabilityShape], record: &[(&str, &str)]) -> Option<Vec<bool>> {
-        let record: Vec<(String, String)> = record.iter().map(|(i, p)| (i.to_string(), p.to_string())).collect();
-        let approved = ApprovedCapabilities::from_bindings(shapes, &record, Vec::new()).expect("the bindings");
-        assert_eq!(approved.bindings(), Some(&record[..]));
-        bound_from_record(shapes, approved.grants(), &record)
+        let at = |shape: &CapabilityShape| {
+            record.iter().find(|(id, _)| *id == shape.id).map_or(shape.default_target.clone(), |(_, path)| path.to_string())
+        };
+        let places = |drive: &str| shapes.iter().map(|s| (s.id.clone(), format!("{drive}:{}", at(s)))).collect::<Vec<_>>();
+        let drives = [NamedDrive { id: "d1".into(), name: "Home".into() }];
+        let approved = ApprovedCapabilities::from_bindings(shapes, &places("Home"), &drives, Vec::new()).expect("the bindings");
+        assert_eq!(approved.bindings(), Some(&places("d1")[..]), "the record names the drive by its id");
+        bound_from_record(shapes, approved.grants(), approved.bindings().unwrap())
     }
 
     use CapabilityKind::{Read, Write};
@@ -8290,7 +8463,7 @@ mod bound_from_record_tests {
     #[test]
     fn a_grant_that_answers_to_no_shape_is_said_by_no_one() {
         let shapes = [shape("home", &[Read], "/notes")];
-        let stray = [CapabilityGrant::vfs(Read, "/elsewhere")];
+        let stray = [CapabilityGrant::vfs(Read, GrantDrive::first(), "/elsewhere")];
         assert_eq!(bound_from_record(&shapes, &stray, &[]), None);
         let plain = [CapabilityGrant::action(kotton_schemas::CapabilityTarget::Network)];
         assert_eq!(bound_from_record(&shapes, &plain, &[]), Some(vec![false]));
@@ -8405,7 +8578,7 @@ mod files_call_tests {
     use super::{
         runner_frame, service_files_call, PersonalReach, PersonalTree, MAX_FILE_LISTING, MAX_FILE_PATH, MAX_FILE_READ,
     };
-    use kotton_schemas::{CapabilityGrant, CapabilityKind};
+    use kotton_schemas::{CapabilityGrant, CapabilityKind, GrantDrive};
     use kotton_wire::runner::{
         RunnerDeletedEntry, RunnerDirEntry, RunnerFileVerb, RunnerHostReply, RunnerInput, RunnerMessage, RunnerOp, RunnerPathKind,
         RunnerPutBackAsk,
@@ -8523,7 +8696,7 @@ mod files_call_tests {
 
     /// What an app granted reading and writing on `path` reaches.
     fn both(path: &str) -> PersonalReach {
-        let grants = [CapabilityKind::Read, CapabilityKind::Write].map(|kind| CapabilityGrant::vfs(kind, path));
+        let grants = [CapabilityKind::Read, CapabilityKind::Write].map(|kind| CapabilityGrant::vfs(kind, GrantDrive::first(), path));
         PersonalReach::of(APP, Some("owner"), &input(grants.into(), vec![])).unwrap()
     }
 
@@ -8690,8 +8863,8 @@ mod files_call_tests {
             Some("owner"),
             &input(
                 vec![
-                    CapabilityGrant::vfs(CapabilityKind::Read, "/documents"),
-                    CapabilityGrant::vfs(CapabilityKind::Write, "/documents"),
+                    CapabilityGrant::vfs(CapabilityKind::Read, GrantDrive::first(), "/documents"),
+                    CapabilityGrant::vfs(CapabilityKind::Write, GrantDrive::first(), "/documents"),
                 ],
                 vec![],
             ),
@@ -8749,7 +8922,7 @@ mod files_call_tests {
         let reach = PersonalReach::of(
             APP,
             Some("owner"),
-            &input(vec![CapabilityGrant::vfs(CapabilityKind::Write, "/documents")], vec![]),
+            &input(vec![CapabilityGrant::vfs(CapabilityKind::Write, GrantDrive::first(), "/documents")], vec![]),
         )
         .unwrap();
         let spy = Arc::new(Spy::default());
@@ -8836,7 +9009,7 @@ mod files_call_tests {
         let reach = PersonalReach::of(
             APP,
             Some("owner"),
-            &input(vec![CapabilityGrant::vfs(CapabilityKind::Read, "/")], vec![]),
+            &input(vec![CapabilityGrant::vfs(CapabilityKind::Read, GrantDrive::first(), "/")], vec![]),
         )
         .unwrap();
         let spy = Arc::new(Spy::default());
@@ -8883,7 +9056,7 @@ mod files_call_tests {
     #[tokio::test]
     async fn what_was_deleted_is_answered_for_a_grant_on_the_whole_tree_alone() {
         let granted = |grants| PersonalReach::of(APP, Some("owner"), &input(grants, vec![])).unwrap();
-        let on = |kind, path| CapabilityGrant::vfs(kind, path);
+        let on = |kind, path| CapabilityGrant::vfs(kind, GrantDrive::first(), path);
         let kept = || Arc::new(Spy { deleted: vec![deleted("del-1", "notes/a.md".into())], ..Spy::default() });
         for grants in [
             vec![],
@@ -9000,16 +9173,16 @@ mod files_call_tests {
         let mut expired = envelope(
             "expired",
             Some(APP),
-            vec![CapabilityGrant::vfs(CapabilityKind::Read, "/old")],
+            vec![CapabilityGrant::vfs(CapabilityKind::Read, GrantDrive::first(), "/old")],
         );
         expired.expires_at = Some(1);
         let mut run = input(
-            vec![CapabilityGrant::vfs(CapabilityKind::Read, "/approved-only")],
+            vec![CapabilityGrant::vfs(CapabilityKind::Read, GrantDrive::first(), "/approved-only")],
             vec![
-                envelope("mine", Some(APP), vec![CapabilityGrant::vfs(CapabilityKind::Read, "/notes")]),
-                envelope("theirs", Some("sh.kotton.other"), vec![CapabilityGrant::vfs(CapabilityKind::Read, "/photos")]),
-                envelope("unbound", None, vec![CapabilityGrant::vfs(CapabilityKind::Read, "/legacy")]),
-                envelope("revoked", Some(APP), vec![CapabilityGrant::vfs(CapabilityKind::Read, "/gone")]),
+                envelope("mine", Some(APP), vec![CapabilityGrant::vfs(CapabilityKind::Read, GrantDrive::first(), "/notes")]),
+                envelope("theirs", Some("sh.kotton.other"), vec![CapabilityGrant::vfs(CapabilityKind::Read, GrantDrive::first(), "/photos")]),
+                envelope("unbound", None, vec![CapabilityGrant::vfs(CapabilityKind::Read, GrantDrive::first(), "/legacy")]),
+                envelope("revoked", Some(APP), vec![CapabilityGrant::vfs(CapabilityKind::Read, GrantDrive::first(), "/gone")]),
                 expired,
             ],
         );
@@ -9069,7 +9242,7 @@ mod files_call_tests {
     /// been asked for — and there is no person's tree to answer it from.
     #[tokio::test]
     async fn a_files_call_from_an_instance_for_nobody_is_a_fault() {
-        let mut nobody = input(vec![CapabilityGrant::vfs(CapabilityKind::Read, "/")], vec![]);
+        let mut nobody = input(vec![CapabilityGrant::vfs(CapabilityKind::Read, GrantDrive::first(), "/")], vec![]);
         nobody.for_a_person = false;
         assert!(PersonalReach::of(APP, None, &nobody).is_none());
         let spy = Arc::new(Spy::default());
@@ -9083,7 +9256,7 @@ mod files_call_tests {
         let reach = PersonalReach::of(
             APP,
             Some("owner"),
-            &input(vec![CapabilityGrant::vfs(CapabilityKind::Read, "/")], vec![]),
+            &input(vec![CapabilityGrant::vfs(CapabilityKind::Read, GrantDrive::first(), "/")], vec![]),
         )
         .unwrap();
         let answer = service_files_call(RunnerFileVerb::Read { path: "/a".into(), offset: 0, length: 99 }, Some(&reach), &|_| None, &|_| false)

@@ -855,7 +855,7 @@ pub const TENANCY_TREE: &str = "local";
 /// `kotton_device::users::pins`) and this device's record of it, and every
 /// copy a move makes carries it. It cannot be a made drive's random id, which
 /// is thirty-two hex digits.
-pub const FIRST_DRIVE_ID: &str = "first";
+pub const FIRST_DRIVE_ID: &str = kotton_schemas::FIRST_DRIVE_ID;
 
 /// A drive made on a vault after the first, by the id the device that made it
 /// minted: sixteen random bytes, fresh for each vault it is kept on, so the id

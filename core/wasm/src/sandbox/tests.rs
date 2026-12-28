@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Mutex;
 
 use ed25519_dalek::SigningKey;
-use kotton_schemas::{CallDirection, CapabilityGrant, MediaDevice, MessageDirection, SchemaId};
+use kotton_schemas::{CallDirection, CapabilityGrant, GrantDrive, MediaDevice, MessageDirection, SchemaId};
 use kotton_wire::runner::{
     RootsUnread, RunnerAdmittedBrowser, RunnerDeletedEntry, RunnerDirEntry, RunnerHostReply,
     RunnerIdentity,
@@ -46,7 +46,7 @@ fn manifest(capabilities: &str) -> AppManifest {
 }
 
 fn vfs(kind: CapabilityKind, path: &str) -> CapabilityGrant {
-    CapabilityGrant::vfs(kind, path)
+    CapabilityGrant::vfs(kind, GrantDrive::first(), path)
 }
 
 fn launch_grant() -> CapabilityGrant {
@@ -232,13 +232,13 @@ async fn files_and_apps_are_each_given_for_their_own_grant() {
 #[tokio::test]
 async fn a_declaration_the_person_did_not_approve_gives_nothing() {
     let asks = manifest("[capabilities]\n\"files.read\" = [\"/notes\"]\n\"apps.launch\" = []\n");
-    assert_eq!(asks.capabilities.len(), 2);
+    assert_eq!(asks.requested(&GrantDrive::first()).len(), 2);
     let files = importing("files", "preopens", 1);
     let loaded = WasmSandbox::load(&asks, Grants::default(), Ports::default(), &files).await;
     assert!(loaded.is_err());
     let given = WasmSandbox::load(
         &asks,
-        approved(asks.capabilities.iter().cloned().collect()),
+        approved(asks.requested(&GrantDrive::first())),
         Ports::default(),
         &files,
     );
@@ -593,6 +593,19 @@ async fn the_one(state: &mut AppState) -> Resource<DirHandle> {
     handles.remove(0)
 }
 
+/// The files behind the port are one drive's, so a grant to another makes no handle on them, and
+/// one to every drive makes one.
+#[tokio::test]
+async fn a_grant_to_another_drive_makes_no_handle() {
+    let tree = notes_and_secrets();
+    let read = |drive| CapabilityGrant::vfs(CapabilityKind::Read, drive, "/notes");
+    let other = read(GrantDrive::One("another".into()));
+    assert!(over(&tree, "", approved(vec![other.clone()])).preopens().await.unwrap().is_empty());
+    let mut state = over(&tree, "", approved(vec![other, read(GrantDrive::All), read(GrantDrive::first())]));
+    let dir = the_one(&mut state).await;
+    assert_eq!(rooted(&state, &dir), ("/notes".to_owned(), None));
+}
+
 fn rooted(state: &AppState, dir: &Resource<DirHandle>) -> (String, Option<String>) {
     let (root, only) = state.table.get(dir).unwrap().rooted();
     (root.to_string(), only.map(str::to_string))
@@ -700,7 +713,7 @@ async fn files_are_brought_into_a_folder_beneath_a_handle_that_writes() {
     }
 
     for (granted, kind) in [("/notes", CapabilityKind::Read), ("/notes/ok.txt", CapabilityKind::Write)] {
-        let mut state = over(&tree, "", approved(vec![CapabilityGrant::vfs(kind, granted)]));
+        let mut state = over(&tree, "", approved(vec![CapabilityGrant::vfs(kind, GrantDrive::first(), granted)]));
         let dir = the_one(&mut state).await;
         state.copies.may_be_asked_for = true;
         for folder in ["", "ok.txt"] {
@@ -785,7 +798,7 @@ async fn a_file_is_asked_for_outside_in_answer_to_the_person_and_once_in_a_call(
         state.copies.take_the_ask().expect("the copies are asked for beside it");
     }
 
-    let mut state = over(&tree, "", approved(vec![CapabilityGrant::vfs(CapabilityKind::Read, "/notes")]));
+    let mut state = over(&tree, "", approved(vec![CapabilityGrant::vfs(CapabilityKind::Read, GrantDrive::first(), "/notes")]));
     let dir = the_one(&mut state).await;
     state.copies.may_be_asked_for = true;
     for refused in [state.open_outside(lent(&dir), "ok.txt".into()).await, state.close_outside(lent(&dir), "1.txt".into()).await] {

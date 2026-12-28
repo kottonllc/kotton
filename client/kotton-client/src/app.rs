@@ -38,6 +38,8 @@ pub struct AppGrants {
     /// For each of `approved`, whether its path is one the person bound rather than the
     /// app's; `None`, or an entry missing, when nothing records whose it is.
     pub approved_bound: Option<Vec<bool>>,
+    /// The person's drives, for the names of those the grants name.
+    pub drives: Vec<kotton_schemas::NamedDrive>,
     pub envelopes: Vec<kotton_wire::ipc::AppGrantEnvelope>,
 }
 
@@ -71,6 +73,8 @@ pub struct AppInstallPreview {
     /// The VFS resources the app declared, each bindable to a path the user
     /// chooses. Pass the ones they changed to `app_install`'s `bindings`.
     pub shapes: Vec<kotton_schemas::CapabilityShape>,
+    /// The person's drives a shape may be bound to; the first is the one offered.
+    pub drives: Vec<kotton_schemas::NamedDrive>,
     /// Whether the publisher's signature over the manifest and the code verified.
     /// `false` means unsigned, or a signature that does not check — say so in the prompt.
     pub publisher_verified: bool,
@@ -377,6 +381,7 @@ impl KottonClient {
                 requested,
                 requested_display,
                 shapes,
+                drives,
                 publisher_verified,
             } => Ok(AppInstallPreview {
                 app_id,
@@ -386,6 +391,7 @@ impl KottonClient {
                 requested,
                 requested_display,
                 shapes,
+                drives,
                 publisher_verified,
             }),
             UserResponse::Error { message } => Err(io::Error::other(message)),
@@ -410,6 +416,7 @@ impl KottonClient {
                 approved,
                 approved_display,
                 approved_bound,
+                drives,
                 envelopes,
             } => Ok(AppGrants {
                 app_id,
@@ -419,6 +426,7 @@ impl KottonClient {
                 approved,
                 approved_display,
                 approved_bound,
+                drives,
                 envelopes,
             }),
             UserResponse::Error { message } => Err(io::Error::other(message)),

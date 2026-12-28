@@ -661,13 +661,13 @@ mod tests {
 
     #[test]
     fn ephemeral_session_round_trip() {
-        use kotton_schemas::{CapabilityGrant, CapabilityKind};
+        use kotton_schemas::{CapabilityGrant, CapabilityKind, GrantDrive};
         let grant = GrantEnvelope {
             id: "550e8400-e29b-41d4-a716-446655440000".to_string(),
             issuer_did: make_did(),
             subject_did: make_did(),
             node_did: None,
-            grants: vec![CapabilityGrant::vfs(CapabilityKind::Read, "/shared")],
+            grants: vec![CapabilityGrant::vfs(CapabilityKind::Read, GrantDrive::first(), "/shared")],
             issued_at: 1_700_000_000,
             expires_at: Some(1_700_003_600),
             // A paired-node session grant, not an app grant.

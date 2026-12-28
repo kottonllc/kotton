@@ -211,7 +211,7 @@ pub(crate) mod tests {
         build_mnemonic_rotation, build_user_inception, kel_recovery_pubkey, resolve_current_key,
         LocalArbiter,
     };
-    use kotton_schemas::CapabilityGrant;
+    use kotton_schemas::{CapabilityGrant, GrantDrive};
     use kotton_wire::did::Did;
 
     const APP: &str = "sh.kotton.notes-app";
@@ -254,7 +254,7 @@ pub(crate) mod tests {
     }
 
     fn read_notes() -> Vec<CapabilityGrant> {
-        vec![CapabilityGrant::vfs(CapabilityKind::Read, "/notes")]
+        vec![CapabilityGrant::vfs(CapabilityKind::Read, GrantDrive::first(), "/notes")]
     }
 
     /// `notes` with `change` made to it before it is signed.
@@ -275,7 +275,7 @@ pub(crate) mod tests {
     fn read(path: &str) -> (CapabilityKind, CapabilityTarget) {
         (
             CapabilityKind::Read,
-            CapabilityTarget::Vfs { path: path.into() },
+            CapabilityTarget::Vfs { drive: GrantDrive::first(), path: path.into() },
         )
     }
 
@@ -308,6 +308,7 @@ pub(crate) mod tests {
         let write = (
             CapabilityKind::Write,
             CapabilityTarget::Vfs {
+                drive: GrantDrive::first(),
                 path: "/notes".into(),
             },
         );
@@ -442,7 +443,7 @@ pub(crate) mod tests {
             &key(1),
             "e",
             APP,
-            vec![CapabilityGrant::vfs(CapabilityKind::Read, "/other")],
+            vec![CapabilityGrant::vfs(CapabilityKind::Read, GrantDrive::first(), "/other")],
         )];
         assert_eq!(asked(&grants), Err(GrantDenied::NoMatchingGrant));
         assert_eq!(asked(&Grants::default()), Err(GrantDenied::NoMatchingGrant));

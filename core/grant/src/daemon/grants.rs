@@ -63,7 +63,7 @@ pub async fn grant_import(
     let envelope: GrantEnvelope = serde_json::from_str(&envelope_json).map_err(|e| {
         io::Error::new(
             io::ErrorKind::InvalidData,
-            format!("invalid envelope JSON: {e}"),
+            format!("invalid envelope JSON: {}", kotton_schemas::words_for_unread_grant(&e)),
         )
     })?;
 

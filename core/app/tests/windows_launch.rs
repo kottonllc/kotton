@@ -309,7 +309,7 @@ impl Desk {
         sqlx::migrate::Migrator::new(migrations).await.unwrap().run(&db).await.unwrap();
         let db = Arc::new(db);
 
-        let asked = AppManifest::from_toml(&toml).unwrap().capabilities.iter().cloned().collect();
+        let asked = AppManifest::from_toml(&toml).unwrap().requested(&kotton_schemas::GrantDrive::first());
         let approved = ApprovedCapabilities::approved_by_user(asked);
         let files = Files {
             kept: [(NOTE, note_bytes()), (SECRET, SECRET_BYTES.to_vec())]

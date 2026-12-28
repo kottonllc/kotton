@@ -21,6 +21,9 @@
 //! "network.fetch" = []   # presence enables outbound network; value list is ignored
 //! ```
 //!
+//! What it asks of files names no drive: the person picks one for each path. Written as
+//! `[[capabilities]]` entries, one with `drives = "all"` asks for its path in every drive.
+//!
 //! ## What the publisher signs
 //!
 //! A `[publisher]` block carries a `did` and a `signature`. The signature is over the
@@ -36,7 +39,7 @@ use std::collections::HashMap;
 
 use crate::{
     capability::CapabilitySet, CallDirection, CapabilityGrant, CapabilityKind, CapabilityTarget,
-    AppId, AppIdError, MediaDevice, MessageDirection, SchemaId, SchemaIdError,
+    AppId, AppIdError, GrantDrive, MediaDevice, MessageDirection, SchemaId, SchemaIdError,
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -88,6 +91,9 @@ pub enum ManifestError {
     /// A `[[capabilities]]` entry used an access verb other than read/write.
     #[error("capability shape '{0}' has unknown access '{1}' (expected \"read\" or \"write\")")]
     UnknownShapeAccess(String, String),
+    /// A `[[capabilities]]` entry named drives other than all of them.
+    #[error("capability shape '{0}' asks for drives '{1}' (expected \"all\", or nothing for one the person picks)")]
+    UnknownShapeDrives(String, String),
     /// Two `[[capabilities]]` entries share an id, so a binding could not say
     /// which it meant.
     #[error("capability shape id '{0}' is declared twice")]
@@ -153,6 +159,10 @@ struct RawShape {
     /// The path the author suggests. A default, never a requirement — the user
     /// binds it at install.
     default: String,
+    /// `"all"` asks for the path in every drive of the person's. Left out, it asks for it in
+    /// one, which the person picks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    drives: Option<String>,
     /// A short name for a person, e.g. `"Notes storage"`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     label: Option<String>,
@@ -208,14 +218,12 @@ pub struct AppManifest {
     pub app: AppMeta,
     /// How the runtime process is managed.
     pub kind: AppKind,
-    /// All capability grants the app declared. Enforced at the binding layer.
+    /// Every capability the app declared but those to files. A grant to files names a drive and
+    /// a manifest cannot, so what it asks of files is [`Self::vfs_shapes`], and the whole of what
+    /// it asks, once a drive is offered, is [`Self::requested`].
     pub capabilities: CapabilitySet,
-    /// Shapes as the author declared them, empty when the flat form was used.
-    ///
-    /// Private to `vfs_shapes()`, which falls back to deriving them. Kept
-    /// separate from `capabilities` because a shape carries what a grant cannot:
-    /// which grants belong to the *same* resource, and what to call it.
-    declared_shapes: Vec<CapabilityShape>,
+    /// What the app asks of files: as the author declared it, or derived from the flat form.
+    shapes: Vec<CapabilityShape>,
     /// `true` if the app has declared the `network.fetch` capability.
     pub network_fetch: bool,
     /// `true` if the app has declared `media.microphone` capability.
@@ -286,6 +294,9 @@ pub struct CapabilityShape {
     pub access: Vec<CapabilityKind>,
     /// The path the manifest suggested. A default, not a requirement.
     pub default_target: String,
+    /// Whether it asks for the path in every drive of the person's (`drives = "all"`), those
+    /// made later among them, rather than in one the person picks.
+    pub all_drives: bool,
     /// A short name for a person, e.g. `"Notes storage"`.
     ///
     /// `None` in the flat form, which has nowhere to put one. A prompt falls
@@ -308,46 +319,57 @@ impl AppManifest {
     /// from the flat form, one shape per distinct path, sorted so identity is a
     /// function of the manifest's content and not of a `HashMap` walk.
     pub fn vfs_shapes(&self) -> Vec<CapabilityShape> {
-        if !self.declared_shapes.is_empty() {
-            return self.declared_shapes.clone();
-        }
-
-        // Derived: group the flat form's grants by path, so one path with read
-        // and write is one shape with both, not two shapes.
-        let mut by_path: Vec<(String, Vec<CapabilityKind>)> = Vec::new();
-        for grant in self.capabilities.iter() {
-            let CapabilityTarget::Vfs { path } = &grant.target else {
-                continue;
-            };
-            match by_path.iter_mut().find(|(p, _)| p == path) {
-                Some((_, kinds)) => {
-                    if !kinds.contains(&grant.kind) {
-                        kinds.push(grant.kind.clone());
-                    }
-                }
-                None => by_path.push((path.clone(), vec![grant.kind.clone()])),
-            }
-        }
-        by_path.sort_by(|a, b| a.0.cmp(&b.0));
-
-        by_path
-            .into_iter()
-            .enumerate()
-            .map(|(i, (path, mut access))| {
-                // Sort the kinds too: `allows` does not care, but a shape whose
-                // access list reordered between reads would make the manifest's
-                // rendering unstable for no reason.
-                access.sort_by_key(|k| format!("{k:?}"));
-                CapabilityShape {
-                    id: format!("vfs:{i}"),
-                    access,
-                    default_target: path,
-                    label: None,
-                    desc: None,
-                }
-            })
-            .collect()
+        self.shapes.clone()
     }
+
+    /// Everything the app asks for, where `offered` is the drive offered for each shape that
+    /// asks for one.
+    pub fn requested(&self, offered: &GrantDrive) -> Vec<CapabilityGrant> {
+        let files = self.shapes.iter().flat_map(|shape| {
+            let drive = if shape.all_drives { &GrantDrive::All } else { offered };
+            shape
+                .access
+                .iter()
+                .map(|kind| CapabilityGrant::vfs(kind.clone(), drive.clone(), shape.default_target.as_str()))
+        });
+        self.capabilities.iter().cloned().chain(files).collect()
+    }
+}
+
+/// The shapes of a flat form's file entries, `(kind, path)`: grouped by path, so one path with
+/// read and write is one shape with both, not two shapes.
+fn derived_shapes(files: Vec<(CapabilityKind, String)>) -> Vec<CapabilityShape> {
+    let mut by_path: Vec<(String, Vec<CapabilityKind>)> = Vec::new();
+    for (kind, path) in files {
+        match by_path.iter_mut().find(|(p, _)| *p == path) {
+            Some((_, kinds)) => {
+                if !kinds.contains(&kind) {
+                    kinds.push(kind);
+                }
+            }
+            None => by_path.push((path, vec![kind])),
+        }
+    }
+    by_path.sort_by(|a, b| a.0.cmp(&b.0));
+
+    by_path
+        .into_iter()
+        .enumerate()
+        .map(|(i, (path, mut access))| {
+            // Sort the kinds too: `allows` does not care, but a shape whose
+            // access list reordered between reads would make the manifest's
+            // rendering unstable for no reason.
+            access.sort_by_key(|k| format!("{k:?}"));
+            CapabilityShape {
+                id: format!("vfs:{i}"),
+                access,
+                default_target: path,
+                all_drives: false,
+                label: None,
+                desc: None,
+            }
+        })
+        .collect()
 }
 
 impl AppManifest {
@@ -385,6 +407,7 @@ impl AppManifest {
 
         // Build capability grants from the capabilities table
         let mut grants: Vec<CapabilityGrant> = Vec::new();
+        let mut files: Vec<(CapabilityKind, String)> = Vec::new();
         let mut network_fetch = false;
         let mut media_microphone = false;
         let mut media_camera = false;
@@ -397,9 +420,7 @@ impl AppManifest {
         let mut events_subscribe = false;
         let mut apps_launch = false;
 
-        // `[[capabilities]]` entries, if the manifest used that form. Turned
-        // into the same grants the flat form produces, so everything downstream
-        // — checks, envelopes, the linker — sees one vocabulary.
+        // `[[capabilities]]` entries, if the manifest used that form.
         let mut declared_shapes: Vec<CapabilityShape> = Vec::new();
         let flat = match &raw.capabilities.unwrap_or_default() {
             RawCapabilities::Flat(map) => map.clone(),
@@ -426,13 +447,20 @@ impl AppManifest {
                                 ))
                             }
                         };
-                        grants.push(CapabilityGrant::vfs(kind.clone(), &shape.default));
                         access.push(kind);
                     }
+                    let all_drives = match shape.drives.as_deref() {
+                        None => false,
+                        Some("all") => true,
+                        Some(other) => {
+                            return Err(ManifestError::UnknownShapeDrives(shape.id.clone(), other.to_owned()))
+                        }
+                    };
                     declared_shapes.push(CapabilityShape {
                         id: shape.id.clone(),
                         access,
                         default_target: shape.default.clone(),
+                        all_drives,
                         label: shape.label.clone(),
                         desc: shape.desc.clone(),
                     });
@@ -460,14 +488,10 @@ impl AppManifest {
                     }
                 }
                 "files.read" => {
-                    for path in values {
-                        grants.push(CapabilityGrant::vfs(CapabilityKind::Read, path));
-                    }
+                    files.extend(values.iter().map(|path| (CapabilityKind::Read, path.clone())));
                 }
                 "files.write" => {
-                    for path in values {
-                        grants.push(CapabilityGrant::vfs(CapabilityKind::Write, path));
-                    }
+                    files.extend(values.iter().map(|path| (CapabilityKind::Write, path.clone())));
                 }
                 // Action capabilities (H1): emit a `Use`-kind grant into the set so
                 // they are minted into the signed GrantEnvelope (signature + expiry)
@@ -539,7 +563,7 @@ impl AppManifest {
         };
 
         Ok(AppManifest {
-            declared_shapes,
+            shapes: if declared_shapes.is_empty() { derived_shapes(files) } else { declared_shapes },
             app: meta,
             kind,
             capabilities: CapabilitySet::new(grants),
@@ -812,7 +836,8 @@ handler_for = ["did:key:z6MkiDN8JjmwvSCGfrmH9YdvBuJxVGyyEWBvECCp3cfDgCMB/notes"]
         assert_eq!(m.app.handler_for.len(), 1);
         assert_eq!(m.app.handler_for[0].to_string(), "did:key:z6MkiDN8JjmwvSCGfrmH9YdvBuJxVGyyEWBvECCp3cfDgCMB/notes");
         assert!(!m.network_fetch);
-        assert_eq!(m.capabilities.len(), 3);
+        let asked = CapabilitySet::new(m.requested(&GrantDrive::first()));
+        assert_eq!(asked.len(), 3);
         assert!(m.publisher_did.is_none());
         assert!(m.publisher_signature.is_none());
     }
@@ -820,6 +845,7 @@ handler_for = ["did:key:z6MkiDN8JjmwvSCGfrmH9YdvBuJxVGyyEWBvECCp3cfDgCMB/notes"]
     #[test]
     fn capability_set_allows() {
         let m = AppManifest::from_toml(EXAMPLE).unwrap();
+        let asked = CapabilitySet::new(m.requested(&GrantDrive::first()));
         let notes = SchemaId::from_static(kotton_common::namespace::NSID_NOTES);
         assert!(m.capabilities.allows(
             &CapabilityKind::Read,
@@ -838,21 +864,24 @@ handler_for = ["did:key:z6MkiDN8JjmwvSCGfrmH9YdvBuJxVGyyEWBvECCp3cfDgCMB/notes"]
             &CapabilityKind::Read,
             &CapabilityTarget::Schema { nsid: contacts }
         ));
-        assert!(m.capabilities.allows(
+        assert!(asked.allows(
             &CapabilityKind::Read,
             &CapabilityTarget::Vfs {
+                drive: GrantDrive::first(),
                 path: "/exports".to_string()
             }
         ));
-        assert!(m.capabilities.allows(
+        assert!(asked.allows(
             &CapabilityKind::Read,
             &CapabilityTarget::Vfs {
+                drive: GrantDrive::first(),
                 path: "/exports/report.pdf".to_string()
             }
         ));
-        assert!(!m.capabilities.allows(
+        assert!(!asked.allows(
             &CapabilityKind::Read,
             &CapabilityTarget::Vfs {
+                drive: GrantDrive::first(),
                 path: "/private".to_string()
             }
         ));

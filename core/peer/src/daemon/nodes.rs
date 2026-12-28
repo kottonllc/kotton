@@ -28,7 +28,7 @@ use crate::pairing::{JoinNotKept, NotHanded, RefusedBeforeHanding};
 use kotton_crypto::x25519::ed25519_priv_to_x25519;
 use kotton_crypto::ed25519::VerifyingKey;
 use kotton_schemas::membership::{Ceremony, Member, Posture, Role};
-use kotton_schemas::{CapabilityGrant, CapabilityKind};
+use kotton_schemas::{CapabilityGrant, CapabilityKind, GrantDrive};
 use kotton_common::crypto::kdf_labels;
 use sha2::Sha256;
 use sqlx::SqlitePool;
@@ -258,15 +258,16 @@ pub async fn pair_node_ephemeral(
     let guest_pubkey: [u8; 32] = guest_ephemeral_pubkey.unwrap_or([0u8; 32]);
     let guest_pubkey_blob: Vec<u8> = guest_pubkey.to_vec();
 
-    // Build VFS capability grants from the caller-supplied paths + permissions.
+    // Build VFS capability grants from the caller-supplied paths + permissions. A guest reaches
+    // the person's first drive, whose files are the tree in `data`, and no other.
     let grants: Vec<CapabilityGrant> = paths
         .iter()
         .flat_map(|path| {
-            let read = CapabilityGrant::vfs(CapabilityKind::Read, path.clone());
+            let read = CapabilityGrant::vfs(CapabilityKind::Read, GrantDrive::first(), path.clone());
             if permissions == SessionPermissions::ReadWrite {
                 vec![
                     read,
-                    CapabilityGrant::vfs(CapabilityKind::Write, path.clone()),
+                    CapabilityGrant::vfs(CapabilityKind::Write, GrantDrive::first(), path.clone()),
                 ]
             } else {
                 vec![read]

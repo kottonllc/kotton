@@ -45,8 +45,8 @@ pub use app_manifest::{
 pub use canonical::{canonical_json, CanonicalError};
 pub use capability::{
     is_one_name, is_the_record_of_what_is_kept, normalize_vfs_path, to_object_key, ApprovedCapabilities, CallDirection, CapabilityGrant,
-    CapabilityKind, CapabilitySet, CapabilityTarget, ConsentSource, MediaDevice,
-    MessageDirection, KEPT_DIR,
+    drive_and_path, words_for_unread_grant, CapabilityKind, CapabilitySet, CapabilityTarget, ConsentSource, GrantDrive, MediaDevice,
+    MessageDirection, NamedDrive, FIRST_DRIVE_ID, KEPT_DIR,
 };
 pub use core::CoreSchema;
 pub use definition::{DigestError, SchemaDefinition};

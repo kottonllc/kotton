@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use kotton_schemas::{is_one_name, to_object_key, CapabilityKind, CapabilityTarget};
+use kotton_schemas::{is_one_name, to_object_key, CapabilityKind, CapabilityTarget, GrantDrive};
 use kotton_wire::runner::{
     is_opened_outside, LeftOutReason as Why, RunnerOutsideAsk, RunnerOutsideFile, RunnerOutsideState,
     RunnerPathKind, RunnerPutBackAsk, RunnerTransferAsk, RunnerTransferState,
@@ -249,7 +249,12 @@ impl AppState {
         };
         let mut granted: Vec<String> = Vec::new();
         for target in self.grants.targets() {
-            if let CapabilityTarget::Vfs { path } = target {
+            // The tree behind the port is the person's first drive, so a grant to another
+            // drive makes no handle on it.
+            if let CapabilityTarget::Vfs { drive, path } = target {
+                if !drive.covers(&GrantDrive::first()) {
+                    continue;
+                }
                 let path = in_tree(path);
                 if !granted.contains(&path) {
                     granted.push(path);
@@ -259,7 +264,7 @@ impl AppState {
 
         let mut handles = Vec::new();
         for path in granted {
-            let target = CapabilityTarget::Vfs { path: path.clone() };
+            let target = CapabilityTarget::Vfs { drive: GrantDrive::first(), path: path.clone() };
             let readable = self.granted(&CapabilityKind::Read, &target);
             let writable = self.granted(&CapabilityKind::Write, &target);
             if let (Err(why), Err(_)) = (&readable, &writable) {

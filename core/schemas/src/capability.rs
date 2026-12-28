@@ -88,8 +88,10 @@ pub enum CapabilityTarget {
     /// on the wire when a schema's identity was a reverse-domain string; it carries a
     /// [`SchemaId`].
     Schema { nsid: SchemaId },
-    /// A VFS path prefix — `vfs.read:/notes`.
-    Vfs { path: String },
+    /// A path in one of the person's drives, or in all of them — `vfs.read:first:/notes`,
+    /// `vfs.read:*:/notes`. There is no file grant without a drive, so one written before a
+    /// grant named its drive does not decode ([`words_for_unread_grant`]).
+    Vfs { drive: GrantDrive, path: String },
     /// A media device — `media.microphone` / `media.camera` / `media.screen`.
     Media { device: MediaDevice },
     /// A call capability — `call.initiate` / `call.receive`.
@@ -158,6 +160,101 @@ pub enum CapabilityTarget {
     RootMember { root: String },
 }
 
+/// The id of the person's first drive, whose files are the tree in `data`. The same word for
+/// everyone, so it joins nothing; every other drive's id is random.
+pub const FIRST_DRIVE_ID: &str = "first";
+
+/// Which of the person's drives a file grant covers.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts-types", derive(ts_rs::TS))]
+#[cfg_attr(feature = "ts-types", ts(export))]
+#[serde(rename_all = "snake_case")]
+pub enum GrantDrive {
+    /// The one drive of this id.
+    One(String),
+    /// Every drive the person has on this device, those made after the grant among them.
+    All,
+}
+
+impl GrantDrive {
+    /// How [`CapabilityGrant::display_string`] and a binding spell every drive.
+    const ALL: &'static str = "*";
+
+    /// The person's first drive, whose files are the tree in `data`.
+    pub fn first() -> Self {
+        Self::One(FIRST_DRIVE_ID.to_owned())
+    }
+
+    /// Whether a grant of this covers `asked`. One drive covers itself; all cover any.
+    pub fn covers(&self, asked: &Self) -> bool {
+        matches!(self, Self::All) || self == asked
+    }
+
+    /// `path` in this drive, spelled `<drive>:<path>` with the drive's id, or `*` for all.
+    pub fn spelled(&self, path: &str) -> String {
+        match self {
+            Self::One(id) => format!("{id}:{path}"),
+            Self::All => format!("{}:{path}", Self::ALL),
+        }
+    }
+
+    /// The drive and the path [`Self::spelled`] wrote. A drive's id holds no `:`.
+    pub fn read_spelled(spelled: &str) -> Option<(Self, &str)> {
+        let (drive, path) = spelled.split_once(':')?;
+        match drive {
+            "" => None,
+            Self::ALL => Some((Self::All, path)),
+            id => Some((Self::One(id.to_owned()), path)),
+        }
+    }
+}
+
+/// One of the person's drives, as the person knows it and as a grant names it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts-types", derive(ts_rs::TS))]
+#[cfg_attr(feature = "ts-types", ts(export))]
+pub struct NamedDrive {
+    /// What a grant names it by ([`GrantDrive::One`]).
+    pub id: String,
+    /// The person's name for it.
+    pub name: String,
+}
+
+/// Read `<drive>:/<path>` as a person writes it, the drive by its name among `drives`, or `*`
+/// for all of them. The longest name that fits is taken, since a name may hold a `:`.
+///
+/// # Errors
+///
+/// In words for the person, where it names no drive or none of theirs.
+pub fn drive_and_path(written: &str, drives: &[NamedDrive]) -> Result<(GrantDrive, String), String> {
+    let after = |name: &str| {
+        written.strip_prefix(name)?.strip_prefix(':').filter(|path| path.starts_with('/')).map(str::to_owned)
+    };
+    if let Some(path) = after(GrantDrive::ALL) {
+        return Ok((GrantDrive::All, path));
+    }
+    drives
+        .iter()
+        .filter_map(|drive| Some((drive, after(&drive.name)?)))
+        .max_by_key(|(drive, _)| drive.name.len())
+        .map(|(drive, path)| (GrantDrive::One(drive.id.clone()), path))
+        .ok_or_else(|| {
+            let names: Vec<_> = drives.iter().map(|drive| format!("'{}'", drive.name)).collect();
+            format!("a place for files is written <drive>:/<path>, and the drive is one of yours: {}", names.join(", "))
+        })
+}
+
+/// What a person is told of a stored or imported grant that `e` says does not decode: in plain
+/// words where it names no drive, as one an earlier version wrote.
+pub fn words_for_unread_grant(e: &serde_json::Error) -> String {
+    if e.to_string().contains("missing field `drive`") {
+        return "this permission to files was given in an earlier version and does not say which drive, \
+                so it is not used; give it again"
+            .to_owned();
+    }
+    format!("a permission does not read: {e}")
+}
+
 /// A single capability declaration. Apps must list all grants they require.
 ///
 /// At install time the daemon presents the list to the user for approval.
@@ -179,11 +276,11 @@ impl CapabilityGrant {
         }
     }
 
-    /// Construct a VFS path–scoped capability grant.
-    pub fn vfs(kind: CapabilityKind, path: impl Into<String>) -> Self {
+    /// Construct a grant to a path in one drive, or in all of them.
+    pub fn vfs(kind: CapabilityKind, drive: GrantDrive, path: impl Into<String>) -> Self {
         Self {
             kind,
-            target: CapabilityTarget::Vfs { path: path.into() },
+            target: CapabilityTarget::Vfs { drive, path: path.into() },
         }
     }
 
@@ -227,7 +324,7 @@ impl CapabilityGrant {
     }
 
     /// Render this grant as its canonical display / storage string, matching the
-    /// manifest capability keys: `schema.read:<publisher>/<name>`, `vfs.write:/path`, or an
+    /// manifest capability keys: `schema.read:<publisher>/<name>`, `vfs.write:<drive id>:/path`, or an
     /// action key like `media.camera` / `call.initiate` / `apps.launch`. Single
     /// source of truth so a new `CapabilityTarget` variant is rendered in one
     /// place, not re-matched across the shell / CLI / daemon (H1).
@@ -239,7 +336,7 @@ impl CapabilityGrant {
         };
         match &self.target {
             CapabilityTarget::Schema { nsid } => format!("schema.{rw}:{nsid}"),
-            CapabilityTarget::Vfs { path } => format!("vfs.{rw}:{path}"),
+            CapabilityTarget::Vfs { drive, path } => format!("vfs.{rw}:{}", drive.spelled(path)),
             CapabilityTarget::Media { device } => match device {
                 MediaDevice::Microphone => "media.microphone",
                 MediaDevice::Camera => "media.camera",
@@ -269,6 +366,20 @@ impl CapabilityGrant {
         }
     }
 
+    /// [`Self::display_string`], with a drive said by its name among `drives` and by no id: what
+    /// a list of apps says, which is answered beyond this device.
+    pub fn named_string(&self, drives: &[NamedDrive]) -> String {
+        let CapabilityTarget::Vfs { drive, path } = &self.target else {
+            return self.display_string();
+        };
+        let rw = if self.kind == CapabilityKind::Write { "write" } else { "read" };
+        let name = match drive {
+            GrantDrive::All => "All my drives",
+            GrantDrive::One(id) => drives.iter().find(|d| d.id == *id).map_or("a drive with no name here", |d| &d.name),
+        };
+        format!("vfs.{rw}:{name}:{path}")
+    }
+
     /// The grant [`Self::display_string`] renders as `shown`, or `None` when it renders none:
     /// its inverse, so a caller handed the display strings (an install's answer) can say each
     /// grant as it says a requested one. A key it does not know is `None`, never a guess.
@@ -285,7 +396,8 @@ impl CapabilityGrant {
                 return SchemaId::parse(rest).ok().map(|nsid| Self::schema(kind, nsid));
             }
             if let Some(kind) = kinded("vfs.") {
-                return Some(Self::vfs(kind, rest));
+                let (drive, path) = GrantDrive::read_spelled(rest)?;
+                return Some(Self::vfs(kind, drive, path));
             }
             if let Some(kind) = kinded("quarantine.") {
                 return Some(Self { kind, target: CapabilityTarget::Quarantine { extension_id: rest.to_owned() } });
@@ -378,7 +490,7 @@ pub struct ApprovedCapabilities {
     grants: Vec<CapabilityGrant>,
     source: ConsentSource,
     /// The bindings the file grants were built from ([`Self::from_bindings`]), `(shape id,
-    /// path)` as the client sent them: the record of which paths the person chose. A client
+    /// path)` with the path's drive by its id ([`GrantDrive::spelled`]): the record of which paths the person chose. A client
     /// may send every shape's effective target, the app's default included for a shape the
     /// person left where it was (the shell does), so a binding in it is not by itself one the
     /// person typed; one whose path differs from its shape's default is. `None` when nothing
@@ -408,7 +520,7 @@ impl ApprovedCapabilities {
         self.source
     }
 
-    /// The bindings the file grants were built from, as sent, every shape's effective target
+    /// The bindings the file grants were built from, each drive by its id, every shape's effective target
     /// among them when the client sent those; `None` when nothing records which paths the
     /// person chose.
     pub fn bindings(&self) -> Option<&[(String, String)]> {
@@ -431,6 +543,11 @@ impl ApprovedCapabilities {
     /// capability the manifest never declared cannot be produced here — not
     /// because it is checked for, but because there is no shape to name.
     ///
+    /// Each chosen path is in a drive: `bindings` are `(shape id, <drive>:/<path>)`, the drive
+    /// by its name among `drives`, the person's. A shape left out is refused, since nobody
+    /// chose its drive, unless the manifest asked it of every drive; and only such a shape
+    /// is bound to every drive.
+    ///
     /// An unknown shape id is an error rather than a skip: a client naming a
     /// shape that does not exist has misread the manifest, and silently
     /// installing with fewer grants than the user was shown is the wrong
@@ -440,6 +557,7 @@ impl ApprovedCapabilities {
     pub fn from_bindings(
         shapes: &[crate::CapabilityShape],
         bindings: &[(String, String)],
+        drives: &[NamedDrive],
         also_approved: Vec<CapabilityGrant>,
     ) -> Result<Self, String> {
         for (id, _) in bindings {
@@ -452,16 +570,21 @@ impl ApprovedCapabilities {
         }
 
         let mut grants = Vec::new();
+        let mut chosen = Vec::new();
         for shape in shapes {
-            let target = bindings
-                .iter()
-                .find(|(id, _)| id == &shape.id)
-                .map(|(_, path)| path.as_str())
-                .unwrap_or(&shape.default_target);
+            let (drive, path) = match bindings.iter().find(|(id, _)| id == &shape.id) {
+                Some((_, written)) => drive_and_path(written, drives)?,
+                None if shape.all_drives => (GrantDrive::All, shape.default_target.clone()),
+                None => return Err(format!("no drive was chosen for '{}'", shape.id)),
+            };
+            if drive == GrantDrive::All && !shape.all_drives {
+                return Err(format!("this app asks for one drive for '{}', and is not given them all", shape.id));
+            }
+            chosen.push((shape.id.clone(), drive.spelled(&path)));
             // One shape, one target, one grant per kind it carries. Binding
             // moves the resource; it never changes what may be done there.
             for kind in &shape.access {
-                grants.push(CapabilityGrant::vfs(kind.clone(), target));
+                grants.push(CapabilityGrant::vfs(kind.clone(), drive.clone(), path.clone()));
             }
         }
         grants.extend(also_approved);
@@ -469,7 +592,7 @@ impl ApprovedCapabilities {
         Ok(Self {
             grants,
             source: ConsentSource::User,
-            bindings: Some(bindings.to_vec()),
+            bindings: Some(chosen),
         })
     }
 
@@ -483,7 +606,8 @@ impl ApprovedCapabilities {
     /// ceremony ([`TASK-the-subset-rule-forbids-the-binding`]).
     ///
     /// So VFS grants are judged against the **shapes** rather than the targets:
-    /// admissible if the manifest declared a shape of that kind. Everything else
+    /// admissible if the manifest declared a shape of that kind, and a grant to
+    /// every drive only for a shape that asked for every drive. Everything else
     /// is judged exactly as before.
     ///
     /// **What this gives up, stated plainly.** Where the daemon could previously
@@ -506,14 +630,16 @@ impl ApprovedCapabilities {
         shapes: &[crate::CapabilityShape],
     ) -> bool {
         let asked: Vec<String> = requested.iter().map(|g| g.display_string()).collect();
-        let mut vfs_seen = 0usize;
+        let (mut vfs_seen, mut all_seen) = (0usize, 0usize);
         for grant in &self.grants {
             match &grant.target {
-                CapabilityTarget::Vfs { .. } => {
-                    if !shapes.iter().any(|s| s.access.contains(&grant.kind)) {
+                CapabilityTarget::Vfs { drive, .. } => {
+                    let all = *drive == GrantDrive::All;
+                    if !shapes.iter().any(|s| s.access.contains(&grant.kind) && (s.all_drives || !all)) {
                         return false;
                     }
                     vfs_seen += 1;
+                    all_seen += usize::from(all);
                 }
                 _ => {
                     if !asked.contains(&grant.display_string()) {
@@ -529,7 +655,8 @@ impl ApprovedCapabilities {
         // Counted over *kinds*, not shapes, since 2026-09-03: one shape with
         // `access = ["read", "write"]` legitimately yields two grants.
         let allowed: usize = shapes.iter().map(|s| s.access.len()).sum();
-        vfs_seen <= allowed
+        let of_all: usize = shapes.iter().filter(|s| s.all_drives).map(|s| s.access.len()).sum();
+        vfs_seen <= allowed && all_seen <= of_all
     }
 
     /// Whether every approved grant was actually requested by `requested`.
@@ -565,8 +692,9 @@ impl CapabilitySet {
 
     /// Returns `true` if the set contains a grant that covers `kind` on `target`.
     ///
-    /// VFS grants match prefix-style: a grant for `/notes` covers `/notes/todo.md`.
-    /// A root grant (`/`) covers the entire VFS — the broad, user-approved breadth a
+    /// A file grant's drive is matched before its path: one drive covers itself, and all cover
+    /// any ([`GrantDrive::covers`]). The path matches prefix-style: a grant for `/notes` covers `/notes/todo.md`.
+    /// A root grant (`/`) covers the whole of the drive — the broad, user-approved breadth a
     /// shell or backup tool requests (RFC-0021/RFC-0028).
     ///
     /// Both the grant prefix and the requested path are normalized before comparison
@@ -580,7 +708,13 @@ impl CapabilitySet {
                 (CapabilityTarget::Schema { nsid: a }, CapabilityTarget::Schema { nsid: b }) => {
                     a == b
                 }
-                (CapabilityTarget::Vfs { path: prefix }, CapabilityTarget::Vfs { path: req }) => {
+                (
+                    CapabilityTarget::Vfs { drive: held, path: prefix },
+                    CapabilityTarget::Vfs { drive: asked, path: req },
+                ) => {
+                    if !held.covers(asked) {
+                        return false;
+                    }
                     let norm_prefix = normalize_vfs_path(prefix);
                     let norm_req = normalize_vfs_path(req);
                     // A root grant covers everything (every normalized path is under `/`).
@@ -717,12 +851,12 @@ mod tests {
 
     #[test]
     fn roundtrip() {
-        let grant = CapabilityGrant::vfs(CapabilityKind::Read, "/notes");
+        let grant = CapabilityGrant::vfs(CapabilityKind::Read, GrantDrive::first(), "/notes");
         let json = serde_json::to_string(&grant).unwrap();
         let back: CapabilityGrant = serde_json::from_str(&json).unwrap();
         assert_eq!(back.kind, CapabilityKind::Read);
         match back.target {
-            CapabilityTarget::Vfs { path } => assert_eq!(path, "/notes"),
+            CapabilityTarget::Vfs { path, .. } => assert_eq!(path, "/notes"),
             _ => panic!("expected Vfs target"),
         }
     }
@@ -783,11 +917,12 @@ mod tests {
     fn allows_traversal_bypasses_prefix_check() {
         // With normalization, a grant for /notes does NOT cover /etc/passwd
         // even when the raw path contains /notes/../../../etc/passwd.
-        let grants = vec![CapabilityGrant::vfs(CapabilityKind::Read, "/notes")];
+        let grants = vec![CapabilityGrant::vfs(CapabilityKind::Read, GrantDrive::first(), "/notes")];
         let set = CapabilitySet::new(grants);
         assert!(!set.allows(
             &CapabilityKind::Read,
             &CapabilityTarget::Vfs {
+                drive: GrantDrive::first(),
                 path: "/notes/../../../etc/passwd".to_string(),
             }
         ));
@@ -797,11 +932,12 @@ mod tests {
     fn allows_sibling_prefix_is_not_covered() {
         // A grant for /notes must NOT cover a sibling whose name merely shares the
         // prefix (e.g. /notesother) — the trailing-slash boundary guards this.
-        let grants = vec![CapabilityGrant::vfs(CapabilityKind::Read, "/notes")];
+        let grants = vec![CapabilityGrant::vfs(CapabilityKind::Read, GrantDrive::first(), "/notes")];
         let set = CapabilitySet::new(grants);
         assert!(!set.allows(
             &CapabilityKind::Read,
             &CapabilityTarget::Vfs {
+                drive: GrantDrive::first(),
                 path: "/notesother/x".to_string(),
             }
         ));
@@ -813,7 +949,7 @@ mod tests {
         // scoping with a raw `req_path.starts_with(grant_path)`, which a
         // network peer could bypass two ways (audit H3). Both must be denied
         // when routed through `allows`, which now guards that path.
-        let set = CapabilitySet::new(vec![CapabilityGrant::vfs(CapabilityKind::Read, "/shared")]);
+        let set = CapabilitySet::new(vec![CapabilityGrant::vfs(CapabilityKind::Read, GrantDrive::first(), "/shared")]);
         let read = CapabilityKind::Read;
         let denied = [
             "/shared/../../etc/identity", // traversal escapes the grant root
@@ -821,7 +957,7 @@ mod tests {
         ];
         for path in denied {
             assert!(
-                !set.allows(&read, &CapabilityTarget::Vfs { path: path.into() }),
+                !set.allows(&read, &CapabilityTarget::Vfs { drive: GrantDrive::first(), path: path.into() }),
                 "H3: `/shared` grant must NOT cover `{path}`"
             );
         }
@@ -829,6 +965,7 @@ mod tests {
         assert!(set.allows(
             &read,
             &CapabilityTarget::Vfs {
+                drive: GrantDrive::first(),
                 path: "/shared/report.txt".into()
             }
         ));
@@ -839,30 +976,31 @@ mod tests {
         // A `/` grant (what the shell requests) covers the root itself and every
         // descendant — read and write alike.
         let set = CapabilitySet::new(vec![
-            CapabilityGrant::vfs(CapabilityKind::Read, "/"),
-            CapabilityGrant::vfs(CapabilityKind::Write, "/"),
+            CapabilityGrant::vfs(CapabilityKind::Read, GrantDrive::first(), "/"),
+            CapabilityGrant::vfs(CapabilityKind::Write, GrantDrive::first(), "/"),
         ]);
         for path in ["/", "/hello.txt", "/notes", "/notes/todo.md", "/a/b/c"] {
             assert!(
                 set.allows(
                     &CapabilityKind::Write,
-                    &CapabilityTarget::Vfs { path: path.into() }
+                    &CapabilityTarget::Vfs { drive: GrantDrive::first(), path: path.into() }
                 ),
                 "root write grant should cover {path}"
             );
             assert!(
                 set.allows(
                     &CapabilityKind::Read,
-                    &CapabilityTarget::Vfs { path: path.into() }
+                    &CapabilityTarget::Vfs { drive: GrantDrive::first(), path: path.into() }
                 ),
                 "root read grant should cover {path}"
             );
         }
         // Kind still discriminates: a read-only root grant does not permit writes.
-        let read_only = CapabilitySet::new(vec![CapabilityGrant::vfs(CapabilityKind::Read, "/")]);
+        let read_only = CapabilitySet::new(vec![CapabilityGrant::vfs(CapabilityKind::Read, GrantDrive::first(), "/")]);
         assert!(!read_only.allows(
             &CapabilityKind::Write,
             &CapabilityTarget::Vfs {
+                drive: GrantDrive::first(),
                 path: "/hello.txt".into()
             }
         ));
@@ -918,14 +1056,14 @@ mod tests {
             assert!(
                 !fetcher.allows(
                     &CapabilityKind::Read,
-                    &CapabilityTarget::Vfs { path: path.into() }
+                    &CapabilityTarget::Vfs { drive: GrantDrive::first(), path: path.into() }
                 ),
                 "a fetcher holding quarantine must not read {path}"
             );
             assert!(
                 !fetcher.allows(
                     &CapabilityKind::Write,
-                    &CapabilityTarget::Vfs { path: path.into() }
+                    &CapabilityTarget::Vfs { drive: GrantDrive::first(), path: path.into() }
                 ),
                 "a fetcher holding quarantine must not write {path}"
             );
@@ -933,8 +1071,8 @@ mod tests {
 
         // And the converse: even a root VFS grant confers no quarantine access.
         let root = CapabilitySet::new(vec![
-            CapabilityGrant::vfs(CapabilityKind::Read, "/"),
-            CapabilityGrant::vfs(CapabilityKind::Write, "/"),
+            CapabilityGrant::vfs(CapabilityKind::Read, GrantDrive::first(), "/"),
+            CapabilityGrant::vfs(CapabilityKind::Write, GrantDrive::first(), "/"),
         ]);
         assert!(!root.allows(&CapabilityKind::Read, &quarantine));
         assert!(!root.allows(&CapabilityKind::Write, &quarantine));
@@ -975,11 +1113,12 @@ version = "0.1.0"
 
     #[test]
     fn allows_legitimate_subpath() {
-        let grants = vec![CapabilityGrant::vfs(CapabilityKind::Read, "/notes")];
+        let grants = vec![CapabilityGrant::vfs(CapabilityKind::Read, GrantDrive::first(), "/notes")];
         let set = CapabilitySet::new(grants);
         assert!(set.allows(
             &CapabilityKind::Read,
             &CapabilityTarget::Vfs {
+                drive: GrantDrive::first(),
                 path: "/notes/todo.md".to_string(),
             }
         ));
@@ -1023,13 +1162,13 @@ version = "0.1.0"
     #[test]
     fn an_approval_may_narrow_what_was_requested() {
         let requested = vec![
-            CapabilityGrant::vfs(CapabilityKind::Read, "/notes"),
-            CapabilityGrant::vfs(CapabilityKind::Write, "/notes"),
+            CapabilityGrant::vfs(CapabilityKind::Read, GrantDrive::first(), "/notes"),
+            CapabilityGrant::vfs(CapabilityKind::Write, GrantDrive::first(), "/notes"),
             CapabilityGrant::media(MediaDevice::Camera),
         ];
         // The user said yes to reading notes and no to the camera.
         let approved = ApprovedCapabilities::approved_by_user(vec![CapabilityGrant::vfs(
-            CapabilityKind::Read,
+            CapabilityKind::Read, GrantDrive::first(),
             "/notes",
         )]);
         assert!(approved.is_subset_of(&requested));
@@ -1039,20 +1178,20 @@ version = "0.1.0"
 
     #[test]
     fn an_approval_may_not_widen_what_was_requested() {
-        let requested = vec![CapabilityGrant::vfs(CapabilityKind::Read, "/notes")];
+        let requested = vec![CapabilityGrant::vfs(CapabilityKind::Read, GrantDrive::first(), "/notes")];
 
         // Write was never asked for — a client cannot use the approval channel
         // to add it, so a compromised or buggy client cannot mint authority the
         // app never declared.
         let widened = ApprovedCapabilities::approved_by_user(vec![
-            CapabilityGrant::vfs(CapabilityKind::Read, "/notes"),
-            CapabilityGrant::vfs(CapabilityKind::Write, "/notes"),
+            CapabilityGrant::vfs(CapabilityKind::Read, GrantDrive::first(), "/notes"),
+            CapabilityGrant::vfs(CapabilityKind::Write, GrantDrive::first(), "/notes"),
         ]);
         assert!(!widened.is_subset_of(&requested));
 
         // Nor a different resource of the same shape.
         let elsewhere = ApprovedCapabilities::approved_by_user(vec![CapabilityGrant::vfs(
-            CapabilityKind::Read,
+            CapabilityKind::Read, GrantDrive::first(),
             "/secrets",
         )]);
         assert!(!elsewhere.is_subset_of(&requested));
@@ -1082,6 +1221,124 @@ version = "0.1.0"
     // the grant. These test that the daemon cannot be made to build one the app
     // never declared.
 
+    /// The person's drives, one of whose names holds the mark that ends a name.
+    fn drives() -> Vec<NamedDrive> {
+        [("d1", "home"), ("d2", "home:/work"), ("d3", "Photos")]
+            .map(|(id, name)| NamedDrive { id: id.into(), name: name.into() })
+            .into()
+    }
+
+    fn vfs(drive: &str, path: &str) -> CapabilityTarget {
+        CapabilityTarget::Vfs { drive: GrantDrive::One(drive.into()), path: path.into() }
+    }
+
+    #[test]
+    fn a_grant_for_one_drive_covers_no_other() {
+        let one = CapabilitySet::new(vec![CapabilityGrant::vfs(CapabilityKind::Read, GrantDrive::One("d1".into()), "/")]);
+        assert!(one.allows(&CapabilityKind::Read, &vfs("d1", "/notes/a.md")));
+        assert!(!one.allows(&CapabilityKind::Read, &vfs("d2", "/notes/a.md")));
+        assert!(!one.allows(&CapabilityKind::Read, &vfs("d2", "/")));
+        let all = CapabilityTarget::Vfs { drive: GrantDrive::All, path: "/".into() };
+        assert!(!one.allows(&CapabilityKind::Read, &all), "one drive is not all of them");
+    }
+
+    #[test]
+    fn all_drives_covers_a_drive_made_after_it_was_given() {
+        let all = CapabilitySet::new(vec![CapabilityGrant::vfs(CapabilityKind::Read, GrantDrive::All, "/notes")]);
+        assert!(all.allows(&CapabilityKind::Read, &vfs("made-later", "/notes/a.md")));
+        assert!(!all.allows(&CapabilityKind::Read, &vfs("made-later", "/photos")), "the path still bounds it");
+        assert!(!all.allows(&CapabilityKind::Write, &vfs("made-later", "/notes")), "and so does the kind");
+    }
+
+    #[test]
+    fn a_file_grant_with_no_drive_does_not_decode() {
+        let old = r#"{"kind":"read","target":{"resource":"vfs","path":"/notes"}}"#;
+        let e = serde_json::from_str::<CapabilityGrant>(old).unwrap_err();
+        assert_eq!(
+            words_for_unread_grant(&e),
+            "this permission to files was given in an earlier version and does not say which drive, so it is not \
+             used; give it again"
+        );
+        let other = serde_json::from_str::<CapabilityGrant>("{").unwrap_err();
+        assert!(words_for_unread_grant(&other).starts_with("a permission does not read: "));
+        for (drive, written) in [(GrantDrive::One("d1".into()), r#"{"one":"d1"}"#), (GrantDrive::All, r#""all""#)] {
+            assert_eq!(serde_json::to_string(&drive).unwrap(), written, "the bytes a device signs");
+        }
+    }
+
+    #[test]
+    fn a_place_for_files_is_read_by_its_drives_name() {
+        let read = |written: &str| drive_and_path(written, &drives()).ok();
+        let one = |id: &str, path: &str| Some((GrantDrive::One(id.into()), path.to_owned()));
+        assert_eq!(read("home:/a"), one("d1", "/a"));
+        assert_eq!(read("home:/work:/a"), one("d2", "/a"), "the longest name that fits");
+        assert_eq!(read("home:/a:/b"), one("d1", "/a:/b"));
+        assert_eq!(read("*:/a"), Some((GrantDrive::All, "/a".to_owned())));
+        for refused in ["/a", "home", "home:a", "d1:/a", "photos:/a", ""] {
+            assert_eq!(read(refused), None, "{refused:?}");
+        }
+        let said = drive_and_path("/a", &drives()).unwrap_err();
+        assert!(said.contains("'Photos'") && !said.contains("d3"), "names and no id: {said}");
+    }
+
+    #[test]
+    fn a_grant_is_said_by_its_drives_name_and_by_no_id() {
+        let said = |drive| CapabilityGrant::vfs(CapabilityKind::Read, drive, "/a").named_string(&drives());
+        assert_eq!(said(GrantDrive::One("d3".into())), "vfs.read:Photos:/a");
+        assert_eq!(said(GrantDrive::All), "vfs.read:All my drives:/a");
+        assert_eq!(said(GrantDrive::One("d9".into())), "vfs.read:a drive with no name here:/a");
+    }
+
+    const LIBRARY: &str = r#"
+[app]
+id = "sh.kotton.l"
+name = "L"
+version = "1.0.0"
+
+[[capabilities]]
+id      = "all"
+type    = "vfs-tree"
+access  = ["read"]
+drives  = "all"
+default = "/"
+
+[[capabilities]]
+id      = "home"
+type    = "vfs-tree"
+access  = ["read"]
+default = "/notes"
+"#;
+
+    #[test]
+    fn a_shape_is_bound_to_one_drive_unless_it_asked_for_all() {
+        let shapes = shapes_for(LIBRARY);
+        let bound = |bindings: &[(&str, &str)]| {
+            let bindings: Vec<_> = bindings.iter().map(|(id, at)| (id.to_string(), at.to_string())).collect();
+            ApprovedCapabilities::from_bindings(&shapes, &bindings, &drives(), vec![])
+                .map(|a| (a.grants().iter().map(|g| g.display_string()).collect::<Vec<_>>(), a.bindings().unwrap().to_vec()))
+        };
+        let (held, record) = bound(&[("home", "Photos:/notes")]).unwrap();
+        assert_eq!(held, ["vfs.read:*:/", "vfs.read:d3:/notes"]);
+        assert_eq!(record, [("all".into(), "*:/".into()), ("home".into(), "d3:/notes".to_owned())]);
+        let (narrowed, _) = bound(&[("all", "home:/"), ("home", "home:/notes")]).unwrap();
+        assert_eq!(narrowed, ["vfs.read:d1:/", "vfs.read:d1:/notes"], "a person may give less than all");
+        assert!(bound(&[]).unwrap_err().contains("no drive was chosen"), "nobody chose a drive for `home`");
+        assert!(bound(&[("home", "/notes")]).is_err(), "a path in no drive");
+        assert!(bound(&[("home", "*:/notes")]).is_err(), "it asked for one");
+    }
+
+    #[test]
+    fn every_drive_is_admissible_only_where_it_was_asked() {
+        let all = |n| {
+            ApprovedCapabilities::approved_by_user(vec![CapabilityGrant::vfs(CapabilityKind::Read, GrantDrive::All, "/"); n])
+        };
+        assert!(all(1).is_admissible_for(&[], &shapes_for(LIBRARY)));
+        assert!(!all(2).is_admissible_for(&[], &shapes_for(LIBRARY)), "one shape asked for all of them");
+        assert!(!all(1).is_admissible_for(&[], &shapes_for(NOTES)));
+        let odd = LIBRARY.replace("\"all\"\ndefault", "\"some\"\ndefault");
+        assert!(crate::AppManifest::from_toml(&odd).unwrap_err().to_string().contains("some"));
+    }
+
     fn shapes_for(toml: &str) -> Vec<crate::CapabilityShape> {
         crate::AppManifest::from_toml(toml).expect("manifest").vfs_shapes()
     }
@@ -1107,7 +1364,8 @@ version = "1.0.0"
 
         let approved = ApprovedCapabilities::from_bindings(
             &shapes,
-            &[(shapes[0].id.clone(), "/journal".to_owned())],
+            &[(shapes[0].id.clone(), "home:/journal".to_owned())],
+            &drives(),
             vec![],
         )
         .expect("binding a declared shape");
@@ -1115,8 +1373,8 @@ version = "1.0.0"
         let rendered: Vec<String> =
             approved.grants().iter().map(|g| g.display_string()).collect();
         assert!(
-            rendered.contains(&"vfs.read:/journal".to_string())
-                && rendered.contains(&"vfs.write:/journal".to_string()),
+            rendered.contains(&"vfs.read:d1:/journal".to_string())
+                && rendered.contains(&"vfs.write:d1:/journal".to_string()),
             "both kinds move with the resource: {rendered:?}"
         );
         assert!(
@@ -1130,7 +1388,8 @@ version = "1.0.0"
         let shapes = shapes_for(NOTES);
         let err = ApprovedCapabilities::from_bindings(
             &shapes,
-            &[("vfs:7".to_owned(), "/".to_owned())],
+            &[("vfs:7".to_owned(), "home:/".to_owned())],
+            &drives(),
             vec![],
         )
         .expect_err("an unknown shape id must be refused, not skipped");
@@ -1145,7 +1404,8 @@ version = "1.0.0"
         let shapes = shapes_for(NOTES);
         let approved = ApprovedCapabilities::from_bindings(
             &shapes,
-            &[(shapes[0].id.clone(), "/a".to_owned())],
+            &[(shapes[0].id.clone(), "home:/a".to_owned())],
+            &drives(),
             vec![],
         )
         .expect("the shape bound");
@@ -1239,8 +1499,8 @@ desc    = "The directory where your notes are stored."
         let a = crate::AppManifest::from_toml(flat).expect("flat");
         let b = crate::AppManifest::from_toml(shaped).expect("shaped");
 
-        let mut ga: Vec<String> = a.capabilities.iter().map(|g| g.display_string()).collect();
-        let mut gb: Vec<String> = b.capabilities.iter().map(|g| g.display_string()).collect();
+        let mut ga: Vec<String> = a.requested(&GrantDrive::first()).iter().map(|g| g.display_string()).collect();
+        let mut gb: Vec<String> = b.requested(&GrantDrive::first()).iter().map(|g| g.display_string()).collect();
         ga.sort();
         gb.sort();
         assert_eq!(ga, gb, "the two forms must mean the same grants");
@@ -1314,12 +1574,12 @@ default = "/b"
     fn a_rebinding_is_admissible() {
         let shapes = shapes_for(NOTES);
         let requested = vec![
-            CapabilityGrant::vfs(CapabilityKind::Read, "/notes"),
-            CapabilityGrant::vfs(CapabilityKind::Write, "/notes"),
+            CapabilityGrant::vfs(CapabilityKind::Read, GrantDrive::first(), "/notes"),
+            CapabilityGrant::vfs(CapabilityKind::Write, GrantDrive::first(), "/notes"),
         ];
         let moved = ApprovedCapabilities::approved_by_user(vec![
-            CapabilityGrant::vfs(CapabilityKind::Read, "/journal"),
-            CapabilityGrant::vfs(CapabilityKind::Write, "/journal"),
+            CapabilityGrant::vfs(CapabilityKind::Read, GrantDrive::first(), "/journal"),
+            CapabilityGrant::vfs(CapabilityKind::Write, GrantDrive::first(), "/journal"),
         ]);
         assert!(
             moved.is_admissible_for(&requested, &shapes),
@@ -1343,9 +1603,9 @@ version = "1.0.0"
 "files.read" = ["/notes"]
 "#;
         let shapes = shapes_for(read_only);
-        let requested = vec![CapabilityGrant::vfs(CapabilityKind::Read, "/notes")];
+        let requested = vec![CapabilityGrant::vfs(CapabilityKind::Read, GrantDrive::first(), "/notes")];
         let sneaky_write = ApprovedCapabilities::approved_by_user(vec![
-            CapabilityGrant::vfs(CapabilityKind::Write, "/notes"),
+            CapabilityGrant::vfs(CapabilityKind::Write, GrantDrive::first(), "/notes"),
         ]);
         assert!(
             !sneaky_write.is_admissible_for(&requested, &shapes),
@@ -1367,11 +1627,11 @@ version = "1.0.0"
 "files.read" = ["/notes"]
 "#;
         let shapes = shapes_for(read_only);
-        let requested = vec![CapabilityGrant::vfs(CapabilityKind::Read, "/notes")];
+        let requested = vec![CapabilityGrant::vfs(CapabilityKind::Read, GrantDrive::first(), "/notes")];
         let many = ApprovedCapabilities::approved_by_user(vec![
-            CapabilityGrant::vfs(CapabilityKind::Read, "/a"),
-            CapabilityGrant::vfs(CapabilityKind::Read, "/b"),
-            CapabilityGrant::vfs(CapabilityKind::Read, "/c"),
+            CapabilityGrant::vfs(CapabilityKind::Read, GrantDrive::first(), "/a"),
+            CapabilityGrant::vfs(CapabilityKind::Read, GrantDrive::first(), "/b"),
+            CapabilityGrant::vfs(CapabilityKind::Read, GrantDrive::first(), "/c"),
         ]);
         assert!(
             !many.is_admissible_for(&requested, &shapes),
@@ -1384,7 +1644,7 @@ version = "1.0.0"
         // Binding loosened VFS and nothing else. The camera is not a resource
         // with a location, so there is nothing to move and no reason to relax.
         let shapes = shapes_for(NOTES);
-        let requested = vec![CapabilityGrant::vfs(CapabilityKind::Read, "/notes")];
+        let requested = vec![CapabilityGrant::vfs(CapabilityKind::Read, GrantDrive::first(), "/notes")];
         let camera = ApprovedCapabilities::approved_by_user(vec![CapabilityGrant::media(
             MediaDevice::Camera,
         )]);
@@ -1399,8 +1659,9 @@ version = "1.0.0"
         let every = [
             CapabilityGrant::schema(CapabilityKind::Read, notes.clone()),
             CapabilityGrant::schema(CapabilityKind::Write, notes),
-            CapabilityGrant::vfs(CapabilityKind::Read, "/notes:x"),
-            CapabilityGrant::vfs(CapabilityKind::Write, "/"),
+            CapabilityGrant::vfs(CapabilityKind::Read, GrantDrive::first(), "/notes:x"),
+            CapabilityGrant::vfs(CapabilityKind::Write, GrantDrive::first(), "/"),
+            CapabilityGrant::vfs(CapabilityKind::Read, GrantDrive::All, "/a:/b"),
             CapabilityGrant::media(MediaDevice::Microphone),
             CapabilityGrant::media(MediaDevice::Camera),
             CapabilityGrant::media(MediaDevice::Screen),
@@ -1425,7 +1686,7 @@ version = "1.0.0"
             let back = CapabilityGrant::from_display_string(&shown).unwrap_or_else(|| panic!("{shown}"));
             assert_eq!((&back.kind, &back.target), (&grant.kind, &grant.target), "{shown}");
         }
-        for not_one in ["", "schema.read:notes", "schema.own:x", "vfs:/x", "media.radio", "files.read:/x"] {
+        for not_one in ["", "schema.read:notes", "schema.own:x", "vfs:/x", "vfs.read:/x", "media.radio", "files.read:/x"] {
             assert!(CapabilityGrant::from_display_string(not_one).is_none(), "{not_one}");
         }
     }
@@ -1438,8 +1699,8 @@ version = "1.0.0"
             format!("schema.read:{}", kotton_common::namespace::NSID_NOTES)
         );
         assert_eq!(
-            CapabilityGrant::vfs(CapabilityKind::Write, "/notes").display_string(),
-            "vfs.write:/notes"
+            CapabilityGrant::vfs(CapabilityKind::Write, GrantDrive::first(), "/notes").display_string(),
+            "vfs.write:first:/notes"
         );
         assert_eq!(
             CapabilityGrant::media(MediaDevice::Camera).display_string(),

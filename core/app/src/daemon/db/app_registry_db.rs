@@ -276,7 +276,7 @@ pub async fn get_approved(
         return Ok(None);
     }
     let grants: Vec<kotton_schemas::CapabilityGrant> = serde_json::from_str(&json)
-        .map_err(|e| io::Error::other(format!("approved_json for {app_id}: {e}")))?;
+        .map_err(|e| io::Error::other(kotton_schemas::words_for_unread_grant(&e)))?;
     Ok(Some(kotton_schemas::CapabilitySet::new(grants)))
 }
 
