@@ -358,11 +358,14 @@ person asks for answers once the copies are removed. Where their keys close beca
 same look is made, and the copies are removed just after.
 
 **An open that Kotton ended is told of once.** One row in the person's own database on this device says
-that an app has a file open outside, from when the program is started until the open ends by the person's
+that an app has a file open outside. It is written before the program is asked for, and where it cannot be
+the file is not opened. It is removed where no program was started, and when the open ends by the person's
 word or by a grant taken back. It holds the app's id and a number of its own, and no name, no place and no
-time. One that a lock, a quit or a stop of the daemon left is found at the app's next start:
-`outside-cut-short`, asked of any of the app's directories, answers true once, and the row is removed. It
-says no file, and no other app is told. An uninstall removes the app's rows.
+time. One that a lock, a quit or a stop of the daemon left is found when the app starts again:
+`outside-cut-short`, asked of any of the app's directories, answers true the first time the app asks, and
+the row is removed. Where the app does not ask, a later start is told, and where the row cannot be removed
+it is told again. An open that was ended before the program had answered is told of too. The answer says no
+file, and no other app is told. An uninstall removes the app's rows.
 
 **A copy that is held is removed later.** A copy the computer will not
 remove because a program holds it is said as one that could not be removed, and is tried again until it
