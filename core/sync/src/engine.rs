@@ -892,7 +892,13 @@ impl SyncEngine {
         match store.remove_owed().await {
             Ok(0) => {}
             Ok(packs) => tracing::info!(user_id, packs, "maintenance: removed the bytes of deleted files"),
-            Err(e) => tracing::warn!(user_id, error = %e, "maintenance: removing the bytes of deleted files failed"),
+            Err(e) => match kotton_store::runtime::failure_in_a_log(&e.into(), user_rt.base_dir()) {
+                Some(why) => tracing::warn!(user_id, error = %why, "maintenance: removing the bytes of deleted files failed"),
+                None => tracing::debug!(
+                    user_id,
+                    "maintenance: removing the bytes of deleted files stepped aside for a write in progress; the next pass runs it"
+                ),
+            },
         }
     }
 
@@ -970,7 +976,13 @@ impl SyncEngine {
                 tracing::info!(user_id, rewritten = s.packs_rewritten, "maintenance: compacted")
             }
             Ok(_) => {}
-            Err(e) => tracing::warn!(user_id, error = %e, "maintenance: compaction failed"),
+            Err(e) => match kotton_store::runtime::failure_in_a_log(&e, user_rt.base_dir()) {
+                Some(why) => tracing::warn!(user_id, error = %why, "maintenance: compaction failed"),
+                None => tracing::debug!(
+                    user_id,
+                    "maintenance: compaction stepped aside for a write in progress; the next pass runs it"
+                ),
+            },
         }
     }
 
@@ -2272,6 +2284,101 @@ mod maintenance_tests {
                 "maintenance must not lose a file it packed"
             );
         }
+    }
+
+    /// Every event logged while it is the default subscriber: its level, its
+    /// message, and what its `error` says.
+    #[derive(Clone, Default)]
+    #[allow(clippy::type_complexity)]
+    struct Logged(Arc<Mutex<Vec<(tracing::Level, String, String)>>>);
+
+    impl Logged {
+        /// The level and the error of each event whose message begins with `message`.
+        fn said(&self, message: &str) -> Vec<(tracing::Level, String)> {
+            let events = self.0.lock().unwrap();
+            events.iter().filter(|(_, m, _)| m.starts_with(message)).map(|(l, _, e)| (*l, e.clone())).collect()
+        }
+    }
+
+    impl tracing::Subscriber for Logged {
+        fn register_callsite(&self, _: &'static tracing::Metadata<'static>) -> tracing::subscriber::Interest {
+            tracing::subscriber::Interest::always()
+        }
+        fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+            true
+        }
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+        fn event(&self, event: &tracing::Event<'_>) {
+            struct Fields(String, String);
+            impl tracing::field::Visit for Fields {
+                fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+                    match field.name() {
+                        "message" => self.0 = format!("{value:?}"),
+                        "error" => self.1 = format!("{value:?}"),
+                        _ => {}
+                    }
+                }
+            }
+            let mut fields = Fields(String::new(), String::new());
+            event.record(&mut fields);
+            self.0.lock().unwrap().push((*event.metadata().level(), fields.0, fields.1));
+        }
+        fn enter(&self, _: &tracing::span::Id) {}
+        fn exit(&self, _: &tracing::span::Id) {}
+    }
+
+    /// **A compaction that fails says why, and one that steps aside for a write
+    /// is no warning** (kotton #1209).
+    ///
+    /// While a file is being written the pass steps aside, said at debug; the
+    /// next pass, with the write done, says neither. Then the directory the
+    /// store rests in is taken away: the pass fails, and its warning carries the
+    /// cause beneath the pass's own words, and never where the directory was.
+    #[tokio::test]
+    async fn a_failed_compaction_says_why_and_one_that_stepped_aside_is_no_warning() {
+        let (dir, rt, unkeyed, resources) = engine().await;
+        let user_rt = resources.user_store("alice").expect("user runtime");
+        // Compaction comes after the snapshot, which opens alice's records, so
+        // this host holds the key they are under.
+        let secrets = kotton_secret::MemorySecrets::new();
+        let master = kotton_common::crypto::kdf_labels::master_secret_keychain_key("alice");
+        kotton_sys::secret::SecretsStore::set_secret(&secrets, &master, &"09".repeat(32)).expect("alice's key");
+        let host = TestHost {
+            users: Mutex::new(HashMap::from([("alice".to_string(), Arc::clone(&user_rt))])),
+            base: dir.path().to_owned(),
+            secrets: Arc::new(secrets),
+        };
+        let engine = SyncEngine::new(Arc::clone(&unkeyed.db), rt, Arc::new(host));
+        user_rt.write_file("/notes/a.md", b"something worth keeping").await.expect("write");
+        engine.maintain_one("alice").await;
+        let (failed, aside) = ("maintenance: compaction failed", "maintenance: compaction stepped aside");
+
+        let logged = Logged::default();
+        let _logging = tracing::subscriber::set_default(logged.clone());
+        let store = user_rt.get_remote("local").expect("the local mount");
+        let mut sink = store.begin_stream(std::path::Path::new("notes/b.md")).await.unwrap().expect("a sink");
+        sink.push(b"being written").await.unwrap();
+        engine.maintain_one("alice").await;
+        assert_eq!(logged.said(aside), [(tracing::Level::DEBUG, String::new())]);
+        assert_eq!(logged.said(failed), []);
+
+        sink.commit().await.unwrap();
+        drop(sink);
+        engine.maintain_one("alice").await;
+        assert_eq!(logged.said(aside).len(), 1, "a pass with no write beside it stepped aside");
+        assert_eq!(logged.said(failed), []);
+
+        std::fs::remove_dir_all(user_rt.base_dir().join("data")).unwrap();
+        engine.maintain_one("alice").await;
+        let said = logged.said(failed);
+        let [(tracing::Level::WARN, why)] = &said[..] else { panic!("{said:?}") };
+        assert!(why.starts_with("compaction pass on mount 'local': "), "{why}");
+        assert!(why.contains("the store's root is missing"), "the cause is not said: {why}");
+        assert!(!why.contains(&*dir.path().to_string_lossy()), "the line says where the store was: {why}");
     }
 
     /// Maintenance and sync must never hold one mount at once: a packing pass

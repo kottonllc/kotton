@@ -54,6 +54,11 @@ pub enum ObjectStorageError {
     #[error("over the limit: {0}")]
     OverTheLimit(String),
 
+    /// Not run, because a write is in progress beside it: nothing was changed,
+    /// and the same call runs once that write has finished
+    #[error("a write is in progress: {0}")]
+    WriteInProgress(String),
+
     /// Backend-specific error
     #[error("Backend error: {0}")]
     BackendError(String),

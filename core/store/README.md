@@ -55,6 +55,33 @@ unique-named and immutable so the transfer is a set union that destroys neither 
 **reconciles** by replaying the union of segments. `runtime/maintenance.rs` packs, compacts
 and recovers a mount by scanning its packs.
 
+## When a pass is cut off
+
+Compaction writes its new packs, reads them back, commits a superblock that names them, and only
+then deletes, and it deletes nothing that the new generation or the one before it names. Those
+are the only two states a file is read from, so a process stopped after any of these writes
+leaves every file whole, and the next pass sweeps what was left over. A delete that fails after
+the commit ends the pass with an error: the store is already at the new generation, in memory as
+on the shelf, and the pack that stayed is swept later. A pass that finds a write in progress
+steps aside, having changed nothing.
+
+**A loss of power is not held to that yet.** On a directory shelf a pack and a superblock are
+each written beside their place and renamed into it, and neither is synced to the disk
+(`kotton-fs`, `OsFilesystem`), so the order they were written in is not the order the disk is
+sure to keep, and the read-back may be answered from memory. What a cut in the seconds after a
+pass can leave:
+
+- the new superblock absent or torn: the store opens on the generation before, whose packs were
+  all kept;
+- the superblock whole and the pack holding its manifest torn: the store does not open, and says
+  so, with the generation before and its packs still on the shelf;
+- both of those whole and a content pack torn: the store opens, and a file whose bytes were moved
+  into that pack is refused, never answered wrong. The packs they were moved from stay only until
+  a compaction that follows one more commit.
+
+The same holds of a packing pass, whose loose originals are deleted after its commit. An
+S3-compatible shelf answers for what it has accepted.
+
 ## What a vault can read
 
 At a vault, a person's drive is a directory (or a bucket prefix) of packs of their class's
