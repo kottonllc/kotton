@@ -300,6 +300,9 @@ async fn an_app_built_before_a_files_call_was_added_loads() {
         "close-outside",
         "outside-status",
         "outside-cut-short",
+        "copy-to",
+        "move-to",
+        "stop-transfer",
         "drive",
         "ask-new-drive",
         "ask-drive-settings",
@@ -469,6 +472,10 @@ impl FilePort for Tree {
     async fn transfer_status(&self, told: bool) -> Result<Option<RunnerTransfer>, String> {
         self.told.lock().unwrap().push(told);
         Ok(self.transfer.lock().unwrap().clone())
+    }
+    async fn stop_transfer(&self) -> Result<(), String> {
+        let running = self.transfer.lock().unwrap().as_ref().is_some_and(|transfer| !transfer.is_over());
+        running.then_some(()).ok_or("not running".into())
     }
     async fn close_outside(&self, drive: u32, path: String) -> Result<(), String> {
         let path = self.at("close-outside", drive, &path);
@@ -831,6 +838,115 @@ async fn files_are_brought_into_a_folder_beneath_a_handle_that_writes() {
         }
         assert!(state.copies.take_the_ask().is_none());
     }
+}
+
+/// The first drive and [`OTHER`], each held whole, as an app that may ask for a transfer holds them.
+async fn two_drives(tree: &Arc<Tree>, first: RunnerDrive, other: RunnerDrive) -> (AppState, Vec<Resource<DirHandle>>) {
+    let mut state = over(tree, "", in_drives(vec![first, other]));
+    let handles = state.preopens().await.unwrap();
+    state.copies.may_be_asked_for = true;
+    (state, handles)
+}
+
+/// **An app asks for a copy or a move from drive to drive in answer to the person and at no other time,
+/// once in a call and beside none that is not over**, and each name resolves beneath its own handle. It
+/// stops one that runs, and is told where none does.
+#[tokio::test]
+async fn a_copy_to_is_asked_in_answer_to_the_person_and_once_in_a_call() {
+    let tree = notes_and_secrets();
+    let (mut state, dirs) = two_drives(&tree, whole(DRIVE, &["/notes"]), whole(OTHER, &["/kept"])).await;
+    let (here, there) = (&dirs[0], &dirs[1]);
+    state.copies.may_be_asked_for = false;
+    for refused in [
+        state.copy_to(lent(here), "ok.txt".into(), lent(there), "".into()).await,
+        state.move_to(lent(here), "ok.txt".into(), lent(there), "".into()).await,
+    ] {
+        let refused = refused.unwrap_err();
+        assert!(refused.starts_with("permission denied: "), "{refused}");
+    }
+    state.copies.may_be_asked_for = true;
+    let running = RunnerTransferState::Running { files: 1 };
+    *tree.transfer.lock().unwrap() = Some(RunnerTransfer { direction: Direction::CopyingAcross, state: running });
+    state.copy_to(lent(here), "ok.txt".into(), lent(there), "".into()).await.unwrap_err();
+    assert!(state.copies.take_the_ask().is_none(), "a refused ask was queued");
+    state.stop_transfer().await.unwrap();
+    *tree.transfer.lock().unwrap() = None;
+    assert_eq!(state.stop_transfer().await.unwrap_err(), "no transfer between drives is running");
+
+    let ask = |path: &str, folder: &str, removes| {
+        Some(RunnerTransferAsk::Across { drive: DRIVE, path: path.into(), into: OTHER, folder: folder.into(), removes })
+    };
+    state.copy_to(lent(here), "ok.txt".into(), lent(there), "".into()).await.unwrap();
+    state.copy_to(lent(here), "ok.txt".into(), lent(there), "".into()).await.unwrap_err();
+    state.move_to(lent(here), "ok.txt".into(), lent(there), "".into()).await.unwrap_err();
+    state.export_copy(lent(here), vec!["ok.txt".into()]).await.unwrap_err();
+    assert_eq!(state.copies.take_the_ask(), ask("/notes/ok.txt", "/kept", false));
+    state.move_to(lent(here), "../secrets".into(), lent(there), "../trip".into()).await.unwrap();
+    assert_eq!(state.copies.take_the_ask(), ask("/notes/secrets", "/kept/trip", true));
+}
+
+/// **Two handles of one drive copy and move nothing between them**, whatever the paths.
+#[tokio::test]
+async fn a_copy_between_two_handles_of_one_drive_is_refused() {
+    let tree = notes_and_secrets();
+    let (mut state, dirs) = two_drives(&tree, whole(DRIVE, &["/notes", "/secrets"]), whole(OTHER, &["/"])).await;
+    for (from, to) in [(0, 1), (1, 0), (0, 0)] {
+        for path in ["ok.txt", "", "none"] {
+            state.copy_to(lent(&dirs[from]), path.into(), lent(&dirs[to]), "".into()).await.unwrap_err();
+            state.move_to(lent(&dirs[from]), path.into(), lent(&dirs[to]), "new".into()).await.unwrap_err();
+        }
+    }
+    assert!(state.copies.take_the_ask().is_none());
+}
+
+/// Each of `asks`, of a first drive and another held as said, is refused as not permitted.
+async fn not_permitted(first: RunnerDrive, other: RunnerDrive, moves: bool, path: &str) {
+    let tree = notes_and_secrets();
+    let (mut state, dirs) = two_drives(&tree, first, other).await;
+    let (path, folder) = (path.to_string(), "".to_string());
+    let answer = match moves {
+        true => state.move_to(lent(&dirs[0]), path, lent(&dirs[1]), folder).await,
+        false => state.copy_to(lent(&dirs[0]), path, lent(&dirs[1]), folder).await,
+    };
+    let refused = answer.unwrap_err();
+    assert!(refused.starts_with("permission denied: "), "{refused}");
+    assert!(state.copies.take_the_ask().is_none());
+}
+
+/// `path`, held as said, in the drive the daemon calls `number`.
+fn held(number: u32, path: &str, readable: bool, writable: bool) -> RunnerDrive {
+    RunnerDrive { number, granted: vec![RunnerGrantedPath { path: path.into(), readable, writable }] }
+}
+
+#[tokio::test]
+async fn a_copy_from_a_handle_that_does_not_read_is_refused() {
+    for moves in [false, true] {
+        not_permitted(held(DRIVE, "/notes", false, true), whole(OTHER, &["/"]), moves, "ok.txt").await;
+    }
+}
+
+/// So is one into a handle on a file, which has no folder.
+#[tokio::test]
+async fn a_copy_to_one_that_does_not_write_is_refused() {
+    for moves in [false, true] {
+        not_permitted(whole(DRIVE, &["/notes"]), held(OTHER, "/", true, false), moves, "ok.txt").await;
+    }
+    let tree = Tree::holding(&[("/a.txt", "a"), ("#8/b.txt", "b")]);
+    let mut state = over(&tree, "", in_drives(vec![whole(DRIVE, &["/a.txt"]), whole(OTHER, &["/b.txt"])]));
+    let dirs = state.preopens().await.unwrap();
+    state.copies.may_be_asked_for = true;
+    state.copy_to(lent(&dirs[0]), "a.txt".into(), lent(&dirs[1]), "b.txt".into()).await.unwrap_err();
+    assert!(state.copies.take_the_ask().is_none());
+}
+
+/// One that only reads copies, and does not move.
+#[tokio::test]
+async fn a_move_from_a_handle_that_does_not_write_is_refused() {
+    let reads = || held(DRIVE, "/notes", true, false);
+    not_permitted(reads(), whole(OTHER, &["/"]), true, "ok.txt").await;
+    let tree = notes_and_secrets();
+    let (mut state, dirs) = two_drives(&tree, reads(), whole(OTHER, &["/"])).await;
+    state.copy_to(lent(&dirs[0]), "ok.txt".into(), lent(&dirs[1]), "".into()).await.unwrap();
 }
 
 /// A file left out is told by the name the app asked for it by, and one it did not ask for by the

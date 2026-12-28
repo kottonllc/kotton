@@ -56,9 +56,12 @@ enum Asked {
     Out(u32, Vec<Copy>),
     /// Files brought into this folder, absolute in the drive's tree.
     Into(u32, String),
+    /// This file or folder of the drive, copied into the folder `folder` of the drive `into`, and
+    /// removed from its own where it `removes`.
+    Across { drive: u32, thing: Copy, into: u32, folder: String, removes: bool },
 }
 
-/// What an app has asked to have copied, out to the computer or in from it.
+/// What an app has asked to have copied, out to the computer, in from it or from drive to drive.
 #[derive(Default)]
 pub(super) struct Copies {
     /// Whether the app is answering an input it may ask in. The daemon holds the same, of the
@@ -85,6 +88,11 @@ impl Copies {
                 RunnerTransferAsk::SavingOut { drive, paths }
             }
             Asked::Into(drive, folder) => RunnerTransferAsk::BringingIn { drive, folder },
+            Asked::Across { drive, thing, into, folder, removes } => {
+                let path = thing.path.clone();
+                self.sent = vec![thing];
+                RunnerTransferAsk::Across { drive, path, into, folder, removes }
+            }
         })
     }
 
@@ -368,6 +376,38 @@ impl AppState {
         Ok(())
     }
 
+    /// Queue an ask to copy what `name` is through `this` into `folder` through `to`, and to remove it
+    /// where it `removes`.
+    async fn queue_across(
+        &mut self,
+        verb: &str,
+        this: &Resource<DirHandle>,
+        name: String,
+        to: &Resource<DirHandle>,
+        folder: &str,
+        removes: bool,
+    ) -> Result<(), String> {
+        let (from, to) = (self.directory(this)?, self.directory(to)?);
+        self.may_ask_for_a_transfer()?;
+        if from.drive == to.drive {
+            return Err("both of these are in one drive".into());
+        }
+        let path = from.to_read(&name)?;
+        if removes {
+            from.to_write(&name)?;
+            // As for `delete-dir`: what was granted is a folder, and not a folder in it.
+            if from.only.is_none() && path == from.root {
+                return Err(format!("permission denied: '{}' is itself what was granted", from.label));
+            }
+        }
+        let folder = to.to_write(folder)?;
+        if to.only.is_some() {
+            return Err(format!("permission denied: '{}' is a file", to.label));
+        }
+        let (port, drive, into) = (Arc::clone(&from.port), from.drive, to.drive);
+        self.queue(port, verb, Asked::Across { drive, thing: Copy { path, name }, into, folder, removes }).await
+    }
+
     /// Queue `ask`, which goes with the answer to the input the app is answering. Whether the daemon
     /// takes it, and what became of a card, the app is not told.
     fn queue_drive_card(&mut self, ask: RunnerDriveCardAsk) -> Result<(), String> {
@@ -432,13 +472,25 @@ impl Host for AppState {
                 left_out_count: outcome.left_out_count,
                 cut_short: outcome.cut_short,
                 refused: outcome.refused,
+                removed: outcome.removed,
             }),
         };
         let direction = match transfer.direction {
             Direction::BringingIn => TransferDirection::BringingIn,
             Direction::SavingOut => TransferDirection::SavingOut,
+            Direction::CopyingAcross => TransferDirection::CopyingAcross,
+            Direction::MovingAcross => TransferDirection::MovingAcross,
         };
         Some(Transfer { direction, state })
+    }
+
+    async fn stop_transfer(&mut self) -> Result<(), String> {
+        const NONE_RUNS: &str = "no transfer between drives is running";
+        let Some(port) = &self.ports.files else { return Err(NONE_RUNS.into()) };
+        port.stop_transfer().await.map_err(|e| match e.as_str() {
+            "not running" => NONE_RUNS.into(),
+            _ => failed("stop-transfer", "", &[], e),
+        })
     }
 }
 
@@ -824,6 +876,26 @@ impl HostDirectory for AppState {
         }
         let (port, drive) = (Arc::clone(&handle.port), handle.drive);
         self.queue(port, "export-copy", Asked::Out(drive, asked.take())).await
+    }
+
+    async fn copy_to(
+        &mut self,
+        this: Resource<DirHandle>,
+        path: String,
+        to: Resource<DirHandle>,
+        folder: String,
+    ) -> Result<(), String> {
+        self.queue_across("copy-to", &this, path, &to, &folder, false).await
+    }
+
+    async fn move_to(
+        &mut self,
+        this: Resource<DirHandle>,
+        path: String,
+        to: Resource<DirHandle>,
+        folder: String,
+    ) -> Result<(), String> {
+        self.queue_across("move-to", &this, path, &to, &folder, true).await
     }
 
     async fn drop(&mut self, this: Resource<DirHandle>) -> wasmtime::Result<()> {

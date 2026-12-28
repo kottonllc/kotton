@@ -34,6 +34,11 @@
 //! those above, and `outside` is what `outside-status` of the first directory answers. `cut-short` beside
 //! `asked` is what `outside-cut-short` of it answers.
 //!
+//! Each named `copy-to` and each named `move-to` is asked with those above of the directory the asks
+//! are of, and names the thing, the drive it goes to and the folder there, with a `|` between them.
+//! `removed` is in `transfer` where that is between two drives. The message `stop` has it ask for that
+//! transfer to stop and report what that answered, as `stopped`.
+//!
 //! One named `new-drive` asks for the card a drive is made on and one named `settings` for the card of
 //! the directory's drive, with those above.
 
@@ -44,7 +49,9 @@ wit_bindgen::generate!({
 
 use std::cell::RefCell;
 
-use kotton::app::files::{ask_new_drive, preopens, transfer_status, Directory, KeeperKind, PutBackAsk, TransferState};
+use kotton::app::files::{
+    ask_new_drive, preopens, stop_transfer, transfer_status, Directory, KeeperKind, PutBackAsk, TransferDirection, TransferState,
+};
 
 /// The arguments that change something, and `deleted`, which lists what was. `put-back` and
 /// `delete-now` name a deleted file by where it was, and the id is looked up; one that is not
@@ -178,21 +185,36 @@ fn drive(directory: &Directory) -> String {
     format!(r#"{{"name":{:?},"kept-by":{kept_by:?},"keeper":{},"copies":{}}}"#, facts.name, or_null(facts.keeper), facts.copies)
 }
 
+/// The directory on the whole of the drive called `name`.
+fn on_drive<'a>(directories: &'a [Directory], name: &str) -> Option<&'a Directory> {
+    directories.iter().find(|d| d.drive().is_some_and(|facts| facts.name == name))
+}
+
 /// The directory that what is asked for once is asked of: the first, or the one that `in` names.
 fn asked_of<'a>(args: &[(String, String)], directories: &'a [Directory]) -> Option<&'a Directory> {
     match args.iter().find(|(key, _)| key == "in") {
-        Some((_, name)) => directories.iter().find(|d| d.drive().is_some_and(|facts| facts.name == *name)),
+        Some((_, name)) => on_drive(directories, name),
         None => directories.first(),
     }
 }
 
-/// Ask for what each `export`, `import`, `open` and `close` of `args` names, and say what each answered.
+/// Ask that what `first` has at the first of `names` go to the drive and the folder that the others
+/// name, and leave `first` where it `moves`.
+fn across(first: &Directory, directories: &[Directory], names: &str, moves: bool) -> Result<(), String> {
+    let [path, drive, folder] = names.split('|').collect::<Vec<_>>()[..] else { return Err("three names".to_string()) };
+    let to = on_drive(directories, drive).ok_or("no such drive")?;
+    if moves { first.move_to(path, to, folder) } else { first.copy_to(path, to, folder) }
+}
+
+/// Ask for what each `export`, `import`, `copy-to`, `move-to`, `open` and `close` of `args` names, and say what each answered.
 fn asked(args: &[(String, String)], directories: &[Directory]) -> Option<String> {
     let first = asked_of(args, directories)?;
     let ask = |(asked, names): &(String, String)| {
         let answer = match asked.as_str() {
             "export" => first.export_copy(&names.split('|').map(str::to_string).collect::<Vec<_>>()),
             "import" => first.import_into(names),
+            "copy-to" => across(first, directories, names, false),
+            "move-to" => across(first, directories, names, true),
             "open" => first.open_outside(names),
             "close" => first.close_outside(names),
             "new-drive" => ask_new_drive(),
@@ -225,14 +247,16 @@ fn outside(directory: &Directory) -> String {
 fn transfer() -> String {
     let Some(transfer) = transfer_status() else { return "null".to_string() };
     let direction = format!("{:?}", transfer.direction);
+    let across = matches!(transfer.direction, TransferDirection::CopyingAcross | TransferDirection::MovingAcross);
     let state = match transfer.state {
         TransferState::Choosing => r#""state":"choosing""#.to_string(),
         TransferState::Running(files) => format!(r#""state":"running","files":{files}"#),
         TransferState::Over(over) => {
             let left: Vec<String> =
                 over.left_out.iter().map(|file| format!(r#"[{:?},"{:?}"]"#, file.name, file.why)).collect();
+            let removed = if across { format!(r#","removed":{}"#, over.removed) } else { String::new() };
             format!(
-                r#""state":"over","picked":{},"copied":{},"kept-both":{},"left-out":[{}],"left-out-count":{},"cut-short":{},"refused":{}"#,
+                r#""state":"over","picked":{},"copied":{},"kept-both":{},"left-out":[{}],"left-out-count":{},"cut-short":{},"refused":{}{removed}"#,
                 over.picked,
                 over.copied,
                 over.kept_both,
@@ -299,6 +323,9 @@ impl Guest for FilesProbe {
     fn on_message(msg: String) -> Result<(), String> {
         LAUNCHED.with_borrow(|launched| match launched {
             Some(launched) if msg == "ask" => report(&launched.surface, &launched.args, &launched.directories, &[]),
+            Some(launched) if msg == "stop" => {
+                commit(&launched.surface, &format!(r#"{{"stopped":{}}}"#, or_null(stop_transfer().err())))
+            }
             Some(launched) if msg == "ask-again" => report(&launched.surface, &launched.args, &preopens(), &[]),
             Some(launched) => commit(&launched.surface, &format!(r#"{{"told":{msg},"transfer":{},"outside":{}}}"#, transfer(), launched.directories.first().map_or("[]".into(), outside))),
             None => Ok(()),

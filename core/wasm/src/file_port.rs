@@ -68,6 +68,8 @@ pub trait FilePort: Send + Sync {
     /// How this app's transfer stands, or `None` where it has asked for none. `told` is whether the
     /// app is given the answer.
     async fn transfer_status(&self, told: bool) -> Result<Option<RunnerTransfer>, String>;
+    /// Stop this app's transfer between drives. `Err("not running")` where there is none to stop.
+    async fn stop_transfer(&self) -> Result<(), String>;
     /// Say that the person is done with a file open outside. `Err("not open outside")` when it is not.
     async fn close_outside(&self, drive: u32, path: String) -> Result<(), String>;
     /// The files this app asked to open outside, in the order it asked.
@@ -215,6 +217,13 @@ where
         match self.ask_of_the_instance(RunnerInstanceVerb::TransferStatus { told }).await? {
             RunnerHostReply::FileTransfer { transfer } => Ok(transfer),
             other => Err(unrelated_reply("files.transfer-status", &other)),
+        }
+    }
+
+    async fn stop_transfer(&self) -> Result<(), String> {
+        match self.ask_of_the_instance(RunnerInstanceVerb::StopTransfer).await? {
+            RunnerHostReply::FileDone => Ok(()),
+            other => Err(unrelated_reply("files.stop-transfer", &other)),
         }
     }
 

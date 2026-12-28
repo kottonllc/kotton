@@ -432,6 +432,9 @@ pub enum RunnerInstanceVerb {
     /// [`RunnerHostReply::FileTransfer`]. `told` is whether the app is told the answer: a transfer
     /// that was cut short is recorded until it has been.
     TransferStatus { told: bool },
+    /// Stop this instance's transfer between drives, answered by [`RunnerHostReply::FileDone`].
+    /// `not running` where none is, or it is past stopping. It names no path.
+    StopTransfer,
     /// The files this instance asked to open outside, through whichever of its directories: the
     /// sandbox host tells each through the one it was asked through. It names no path and is answered
     /// from memory, by [`RunnerHostReply::FilesOutside`].
@@ -453,6 +456,10 @@ pub enum RunnerTransferAsk {
     /// Copy files of the computer's that the person picks into this folder, absolute in the
     /// drive's tree. The daemon holds it to the grant.
     BringingIn { drive: u32, folder: String },
+    /// Copy the file or folder at `path` in `drive` into the folder `folder` of another drive,
+    /// `into`, each path absolute in its drive's tree, and then remove it from `drive` where it
+    /// `removes`. The daemon holds both paths to the grant.
+    Across { drive: u32, path: String, into: u32, folder: String, removes: bool },
 }
 
 /// Which way a transfer goes.
@@ -461,6 +468,8 @@ pub enum RunnerTransferAsk {
 pub enum TransferDirection {
     BringingIn,
     SavingOut,
+    CopyingAcross,
+    MovingAcross,
 }
 
 /// Why a file was not copied.
@@ -496,6 +505,8 @@ pub struct RunnerTransferOutcome {
     pub left_out_count: u32,
     pub cut_short: bool,
     pub refused: Option<String>,
+    /// Whether what moved left the drive it was in.
+    pub removed: bool,
 }
 
 /// The most files an outcome names as left out.
@@ -506,6 +517,8 @@ pub const LEFT_OUT_NAMED: usize = 64;
 pub enum RunnerTransferState {
     /// The computer's dialog is open.
     Choosing,
+    /// How many files there are to copy: between drives, how many are left, and 0 until they are
+    /// counted.
     Running { files: u32 },
     Over { outcome: RunnerTransferOutcome },
 }
@@ -893,7 +906,7 @@ pub const WINDOWS_CHANGED_FRAME: &str = r#"{"kind":"kotton:windows-changed","bod
 pub const TRANSFER_CHANGED_FRAME_KIND: &str = "kotton:transfer-changed";
 
 /// The whole frame that tells an app to ask `transfer-status` again. It is sent when the pick is
-/// answered and when the transfer is over.
+/// answered, or a transfer between drives starts, and when the transfer is over.
 ///
 /// A constant, for the reason [`WINDOWS_CHANGED_FRAME`] is one, and for one more: a string on
 /// `on-message` may come from a client on the person's session too, so an app is not to believe what

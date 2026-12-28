@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! The copies under way between a person's files and their computer, one row an app
+//! The copies under way of a person's files, one row an app
 //! (`migrations_user/0016_transfers_under_way.sql`): which app, and which way.
 
 use super::db_err;
@@ -11,6 +11,8 @@ fn word(direction: TransferDirection) -> &'static str {
     match direction {
         TransferDirection::BringingIn => "bringing-in",
         TransferDirection::SavingOut => "saving-out",
+        TransferDirection::CopyingAcross => "copying-across",
+        TransferDirection::MovingAcross => "moving-across",
     }
 }
 
@@ -33,7 +35,8 @@ pub async fn recorded(db: &SqlitePool, app_id: &str) -> io::Result<Option<Transf
         .await
         .map_err(db_err)?;
     Ok(direction.and_then(|said| {
-        [TransferDirection::BringingIn, TransferDirection::SavingOut].into_iter().find(|one| word(*one) == said)
+        use TransferDirection::{BringingIn, CopyingAcross, MovingAcross, SavingOut};
+        [BringingIn, SavingOut, CopyingAcross, MovingAcross].into_iter().find(|one| word(*one) == said)
     }))
 }
 

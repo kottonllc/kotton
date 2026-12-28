@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! Copies of files, between a person's own and their computer, because an app asked and they picked
-//! which or where.
+//! which or where, and from one drive of theirs to another ([`across`]).
 //!
 //! The app names files to save out, or a folder to bring files into ([`bringing_in`]), under a handle
 //! it holds. The person picks in the computer's own dialog, and that pick is the authority: to write
@@ -24,10 +24,12 @@ use sqlx::SqlitePool;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tempfile::TempPath;
 use tokio::sync::{watch, MutexGuard};
 
+mod across;
 mod bringing_in;
 pub mod drive_card;
 pub(crate) mod outside;
@@ -80,6 +82,8 @@ pub(crate) struct Standing {
     now: Option<RunnerTransfer>,
     /// Where a transfer that was cut short is still recorded, until the app has been told.
     recorded: Option<Arc<SqlitePool>>,
+    /// Set to stop it, where it is between drives and not past stopping.
+    stop: Option<Arc<AtomicBool>>,
 }
 
 impl Standing {
@@ -90,13 +94,42 @@ impl Standing {
 
 impl Started {
     fn stands(&self, direction: TransferDirection, state: RunnerTransferState) {
-        *self.transfer.lock().unwrap() = Standing { now: Some(RunnerTransfer { direction, state }), recorded: None };
+        *self.transfer.lock().unwrap() = Standing { now: Some(RunnerTransfer { direction, state }), ..Default::default() };
+    }
+
+    /// A transfer between drives begins, its files not counted yet. What is answered is set to stop it.
+    fn begins_across(&self, direction: TransferDirection) -> Arc<AtomicBool> {
+        let (now, stop) = (Some(RunnerTransfer { direction, state: RunnerTransferState::Running { files: 0 } }), Arc::default());
+        *self.transfer.lock().unwrap() = Standing { now, stop: Some(Arc::clone(&stop)), ..Default::default() };
+        stop
+    }
+
+    /// Say how many files of a transfer that runs are left.
+    fn has_left(&self, left: usize) {
+        if let Some(RunnerTransfer { state: RunnerTransferState::Running { files }, .. }) = &mut self.transfer.lock().unwrap().now {
+            *files = left as u32;
+        }
+    }
+
+    /// Stop its transfer between drives, whose own task then ends it. Whether there was one to stop.
+    pub(crate) fn stop_transfer(&self) -> bool {
+        self.transfer.lock().unwrap().stop.as_ref().inspect(|stop| stop.store(true, Ordering::Relaxed)).is_some()
+    }
+
+    /// Stop nothing of its transfer from here on, unless it was stopped before. Whether it was not.
+    fn is_past_stopping(&self) -> bool {
+        let mut standing = self.transfer.lock().unwrap();
+        let stopped = standing.stop.as_ref().is_some_and(|stop| stop.load(Ordering::Relaxed));
+        if !stopped {
+            standing.stop = None;
+        }
+        !stopped
     }
 
     fn was_cut_short(&self, direction: TransferDirection, db: Arc<SqlitePool>) {
         let outcome = RunnerTransferOutcome { picked: true, cut_short: true, ..Default::default() };
         let now = Some(RunnerTransfer { direction, state: RunnerTransferState::Over { outcome } });
-        *self.transfer.lock().unwrap() = Standing { now, recorded: Some(db) };
+        *self.transfer.lock().unwrap() = Standing { now, recorded: Some(db), ..Default::default() };
     }
 
     /// How its transfer stands. Where the app is `told`, what was recorded of one cut short is
@@ -170,11 +203,19 @@ async fn tell_or_say(host: &dyn AppHost, live: &LiveInstances, started: &Arc<Sta
 /// An ask that was taken: a transfer to run, or a refusal to tell the app of.
 pub struct Transfer {
     started: Arc<Started>,
-    asked: Option<Asked>,
+    asked: Option<(Asked, Moves)>,
 }
 
 /// What a transfer moves.
 enum Moves {
+    /// Between the person's files and their computer, which or where being theirs to pick.
+    Picked(Picks),
+    /// One thing, into another drive.
+    Across(across::Crossing),
+}
+
+/// What a transfer to or from the computer moves.
+enum Picks {
     /// Copies of these files, saved out.
     Out(Vec<String>),
     /// The files picked, brought in.
@@ -185,9 +226,9 @@ struct Asked {
     /// The window the input was on, which the dialog is over.
     surface: SurfaceHandle,
     person: String,
-    /// The id of the drive it was asked in, which every file of it is in.
+    /// The id of the drive it was asked in. Every file of it is in this one, and in the one it goes
+    /// to where it goes [`Moves::Across`].
     drive: String,
-    moves: Moves,
     db: Arc<SqlitePool>,
     /// Changes when the app's last window closes.
     closed: watch::Receiver<()>,
@@ -221,6 +262,8 @@ pub(crate) fn accept(
     let (direction, number) = match ask {
         RunnerTransferAsk::SavingOut { drive, .. } => (TransferDirection::SavingOut, drive),
         RunnerTransferAsk::BringingIn { drive, .. } => (TransferDirection::BringingIn, drive),
+        RunnerTransferAsk::Across { drive, removes: false, .. } => (TransferDirection::CopyingAcross, drive),
+        RunnerTransferAsk::Across { drive, removes: true, .. } => (TransferDirection::MovingAcross, drive),
     };
     // One this instance was not told of is granted nothing.
     let drive = reach.drive(number);
@@ -246,21 +289,29 @@ pub(crate) fn accept(
         RunnerTransferAsk::BringingIn { folder, .. } if is_the_record_of_what_is_kept(folder) => {
             Some("Kotton keeps its own record in this folder, and no file is brought into it.")
         }
+        RunnerTransferAsk::Across { path, into, folder, removes, .. } => {
+            across::refused(host, started, reach, may_ask, (drive.as_deref(), path), (reach.drive(*into).as_deref(), folder), *removes)
+        }
         _ if drive.as_deref().and_then(|drive| host.personal_tree(person, drive)).is_none() => Some("Your files are not open on this device."),
         _ => None,
     };
     let asked = match (refused, db, drive) {
         (None, Some(db), Some(drive)) => {
-            started.stands(direction, RunnerTransferState::Choosing);
             let moves = match ask {
-                RunnerTransferAsk::SavingOut { paths, .. } => Moves::Out(paths),
-                RunnerTransferAsk::BringingIn { folder, .. } => Moves::In(Landing {
+                RunnerTransferAsk::Across { path, into, folder, removes, .. } => {
+                    Moves::Across(across::Crossing::of(reach, &path, reach.drive(into).unwrap_or_default(), &folder, removes, started.begins_across(direction)))
+                }
+                RunnerTransferAsk::SavingOut { paths, .. } => Moves::Picked(Picks::Out(paths)),
+                RunnerTransferAsk::BringingIn { folder, .. } => Moves::Picked(Picks::In(Landing {
                     folder: in_the_tree(&folder),
                     longest_path: reach.longest_path(&drive),
                     limits: Default::default(),
-                }),
+                })),
             };
-            Some(Asked { surface, person: person.to_owned(), drive, moves, db: Arc::clone(db), closed: started.closed.subscribe() })
+            if let Moves::Picked(_) = moves {
+                started.stands(direction, RunnerTransferState::Choosing);
+            }
+            Some((Asked { surface, person: person.to_owned(), drive, db: Arc::clone(db), closed: started.closed.subscribe() }, moves))
         }
         (refused, ..) => {
             let words = refused.unwrap_or("Your files are not open on this device.");
@@ -282,7 +333,7 @@ impl Transfer {
     // Read by the one case that stands a shell in for a runner, which is built on unix alone.
     #[cfg(all(test, unix))]
     pub(crate) fn raises_a_dialog(&self) -> bool {
-        self.asked.is_some()
+        matches!(self.asked, Some((_, Moves::Picked(_))))
     }
 
     /// Ask the person which or where, copy what they picked, and tell the app: once when the
@@ -294,19 +345,38 @@ impl Transfer {
     pub async fn run(self, host: &dyn AppHost, live: &LiveInstances, occupant: Option<&dyn OccupantHost>) {
         let Self { started, asked } = self;
         let tell = || tell_or_say(host, live, &started, TRANSFER_CHANGED_FRAME, occupant);
-        let Some(mut asked) = asked else { return tell().await };
-        let direction = match asked.moves {
-            Moves::Out(_) => TransferDirection::SavingOut,
-            Moves::In(_) => TransferDirection::BringingIn,
+        let Some((mut asked, moves)) = asked else { return tell().await };
+        let picks = match moves {
+            Moves::Picked(picks) => picks,
+            Moves::Across(crossing) => {
+                let direction = crossing.direction();
+                let crossed = asked.under_way(&started, direction, tell(), asked.cross(host, &started, &crossing)).await;
+                match crossed {
+                    Some(outcome) => started.stands(direction, RunnerTransferState::Over { outcome }),
+                    None => {
+                        let ended = asked.has_ended(&started);
+                        started.was_cut_short(direction, asked.db);
+                        if ended {
+                            return;
+                        }
+                        // Its grant ran out, and the app is there to be told.
+                    }
+                }
+                return tell().await;
+            }
+        };
+        let direction = match picks {
+            Picks::Out(_) => TransferDirection::SavingOut,
+            Picks::In(_) => TransferDirection::BringingIn,
         };
 
-        let (pick, saving) = match &asked.moves {
+        let (pick, saving) = match &picks {
             // From this process's own record of the ask, every path of which was held to the grant.
-            Moves::Out(paths) => {
+            Picks::Out(paths) => {
                 let paths: Vec<String> = paths.iter().map(|path| in_the_tree(path)).collect();
                 (ComputerPick::SaveInto, Some(CopiesAsked::of(&paths)))
             }
-            Moves::In(into) => {
+            Picks::In(into) => {
                 let folder = into.folder.clone();
                 match asked.with_the_tree(host, &started, |tree| async move { tree.kind(&folder).await }).await {
                     None => return started.stands(direction, over_unpicked(None)),
@@ -328,34 +398,26 @@ impl Transfer {
             Err(why) => over_unpicked(Some(why.words())),
             Ok(Picked { paths, dropped: 0 }) if paths.is_empty() => over_unpicked(None),
             Ok(Picked { paths, dropped }) => {
-                let files = match &asked.moves {
-                    Moves::Out(files) => files.len(),
-                    Moves::In(_) => paths.len(),
+                let files = match &picks {
+                    Picks::Out(files) => files.len(),
+                    Picks::In(_) => paths.len(),
                 };
                 started.stands(direction, RunnerTransferState::Running { files: files as u32 });
-                if let Err(e) = transfers_db::begin(&asked.db, started.app_id(), direction).await {
-                    tracing::warn!(app_id = %started.app_id(), error = %e, "a transfer was not recorded as under way");
-                }
                 let copying = async {
-                    match &asked.moves {
-                        Moves::Out(files) => {
+                    match &picks {
+                        Picks::Out(files) => {
                             let into = match &paths[..] {
                                 [one] if dropped == 0 && one.is_absolute() => Some(one.as_path()),
                                 _ => None,
                             };
                             asked.save_all(host, &started, files, into).await
                         }
-                        Moves::In(into) => asked.bring_all(host, &started, into, &paths, dropped).await,
+                        Picks::In(into) => asked.bring_all(host, &started, into, &paths, dropped).await,
                     }
                 };
-                // Beside the copying, so that an app slow to answer holds up no file.
-                let ((), copied) = tokio::join!(tell(), copying);
-                let Some(outcome) = copied else {
+                let Some(outcome) = asked.under_way(&started, direction, tell(), copying).await else {
                     return started.was_cut_short(direction, asked.db);
                 };
-                if let Err(e) = transfers_db::forget(asked.db.as_ref(), started.app_id()).await {
-                    tracing::warn!(app_id = %started.app_id(), error = %e, "a transfer that is over is still recorded as under way");
-                }
                 RunnerTransferState::Over { outcome }
             }
         };
@@ -426,6 +488,26 @@ impl Asked {
         started.is_over() || started.is_gone() || self.closed.has_changed().unwrap_or(true)
     }
 
+    /// Do `copying`, recorded as under way until it is over by itself, beside the app being told that
+    /// it began (`tell`), so that an app slow to answer holds up no file.
+    async fn under_way(
+        &self,
+        started: &Started,
+        direction: TransferDirection,
+        tell: impl std::future::Future<Output = ()>,
+        copying: impl std::future::Future<Output = Option<RunnerTransferOutcome>>,
+    ) -> Option<RunnerTransferOutcome> {
+        if let Err(e) = transfers_db::begin(&self.db, started.app_id(), direction).await {
+            tracing::warn!(app_id = %started.app_id(), error = %e, "a transfer was not recorded as under way");
+        }
+        let ((), copied) = tokio::join!(tell, copying);
+        let outcome = copied?;
+        if let Err(e) = transfers_db::forget(self.db.as_ref(), started.app_id()).await {
+            tracing::warn!(app_id = %started.app_id(), error = %e, "a transfer that is over is still recorded as under way");
+        }
+        Some(outcome)
+    }
+
     fn tree(&self, host: &dyn AppHost) -> Option<Arc<dyn PersonalTree>> {
         host.personal_tree(&self.person, &self.drive)
     }
@@ -445,8 +527,19 @@ impl Asked {
         started: &Started,
         work: impl FnOnce(Arc<dyn PersonalTree>) -> F,
     ) -> Option<Option<T>> {
+        self.with_the_tree_of(host, started, &self.drive, work).await
+    }
+
+    /// [`Self::with_the_tree`], of `drive`.
+    async fn with_the_tree_of<T, F: std::future::Future<Output = T>>(
+        &self,
+        host: &dyn AppHost,
+        started: &Started,
+        drive: &str,
+        work: impl FnOnce(Arc<dyn PersonalTree>) -> F,
+    ) -> Option<Option<T>> {
         let _answering = self.answering(started).await?;
-        match self.tree(host) {
+        match host.personal_tree(&self.person, drive) {
             Some(tree) => Some(Some(work(tree).await)),
             None => Some(None),
         }
@@ -758,6 +851,7 @@ mod tests {
         pub(super) held: Option<Vec<u8>>,
     }
 
+    pub(super) type AtPack = Box<dyn Fn(&Tree, usize) + Send>;
     pub(super) type AtStamp = Box<dyn Fn(u64) + Send>;
 
     #[derive(Default)]
@@ -779,6 +873,16 @@ mod tests {
         pub(super) stamps: std::sync::atomic::AtomicU64,
         /// What is done at each ask for a stamp, given how many there were before it.
         pub(super) at_stamp: std::sync::Mutex<Option<AtStamp>>,
+        /// The folders made.
+        pub(super) folders: std::sync::Mutex<std::collections::BTreeSet<String>>,
+        /// What was deleted and is kept: its id, where it was and what it held.
+        pub(super) trash: std::sync::Mutex<Vec<(String, String, Vec<u8>)>>,
+        /// A file that holds other bytes than those written to it.
+        pub(super) garbles: Option<String>,
+        /// What is done when it is packed, given how many times it was before.
+        pub(super) at_pack: std::sync::Mutex<Option<AtPack>>,
+        /// What is done at each delete, of a file or of a folder.
+        pub(super) at_delete: std::sync::Mutex<Option<Box<dyn Fn() + Send>>>,
         pub(super) began: tokio::sync::Notify,
         pub(super) go: tokio::sync::Notify,
     }
@@ -788,7 +892,29 @@ mod tests {
             if self.refuses.as_deref() == Some(path) {
                 return Err("there is no room".into());
             }
-            self.files.lock().unwrap().insert(path.to_owned(), data.to_vec());
+            let garbled = self.garbles.as_deref() == Some(path);
+            let data = if garbled { b"other bytes".to_vec() } else { data.to_vec() };
+            self.files.lock().unwrap().insert(path.to_owned(), data);
+            Ok(())
+        }
+
+        /// Move every file and folder that `is_it` says to the trash. Whether there was one.
+        fn lets_go(&self, is_it: impl Fn(&str) -> bool) -> Result<(), String> {
+            if let Some(at_delete) = &*self.at_delete.lock().unwrap() {
+                at_delete();
+            }
+            let gone: Vec<_> = self.files.lock().unwrap().extract_if(|path, _| is_it(path)).collect();
+            let mut folders = self.folders.lock().unwrap();
+            let before = folders.len();
+            folders.retain(|path| !is_it(path));
+            if gone.is_empty() && folders.len() == before {
+                return Err("not found".into());
+            }
+            let mut trash = self.trash.lock().unwrap();
+            for (path, bytes) in gone {
+                let id = format!("delete-{}-of-{path}", trash.len());
+                trash.push((id, path, bytes));
+            }
             Ok(())
         }
 
@@ -857,6 +983,7 @@ mod tests {
             let mut files = self.files.lock().unwrap();
             let kind = match files.contains_key(path) {
                 true => Some(RunnerPathKind::File),
+                false if path == "/" || self.folders.lock().unwrap().contains(path) => Some(RunnerPathKind::Dir),
                 false => files.keys().any(|file| file.starts_with(&beneath)).then_some(RunnerPathKind::Dir),
             };
             if kind.is_none() && self.lands_at.as_deref() == Some(path) {
@@ -888,33 +1015,69 @@ mod tests {
             Ok(self.streams.then(|| Box::new(Pieces(Arc::clone(self), path.to_owned(), Vec::new())) as _))
         }
         async fn pack(&self) -> Result<(), String> {
-            let mut loose = self.loose.lock().unwrap();
-            (loose.0, loose.2) = (0, loose.2 + 1);
+            let packs = {
+                let mut loose = self.loose.lock().unwrap();
+                (loose.0, loose.2) = (0, loose.2 + 1);
+                loose.2 - 1
+            };
+            if let Some(at_pack) = &*self.at_pack.lock().unwrap() {
+                at_pack(self, packs);
+            }
             Ok(())
         }
         async fn replace(&self, _: &str, _: &[u8]) -> Result<(), String> {
             unreachable!("it is read")
         }
-        async fn delete(&self, _: &str) -> Result<(), String> {
-            unreachable!("it is read")
+        async fn delete(&self, path: &str) -> Result<(), String> {
+            self.lets_go(|one| one == path)
         }
-        async fn delete_dir(&self, _: &str) -> Result<(), String> {
-            unreachable!("it is read")
+        async fn delete_dir(&self, path: &str) -> Result<(), String> {
+            let beneath = format!("{path}/");
+            self.lets_go(|one| one == path || one.starts_with(&beneath))
         }
-        async fn create_dir(&self, _: &str) -> Result<(), String> {
-            unreachable!("it is read")
+        async fn create_dir(&self, path: &str) -> Result<(), String> {
+            if self.kind(path).await?.is_some() {
+                return Err("already exists".into());
+            }
+            self.folders.lock().unwrap().insert(path.to_owned());
+            Ok(())
         }
-        async fn list(&self, _: &str, _: Option<&str>, _: usize) -> Result<Vec<kotton_wire::runner::RunnerDirEntry>, String> {
-            unreachable!("no folder is walked")
+        async fn list(&self, path: &str, after: Option<&str>, limit: usize) -> Result<Vec<kotton_wire::runner::RunnerDirEntry>, String> {
+            let beneath = format!("{}/", path.trim_end_matches('/'));
+            let mut children = std::collections::BTreeMap::new();
+            let folders: Vec<_> = self.folders.lock().unwrap().iter().map(|folder| (format!("{folder}/"), 0)).collect();
+            let files = self.files.lock().unwrap();
+            for (path, size) in folders.into_iter().chain(files.iter().map(|(path, bytes)| (path.clone(), bytes.len() as u64))) {
+                let Some(rest) = path.strip_prefix(&beneath).filter(|rest| !rest.is_empty()) else { continue };
+                match rest.split_once('/') {
+                    Some((folder, _)) => children.insert(folder.to_owned(), (true, 0)),
+                    None => children.insert(rest.to_owned(), (false, size)),
+                };
+            }
+            let page = children.into_iter().filter(|(name, _)| after.is_none_or(|after| name.as_str() > after)).take(limit);
+            let entry = |(name, (is_dir, size))| kotton_wire::runner::RunnerDirEntry { name, is_dir, size, modified: None };
+            Ok(page.map(entry).collect())
         }
         async fn deleted(&self) -> Result<Vec<kotton_wire::runner::RunnerDeletedEntry>, String> {
-            unreachable!("it is read")
+            // Named as the store names one, with no separator before it.
+            let entry = |(id, path, bytes): &(String, String, Vec<u8>)| kotton_wire::runner::RunnerDeletedEntry {
+                id: id.clone(),
+                name: path[1..].to_owned(),
+                size: bytes.len() as u64,
+                deleted: 0,
+                expires: 0,
+            };
+            Ok(self.trash.lock().unwrap().iter().map(entry).collect())
         }
-        async fn put_back(&self, _: &[kotton_wire::runner::RunnerPutBackAsk]) -> Result<Vec<String>, String> {
-            unreachable!("it is read")
+        async fn put_back(&self, asks: &[kotton_wire::runner::RunnerPutBackAsk]) -> Result<Vec<String>, String> {
+            for (_, path, bytes) in self.trash.lock().unwrap().extract_if(.., |(id, ..)| asks.iter().any(|ask| ask.id == *id)) {
+                self.files.lock().unwrap().insert(path, bytes);
+            }
+            Ok(Vec::new())
         }
-        async fn delete_now(&self, _: &[String]) -> Result<(), String> {
-            unreachable!("it is read")
+        async fn delete_now(&self, ids: &[String]) -> Result<(), String> {
+            self.trash.lock().unwrap().retain(|(id, ..)| !ids.contains(id));
+            Ok(())
         }
     }
 

@@ -307,6 +307,14 @@ impl Opens {
         open.0.iter().flatten().filter(theirs).cloned().collect()
     }
 
+    /// Whether `person` has the file at `path` in `drive`, or one beneath it, open outside through any
+    /// app.
+    pub(super) fn holds(&self, person: &str, drive: &str, path: &str) -> bool {
+        let beneath = format!("{path}/");
+        let is_it = |place: &Place| place.person == person && place.drive == drive && (place.path == path || place.path.starts_with(&beneath));
+        self.open.lock().unwrap().0.iter().flatten().any(|one| is_it(&one.place) && one.is_open())
+    }
+
     /// The rows of those of them that go on.
     fn rows_of(&self, person: &str, app_id: &str) -> Vec<i64> {
         self.of(person, app_id).iter().filter(|one| !one.is_over()).filter_map(|one| one.row.get().copied()).collect()
@@ -1116,7 +1124,7 @@ impl Opening {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::super::tests::{content_id, holding, Card, Desk, Logged, Open, APP, OWN};
     use super::folder::{HELD, OUTSIDE};
     use super::*;
@@ -1133,6 +1141,13 @@ mod tests {
 
     fn asks(desk: &Desk, open: &Open, reach: &PersonalReach, may_ask: bool, path: &str) -> bool {
         accept(desk, &open.started, Some(reach), Some(&open.db), open.window, may_ask, RunnerOutsideAsk { drive: 0, path: path.into() }).unwrap().is_some()
+    }
+
+    /// The file at `path` in `drive`, open outside through another app of its person's until what is
+    /// answered is dropped.
+    pub(in super::super) fn opened_outside(started: &Started, drive: &str, path: &str) -> impl Send + use<> {
+        let place = Place { person: "ana".into(), app_id: "sh.kotton.another".into(), drive: drive.into(), path: path.into() };
+        started.opens.keep(&Opened::new(place, RunnerOutsideState::Open, None)).unwrap()
     }
 
     fn standing(path: &str, state: RunnerOutsideState) -> Arc<Opened> {

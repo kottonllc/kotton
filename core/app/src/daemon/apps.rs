@@ -587,12 +587,23 @@ impl PersonalReach {
         Some(Self { user_id: user_id?.to_owned(), held: held.of_files(), told: Default::default() })
     }
 
+    /// The same grants, for a transfer that outlasts the call it was asked in. It names no drive.
+    pub(crate) fn for_a_transfer(&self) -> Self {
+        Self { user_id: self.user_id.clone(), held: self.held.clone(), told: Default::default() }
+    }
+
     /// `grants` in the drives of `user_id`, where the first drive has been told as 0.
     #[cfg(test)]
     pub(crate) fn granting(user_id: &str, grants: Vec<CapabilityGrant>) -> Self {
         let reach = Self::of(Some(user_id), grants.into()).unwrap();
         assert_eq!(reach.number_of(kotton_schemas::FIRST_DRIVE_ID), 0);
         reach
+    }
+
+    /// `grants` in the drives of `user_id`, each until the second `until`.
+    #[cfg(test)]
+    pub(crate) fn until(user_id: &str, grants: Vec<CapabilityGrant>, until: i64) -> Self {
+        Self::of(Some(user_id), Held::until(grants, until)).unwrap()
     }
 
     /// Whose drives.
@@ -663,7 +674,7 @@ impl PersonalReach {
 
     /// Whether `path`, as the store will resolve it, is one of the paths granted in `drive`, and not
     /// one inside it.
-    fn is_granted_itself(&self, drive: &str, path: &str) -> bool {
+    pub(crate) fn is_granted_itself(&self, drive: &str, path: &str) -> bool {
         self.paths_in(drive).iter().any(|granted| granted == path)
     }
 
@@ -4410,6 +4421,10 @@ async fn drain_until_result(
                     RunnerInstanceVerb::TransferStatus { told } => {
                         RunnerHostReply::FileTransfer { transfer: started.transfer_status(told).await }
                     }
+                    RunnerInstanceVerb::StopTransfer => match started.stop_transfer() {
+                        true => RunnerHostReply::FileDone,
+                        false => RunnerHostReply::FileFailed { message: "not running".to_string() },
+                    },
                     RunnerInstanceVerb::OutsideStatus => RunnerHostReply::FilesOutside { files: started.outside_status(reach) },
                     RunnerInstanceVerb::OutsideCutShort => {
                         RunnerHostReply::FilesOutsideCutShort { cut_short: started.outside_cut_short().await }
@@ -5911,7 +5926,7 @@ mod host_call_tests {
 /// The desk is the program beside the daemon, and an app a person installs is an ordinary app
 /// whatever its manifest says.
 #[cfg(test)]
-mod desk_tests {
+pub(super) mod desk_tests {
     use super::*;
     use crate::daemon::db::{outside_db, transfers_db};
 
@@ -7095,7 +7110,7 @@ desc    = "The folder this editor reads and saves files in."
 
     /// An instance whose process runs `script` under `/bin/sh`.
     #[cfg(unix)]
-    fn an_instance_running(script: &str) -> LongLivedInstance {
+    pub(in super::super) fn an_instance_running(script: &str) -> LongLivedInstance {
         let mut child = tokio::process::Command::new("/bin/sh")
             .args(["-c", script])
             .stdin(std::process::Stdio::piped())
