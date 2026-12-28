@@ -736,6 +736,13 @@ impl SyncEngine {
         }
 
         for user_id in users {
+            // What is owed in a drive of the device's own is removed here, whenever the loop
+            // comes round, and never wakes it: a wake is followed by a pass, and such a drive
+            // syncs with nothing. No lock of `data`'s mount: none of it is touched.
+            if let Some(user_rt) = self.resources.user_store(&user_id).filter(|user_rt| user_rt.take_own_removal_owed()) {
+                user_rt.let_go_in_own_drives(u64::try_from(kotton_common::time::now_secs()).unwrap_or(0)).await;
+            }
+
             // **A hand-over waiting makes the mount due**, whatever the clock
             // below says — first sight, the idle floor and the interval alike.
             // Those rules keep the expensive half off a busy machine; a person
@@ -2488,9 +2495,7 @@ mod maintenance_tests {
 
     /// **Maintenance keeps up the drives of the device's own and dials nothing for them**
     /// (`TestHost` ends the case at a dial): for a person with no storage,
-    /// the pass packs one and lets go of its deleted files at their term, and what was
-    /// deleted for good in one goes when it is signalled, by the same pass that does it for
-    /// `data`. The engine is handed no store by it: alice's mounts are what they were.
+    /// the pass packs one and lets go of its deleted files at their term. The engine is handed no store by it: alice's mounts are what they were.
     #[tokio::test]
     async fn maintenance_reaches_own_drives_and_dials_nothing_for_them() {
         let (dir, _rt, engine, resources) = engine().await;
@@ -2519,16 +2524,75 @@ mod maintenance_tests {
         engine.let_go("alice", expires).await;
         assert!(tree.deleted_files().await.expect("deleted").is_empty());
         assert_eq!(packs(), 0, "its bytes are still here");
+        assert_eq!(alice.list_remotes(), mounts);
+    }
 
-        tree.write_file("/b.md", &[8u8; 100_000]).await.expect("write");
-        tree.delete_file("/b.md").await.expect("delete");
+    /// **What removes in a drive of the device's own starts no pass** (RFC 0002: it syncs with
+    /// nothing). With the store wired to the engine as the daemon's registry wires it, a delete,
+    /// a folder's delete, a replace, a streamed replace and a delete for good each leave the
+    /// loop's wait pending, and the loop owes nothing it would retry. What they left owed goes
+    /// the next time the loop comes round. The same delete in `data` ends the wait.
+    #[tokio::test]
+    async fn a_removal_in_a_drive_of_the_devices_own_starts_no_pass_and_goes_at_the_next_loop() {
+        use std::future::Future as _;
+        use std::task::{Context, Poll, Waker};
+        let (dir, _rt, engine, resources) = engine().await;
+        let alice = resources.user_store("alice").expect("alice's store");
+        alice.on_removal_owed(engine.removal_signal());
+        let shelves = kotton_store::LocalShelves(kotton_fs::provider::os::OsFilesystem::new());
+        let desk = alice.make_own_drive("Desk", &shelves).expect("made").id;
+        let rests = std::fs::read_dir(dir.path().join("users/alice/drives")).unwrap().next().unwrap().unwrap().path();
+        let packs = || {
+            let Ok(packs) = std::fs::read_dir(rests.join("_pack")) else { return 0 };
+            packs.filter(|pack| pack.as_ref().unwrap().file_name().to_string_lossy().starts_with("c-")).count()
+        };
+        let tree = alice.own_drive(&desk).expect("open");
+        // First sight starts the clock, so nothing below is due.
+        engine.maintain_quiet_users().await;
+
+        // The wait the loop holds, registered before the verbs: a wake is not kept.
+        let turn = engine.next_turn(std::future::pending());
+        tokio::pin!(turn);
+        let mut waits = || turn.as_mut().poll(&mut Context::from_waker(Waker::noop()));
+        assert_eq!(waits(), Poll::Pending);
+
+        let body = [7u8; 100_000];
+        for path in ["/a.md", "/trip/b.md", "/c.md", "/d.md"] {
+            tree.write_file(path, &body).await.expect("write");
+        }
+        tree.delete_file("/a.md").await.expect("delete");
+        assert_eq!(waits(), Poll::Pending, "a delete");
+        tree.delete_dir("/trip").await.expect("delete a folder");
+        assert_eq!(waits(), Poll::Pending, "a folder's delete");
+        tree.replace_file("/c.md", b"replaced").await.expect("replace");
+        assert_eq!(waits(), Poll::Pending, "a replace");
+        let was = tree.content_id("/d.md").await.expect("looked up").expect("a file");
+        let mut sink = tree.begin_new_file_write("/d.md").await.expect("begun").expect("it streams");
+        sink.push(b"streamed").await.expect("push");
+        sink.commit_over(&was, true).await.expect("streamed over");
+        // No bytes are removed beside a write still held open.
+        drop(sink);
+        assert_eq!(waits(), Poll::Pending, "a streamed replace");
+        let ids: Vec<String> = tree.deleted_files().await.expect("deleted").into_iter().map(|f| f.id).collect();
+        assert_eq!(ids.len(), 4, "the premise: each verb kept what it removed");
+        // Nothing left live, so every pack of content here is of what was removed.
+        for path in ["/c.md", "/d.md"] {
+            tree.delete_file(path).await.expect("delete");
+        }
         let ids: Vec<String> = tree.deleted_files().await.expect("deleted").into_iter().map(|f| f.id).collect();
         tree.delete_now(&ids).await.expect("deleted for good");
-        assert!(packs() > 0, "control: nothing was signalled");
-        engine.removal_owed("alice");
+        assert_eq!(waits(), Poll::Pending, "a delete for good");
+        assert!(!engine.any_waiting(), "the loop would retry");
+        assert!(packs() > 0, "control: the loop has not come round");
+
         engine.maintain_quiet_users().await;
-        assert_eq!(packs(), 0, "still here after the signal");
-        assert_eq!(alice.list_remotes(), mounts);
+        assert_eq!(packs(), 0, "still here after the loop came round");
+        assert!(engine.last_maintenance_at("alice").is_none(), "a removal ran the whole of maintenance");
+        assert_eq!(waits(), Poll::Pending, "the removal itself");
+
+        alice.write_file("/a.md", &body).await.expect("write");
+        alice.delete_file("/a.md").await.expect("delete");
+        assert_eq!(waits(), Poll::Ready(Turn::Woken), "control: `data` is wired to the engine");
     }
 
     /// And when nothing is in the way it does run — otherwise the tests above

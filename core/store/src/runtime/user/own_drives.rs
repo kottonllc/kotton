@@ -465,13 +465,16 @@ mod tests {
     }
 
     /// Every path under `at`, with a file's bytes and nothing for a directory.
+    /// Spelled as the store spells a key, `/` between components on every host,
+    /// so that `crate::packed::kind` reads one.
     fn everything(at: &Path) -> BTreeMap<String, Option<Vec<u8>>> {
         let mut all = BTreeMap::new();
         let mut open = vec![at.to_path_buf()];
         while let Some(dir) = open.pop() {
             for entry in std::fs::read_dir(dir).unwrap() {
                 let path = entry.unwrap().path();
-                let named = path.strip_prefix(at).unwrap().to_string_lossy().into_owned();
+                let named = path.strip_prefix(at).unwrap().components();
+                let named = named.map(|part| part.as_os_str().to_string_lossy()).collect::<Vec<_>>().join("/");
                 if path.is_dir() {
                     all.insert(named, None);
                     open.push(path);
@@ -1040,6 +1043,46 @@ mod tests {
         assert!(kept.keys().any(|path| crate::packed::is_content_pack(path)), "the premise: it is packed");
         store.maintain_own_drives(0).await;
         assert!(everything(&dir_of(&store, &id)) == kept, "upkeep wrote in a drive nothing had changed in");
+    }
+
+    /// **Each verb that removes in one notes it and tells nobody**: whoever runs
+    /// the passes is told of `data` alone, and asks for the rest.
+    #[tokio::test]
+    async fn each_verb_that_removes_in_an_own_drive_notes_it_and_tells_nobody() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = made(temp.path());
+        let told = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let tell = Arc::clone(&told);
+        store.on_removal_owed(Arc::new(move |_| {
+            tell.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }));
+        let id = store.make_own_drive("Desk", &SHELVES).unwrap().id;
+        let tree = store.own_drive(&id).unwrap();
+        for path in ["/a.md", "/trip/b.md", "/c.md", "/d.md"] {
+            tree.write_file(path, b"alpha").await.unwrap();
+        }
+        assert!(!store.take_own_removal_owed(), "a write removes nothing");
+
+        tree.delete_file("/a.md").await.unwrap();
+        assert!(store.take_own_removal_owed(), "a delete");
+        assert!(!store.take_own_removal_owed(), "it is taken once");
+        tree.delete_dir("/trip").await.unwrap();
+        assert!(store.take_own_removal_owed(), "a folder's delete");
+        tree.replace_file("/c.md", b"bravo").await.unwrap();
+        assert!(store.take_own_removal_owed(), "a replace");
+        let was = tree.content_id("/d.md").await.unwrap().unwrap();
+        let mut sink = tree.begin_new_file_write("/d.md").await.unwrap().expect("it streams");
+        sink.push(b"bravo").await.unwrap();
+        sink.commit_over(&was, true).await.unwrap();
+        assert!(store.take_own_removal_owed(), "a streamed replace");
+        tree.delete_now(&deleted(&tree).await).await.unwrap();
+        assert!(store.take_own_removal_owed(), "a delete for good");
+        assert_eq!(told.load(std::sync::atomic::Ordering::Relaxed), 0, "whoever runs the passes was told");
+
+        store.write_file("/a.md", b"alpha").await.unwrap();
+        store.delete_file("/a.md").await.unwrap();
+        assert_eq!(told.load(std::sync::atomic::Ordering::Relaxed), 1);
+        assert!(!store.take_own_removal_owed(), "`data`'s is noted as a drive's");
     }
 
     /// A handle kept past the person's removal makes no drive and no directory
