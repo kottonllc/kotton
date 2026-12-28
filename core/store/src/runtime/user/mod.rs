@@ -69,6 +69,9 @@ pub struct UserStore {
     /// Told that removal of a deleted file's bytes may be owed
     /// ([`UserStore::on_removal_owed`]).
     removal_owed: std::sync::OnceLock<RemovalOwed>,
+    /// Whether removal may be owed in a drive of this device's own
+    /// ([`UserStore::take_own_removal_owed`]).
+    own_removal_owed: Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// What whoever runs a store's passes is told of: the person whose tree a
@@ -89,10 +92,11 @@ impl UserStore {
             pack_slot: crate::fetch::PackSlot::default(),
             own_drives: own_drives::none_opened(),
             removal_owed: std::sync::OnceLock::new(),
+            own_removal_owed: Arc::default(),
         }
     }
 
-    /// Have `tell` told after each delete here that removal may be owed
+    /// Have `tell` told after each delete in the tree in `data` that removal may be owed
     /// (`SealedObjectAccess::remove_owed`), so it is done promptly and not at
     /// the next pass. Told by the store, not by each door that deletes. Once: a
     /// second call is ignored.
@@ -100,7 +104,21 @@ impl UserStore {
         let _ = self.removal_owed.set(tell);
     }
 
-    /// Say that removal may be owed. Said after a delete that failed too: it
+    /// What notes that removal may be owed in a drive of this device's own. It
+    /// wakes nobody: a wake ends in a sync pass, and such a drive is in none.
+    pub(crate) fn own_removal_signal(&self) -> RemovalOwed {
+        let owed = Arc::clone(&self.own_removal_owed);
+        Arc::new(move |_| owed.store(true, std::sync::atomic::Ordering::Release))
+    }
+
+    /// Whether removal may be owed in a drive of this device's own since this
+    /// was last asked: whoever runs the upkeep asks each time it comes round,
+    /// and answers with [`UserStore::let_go_in_own_drives`].
+    pub fn take_own_removal_owed(&self) -> bool {
+        self.own_removal_owed.swap(false, std::sync::atomic::Ordering::AcqRel)
+    }
+
+    /// Say that removal may be owed in the tree in `data`. Said after a delete that failed too: it
     /// can have committed.
     pub(crate) fn removal_owed(&self) {
         if let Some(tell) = self.removal_owed.get() {

@@ -15,6 +15,8 @@
 //!   └─► HKDF(info="kotton:history-log:v1")      → history-log segment key
 //! CEK [32 random bytes]
 //!   ├─► HKDF(info="kotton:pack:v1")             → pack-sealing key
+//!   ├─► HKDF(info="kotton/own-drive/v1\0<id>")  → a device's own drive's content key
+//!   │                                              (and from the path-blinding key, its own)
 //!   ├─► HKDF(info="kotton:session:<id>:v1")     → session keys
 //!   └─► HKDF(info="kotton:cek-domain-id:v1")    → key-domain identifier
 //! ```
@@ -202,6 +204,27 @@ pub fn derive_cek_recovery_kek(seed32: &[u8; 32]) -> [u8; 32] {
 /// every pack. A migration must introduce a `v2` label and rewrite each pack.
 pub fn derive_pack_key(cek: &[u8; 32]) -> [u8; 32] {
     hkdf_expand(cek, kdf_labels::PACK.as_bytes())
+}
+
+/// Derive one of the two keys of **a drive of a device's own** from the
+/// person's key of the same kind: its content key from the CEK, its
+/// path-blinding key from the person's.
+///
+/// ```text
+/// CEK           → HKDF-SHA256(info="kotton/own-drive/v1\0<drive_id>") → the drive's CEK
+/// path-blinding → HKDF-SHA256(info="kotton/own-drive/v1\0<drive_id>") → its path-blinding key
+/// ```
+///
+/// Both, because a packed store is sealed under a key made from the content key
+/// alone ([`derive_pack_key`]): a path-blinding key of its own would bind a
+/// drive's loose files to its id and leave its packs opening as any drive's.
+///
+/// Deterministic, so it is made again at each unlock and never stored.
+///
+/// **Stability contract:** the info label is fixed forever
+/// ([`kdf_labels::own_drive`]).
+pub fn derive_own_drive_key(key: &[u8; 32], drive_id: &str) -> [u8; 32] {
+    hkdf_expand(key, kdf_labels::own_drive(drive_id).as_bytes())
 }
 
 /// Derive the 32-byte **ephemeral session key** from the CEK and a session id
@@ -493,6 +516,19 @@ mod tests {
         );
         assert_eq!(k_pack, derive_pack_key(&cek), "K_pack must be deterministic");
         assert_ne!(derive_pack_key(&[0x43u8; 32]), k_pack);
+    }
+
+    /// A key of a device's own drive is the drive's alone: not the person's, not
+    /// another drive's, and the content and path keys of one drive differ.
+    #[test]
+    fn an_own_drives_keys_are_its_own() {
+        let cek = [0x42u8; 32];
+        let path_key = crate::path_blind::derive_path_blind_key(&cek);
+        let a = derive_own_drive_key(&cek, "a");
+        assert_eq!(a, hkdf_expand(&cek, b"kotton/own-drive/v1\0a"), "the label is fixed forever");
+        for other in [cek, derive_own_drive_key(&cek, "b"), derive_own_drive_key(&path_key, "a"), derive_pack_key(&cek)] {
+            assert_ne!(a, other);
+        }
     }
 
     // ── Golden test vector ────────────────────────────────────────────────────

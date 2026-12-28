@@ -1569,3 +1569,91 @@ async fn an_on_demand_device_keeps_what_a_refused_pass_did_not_send_and_it_reach
     synced(&mut client_a, "A").await;
     assert_eq!(client_a.read_file(USER, "big-during.bin").await.expect("read on A"), body);
 }
+
+/// Every file under `at`, by its name and its bytes.
+fn files_under(at: &std::path::Path) -> Vec<(String, Vec<u8>)> {
+    let (mut files, mut pending) = (Vec::new(), vec![at.to_path_buf()]);
+    while let Some(dir) = pending.pop() {
+        for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                pending.push(path);
+            } else if let Ok(held) = std::fs::read(&path) {
+                files.push((entry.file_name().to_string_lossy().into_owned(), held));
+            }
+        }
+    }
+    files
+}
+
+/// **Nothing of a device's own drive leaves the device** (RFC 0002; kotton #1199). A makes a
+/// drive of its own before it enrols a storage, and writes in it before and after; A and B
+/// sync, and C joins after and syncs. The storage keeps the trees it kept and no object of the
+/// drive's, B and C hold none either, and a file written beside it in the person's tree
+/// reaches all three, so the passes are shown to carry.
+///
+/// The drive is made through A's own store: no verb of the daemon makes one yet (kotton #1200).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn nothing_of_a_devices_own_drive_reaches_the_storage_or_another_device() {
+    init_crypto();
+    let vault = spawn_vault("vault").await;
+    let a = spawn_device("device A").await;
+    let mut client_a = connect_when_ready(&a.ipc, "client A").await;
+    client_a.create_user(USER, crate::common::TEST_PASSPHRASE).await.expect("create_user on A");
+    let theirs = |device: &RunningDevice| device.daemon.runtime().base_dir().join("users").join(USER);
+    let shelves = kotton_store::LocalShelves(kotton_fs::OsFilesystem);
+    let desk = {
+        let store = a.daemon.users().get(USER).expect("alice is resident");
+        let desk = store.make_own_drive("Desk", &shelves).expect("a drive of A's own");
+        store.own_drive(&desk.id).expect("open").write_file("/own-before.txt", b"before the enrol").await.expect("write");
+        desk.id
+    };
+
+    let (client_a, first) = enrol_vault_from(client_a, "device-a", &vault, USER, "vault").await;
+    let b = spawn_device("device B").await;
+    let client_b = connect_when_ready(&b.ipc, "client B").await;
+    let (mut client_a, mut client_b, _node_b) =
+        enroll_streamed_as(client_a, client_b, USER, "device-a", "device-b", Posture::Full).await;
+    let tree = personal_tree(&a, &first.pubkey_hex).await;
+    let trees = trees_at(&vault);
+    {
+        let store = a.daemon.users().get(USER).expect("alice is resident");
+        let own = store.own_drive(&desk).expect("still open");
+        // Packed, as its upkeep leaves it, and loose beside that.
+        store.maintain_own_drives(0).await;
+        own.write_file("/own-after.txt", b"after the enrol").await.expect("write");
+    }
+    client_a.write_file(USER, "shared.txt", b"in the person's tree").await.expect("write on A");
+    synced(&mut client_a, "A").await;
+    synced(&mut client_b, "B").await;
+    let c = spawn_device("device C").await;
+    let client_c = connect_when_ready(&c.ipc, "client C").await;
+    let (mut client_a, mut client_c, _node_c) =
+        enroll_streamed_as(client_a, client_c, USER, "device-a", "device-c", Posture::Full).await;
+    synced(&mut client_c, "C").await;
+    synced(&mut client_a, "A").await;
+
+    let kept = files_under(&theirs(&a).join("drives"));
+    assert!(kept.iter().any(|(name, _)| name.starts_with("c-")) && kept.len() > 3, "the drive is not both packed and loose: {}", kept.len());
+    assert_eq!(trees_at(&vault), trees, "the storage was given a tree");
+    assert!(!sealed_in(&vault, &tree).await.is_empty(), "the storage's tree holds nothing to look through");
+    for (who, at) in [("the storage", vault.base_path.clone()), ("B", theirs(&b)), ("C", theirs(&c))] {
+        let held = files_under(&at);
+        assert!(!held.is_empty(), "{who} holds nothing to look through");
+        for (name, bytes) in &held {
+            assert!(!kept.iter().any(|(_, own)| own == bytes), "{who} holds {name}, a file of A's own drive");
+        }
+    }
+    for (who, device, client) in [("B", &b, &mut client_b), ("C", &c, &mut client_c)] {
+        assert_eq!(client.read_file(USER, "shared.txt").await.expect("the shared file"), b"in the person's tree");
+        for name in ["own-before.txt", "own-after.txt"] {
+            assert!(client.read_file(USER, name).await.is_err(), "{who} reads {name}");
+        }
+        let store = device.daemon.users().get(USER).expect("alice is resident");
+        assert!(store.own_drives().expect("read").is_empty(), "{who} is told of A's own drive");
+    }
+    let store = a.daemon.users().get(USER).expect("alice is resident");
+    let own = store.own_drive(&desk).expect("open");
+    assert_eq!(own.read_file("/own-before.txt").await.expect("read"), b"before the enrol");
+    assert_eq!(own.read_file("/own-after.txt").await.expect("read"), b"after the enrol");
+}
