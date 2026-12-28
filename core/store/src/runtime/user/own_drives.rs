@@ -19,6 +19,15 @@
 //! when it was made. The id is a drive's one durable name, so the directory is
 //! named by another random word: whoever lists the directories without the
 //! person's key learns how many there are and no name a drive is known by.
+//!
+//! **What this device's disk says without the key**: how many directories there
+//! are under `drives/`, how many packs and loose objects each holds and their
+//! sizes and times, and the length of the record, which grows with the drives
+//! and their names. The directories' names are random and are not the ids.
+//!
+//! **The shelves must be this device's.** A drive is opened only where they
+//! rest it in its directory here; shelves that rest it elsewhere, as a
+//! bucket's do, are refused before anything is written.
 
 use super::files::PersonTree;
 use super::UserStore;
@@ -110,8 +119,9 @@ impl UserStore {
     /// Open the drives the record names, over the device's own shelves.
     pub(super) fn open_own_drives(&self, shelves: &dyn Shelves) {
         let opened = self.recorded().map(|recorded| {
-            recorded.into_iter().map(|recorded| Open { store: self.open_own(shelves, &recorded.dir), recorded }).collect()
+            recorded.into_iter().map(|recorded| Ok(Open { store: self.open_own(shelves, &recorded.dir)?, recorded })).collect()
         });
+        let opened: Result<Vec<Open>> = opened.and_then(|opened| opened);
         if let Err(why) = &opened {
             // A store with no keys is the locked state every restart begins in.
             if self.sealing_keys().is_some() {
@@ -122,18 +132,23 @@ impl UserStore {
     }
 
     /// The store of the drive that rests in `dir`: the sealed stack `local` is,
-    /// over the shelf `shelves` opens, with no fetch beneath it.
-    fn open_own(&self, shelves: &dyn Shelves, dir: &str) -> Arc<dyn SyncableStore> {
+    /// over the shelf `shelves` opens, with no fetch beneath it. Refused where
+    /// that shelf does not rest in `dir` on this device.
+    fn open_own(&self, shelves: &dyn Shelves, dir: &str) -> Result<Arc<dyn SyncableStore>> {
         let path = self.base_dir().join(DIR).join(dir);
+        let backing = shelves.backing(self.user_id(), dir, &path);
+        if backing != crate::shelf::dir_backing(&path) {
+            return Err(anyhow!("a drive of this device's own is kept on this device, and this node keeps its files elsewhere"));
+        }
         let keys = self.sealing_keys();
-        crate::stack::build_sealed_store(
+        Ok(crate::stack::build_sealed_store(
             crate::stack::ArcStore(shelves.open(self.user_id(), dir, &path)),
-            &shelves.backing(self.user_id(), dir, &path),
+            &backing,
             keys.map(|k| *k.cek),
             keys.map(|k| *k.path_key),
             self.ctx.log_identity(),
             kotton_wire::remote::KeyFormat::Blinded,
-        )
+        ))
     }
 
     fn own_drives_key(&self) -> Result<&[u8; 32]> {
@@ -180,6 +195,7 @@ impl UserStore {
         let mut drives = self.recorded()?;
         let made = u64::try_from(kotton_common::time::now_secs()).unwrap_or(0);
         let new = Recorded { id: new_root_id(), name, dir: new_root_id(), made };
+        let store = self.open_own(shelves, &new.dir)?;
         let path = self.base_dir().join(DIR).join(&new.dir);
         kotton_common::fs::create_dir_all_owner_only(&path).with_context(|| format!("making {path:?}"))?;
         drives.push(new.clone());
@@ -188,7 +204,7 @@ impl UserStore {
             let _ = std::fs::remove_dir(&path);
             return Err(e);
         }
-        let opened = Open { store: self.open_own(shelves, &new.dir), recorded: new };
+        let opened = Open { store, recorded: new };
         let said = opened.said();
         open.push(opened);
         Ok(said)
@@ -639,6 +655,39 @@ mod tests {
         assert!(again.own_drives().unwrap_err().to_string().contains("does not open"));
         assert!(again.make_own_drive("Shed", &SHELVES).is_err());
         assert_eq!(std::fs::read(&record).unwrap(), bytes);
+        assert_eq!(again.read_file("/a.md").await.unwrap(), b"alpha");
+    }
+
+    /// Shelves that rest each mount under a prefix of its own and pass over the
+    /// path, as a bucket's do. Opening one is a failure of the case.
+    struct Elsewhere;
+
+    impl Shelves for Elsewhere {
+        fn open(&self, _: &str, mount: &str, _: &Path) -> Arc<dyn SyncableStore> {
+            assert_eq!(mount, "local", "a drive of the device's own was opened elsewhere");
+            Arc::new(crate::MemoryObjectStorage::new())
+        }
+        fn backing(&self, user_id: &str, mount: &str, _: &Path) -> kotton_sys::store::Backing {
+            kotton_sys::store::Backing::new(format!("bucket:{user_id}/{mount}"))
+        }
+    }
+
+    /// **It rests on this device whatever shelves the node has**: with shelves
+    /// that rest a mount elsewhere none is made, nothing is written for one, and
+    /// one made before is not opened, while `data` opens as it does.
+    #[tokio::test]
+    async fn an_own_drive_is_refused_on_shelves_that_rest_elsewhere() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = made(temp.path());
+        let before = everything(temp.path());
+        let refused = store.make_own_drive("Desk", &Elsewhere).unwrap_err().to_string();
+        assert!(refused.contains("kept on this device"), "{refused}");
+        assert!(everything(temp.path()) == before && store.own_drives().unwrap().is_empty());
+
+        store.make_own_drive("Desk", &SHELVES).unwrap();
+        let again = UserStore::load("alice", "did:key:zAlice", temp.path().to_path_buf(), keys(), &Elsewhere).await.unwrap();
+        assert!(again.own_drives().unwrap_err().to_string().contains("kept on this device"));
+        again.write_file("/a.md", b"alpha").await.unwrap();
         assert_eq!(again.read_file("/a.md").await.unwrap(), b"alpha");
     }
 

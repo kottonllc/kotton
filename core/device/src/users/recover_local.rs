@@ -130,6 +130,11 @@ async fn section(
         .into_iter()
         .find(|u| u.user_id == user_id)
         .map(|u| u.did);
+    // A folder this version does not open is said to be so in the store's own words, and
+    // nothing in it is written: no key history, no copy and no key.
+    if record.is_some() {
+        kotton_store::runtime::load_config_to_open(&base.join("users").join(user_id))?;
+    }
 
     // What attempts are limited to here, read again, and the passphrase held to its bar
     // before anything is written: a hardware binding is changed under the person's lock.
@@ -475,6 +480,36 @@ mod tests {
         assert!(!cold.base_dir().join("users").join("alice").exists(), "her directory is left: {said}");
         assert!(holds_nothing_of(&cold, "alice"), "the device holds something of her");
         assert!(said.ends_with("nothing of 'alice' is left on this device"), "{said}");
+    }
+
+    /// **A recovery onto a folder an earlier version made changes nothing** and answers the
+    /// store's words alone: alice's folder and the device's registry are byte for byte as
+    /// they were, with words that would have recovered her, whether the device holds her key
+    /// log or is handed one.
+    #[tokio::test]
+    async fn a_recovery_onto_an_earlier_versions_folder_changes_nothing() {
+        let temp = tempfile::tempdir().unwrap();
+        let (rt, phrase) = a_device_that_kept_its_sealed_copy(&temp).await;
+        let pool = agent_db().await;
+        let (theirs, registry) = (temp.path().join("users/alice"), temp.path().join("system/users.json"));
+        let marked = std::fs::read_to_string(theirs.join("config.toml")).unwrap();
+        assert!(marked.contains("layout = 2\n"), "the premise: {marked}");
+        std::fs::write(theirs.join("config.toml"), marked.replacen("layout = 2\n", "", 1)).unwrap();
+        let log = kel_store::load_chain(rt.base_dir(), "alice").unwrap();
+        let copy = read_recovery_bundle_raw(rt.base_dir(), "alice").unwrap().unwrap();
+
+        for handed in [false, true] {
+            let mut fetched = fetch(&rt, &pool, "alice", &phrase, NEW_PASSPHRASE, &line_of(key(9), ADDR)).await.unwrap();
+            if handed {
+                fetched.material = Some((log.clone(), Some(zeroize::Zeroizing::new(copy.clone()))));
+                fetched.beside_a_held_log = true;
+            }
+            let before = (every_file(&theirs), std::fs::read(&registry).unwrap());
+            let refused = install(&rt, &NobodyResident, &NoSessions, &NoClaims, &pool, fetched).await;
+            let refused = refused.err().expect("a recovery onto a folder without the mark was installed");
+            assert_eq!(format!("{refused:#}"), kotton_store::runtime::EarlierLayout.to_string());
+            assert!((every_file(&theirs), std::fs::read(&registry).unwrap()) == before, "the recovery changed her folder");
+        }
     }
 
     /// The copy sealed under the old passphrase made a directory with a file in it, so its

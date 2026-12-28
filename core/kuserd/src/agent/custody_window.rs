@@ -2098,7 +2098,7 @@ mod tests {
 
         /// **A person whose folder an earlier version made is told so at the unlock**, in the
         /// words the store refuses it with and no others, with no session kept and their
-        /// `config.toml` as it was.
+        /// folder byte for byte as it was.
         #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
         async fn an_unlock_of_an_earlier_versions_folder_is_refused_in_the_stores_words() {
             use super::repair::{alice_created, booted, sessions_of_alice, unlock, Beneath};
@@ -2109,6 +2109,21 @@ mod tests {
             let earlier = std::fs::read_to_string(&config).unwrap().replacen("layout = 2\n", "", 1);
             assert!(!earlier.contains("layout"), "the premise: her folder has no mark");
             std::fs::write(&config, &earlier).unwrap();
+            let held = || {
+                let mut files = std::collections::BTreeMap::new();
+                let mut walk = vec![temp.path().join("users/alice")];
+                while let Some(at) = walk.pop() {
+                    for path in std::fs::read_dir(&at).unwrap().map(|entry| entry.unwrap().path()) {
+                        if path.is_dir() {
+                            walk.push(path);
+                        } else {
+                            files.insert(path.clone(), std::fs::read(&path).unwrap());
+                        }
+                    }
+                }
+                files
+            };
+            let before = held();
 
             let daemon = booted(temp.path(), &beneath).await;
             let ctx = daemon.agent_context();
@@ -2120,7 +2135,9 @@ mod tests {
                 other => panic!("the unlock was not refused: {other:?}"),
             }
             assert_eq!(sessions_of_alice(&ctx), 0);
-            assert_eq!(std::fs::read_to_string(&config).unwrap(), earlier);
+            let after = held();
+            let changed: Vec<_> = after.iter().filter(|(path, bytes)| before.get(*path) != Some(*bytes)).map(|(path, _)| path).collect();
+            assert!(changed.is_empty() && after.len() == before.len(), "her folder changed: {changed:?}");
         }
 
         /// **A lock inside an unlock's rebuild.** Alice's unlock is held inside
