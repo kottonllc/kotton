@@ -1505,7 +1505,7 @@ pub fn enrolled_targets(config: &crate::runtime::UserConfig) -> Vec<Target> {
 /// and not a new root — and so that nothing about the person is recoverable from
 /// it if it ever does escape. It is not the id a target sees; the blinded
 /// per-target id is the wire half's open question.
-fn new_root_id() -> String {
+pub(crate) fn new_root_id() -> String {
     use rand::RngCore as _;
     let mut bytes = [0u8; 16];
     rand::thread_rng().fill_bytes(&mut bytes);

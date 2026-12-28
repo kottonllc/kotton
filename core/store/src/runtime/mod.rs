@@ -26,7 +26,7 @@ pub mod maintenance;
 pub mod private;
 pub mod router;
 
-pub use config::{instantiate_remotes, load_config, save_config, UserConfig};
+pub use config::{instantiate_remotes, load_config, load_config_to_open, save_config, EarlierLayout, UserConfig, LAYOUT};
 pub use keys::UserKeys;
 pub use maintenance::{compact_mount, pack_mount, recover_mount};
 pub use roots::{Carried, Kept, Owner, Residency, Root, RootSet, Target};

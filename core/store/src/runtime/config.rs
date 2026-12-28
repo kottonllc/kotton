@@ -22,9 +22,29 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 
+/// How a person's folder is laid out, as this version makes one and the only
+/// way it opens one: `data/` holds the tree a pass carries, and each drive of
+/// the device's own is a store of its own beside it (`super::user::own_drives`).
+pub const LAYOUT: u32 = 2;
+
+/// Why a folder without [`LAYOUT`]'s mark is not opened, in the words a person
+/// is shown. A door that adds words of its own to an error passes this one on
+/// as it is.
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "This Kotton folder was made by an earlier version, and this version does not open it. \
+     Nothing in it was changed. Open it with the version that made it, or start again with a new folder."
+)]
+pub struct EarlierLayout;
+
 /// User-specific configuration.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UserConfig {
+    /// The folder's layout ([`LAYOUT`]), `0` where the file says none. Written
+    /// by whoever makes a store and by nothing after: a folder without it is
+    /// refused ([`load_config_to_open`]) and never marked.
+    #[serde(default)]
+    pub layout: u32,
     #[serde(default)]
     pub sync_enabled: bool,
     #[serde(default)]
@@ -38,6 +58,7 @@ pub struct UserConfig {
 impl Default for UserConfig {
     fn default() -> Self {
         Self {
+            layout: 0,
             sync_enabled: true,
             auto_accept_devices: false,
             remotes: HashMap::new(),
@@ -73,6 +94,17 @@ pub fn load_config(base_dir: &Path) -> Result<UserConfig> {
     } else {
         Ok(UserConfig::default())
     }
+}
+
+/// [`load_config`], for opening the store it describes: refused with
+/// [`EarlierLayout`] unless it carries this version's mark. Reads and writes
+/// nothing else.
+pub fn load_config_to_open(base_dir: &Path) -> Result<UserConfig> {
+    let config = load_config(base_dir)?;
+    if config.layout != LAYOUT {
+        return Err(EarlierLayout.into());
+    }
+    Ok(config)
 }
 
 /// Save user configuration to disk.

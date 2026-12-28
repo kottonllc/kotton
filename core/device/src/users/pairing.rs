@@ -264,6 +264,22 @@ pub async fn finalize_joined_node(
             kotton_wire::note::quoted(user_id)
         )));
     }
+    // A person this device records already, whose folder this version does not open: the join
+    // would keep keys in it and then be unable to open it. Refused in the store's own words,
+    // with nothing in it written.
+    let held_here = crate::registry::load_users(&runtime.base_dir().join("system"))
+        .map_err(|e| io::Error::other(format!("read whom this device keeps: {e}")))?
+        .users
+        .iter()
+        .any(|u| u.user_id == user_id);
+    if held_here {
+        let theirs = runtime.base_dir().join("users").join(user_id);
+        if let Err(e) = kotton_store::runtime::load_config_to_open(&theirs) {
+            tracing::warn!(user_id, "refused a join onto a folder this version does not open: {e:#}");
+            // `not_joined` ends the sentence.
+            return Ok(not_joined(e.to_string().trim_end_matches('.')));
+        }
+    }
     // What the join was handed, taken out of the payload into memory that is zeroed when it
     // is dropped, and the passphrase's record prepared, before anything is written: where
     // there is nothing to seal under, the join is refused here.
@@ -3274,6 +3290,50 @@ mod handed_drive_tests {
         kotton_identity::provisioning::unlock_with_pin(&runtime, "alice", super::JOIN_PASSPHRASE).await.unwrap();
         let read = kotton_identity::provisioning::read_device_key(&runtime, "alice").unwrap().expect("the key reads");
         assert_eq!(read.key.signing_key().to_bytes(), held.signing_key().to_bytes());
+    }
+
+    /// **A second join onto a folder an earlier version made changes nothing**, and the person
+    /// is told the store's words: alice's folder and the device's registry are byte for byte
+    /// as they were, and nothing beneath custody was written.
+    #[tokio::test]
+    async fn a_second_join_onto_an_earlier_versions_folder_changes_nothing() {
+        let temp = tempfile::tempdir().unwrap();
+        let (_db_dir, db) = machine_db().await;
+        let store = Arc::new(Recording::default());
+        let runtime = over(temp.path(), &store).await;
+        let made = kotton_identity::provisioning::make_device_key();
+        let first = a_join_carrying_keys(&a_node("issuer", 1));
+        join_alice(&runtime, &db, kotton_identity::provisioning::JoinedUnder::Made(&made), &a_passphrase(), first)
+            .await
+            .unwrap();
+        let theirs = temp.path().join("users/alice");
+        let marked = std::fs::read_to_string(theirs.join("config.toml")).unwrap();
+        assert!(marked.contains("layout = 2\n"), "the premise: {marked}");
+        std::fs::write(theirs.join("config.toml"), marked.replacen("layout = 2\n", "", 1)).unwrap();
+        let held = || {
+            let mut files = std::collections::BTreeMap::new();
+            let mut walk = vec![theirs.clone(), temp.path().join("system")];
+            while let Some(at) = walk.pop() {
+                for path in std::fs::read_dir(&at).unwrap().map(|entry| entry.unwrap().path()) {
+                    if path.is_dir() {
+                        walk.push(path);
+                    } else if path.starts_with(&theirs) || path.ends_with("users.json") {
+                        files.insert(path.clone(), std::fs::read(&path).unwrap());
+                    }
+                }
+            }
+            files
+        };
+        let (before, written) = (held(), store.written.lock().unwrap().len());
+        assert!(before.keys().any(|path| path.ends_with("users.json")), "the premise: the registry is held");
+
+        let under = kotton_identity::provisioning::JoinedUnder::Held(&made);
+        let again = join_alice(&runtime, &db, under, &a_passphrase(), a_join_carrying_keys(&a_node("issuer", 1))).await.unwrap();
+        let UserResponse::PairFailed { reason } = again else { panic!("the join completed: {again:?}") };
+        let words = kotton_store::runtime::EarlierLayout.to_string();
+        assert!(reason.starts_with(&format!("This device was not joined: {words} Nothing was kept here")), "{reason}");
+        assert!(held() == before, "the join changed her folder");
+        assert_eq!(store.written.lock().unwrap().len(), written);
     }
 
     /// **A second join keeps the standing lock policy's auto-lock**, and records its passphrase.

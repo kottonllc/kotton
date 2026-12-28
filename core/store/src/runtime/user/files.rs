@@ -9,7 +9,8 @@ use anyhow::{anyhow, Context as _, Result};
 use crate::fs_view::rooted_key;
 use crate::{Fs, StorageKey};
 use kotton_sealed::Sealed;
-use kotton_sys::store::{DeletedFile, PutBack};
+use kotton_sys::store::{DeletedFile, PutBack, SyncableStore};
+use std::sync::Arc;
 
 /// The key prefix a person's own tree lives under in their store.
 ///
@@ -98,26 +99,663 @@ pub struct FileInfo {
     pub modified_at: std::time::SystemTime,
 }
 
-impl UserStore {
-    /// Write a file to a specific storage mount
+/// One drive of a person's as this device holds its tree, and every verb a
+/// person has for a path in it.
+///
+/// Answered by [`UserStore::tree_in_data`], for the tree the `local` mount
+/// carries, and by [`UserStore::own_drive`], for a drive of this device's own.
+/// A verb acts on the one drive it was asked of: what it deletes, puts back or
+/// keeps a version of is in that drive's store and in no other.
+///
+/// Every path resolves beneath [`PERSON_TREE_ROOT`], in an own drive as in
+/// `data`. The daemon's records are reached by none of these.
+pub struct PersonTree<'a> {
+    user: &'a UserStore,
+    /// The store of a drive of this device's own, or `None` for the tree in
+    /// `data`, whose paths the person's mount table routes.
+    own: Option<Arc<dyn SyncableStore>>,
+}
+
+impl<'a> PersonTree<'a> {
+    pub(super) fn own(user: &'a UserStore, store: Arc<dyn SyncableStore>) -> Self {
+        Self { user, own: Some(store) }
+    }
+
+    /// Where `path` lands: in an own drive always that drive's store, since the
+    /// mount table routes paths of the tree in `data` alone.
+    fn door(&self, path: &str) -> super::PersonDoor {
+        match &self.own {
+            Some(store) => super::PersonDoor { storage: store.clone(), addressing: crate::runtime::router::Addressing::Keys },
+            None => self.user.person_door(path),
+        }
+    }
+
+    /// The store this tree is kept in on this device.
+    pub(super) fn store(&self) -> Result<Arc<dyn SyncableStore>> {
+        match &self.own {
+            Some(store) => Ok(Arc::clone(store)),
+            None => self.user.local_mount(),
+        }
+    }
+
+    /// Write a file whole at `path`, over whatever is there.
+    pub async fn write_file(&self, path: &str, data: &[u8]) -> Result<()> {
+        self.door(path).fs().write(path, data).await
+    }
+
+    /// Read a file from a specific storage mount
     ///
     /// # Arguments
-    /// * `mount_name` - Name of the storage mount (e.g., "local", "s3-backup")
-    /// * `path` - File path (e.g., "/documents/note.txt")
-    /// * `data` - File contents as bytes
+    /// * `mount_name` - Name of the storage mount
+    /// * `path` - File path
+    ///
+    /// # Returns
+    /// File contents as bytes
     ///
     /// # Example
     /// ```no_run
     /// # use kotton_store::runtime::user::UserStore;
     /// # async fn example(store: &UserStore) -> anyhow::Result<()> {
-    /// store.write_file("/documents/hello.txt", b"Hello, world!").await?;
+    /// let contents = store.read_file("/documents/hello.txt").await?;
+    /// println!("{}", String::from_utf8_lossy(&contents));
     /// # Ok(())
     /// # }
     /// ```
-    pub async fn write_file(&self, path: &str, data: &[u8]) -> Result<()> {
-        self.person_door(path).fs().write(path, data).await
+    pub async fn read_file(&self, path: &str) -> Result<Vec<u8>> {
+        self.door(path).fs().read(path).await
     }
 
+    /// Read `[offset, offset + length)` of a file, and the file's total size.
+    ///
+    /// What a caller reading a large file in ranges should use. `read_file`
+    /// returns the whole thing, so serving N ranges through it costs N whole
+    /// reads — a quadratic cost, measured on a model larger than the store
+    /// would seal. Where the
+    /// store keeps a file as packed chunks this reads only the chunks the range
+    /// touches; where it does not, it is exactly `read_file` plus a slice,
+    /// which is what a single-envelope object permits.
+    pub async fn read_file_range(
+        &self,
+        path: &str,
+        offset: u64,
+        length: u64,
+    ) -> Result<(Vec<u8>, u64)> {
+        self.door(path).fs().read_range(path, offset, length).await
+    }
+
+    /// The size of the file a ranged read of `path` opens whole, or `None` where the read opens
+    /// only the pieces its range touches, as it does of a packed file. It opens nothing. An
+    /// error on a mount that is not a sealed store of this device's own, which cannot say.
+    pub async fn opened_whole(&self, path: &str) -> Result<Option<u64>> {
+        let door = self.door(path);
+        let key = door.fs().key(path);
+        door.storage()
+            .opened_whole(std::path::Path::new(&key))
+            .await
+            .map_err(|e| anyhow!("Failed to look up '{path}': {e}"))
+    }
+
+    /// Begin writing a file as a stream, or `None` from a store that can only
+    /// take an object whole.
+    ///
+    /// `write_file` takes a `&[u8]`, so the largest file it can accept is
+    /// bounded by what the caller can hold in memory — the ceiling that stood
+    /// between a person and a model of their own. A sink takes the bytes as
+    /// they arrive and seals them as they land.
+    ///
+    /// **Nothing appears at `path` until the sink commits.** That is what lets
+    /// the caller hash the stream as it feeds it and refuse at the end without
+    /// having published anything, which is where the integrity gate belongs —
+    /// with whoever declared the hash.
+    pub async fn begin_file_write(
+        &self,
+        path: &str,
+    ) -> Result<Option<Box<dyn kotton_sys::store::ObjectSink>>> {
+        self.door(path).fs().begin_write(path).await
+    }
+
+    /// Delete the file at `path` in the person's tree. It is kept for thirty
+    /// days ([`Self::deleted_files`]), where [`Self::put_back`] returns it.
+    ///
+    /// On a mount of the person's other than this device's own store it is
+    /// deleted as that mount deletes: a paired device keeps what it deletes by
+    /// its own store.
+    pub async fn delete_file(&self, path: &str) -> Result<()> {
+        let door = self.door(path);
+        let Some(local) = self.keeping(&door) else {
+            return door.fs().delete(path).await;
+        };
+        let key = person_key(path);
+        let deleted = local.delete_kept(&[std::path::Path::new(&key)]).await;
+        self.user.removal_owed();
+        deleted.with_context(|| format!("Failed to delete file '{path}'"))
+    }
+
+    /// Delete the folder at `path` and everything in it, in one step, each
+    /// file kept by its own path as [`Self::delete_file`] keeps one.
+    ///
+    /// `not found`, in those words, where no folder is: the root, which is not
+    /// deleted, and a file, among them. Refused on a paired device's mount,
+    /// whose wire has no verb for a folder.
+    pub async fn delete_dir(&self, path: &str) -> Result<()> {
+        let door = self.door(path);
+        if door.addressing() == crate::runtime::router::Addressing::Names {
+            return Err(anyhow!("'{path}' is on a paired device's mount, which cannot delete a folder yet"));
+        }
+        let root = kotton_schemas::to_object_key(path).is_empty();
+        if root || self.path_kind(path).await? != Some(PathKind::Dir) {
+            return Err(anyhow!("not found"));
+        }
+        let dir = person_key(path);
+        let beneath = format!("{dir}/");
+        let mut keys = Vec::new();
+        let mut open = vec![dir];
+        while let Some(dir) = open.pop() {
+            let listed = door
+                .storage()
+                .list(std::path::Path::new(&dir))
+                .await
+                .map_err(|e| anyhow!("Failed to list '{path}': {e}"))?;
+            for found in listed.into_iter().filter(|m| m.key.starts_with(&beneath) && m.key != dir) {
+                if found.is_dir {
+                    open.push(found.key);
+                } else {
+                    keys.push(found.key);
+                }
+            }
+        }
+        let keys: Vec<&std::path::Path> = keys.iter().map(std::path::Path::new).collect();
+        let deleted = match self.keeping(&door) {
+            Some(local) => {
+                let deleted = local.delete_kept(&keys).await;
+                self.user.removal_owed();
+                deleted
+            }
+            None => {
+                for key in keys {
+                    door.storage().delete(key).await.with_context(|| format!("Failed to delete folder '{path}'"))?;
+                }
+                Ok(())
+            }
+        };
+        deleted.with_context(|| format!("Failed to delete folder '{path}'"))
+    }
+
+    /// Write `data` at `path`, and keep the file it replaces as
+    /// [`Self::delete_file`] keeps one, in one step.
+    pub async fn replace_file(&self, path: &str, data: &[u8]) -> Result<()> {
+        let door = self.door(path);
+        let Some(local) = self.keeping(&door) else {
+            return door.fs().write(path, data).await;
+        };
+        let replaced = local.replace_kept(std::path::Path::new(&person_key(path)), data).await;
+        self.user.removal_owed();
+        replaced.with_context(|| format!("Failed to replace file '{path}'"))
+    }
+
+    /// Write `data` at `path` only where nothing is, in one step. `false`, with
+    /// nothing written, where something is. Refused on a mount that is not this
+    /// device's own store, which has no such step.
+    pub async fn write_new_file(&self, path: &str, data: &[u8]) -> Result<bool> {
+        use kotton_sys::store::ObjectStorageError::AlreadyExists;
+        let local = self.on_its_own_store(path)?;
+        match local.put_new(std::path::Path::new(&person_key(path)), data).await {
+            Ok(()) => Ok(true),
+            Err(AlreadyExists(_)) => Ok(false),
+            Err(e) => Err(e).with_context(|| format!("Failed to write file '{path}'")),
+        }
+    }
+
+    /// [`Self::begin_file_write`] for a file that is committed only where
+    /// nothing is (`ObjectSink::commit_new`), or only over the content its
+    /// writer expects there (`ObjectSink::commit_over`), which it names by
+    /// [`Self::content_id`]. What it replaces and keeps is kept as
+    /// [`Self::replace_file`] keeps one. Refused where
+    /// [`Self::write_new_file`] is.
+    pub async fn begin_new_file_write(&self, path: &str) -> Result<Option<Box<dyn kotton_sys::store::ObjectSink>>> {
+        self.on_its_own_store(path)?;
+        let sink = self.begin_file_write(path).await?;
+        let (tell, user_id) = (self.user.removal_owed.get().cloned(), self.user.user_id().to_owned());
+        Ok(sink.map(|sink| Box::new(TellsWhatIsOwed { sink, tell, user_id }) as _))
+    }
+
+    /// The content id of the file at `path`, or `None` where no file is
+    /// (`SealedObjectAccess::content_id`). Refused where
+    /// [`Self::write_new_file`] is.
+    pub async fn content_id(&self, path: &str) -> Result<Option<String>> {
+        let id = self.on_its_own_store(path)?.content_id(std::path::Path::new(&person_key(path))).await;
+        id.with_context(|| format!("Failed to look up '{path}'"))
+    }
+
+    /// This device's own store, where `path` is on it.
+    fn on_its_own_store(&self, path: &str) -> Result<Arc<dyn SyncableStore>> {
+        self.keeping(&self.door(path)).ok_or_else(|| {
+            anyhow!("'{path}' is not on this device's own store, and a write that looks at what is there first is made only there")
+        })
+    }
+
+    /// The files deleted from the person's tree and still kept, newest first,
+    /// each by its path in the tree (without the leading `/`).
+    pub async fn deleted_files(&self) -> Result<Vec<DeletedFile>> {
+        let local = self.store()?;
+        let base = format!("{PERSON_TREE_ROOT}/");
+        Ok(local
+            .deleted()
+            .await
+            .map_err(|e| anyhow!("{e}"))?
+            .into_iter()
+            .filter_map(|file| {
+                let path = file.path.strip_prefix(base.as_str())?.to_string();
+                Some(DeletedFile { path, ..file })
+            })
+            .collect())
+    }
+
+    /// Put deleted files back, in one step, each by its id and at its place, or,
+    /// where a path is given with it, at that path in the same folder. Returns
+    /// the ids of those left as they were: one whose place is taken, and one no
+    /// longer kept.
+    pub async fn put_back(&self, back: &[(String, Option<String>)]) -> Result<Vec<String>> {
+        let back: Vec<PutBack> = back
+            .iter()
+            .map(|(id, to)| PutBack { id: id.clone(), to: to.as_deref().map(|to| person_key(to).into()) })
+            .collect();
+        self.store()?.put_back(&back).await.map_err(|e| anyhow!("{e}"))
+    }
+
+    /// Delete deleted files for good, now, each by its id. None can be put
+    /// back, on any device of the person's once it syncs, and their bytes are
+    /// owed removal from this one, which whoever runs its passes is told
+    /// ([`UserStore::on_removal_owed`]). An id no longer kept is passed over.
+    pub async fn delete_now(&self, ids: &[String]) -> Result<()> {
+        let deleted = self.store()?.delete_for_good(ids).await;
+        self.user.removal_owed();
+        deleted.map_err(|e| anyhow!("{e}"))
+    }
+
+    /// The store that keeps what is deleted through `door`: this tree's own,
+    /// where the door is on it. What another mount keeps, nothing here lists.
+    fn keeping(&self, door: &super::PersonDoor) -> Option<Arc<dyn SyncableStore>> {
+        self.store()
+            .ok()
+            .filter(|own| std::ptr::addr_eq(Arc::as_ptr(own), std::ptr::from_ref(door.storage())))
+    }
+
+    /// List all files in a directory (prefix) on a specific storage mount
+    ///
+    /// # Arguments
+    /// * `mount_name` - Name of the storage mount
+    /// * `prefix` - Directory path prefix (e.g., "/documents/")
+    ///
+    /// # Returns
+    /// List of object keys matching the prefix
+    pub async fn list_files(&self, prefix: &str) -> Result<Vec<String>> {
+        self.door(prefix).fs().list(prefix).await
+    }
+
+    /// The immediate children of `dir` — the shape a file browser draws, and
+    /// what an app's `files.list-entries` is answered from.
+    ///
+    /// **Folded from the store's own listing**, which reports files at every
+    /// depth under a prefix (the blinded layer walks leaves; the pack layer
+    /// adds what its manifest holds): a file one level down is a child, and
+    /// anything deeper names the directory it lies in. A folder the person
+    /// made is kept as its own entry beneath it ([`crate::fs_view::FOLDER_ENTRY`]),
+    /// which folds the same way — so the folder is listed in its parent while
+    /// it is empty, and its own entry is never listed as a child of it.
+    ///
+    /// **The cost is the listing's, not this fold's.** A packed file is listed
+    /// from the sealed manifest; a loose one is opened to read the path it
+    /// carries, because its stored key is blinded and names nothing.
+    /// The measurement is a test below.
+    ///
+    /// A backend that lists one level and reports prefixes as `is_dir` (a
+    /// routed mount on a plain-keyed store) folds the same way.
+    pub async fn list_children(&self, dir: &str) -> Result<Vec<DirChild>> {
+        Ok(self.fold_children(dir).await?.0)
+    }
+
+    /// [`Self::list_children`], and whether `dir` holds the entry a folder the
+    /// person made is kept at — which is not a child, but is what makes an
+    /// empty folder a directory rather than nothing.
+    async fn fold_children(&self, dir: &str) -> Result<(Vec<DirChild>, bool)> {
+        let door = self.door(dir);
+        let key = door.fs().key(dir);
+        let listed = door
+            .storage()
+            .list(std::path::Path::new(&key))
+            .await
+            .map_err(|e| not_listed(dir, e))?;
+        // Never empty where the store holds keys: the person's own root is
+        // `PERSON_TREE_ROOT`, so every row this folds lies beneath it and
+        // nothing of the daemon's does. Through a naming door (a peer) the far
+        // side answers in the person's own paths, and the root's rows begin at
+        // the top.
+        let mut children = kotton_sys::store::children_of(&key, listed);
+        let made = children.remove(crate::fs_view::FOLDER_ENTRY).is_some();
+        Ok((children.into_values().map(DirChild::from).collect(), made))
+    }
+
+    /// The first `limit` children of `dir` whose names come after `after`, in the order of the
+    /// bytes of their names: a page of [`Self::list_children`].
+    ///
+    /// In the store on this device a page costs what it asks for of what is packed, and is
+    /// refused where more than [`LOOSE_IN_A_PAGE`](crate::packed::LOOSE_IN_A_PAGE) beneath
+    /// `dir` is not packed yet. A mount that is another kind of store refuses, and lists nothing.
+    pub async fn list_children_page(&self, dir: &str, after: Option<&str>, limit: usize) -> Result<Vec<DirChild>> {
+        let door = self.door(dir);
+        let key = door.fs().key(dir);
+        // One more than was asked for, since the folder's own entry may be among them.
+        let mut page = door
+            .storage()
+            .list_page(std::path::Path::new(&key), after, limit.saturating_add(1))
+            .await
+            .map_err(|e| not_listed(dir, e))?;
+        page.retain(|child| child.key != crate::fs_view::FOLDER_ENTRY);
+        page.truncate(limit);
+        Ok(page.into_iter().map(DirChild::from).collect())
+    }
+
+    /// Whether `path` names a file, a directory, or nothing in this person's
+    /// tree. The root is always a directory, empty or not.
+    pub async fn path_kind(&self, path: &str) -> Result<Option<PathKind>> {
+        if kotton_schemas::to_object_key(path).is_empty() {
+            return Ok(Some(PathKind::Dir));
+        }
+        let door = self.door(path);
+        let key = door.fs().key(path);
+        // `metadata` rather than `exists`: a filesystem shelf answers for the
+        // directory a loose object's blinded key lies in, too, and that is not
+        // a file.
+        match door.storage().metadata(std::path::Path::new(&key)).await {
+            Ok(meta) if !meta.is_dir => return Ok(Some(PathKind::File)),
+            Ok(_) | Err(kotton_sys::store::ObjectStorageError::NotFound(_)) => {}
+            Err(e) => return Err(anyhow!("Failed to look up '{path}': {e}")),
+        }
+        let (children, made) = self.fold_children(path).await?;
+        Ok((made || !children.is_empty()).then_some(PathKind::Dir))
+    }
+
+    /// The size of the file at `path` and the second it was last written, where the store records
+    /// it. Packing the file changes neither.
+    pub async fn file_stamp(&self, path: &str) -> Result<(u64, Option<u64>)> {
+        let door = self.door(path);
+        let key = door.fs().key(path);
+        let meta = door.storage().metadata(std::path::Path::new(&key)).await;
+        meta.map(|meta| (meta.size, meta.modified)).map_err(|e| anyhow!("Failed to look up '{path}': {e}"))
+    }
+
+    /// Make an empty folder at `path` in this person's tree.
+    ///
+    /// **A folder is an object here, not a side effect of a file.** It is kept
+    /// at the folder's own entry ([`crate::fs_view::FOLDER_ENTRY`]), sealed,
+    /// blinded and packable like any file, so it is listed while it is empty,
+    /// syncs to the person's other devices, and outlives the last file taken
+    /// out of it. Missing parents appear with it, as they do for a file.
+    ///
+    /// `already exists`, in those words, when anything is at `path` — a file,
+    /// or a folder, made or implied by what is in it. A person who asked for a
+    /// new folder and was told it was made should find a new, empty folder.
+    ///
+    /// **Through a paired device, refused.** A naming door is handed the
+    /// person's path and canonicalises it again on the far side, where the
+    /// folder's entry would collapse onto the folder's own name and land as an
+    /// empty *file*. The peer wire has no verb for a folder, so a folder cannot
+    /// be made on a paired device's mount.
+    pub async fn create_dir(&self, path: &str) -> Result<()> {
+        if self.path_kind(path).await?.is_some() {
+            return Err(anyhow!("already exists"));
+        }
+        let door = self.door(path);
+        if door.addressing() == crate::runtime::router::Addressing::Names {
+            return Err(anyhow!(
+                "'{path}' is on a paired device's mount, which cannot make an empty folder yet"
+            ));
+        }
+        let key = crate::fs_view::folder_key(&door.fs().key(path));
+        door.storage()
+            .put(std::path::Path::new(&key), &[])
+            .await
+            .map_err(|e| anyhow!("Failed to make folder '{path}': {e}"))
+    }
+
+    /// The conflicts retained in this person's tree, each by
+    /// its path in the tree (without the leading `/`, as the store's own
+    /// listing spells it) and the versions kept for it.
+    ///
+    /// **The person's tree only.** A retained version of one of the daemon's
+    /// own records is not a file of theirs and has no path in their tree to be
+    /// named by; it is not listed here, and `resolve_file_conflict` could not
+    /// reach it if it were.
+    pub async fn file_conflicts(&self) -> Result<Vec<(String, Vec<String>)>> {
+        let local = self.store()?;
+        let base = format!("{PERSON_TREE_ROOT}/");
+        Ok(local
+            .retained_conflicts()
+            .await
+            .map_err(|e| anyhow!("{e}"))?
+            .into_iter()
+            .filter_map(|(key, versions)| {
+                key.strip_prefix(base.as_str())
+                    .map(|path| (path.to_string(), versions))
+            })
+            .collect())
+    }
+
+    /// Settle the conflict on `path` in the person's tree, releasing what was
+    /// retained for it; `keep` promotes a retained version.
+    pub async fn resolve_file_conflict(&self, path: &str, keep: Option<&str>) -> Result<()> {
+        let local = self.store()?;
+        local
+            .resolve_conflict(std::path::Path::new(&person_key(path)), keep)
+            .await
+            .map_err(|e| anyhow!("{e}"))
+    }
+
+    /// Erase `path` in the person's tree and its entire history (`purge`).
+    pub async fn purge_file(&self, path: &str) -> Result<()> {
+        let local = self.store()?;
+        local
+            .purge(std::path::Path::new(&person_key(path)))
+            .await
+            .map(|_| ())
+            .map_err(|e| anyhow!("{e}"))
+    }
+
+    /// Turn the **keep versions** switch on `path` in the person's tree on or
+    /// off.
+    ///
+    /// The person-facing door to the mount's `set_keep_versions`, which takes a
+    /// store key: this is where a path the person names becomes one, beneath
+    /// [`PERSON_TREE_ROOT`], so the switch lands on their file and never on a
+    /// key the same spelling would name outside their tree — one of the
+    /// daemon's own records.
+    pub async fn set_file_keep_versions(&self, path: &str, on: bool) -> Result<()> {
+        let local = self.store()?;
+        local
+            .set_keep_versions(std::path::Path::new(&person_key(path)), on)
+            .await
+            .map_err(|e| anyhow!("{e}"))
+    }
+
+    /// Whether `path` in the person's tree keeps its versions. See
+    /// [`Self::set_file_keep_versions`].
+    pub async fn file_keeps_versions(&self, path: &str) -> Result<bool> {
+        let local = self.store()?;
+        local
+            .keeps_versions(std::path::Path::new(&person_key(path)))
+            .await
+            .map_err(|e| anyhow!("{e}"))
+    }
+
+    /// The prior versions of `path` in the person's tree, newest first. See
+    /// [`Self::set_file_keep_versions`].
+    pub async fn file_versions(&self, path: &str) -> Result<Vec<kotton_sys::store::FileVersion>> {
+        let local = self.store()?;
+        local
+            .versions(std::path::Path::new(&person_key(path)))
+            .await
+            .map_err(|e| anyhow!("{e}"))
+    }
+
+    /// Restore a prior version of `path` in the person's tree — a new write of
+    /// its old bytes. See [`Self::set_file_keep_versions`].
+    pub async fn restore_file_version(&self, path: &str, content_id: &str) -> Result<()> {
+        let local = self.store()?;
+        local
+            .restore_version(std::path::Path::new(&person_key(path)), content_id)
+            .await
+            .map_err(|e| anyhow!("{e}"))
+    }
+}
+
+/// The person's verbs on the tree in `data`, by the names they have on a
+/// [`PersonTree`].
+impl UserStore {
+    /// The tree the `local` mount carries, which is synced to where the
+    /// person's things are kept. It is empty on a new identity's device until
+    /// a drive a storage keeps is made or followed there.
+    pub fn tree_in_data(&self) -> PersonTree<'_> {
+        PersonTree { user: self, own: None }
+    }
+
+    /// [`PersonTree::write_file`], of the tree in `data`.
+    pub async fn write_file(&self, path: &str, data: &[u8]) -> Result<()> {
+        self.tree_in_data().write_file(path, data).await
+    }
+
+    /// [`PersonTree::read_file`], of the tree in `data`.
+    pub async fn read_file(&self, path: &str) -> Result<Vec<u8>> {
+        self.tree_in_data().read_file(path).await
+    }
+
+    /// [`PersonTree::read_file_range`], of the tree in `data`.
+    pub async fn read_file_range(&self, path: &str, offset: u64, length: u64) -> Result<(Vec<u8>, u64)> {
+        self.tree_in_data().read_file_range(path, offset, length).await
+    }
+
+    /// [`PersonTree::opened_whole`], of the tree in `data`.
+    pub async fn opened_whole(&self, path: &str) -> Result<Option<u64>> {
+        self.tree_in_data().opened_whole(path).await
+    }
+
+    /// [`PersonTree::begin_file_write`], of the tree in `data`.
+    pub async fn begin_file_write(&self, path: &str) -> Result<Option<Box<dyn kotton_sys::store::ObjectSink>>> {
+        self.tree_in_data().begin_file_write(path).await
+    }
+
+    /// [`PersonTree::delete_file`], of the tree in `data`.
+    pub async fn delete_file(&self, path: &str) -> Result<()> {
+        self.tree_in_data().delete_file(path).await
+    }
+
+    /// [`PersonTree::delete_dir`], of the tree in `data`.
+    pub async fn delete_dir(&self, path: &str) -> Result<()> {
+        self.tree_in_data().delete_dir(path).await
+    }
+
+    /// [`PersonTree::replace_file`], of the tree in `data`.
+    pub async fn replace_file(&self, path: &str, data: &[u8]) -> Result<()> {
+        self.tree_in_data().replace_file(path, data).await
+    }
+
+    /// [`PersonTree::write_new_file`], of the tree in `data`.
+    pub async fn write_new_file(&self, path: &str, data: &[u8]) -> Result<bool> {
+        self.tree_in_data().write_new_file(path, data).await
+    }
+
+    /// [`PersonTree::begin_new_file_write`], of the tree in `data`.
+    pub async fn begin_new_file_write(&self, path: &str) -> Result<Option<Box<dyn kotton_sys::store::ObjectSink>>> {
+        self.tree_in_data().begin_new_file_write(path).await
+    }
+
+    /// [`PersonTree::content_id`], of the tree in `data`.
+    pub async fn content_id(&self, path: &str) -> Result<Option<String>> {
+        self.tree_in_data().content_id(path).await
+    }
+
+    /// [`PersonTree::deleted_files`], of the tree in `data`.
+    pub async fn deleted_files(&self) -> Result<Vec<DeletedFile>> {
+        self.tree_in_data().deleted_files().await
+    }
+
+    /// [`PersonTree::put_back`], of the tree in `data`.
+    pub async fn put_back(&self, back: &[(String, Option<String>)]) -> Result<Vec<String>> {
+        self.tree_in_data().put_back(back).await
+    }
+
+    /// [`PersonTree::delete_now`], of the tree in `data`.
+    pub async fn delete_now(&self, ids: &[String]) -> Result<()> {
+        self.tree_in_data().delete_now(ids).await
+    }
+
+    /// [`PersonTree::list_files`], of the tree in `data`.
+    pub async fn list_files(&self, prefix: &str) -> Result<Vec<String>> {
+        self.tree_in_data().list_files(prefix).await
+    }
+
+    /// [`PersonTree::list_children`], of the tree in `data`.
+    pub async fn list_children(&self, dir: &str) -> Result<Vec<DirChild>> {
+        self.tree_in_data().list_children(dir).await
+    }
+
+    /// [`PersonTree::list_children_page`], of the tree in `data`.
+    pub async fn list_children_page(&self, dir: &str, after: Option<&str>, limit: usize) -> Result<Vec<DirChild>> {
+        self.tree_in_data().list_children_page(dir, after, limit).await
+    }
+
+    /// [`PersonTree::path_kind`], of the tree in `data`.
+    pub async fn path_kind(&self, path: &str) -> Result<Option<PathKind>> {
+        self.tree_in_data().path_kind(path).await
+    }
+
+    /// [`PersonTree::file_stamp`], of the tree in `data`.
+    pub async fn file_stamp(&self, path: &str) -> Result<(u64, Option<u64>)> {
+        self.tree_in_data().file_stamp(path).await
+    }
+
+    /// [`PersonTree::create_dir`], of the tree in `data`.
+    pub async fn create_dir(&self, path: &str) -> Result<()> {
+        self.tree_in_data().create_dir(path).await
+    }
+
+    /// [`PersonTree::file_conflicts`], of the tree in `data`.
+    pub async fn file_conflicts(&self) -> Result<Vec<(String, Vec<String>)>> {
+        self.tree_in_data().file_conflicts().await
+    }
+
+    /// [`PersonTree::resolve_file_conflict`], of the tree in `data`.
+    pub async fn resolve_file_conflict(&self, path: &str, keep: Option<&str>) -> Result<()> {
+        self.tree_in_data().resolve_file_conflict(path, keep).await
+    }
+
+    /// [`PersonTree::purge_file`], of the tree in `data`.
+    pub async fn purge_file(&self, path: &str) -> Result<()> {
+        self.tree_in_data().purge_file(path).await
+    }
+
+    /// [`PersonTree::set_file_keep_versions`], of the tree in `data`.
+    pub async fn set_file_keep_versions(&self, path: &str, on: bool) -> Result<()> {
+        self.tree_in_data().set_file_keep_versions(path, on).await
+    }
+
+    /// [`PersonTree::file_keeps_versions`], of the tree in `data`.
+    pub async fn file_keeps_versions(&self, path: &str) -> Result<bool> {
+        self.tree_in_data().file_keeps_versions(path).await
+    }
+
+    /// [`PersonTree::file_versions`], of the tree in `data`.
+    pub async fn file_versions(&self, path: &str) -> Result<Vec<kotton_sys::store::FileVersion>> {
+        self.tree_in_data().file_versions(path).await
+    }
+
+    /// [`PersonTree::restore_file_version`], of the tree in `data`.
+    pub async fn restore_file_version(&self, path: &str, content_id: &str) -> Result<()> {
+        self.tree_in_data().restore_file_version(path, content_id).await
+    }
+}
+
+impl UserStore {
     /// List a mount in **storage-key space** — the opaque stored keys
     /// replication addresses, not the caller's logical paths.
     ///
@@ -227,243 +865,6 @@ impl UserStore {
         Sealed::new(storage.as_ref(), mount_name).write(&key, blob).await
     }
 
-    /// Read a file from a specific storage mount
-    ///
-    /// # Arguments
-    /// * `mount_name` - Name of the storage mount
-    /// * `path` - File path
-    ///
-    /// # Returns
-    /// File contents as bytes
-    ///
-    /// # Example
-    /// ```no_run
-    /// # use kotton_store::runtime::user::UserStore;
-    /// # async fn example(store: &UserStore) -> anyhow::Result<()> {
-    /// let contents = store.read_file("/documents/hello.txt").await?;
-    /// println!("{}", String::from_utf8_lossy(&contents));
-    /// # Ok(())
-    /// # }
-    /// ```
-    pub async fn read_file(&self, path: &str) -> Result<Vec<u8>> {
-        self.person_door(path).fs().read(path).await
-    }
-
-    /// Read `[offset, offset + length)` of a file, and the file's total size.
-    ///
-    /// What a caller reading a large file in ranges should use. `read_file`
-    /// returns the whole thing, so serving N ranges through it costs N whole
-    /// reads — a quadratic cost, measured on a model larger than the store
-    /// would seal. Where the
-    /// store keeps a file as packed chunks this reads only the chunks the range
-    /// touches; where it does not, it is exactly `read_file` plus a slice,
-    /// which is what a single-envelope object permits.
-    pub async fn read_file_range(
-        &self,
-        path: &str,
-        offset: u64,
-        length: u64,
-    ) -> Result<(Vec<u8>, u64)> {
-        self.person_door(path).fs().read_range(path, offset, length).await
-    }
-
-    /// The size of the file a ranged read of `path` opens whole, or `None` where the read opens
-    /// only the pieces its range touches, as it does of a packed file. It opens nothing. An
-    /// error on a mount that is not a sealed store of this device's own, which cannot say.
-    pub async fn opened_whole(&self, path: &str) -> Result<Option<u64>> {
-        let door = self.person_door(path);
-        let key = door.fs().key(path);
-        door.storage()
-            .opened_whole(std::path::Path::new(&key))
-            .await
-            .map_err(|e| anyhow!("Failed to look up '{path}': {e}"))
-    }
-
-    /// Begin writing a file as a stream, or `None` from a store that can only
-    /// take an object whole.
-    ///
-    /// `write_file` takes a `&[u8]`, so the largest file it can accept is
-    /// bounded by what the caller can hold in memory — the ceiling that stood
-    /// between a person and a model of their own. A sink takes the bytes as
-    /// they arrive and seals them as they land.
-    ///
-    /// **Nothing appears at `path` until the sink commits.** That is what lets
-    /// the caller hash the stream as it feeds it and refuse at the end without
-    /// having published anything, which is where the integrity gate belongs —
-    /// with whoever declared the hash.
-    pub async fn begin_file_write(
-        &self,
-        path: &str,
-    ) -> Result<Option<Box<dyn kotton_sys::store::ObjectSink>>> {
-        self.person_door(path).fs().begin_write(path).await
-    }
-
-    /// Delete the file at `path` in the person's tree. It is kept for thirty
-    /// days ([`Self::deleted_files`]), where [`Self::put_back`] returns it.
-    ///
-    /// On a mount of the person's other than this device's own store it is
-    /// deleted as that mount deletes: a paired device keeps what it deletes by
-    /// its own store.
-    pub async fn delete_file(&self, path: &str) -> Result<()> {
-        let door = self.person_door(path);
-        let Some(local) = self.keeping(&door) else {
-            return door.fs().delete(path).await;
-        };
-        let key = person_key(path);
-        let deleted = local.delete_kept(&[std::path::Path::new(&key)]).await;
-        self.removal_owed();
-        deleted.with_context(|| format!("Failed to delete file '{path}'"))
-    }
-
-    /// Delete the folder at `path` and everything in it, in one step, each
-    /// file kept by its own path as [`Self::delete_file`] keeps one.
-    ///
-    /// `not found`, in those words, where no folder is: the root, which is not
-    /// deleted, and a file, among them. Refused on a paired device's mount,
-    /// whose wire has no verb for a folder.
-    pub async fn delete_dir(&self, path: &str) -> Result<()> {
-        let door = self.person_door(path);
-        if door.addressing() == crate::runtime::router::Addressing::Names {
-            return Err(anyhow!("'{path}' is on a paired device's mount, which cannot delete a folder yet"));
-        }
-        let root = kotton_schemas::to_object_key(path).is_empty();
-        if root || self.path_kind(path).await? != Some(PathKind::Dir) {
-            return Err(anyhow!("not found"));
-        }
-        let dir = person_key(path);
-        let beneath = format!("{dir}/");
-        let mut keys = Vec::new();
-        let mut open = vec![dir];
-        while let Some(dir) = open.pop() {
-            let listed = door
-                .storage()
-                .list(std::path::Path::new(&dir))
-                .await
-                .map_err(|e| anyhow!("Failed to list '{path}': {e}"))?;
-            for found in listed.into_iter().filter(|m| m.key.starts_with(&beneath) && m.key != dir) {
-                if found.is_dir {
-                    open.push(found.key);
-                } else {
-                    keys.push(found.key);
-                }
-            }
-        }
-        let keys: Vec<&std::path::Path> = keys.iter().map(std::path::Path::new).collect();
-        let deleted = match self.keeping(&door) {
-            Some(local) => {
-                let deleted = local.delete_kept(&keys).await;
-                self.removal_owed();
-                deleted
-            }
-            None => {
-                for key in keys {
-                    door.storage().delete(key).await.with_context(|| format!("Failed to delete folder '{path}'"))?;
-                }
-                Ok(())
-            }
-        };
-        deleted.with_context(|| format!("Failed to delete folder '{path}'"))
-    }
-
-    /// Write `data` at `path`, and keep the file it replaces as
-    /// [`Self::delete_file`] keeps one, in one step.
-    pub async fn replace_file(&self, path: &str, data: &[u8]) -> Result<()> {
-        let door = self.person_door(path);
-        let Some(local) = self.keeping(&door) else {
-            return door.fs().write(path, data).await;
-        };
-        let replaced = local.replace_kept(std::path::Path::new(&person_key(path)), data).await;
-        self.removal_owed();
-        replaced.with_context(|| format!("Failed to replace file '{path}'"))
-    }
-
-    /// Write `data` at `path` only where nothing is, in one step. `false`, with
-    /// nothing written, where something is. Refused on a mount that is not this
-    /// device's own store, which has no such step.
-    pub async fn write_new_file(&self, path: &str, data: &[u8]) -> Result<bool> {
-        use kotton_sys::store::ObjectStorageError::AlreadyExists;
-        let local = self.on_its_own_store(path)?;
-        match local.put_new(std::path::Path::new(&person_key(path)), data).await {
-            Ok(()) => Ok(true),
-            Err(AlreadyExists(_)) => Ok(false),
-            Err(e) => Err(e).with_context(|| format!("Failed to write file '{path}'")),
-        }
-    }
-
-    /// [`Self::begin_file_write`] for a file that is committed only where
-    /// nothing is (`ObjectSink::commit_new`), or only over the content its
-    /// writer expects there (`ObjectSink::commit_over`), which it names by
-    /// [`Self::content_id`]. What it replaces and keeps is kept as
-    /// [`Self::replace_file`] keeps one. Refused where
-    /// [`Self::write_new_file`] is.
-    pub async fn begin_new_file_write(&self, path: &str) -> Result<Option<Box<dyn kotton_sys::store::ObjectSink>>> {
-        self.on_its_own_store(path)?;
-        let sink = self.begin_file_write(path).await?;
-        let (tell, user_id) = (self.removal_owed.get().cloned(), self.user_id().to_owned());
-        Ok(sink.map(|sink| Box::new(TellsWhatIsOwed { sink, tell, user_id }) as _))
-    }
-
-    /// The content id of the file at `path`, or `None` where no file is
-    /// (`SealedObjectAccess::content_id`). Refused where
-    /// [`Self::write_new_file`] is.
-    pub async fn content_id(&self, path: &str) -> Result<Option<String>> {
-        let id = self.on_its_own_store(path)?.content_id(std::path::Path::new(&person_key(path))).await;
-        id.with_context(|| format!("Failed to look up '{path}'"))
-    }
-
-    /// This device's own store, where `path` is on it.
-    fn on_its_own_store(&self, path: &str) -> Result<std::sync::Arc<dyn kotton_sys::store::SyncableStore>> {
-        self.keeping(&self.person_door(path)).ok_or_else(|| {
-            anyhow!("'{path}' is not on this device's own store, and a write that looks at what is there first is made only there")
-        })
-    }
-
-    /// The files deleted from the person's tree and still kept, newest first,
-    /// each by its path in the tree (without the leading `/`).
-    pub async fn deleted_files(&self) -> Result<Vec<DeletedFile>> {
-        let local = self.local_mount()?;
-        let base = format!("{PERSON_TREE_ROOT}/");
-        Ok(local
-            .deleted()
-            .await
-            .map_err(|e| anyhow!("{e}"))?
-            .into_iter()
-            .filter_map(|file| {
-                let path = file.path.strip_prefix(base.as_str())?.to_string();
-                Some(DeletedFile { path, ..file })
-            })
-            .collect())
-    }
-
-    /// Put deleted files back, in one step, each by its id and at its place, or,
-    /// where a path is given with it, at that path in the same folder. Returns
-    /// the ids of those left as they were: one whose place is taken, and one no
-    /// longer kept.
-    pub async fn put_back(&self, back: &[(String, Option<String>)]) -> Result<Vec<String>> {
-        let back: Vec<PutBack> = back
-            .iter()
-            .map(|(id, to)| PutBack { id: id.clone(), to: to.as_deref().map(|to| person_key(to).into()) })
-            .collect();
-        self.local_mount()?.put_back(&back).await.map_err(|e| anyhow!("{e}"))
-    }
-
-    /// Delete deleted files for good, now, each by its id. None can be put
-    /// back, on any device of the person's once it syncs, and their bytes are
-    /// owed removal from this one, which whoever runs its passes is told
-    /// ([`Self::on_removal_owed`]). An id no longer kept is passed over.
-    pub async fn delete_now(&self, ids: &[String]) -> Result<()> {
-        let deleted = self.local_mount()?.delete_for_good(ids).await;
-        self.removal_owed();
-        deleted.map_err(|e| anyhow!("{e}"))
-    }
-
-    /// The store that keeps what is deleted through `door`: this device's own,
-    /// where the door is on it. What another mount keeps, nothing here lists.
-    fn keeping(&self, door: &super::PersonDoor) -> Option<std::sync::Arc<dyn kotton_sys::store::SyncableStore>> {
-        self.get_remote("local")
-            .filter(|local| std::ptr::addr_eq(std::sync::Arc::as_ptr(local), std::ptr::from_ref(door.storage())))
-    }
-
     /// Check if a file exists in a specific storage mount
     ///
     /// # Arguments
@@ -483,223 +884,6 @@ impl UserStore {
         }
     }
 
-    /// List all files in a directory (prefix) on a specific storage mount
-    ///
-    /// # Arguments
-    /// * `mount_name` - Name of the storage mount
-    /// * `prefix` - Directory path prefix (e.g., "/documents/")
-    ///
-    /// # Returns
-    /// List of object keys matching the prefix
-    pub async fn list_files(&self, prefix: &str) -> Result<Vec<String>> {
-        self.person_door(prefix).fs().list(prefix).await
-    }
-
-    /// The immediate children of `dir` — the shape a file browser draws, and
-    /// what an app's `files.list-entries` is answered from.
-    ///
-    /// **Folded from the store's own listing**, which reports files at every
-    /// depth under a prefix (the blinded layer walks leaves; the pack layer
-    /// adds what its manifest holds): a file one level down is a child, and
-    /// anything deeper names the directory it lies in. A folder the person
-    /// made is kept as its own entry beneath it ([`crate::fs_view::FOLDER_ENTRY`]),
-    /// which folds the same way — so the folder is listed in its parent while
-    /// it is empty, and its own entry is never listed as a child of it.
-    ///
-    /// **The cost is the listing's, not this fold's.** A packed file is listed
-    /// from the sealed manifest; a loose one is opened to read the path it
-    /// carries, because its stored key is blinded and names nothing.
-    /// The measurement is a test below.
-    ///
-    /// A backend that lists one level and reports prefixes as `is_dir` (a
-    /// routed mount on a plain-keyed store) folds the same way.
-    pub async fn list_children(&self, dir: &str) -> Result<Vec<DirChild>> {
-        Ok(self.fold_children(dir).await?.0)
-    }
-
-    /// [`Self::list_children`], and whether `dir` holds the entry a folder the
-    /// person made is kept at — which is not a child, but is what makes an
-    /// empty folder a directory rather than nothing.
-    async fn fold_children(&self, dir: &str) -> Result<(Vec<DirChild>, bool)> {
-        let door = self.person_door(dir);
-        let key = door.fs().key(dir);
-        let listed = door
-            .storage()
-            .list(std::path::Path::new(&key))
-            .await
-            .map_err(|e| not_listed(dir, e))?;
-        // Never empty where the store holds keys: the person's own root is
-        // `PERSON_TREE_ROOT`, so every row this folds lies beneath it and
-        // nothing of the daemon's does. Through a naming door (a peer) the far
-        // side answers in the person's own paths, and the root's rows begin at
-        // the top.
-        let mut children = kotton_sys::store::children_of(&key, listed);
-        let made = children.remove(crate::fs_view::FOLDER_ENTRY).is_some();
-        Ok((children.into_values().map(DirChild::from).collect(), made))
-    }
-
-    /// The first `limit` children of `dir` whose names come after `after`, in the order of the
-    /// bytes of their names: a page of [`Self::list_children`].
-    ///
-    /// In the store on this device a page costs what it asks for of what is packed, and is
-    /// refused where more than [`LOOSE_IN_A_PAGE`](crate::packed::LOOSE_IN_A_PAGE) beneath
-    /// `dir` is not packed yet. A mount that is another kind of store refuses, and lists nothing.
-    pub async fn list_children_page(&self, dir: &str, after: Option<&str>, limit: usize) -> Result<Vec<DirChild>> {
-        let door = self.person_door(dir);
-        let key = door.fs().key(dir);
-        // One more than was asked for, since the folder's own entry may be among them.
-        let mut page = door
-            .storage()
-            .list_page(std::path::Path::new(&key), after, limit.saturating_add(1))
-            .await
-            .map_err(|e| not_listed(dir, e))?;
-        page.retain(|child| child.key != crate::fs_view::FOLDER_ENTRY);
-        page.truncate(limit);
-        Ok(page.into_iter().map(DirChild::from).collect())
-    }
-
-    /// Whether `path` names a file, a directory, or nothing in this person's
-    /// tree. The root is always a directory, empty or not.
-    pub async fn path_kind(&self, path: &str) -> Result<Option<PathKind>> {
-        if kotton_schemas::to_object_key(path).is_empty() {
-            return Ok(Some(PathKind::Dir));
-        }
-        let door = self.person_door(path);
-        let key = door.fs().key(path);
-        // `metadata` rather than `exists`: a filesystem shelf answers for the
-        // directory a loose object's blinded key lies in, too, and that is not
-        // a file.
-        match door.storage().metadata(std::path::Path::new(&key)).await {
-            Ok(meta) if !meta.is_dir => return Ok(Some(PathKind::File)),
-            Ok(_) | Err(kotton_sys::store::ObjectStorageError::NotFound(_)) => {}
-            Err(e) => return Err(anyhow!("Failed to look up '{path}': {e}")),
-        }
-        let (children, made) = self.fold_children(path).await?;
-        Ok((made || !children.is_empty()).then_some(PathKind::Dir))
-    }
-
-    /// The size of the file at `path` and the second it was last written, where the store records
-    /// it. Packing the file changes neither.
-    pub async fn file_stamp(&self, path: &str) -> Result<(u64, Option<u64>)> {
-        let door = self.person_door(path);
-        let key = door.fs().key(path);
-        let meta = door.storage().metadata(std::path::Path::new(&key)).await;
-        meta.map(|meta| (meta.size, meta.modified)).map_err(|e| anyhow!("Failed to look up '{path}': {e}"))
-    }
-
-    /// Make an empty folder at `path` in this person's tree.
-    ///
-    /// **A folder is an object here, not a side effect of a file.** It is kept
-    /// at the folder's own entry ([`crate::fs_view::FOLDER_ENTRY`]), sealed,
-    /// blinded and packable like any file, so it is listed while it is empty,
-    /// syncs to the person's other devices, and outlives the last file taken
-    /// out of it. Missing parents appear with it, as they do for a file.
-    ///
-    /// `already exists`, in those words, when anything is at `path` — a file,
-    /// or a folder, made or implied by what is in it. A person who asked for a
-    /// new folder and was told it was made should find a new, empty folder.
-    ///
-    /// **Through a paired device, refused.** A naming door is handed the
-    /// person's path and canonicalises it again on the far side, where the
-    /// folder's entry would collapse onto the folder's own name and land as an
-    /// empty *file*. The peer wire has no verb for a folder, so a folder cannot
-    /// be made on a paired device's mount.
-    pub async fn create_dir(&self, path: &str) -> Result<()> {
-        if self.path_kind(path).await?.is_some() {
-            return Err(anyhow!("already exists"));
-        }
-        let door = self.person_door(path);
-        if door.addressing() == crate::runtime::router::Addressing::Names {
-            return Err(anyhow!(
-                "'{path}' is on a paired device's mount, which cannot make an empty folder yet"
-            ));
-        }
-        let key = crate::fs_view::folder_key(&door.fs().key(path));
-        door.storage()
-            .put(std::path::Path::new(&key), &[])
-            .await
-            .map_err(|e| anyhow!("Failed to make folder '{path}': {e}"))
-    }
-
-    /// The conflicts retained in this person's tree, each by
-    /// its path in the tree (without the leading `/`, as the store's own
-    /// listing spells it) and the versions kept for it.
-    ///
-    /// **The person's tree only.** A retained version of one of the daemon's
-    /// own records is not a file of theirs and has no path in their tree to be
-    /// named by; it is not listed here, and `resolve_file_conflict` could not
-    /// reach it if it were.
-    pub async fn file_conflicts(&self) -> Result<Vec<(String, Vec<String>)>> {
-        let local = self.local_mount()?;
-        let base = format!("{PERSON_TREE_ROOT}/");
-        Ok(local
-            .retained_conflicts()
-            .await
-            .map_err(|e| anyhow!("{e}"))?
-            .into_iter()
-            .filter_map(|(key, versions)| {
-                key.strip_prefix(base.as_str())
-                    .map(|path| (path.to_string(), versions))
-            })
-            .collect())
-    }
-
-    /// Settle the conflict on `path` in the person's tree, releasing what was
-    /// retained for it; `keep` promotes a retained version.
-    pub async fn resolve_file_conflict(&self, path: &str, keep: Option<&str>) -> Result<()> {
-        let local = self.local_mount()?;
-        local
-            .resolve_conflict(std::path::Path::new(&person_key(path)), keep)
-            .await
-            .map_err(|e| anyhow!("{e}"))
-    }
-
-    /// Erase `path` in the person's tree and its entire history (`purge`).
-    pub async fn purge_file(&self, path: &str) -> Result<()> {
-        let local = self.local_mount()?;
-        local
-            .purge(std::path::Path::new(&person_key(path)))
-            .await
-            .map(|_| ())
-            .map_err(|e| anyhow!("{e}"))
-    }
-
-    /// Turn the **keep versions** switch on `path` in the person's tree on or
-    /// off.
-    ///
-    /// The person-facing door to the mount's `set_keep_versions`, which takes a
-    /// store key: this is where a path the person names becomes one, beneath
-    /// [`PERSON_TREE_ROOT`], so the switch lands on their file and never on a
-    /// key the same spelling would name outside their tree — one of the
-    /// daemon's own records.
-    pub async fn set_file_keep_versions(&self, path: &str, on: bool) -> Result<()> {
-        let local = self.local_mount()?;
-        local
-            .set_keep_versions(std::path::Path::new(&person_key(path)), on)
-            .await
-            .map_err(|e| anyhow!("{e}"))
-    }
-
-    /// Whether `path` in the person's tree keeps its versions. See
-    /// [`Self::set_file_keep_versions`].
-    pub async fn file_keeps_versions(&self, path: &str) -> Result<bool> {
-        let local = self.local_mount()?;
-        local
-            .keeps_versions(std::path::Path::new(&person_key(path)))
-            .await
-            .map_err(|e| anyhow!("{e}"))
-    }
-
-    /// The prior versions of `path` in the person's tree, newest first. See
-    /// [`Self::set_file_keep_versions`].
-    pub async fn file_versions(&self, path: &str) -> Result<Vec<kotton_sys::store::FileVersion>> {
-        let local = self.local_mount()?;
-        local
-            .versions(std::path::Path::new(&person_key(path)))
-            .await
-            .map_err(|e| anyhow!("{e}"))
-    }
-
     /// The generation at which `path`'s current version in the person's tree
     /// entered the history log of the mount that carries it, or `None` while
     /// it has not — the readout a hand-over to a device of theirs says *sent*
@@ -709,16 +893,6 @@ impl UserStore {
         let local = self.local_mount()?;
         local
             .logged(std::path::Path::new(&person_key(path)))
-            .await
-            .map_err(|e| anyhow!("{e}"))
-    }
-
-    /// Restore a prior version of `path` in the person's tree — a new write of
-    /// its old bytes. See [`Self::set_file_keep_versions`].
-    pub async fn restore_file_version(&self, path: &str, content_id: &str) -> Result<()> {
-        let local = self.local_mount()?;
-        local
-            .restore_version(std::path::Path::new(&person_key(path)), content_id)
             .await
             .map_err(|e| anyhow!("{e}"))
     }
@@ -794,7 +968,7 @@ impl UserStore {
         Fs::new(self.local_mount()?.as_ref()).list(prefix).await
     }
 
-    fn local_mount(&self) -> Result<std::sync::Arc<dyn kotton_sys::store::SyncableStore>> {
+    fn local_mount(&self) -> Result<Arc<dyn SyncableStore>> {
         self.get_remote("local")
             .ok_or_else(|| anyhow!("no local store for this user"))
     }
