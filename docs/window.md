@@ -352,10 +352,10 @@ copy of theirs that has changed since it was last read is looked at again half a
 is the same at both looks and reads the same twice is brought back as any save is, so a save made a second
 before a lock is in Kotton after it. One that is not is being written: it is not brought back, it is
 removed with the rest, and the log says so by no name and no place. All of it takes two seconds at most
-for all the files that close together, and waits for no program; what has not come back by then does not.
-Then the keys close and the copies are removed. A lock a person asks for answers once the copies are
-removed. Where their keys close because their time ran out the same look is made, and the copies are
-removed just after.
+for all the files that close together, and waits for no program; what has not come back by then is not
+waited for, and stops when the open is ended. Then the keys close and the copies are removed. A lock a
+person asks for answers once the copies are removed. Where their keys close because their time ran out the
+same look is made, and the copies are removed just after.
 
 **A copy that is held is removed later.** A copy the computer will not
 remove because a program holds it is said as one that could not be removed, and is tried again until it
