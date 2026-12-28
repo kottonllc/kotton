@@ -446,7 +446,8 @@ is. Every other entry is bound to one drive when the app is approved: the termin
 of the person's drives, and `--bind <id>=<drive>:/<path>` picks another place. The approval and
 `kotton app grants` say a drive by the person's name for it, and every drive as "All my drives". A
 grant that an earlier build wrote names no drive: it is not used, the app it was for does not open,
-and what is said is to give it again.
+and what is said is to give it again. An app does not open when its approval, or the record
+of what was taken back from it, cannot be read. A guest session that does not read is ended.
 
 A person has one drive that a grant can name today, `personal`, the tree in `data`, and an app's
 files are answered from it alone: a grant to another drive reaches nothing there. A handle for each

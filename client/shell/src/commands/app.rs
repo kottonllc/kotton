@@ -1165,13 +1165,7 @@ async fn register_bundle(
     let name = manifest.app.name.clone();
     let version = manifest.app.version.clone();
 
-    // Build capability strings in the same format the daemon stores them.
-    let capabilities: Vec<String> = manifest
-        .requested(&kotton_schemas::GrantDrive::first())
-        .iter()
-        .map(|g| g.display_string())
-        .collect();
-    let caps_json = serde_json::to_string(&capabilities)
+    let caps_json = serde_json::to_string(&bundle_capabilities(&manifest))
         .map_err(|e| anyhow::anyhow!("app: serialize capabilities: {e}"))?;
 
     let bundle_path = dist_path
@@ -1190,6 +1184,16 @@ async fn register_bundle(
         "✓ Registered {kind} '{name}' ({app_id}) → {}",
         bundle_path
     )))
+}
+
+/// What a bundle asks, as a list of apps says it: a drive by its name, and by no id.
+fn bundle_capabilities(manifest: &AppManifest) -> Vec<String> {
+    let first = kotton_schemas::NamedDrive {
+        id: kotton_schemas::FIRST_DRIVE_ID.to_owned(),
+        name: kotton_wire::ipc::FIRST_DRIVE_NAME.to_owned(),
+    };
+    let asked = manifest.requested(&kotton_schemas::GrantDrive::first());
+    asked.iter().map(|g| g.named_string(std::slice::from_ref(&first))).collect()
 }
 
 async fn handle_rm(args: &[String], state: &mut ShellState) -> Result<CommandOutput> {
@@ -1569,6 +1573,15 @@ mod prompt_tests {
             Ok(vec![NSID_NOTES.to_owned(), format!("{ACME}/statement")]),
         )
         .with_drives(&[("first", "personal"), ("d2", "Photos")].map(|(id, name)| NamedDrive { id: id.into(), name: name.into() }))
+    }
+
+    #[test]
+    fn a_bundle_is_registered_with_its_drives_by_name() {
+        let manifest = AppManifest::from_toml(
+            "[app]\nid = \"sh.kotton.b\"\nname = \"B\"\nversion = \"1.0.0\"\n[capabilities]\n\"files.read\" = [\"/notes\"]\n",
+        )
+        .unwrap();
+        assert_eq!(bundle_capabilities(&manifest), ["vfs.read:personal:/notes"]);
     }
 
     /// The columns a row takes, measured as the layout measures it.

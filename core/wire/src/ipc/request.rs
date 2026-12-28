@@ -1699,8 +1699,8 @@ pub enum UserRequest {
         /// cannot add a capability the app never declared: there would be no
         /// shape to name. Shape ids come from `AppInstallPreview`'s `shapes`.
         ///
-        /// Once any shape is bound, one that asks for a single drive and is left out is
-        /// refused: nobody chose its drive. Empty means the file grants are those in
+        /// Once any shape is bound, one left out is refused, whether it asks for one drive or
+        /// for every one: nobody chose its drive. Empty means the file grants are those in
         /// `approved`, each naming its drive.
         #[serde(default)]
         bindings: Vec<(String, String)>,

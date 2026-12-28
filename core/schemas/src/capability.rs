@@ -544,9 +544,9 @@ impl ApprovedCapabilities {
     /// because it is checked for, but because there is no shape to name.
     ///
     /// Each chosen path is in a drive: `bindings` are `(shape id, <drive>:/<path>)`, the drive
-    /// by its name among `drives`, the person's. A shape left out is refused, since nobody
-    /// chose its drive, unless the manifest asked it of every drive; and only such a shape
-    /// is bound to every drive.
+    /// by its name among `drives`, the person's. A shape left out is refused, whatever the
+    /// manifest asked, since nobody chose its drive; and only a shape that asked for every
+    /// drive is bound to every drive.
     ///
     /// An unknown shape id is an error rather than a skip: a client naming a
     /// shape that does not exist has misread the manifest, and silently
@@ -572,11 +572,10 @@ impl ApprovedCapabilities {
         let mut grants = Vec::new();
         let mut chosen = Vec::new();
         for shape in shapes {
-            let (drive, path) = match bindings.iter().find(|(id, _)| id == &shape.id) {
-                Some((_, written)) => drive_and_path(written, drives)?,
-                None if shape.all_drives => (GrantDrive::All, shape.default_target.clone()),
-                None => return Err(format!("no drive was chosen for '{}'", shape.id)),
+            let Some((_, written)) = bindings.iter().find(|(id, _)| id == &shape.id) else {
+                return Err(format!("no drive was chosen for '{}'", shape.id));
             };
+            let (drive, path) = drive_and_path(written, drives)?;
             if drive == GrantDrive::All && !shape.all_drives {
                 return Err(format!("this app asks for one drive for '{}', and is not given them all", shape.id));
             }
@@ -1317,14 +1316,18 @@ default = "/notes"
             ApprovedCapabilities::from_bindings(&shapes, &bindings, &drives(), vec![])
                 .map(|a| (a.grants().iter().map(|g| g.display_string()).collect::<Vec<_>>(), a.bindings().unwrap().to_vec()))
         };
-        let (held, record) = bound(&[("home", "Photos:/notes")]).unwrap();
+        let (held, record) = bound(&[("all", "*:/"), ("home", "Photos:/notes")]).unwrap();
         assert_eq!(held, ["vfs.read:*:/", "vfs.read:d3:/notes"]);
         assert_eq!(record, [("all".into(), "*:/".into()), ("home".into(), "d3:/notes".to_owned())]);
         let (narrowed, _) = bound(&[("all", "home:/"), ("home", "home:/notes")]).unwrap();
         assert_eq!(narrowed, ["vfs.read:d1:/", "vfs.read:d1:/notes"], "a person may give less than all");
-        assert!(bound(&[]).unwrap_err().contains("no drive was chosen"), "nobody chose a drive for `home`");
-        assert!(bound(&[("home", "/notes")]).is_err(), "a path in no drive");
-        assert!(bound(&[("home", "*:/notes")]).is_err(), "it asked for one");
+        for (given, left_out) in [(("all", "*:/"), "'home'"), (("home", "Photos:/notes"), "'all'")] {
+            let refused = bound(&[given]).unwrap_err();
+            assert!(refused.contains("no drive was chosen") && refused.contains(left_out), "{refused}");
+        }
+        let refused = |at| bound(&[("all", "*:/"), ("home", at)]).unwrap_err();
+        assert!(refused("/notes").contains("<drive>:/<path>"), "a path in no drive");
+        assert!(refused("*:/notes").contains("asks for one drive"), "it asked for one");
     }
 
     #[test]

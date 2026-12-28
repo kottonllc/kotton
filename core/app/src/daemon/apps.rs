@@ -924,12 +924,10 @@ impl AppBody {
 
     /// What the person approved for it: the approval its install recorded, or, for one that
     /// ships and so has no install, the grants of theirs that stand for its id.
-    async fn approved(&self, user_db: &Arc<SqlitePool>, app_id: &str) -> Vec<CapabilityGrant> {
+    /// What does not read is an error, and the app does not open.
+    async fn approved(&self, user_db: &Arc<SqlitePool>, app_id: &str) -> io::Result<Vec<CapabilityGrant>> {
         match self.ships_in {
-            Some(_) => standing_grants(user_db, app_id).await.unwrap_or_else(|e| {
-                tracing::error!(%app_id, "reading its grants failed, launching with none: {e}");
-                Vec::new()
-            }),
+            Some(_) => standing_grants(user_db, app_id).await,
             None => approved_for(user_db, app_id).await,
         }
     }
@@ -946,13 +944,26 @@ fn installed_and_ships(app_id: &str) -> io::Error {
 /// What the envelopes issued to `app_id` grant: each that names it and is not revoked. The
 /// sandbox and the daemon check each envelope whole when it is used.
 async fn standing_grants(user_db: &Arc<SqlitePool>, app_id: &str) -> io::Result<Vec<CapabilityGrant>> {
-    let mut grants = Vec::new();
-    for envelope in grant_db::get_envelopes_for_app(user_db, app_id).await? {
-        if envelope.app_id.as_deref() == Some(app_id) && !grant_db::is_revoked(user_db, &envelope.id).await? {
-            grants.extend(envelope.grants);
+    let (envelopes, taken_back) = envelopes_of(user_db, app_id).await?;
+    let stands = |e: &GrantEnvelope| e.app_id.as_deref() == Some(app_id) && !taken_back.contains(&e.id);
+    Ok(envelopes.into_iter().filter(stands).flat_map(|e| e.grants).collect())
+}
+
+/// The envelopes stored for `app_id`, and the ids of those the person took back. Neither is
+/// taken for empty where it does not read: with no envelopes the app would be held to its
+/// approval alone, and what was taken back since is said only by these two.
+async fn envelopes_of(user_db: &SqlitePool, app_id: &str) -> io::Result<(Vec<GrantEnvelope>, std::collections::HashSet<String>)> {
+    let envelopes = grant_db::get_envelopes_for_app(user_db, app_id).await?;
+    let mut taken_back = std::collections::HashSet::new();
+    for envelope in &envelopes {
+        let was = grant_db::is_revoked(user_db, &envelope.id).await.map_err(|e| {
+            io::Error::other(format!("the record of what you took back from {app_id} could not be read: {e}"))
+        })?;
+        if was {
+            taken_back.insert(envelope.id.clone());
         }
     }
-    Ok(grants)
+    Ok((envelopes, taken_back))
 }
 
 /// The path of the database an earlier build named for an app. Nothing here writes one.
@@ -1500,10 +1511,12 @@ async fn spawn_runner(runner: &Path, input: RunnerInput) -> io::Result<RunnerOut
 /// installed again. That is the correct direction for a security fix — the
 /// failure is visible and recoverable, where the other direction is silent and
 /// is the bug.
-async fn approved_for(user_db: &Arc<SqlitePool>, app_id: &str) -> Vec<CapabilityGrant> {
-    match ardb::get_approved(user_db, app_id).await {
-        Ok(Some(set)) => set.grants_slice().to_vec(),
-        Ok(None) => {
+///
+/// One that is recorded and does not read is an error, so the person is told.
+async fn approved_for(user_db: &Arc<SqlitePool>, app_id: &str) -> io::Result<Vec<CapabilityGrant>> {
+    Ok(match ardb::get_approved(user_db, app_id).await? {
+        Some(set) => set.grants_slice().to_vec(),
+        None => {
             tracing::warn!(
                 %app_id,
                 "no recorded approval — launching with no capabilities. Reinstall the app to \
@@ -1511,11 +1524,7 @@ async fn approved_for(user_db: &Arc<SqlitePool>, app_id: &str) -> Vec<Capability
             );
             Vec::new()
         }
-        Err(e) => {
-            tracing::error!(%app_id, "reading approval failed, launching with none: {e}");
-            Vec::new()
-        }
-    }
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -1571,21 +1580,17 @@ pub async fn app_grants(
         None => None,
     };
 
-    let mut envelopes = Vec::new();
-    for env in grant_db::get_envelopes_for_app(user_db, &app_id)
-        .await
-        .unwrap_or_default()
-    {
-        envelopes.push(kotton_wire::ipc::AppGrantEnvelope {
-            revoked: grant_db::is_revoked(user_db, &env.id)
-                .await
-                .unwrap_or(false),
+    let (stored, taken_back) = envelopes_of(user_db, &app_id).await?;
+    let envelopes = stored
+        .into_iter()
+        .map(|env| kotton_wire::ipc::AppGrantEnvelope {
+            revoked: taken_back.contains(&env.id),
             grants_display: env.grants.iter().map(|g| g.display_string()).collect(),
             issuer_did: env.issuer_did.to_string(),
             expires_at: env.expires_at,
             id: env.id,
-        });
-    }
+        })
+        .collect();
 
     Ok(UserResponse::AppGrants {
         app_id,
@@ -2889,7 +2894,7 @@ async fn prepare_launch(
     // TASK-the-approval-is-signed-but-not-enforced was filed for. A row with no
     // recorded approval yields nothing, which is the safe direction: the app
     // launches and can reach none of the user's data until it is approved.
-    let approved = body.approved(user_db, &app_id).await;
+    let approved = body.approved(user_db, &app_id).await?;
 
     // Grants issued before `app_id` entered the signed body name no app, and
     // `check_grant` refuses them (`DEC-0052`, Article IV). Re-mint them here so
@@ -2918,6 +2923,8 @@ async fn prepare_launch(
     // mutable list and not two.
     let mut launch_args = launch_args;
     if let Some(uid) = user_id.as_deref() {
+        // Read before the hand-over too, so an app that does not open is handed nothing.
+        envelopes_of(user_db, &app_id).await?;
         let tree = host.personal_tree(uid);
         hand_over_picked_file(
             host,
@@ -2936,19 +2943,9 @@ async fn prepare_launch(
     }
 
     // Load grant enforcement snapshots from the daemon DB.
-    // One that does not read is not taken for none: with none, the app would be held to its
-    // approval alone, and what the person took back since is said only by the envelopes.
-    let envelopes = grant_db::get_envelopes_for_app(user_db, &app_id).await?;
+    let (envelopes, taken_back) = envelopes_of(user_db, &app_id).await?;
     let revoked_ids = {
-        let mut set = std::collections::HashSet::new();
-        for env in &envelopes {
-            if grant_db::is_revoked(user_db, &env.id)
-                .await
-                .unwrap_or(false)
-            {
-                set.insert(env.id.clone());
-            }
-        }
+        let mut set = taken_back;
         // A launch is an **activation**: consume one use of every `Uses` grant
         // now, atomically, and deny any already spent. `consume_use` revokes the
         // envelope as it takes the last use, so the *next* launch finds it in the
@@ -3468,23 +3465,9 @@ pub async fn app_message(
         app_closed(&OpenApps { host, live: &live_instances, person: user_id.as_deref() }, user_db, &app_id).await;
     }
     let as_of = live_instances.taken_back(&app_id, user_id.as_deref());
-    let approved = body.approved(user_db, &app_id).await;
+    let approved = body.approved(user_db, &app_id).await?;
     let wasm_path = body.wasm_path;
-    // One that does not read is not taken for none: with none, the app would be held to its
-    // approval alone, and what the person took back since is said only by the envelopes.
-    let envelopes = grant_db::get_envelopes_for_app(user_db, &app_id).await?;
-    let revoked_ids = {
-        let mut set = std::collections::HashSet::new();
-        for env in &envelopes {
-            if grant_db::is_revoked(user_db, &env.id)
-                .await
-                .unwrap_or(false)
-            {
-                set.insert(env.id.clone());
-            }
-        }
-        set
-    };
+    let (envelopes, revoked_ids) = envelopes_of(user_db, &app_id).await?;
     let trusted_issuers: std::collections::HashSet<String> =
         grant_db::list_trusted_issuers(user_db)
             .await
@@ -7514,7 +7497,7 @@ desc    = "The folder this editor reads and saves files in."
             manifest_toml: String::new(),
             wasm_path: String::new(),
             envelopes,
-            approved: approved_for(db, LEDGER).await,
+            approved: approved_for(db, LEDGER).await.unwrap(),
             revoked_ids: vec![],
             trusted_issuers: vec![],
             kel_keys: vec![],
@@ -8045,6 +8028,44 @@ desc    = "The folder this editor reads and saves files in."
         install_at(tmp.path(), &db, ledger("1.0.1", b"two", Some(1)), b"two", "/notes").await.expect("given again");
         let _no_runner = ask_for(LEDGER, &host, (tmp.path(), &db), &Arc::default(), vec![], OWNER, AskedBy::Terminal).await;
         assert!(opened(&host), "given again, it opens");
+    }
+
+    /// **An app does not open when its approval, or the record of what was taken back from it,
+    /// cannot be read**, by an opening or by a message, and `app grants` says why too. One that
+    /// ships and one that is installed are alike in it.
+    #[tokio::test]
+    async fn an_app_does_not_open_when_its_approval_or_its_take_back_record_cannot_be_read() {
+        let old_approval = "UPDATE app_registry SET approved_json = replace(approved_json, '\"drive\":{\"one\":\"first\"},', '')";
+        let old_grant = "UPDATE app_grant_envelopes SET envelope_json = replace(envelope_json, '\"drive\":{\"one\":\"first\"},', '')";
+        let no_record = "ALTER TABLE revocation_list RENAME TO elsewhere";
+        for (ships, unread, why) in [
+            (false, old_approval, "does not say which drive"),
+            (true, old_grant, "does not say which drive"),
+            (false, no_record, "what you took back"),
+            (true, no_record, "what you took back"),
+        ] {
+            let (tmp, db) = a_person_and_their_database().await;
+            a_chain_for_the_person(tmp.path());
+            let host = a_host(tmp.path(), true);
+            if ships {
+                the_ledger_ships(tmp.path());
+                let _no_runner = ask_for(LEDGER, &host, (tmp.path(), &db), &Arc::default(), vec![], OWNER, AskedBy::Terminal).await;
+                assert_eq!(recorded(&db).await.1.len(), 1, "its first opening gave it what it asks");
+            } else {
+                install_at(tmp.path(), &db, ledger("1.0.0", b"one", Some(1)), b"one", "/notes").await.expect("installed");
+            }
+            sqlx::query(unread).execute(db.as_ref()).await.unwrap();
+
+            let host = a_host(tmp.path(), true);
+            let live = Arc::new(LiveInstances::default());
+            let opening = ask_for(LEDGER, &host, (tmp.path(), &db), &live, vec![], OWNER, AskedBy::Terminal).await.unwrap_err();
+            let message = app_message(&host, &db, tmp.path(), live, LEDGER.into(), "hi".into(), Some(OWNER.into())).await.unwrap_err();
+            let shown = app_grants(&db, tmp.path(), host.shipped_apps(), host.drives(OWNER), LEDGER.into()).await.unwrap_err();
+            for said in [opening, message, shown] {
+                assert!(said.to_string().contains(why), "ships: {ships}, {unread}: {said}");
+            }
+            assert!(!opened(&host), "ships: {ships}, {unread}");
+        }
     }
 
     /// **An opening another app asks for gives nothing and records nothing**, so the first the
