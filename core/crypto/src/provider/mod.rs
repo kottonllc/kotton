@@ -40,7 +40,7 @@ pub use ed25519::{Ed25519Keypair, Ed25519Signer, Ed25519Verifier};
 pub use kdf::{
     derive_cek, derive_cek_recovery_kek, derive_db_key, derive_identity_key,
     derive_identity_recovery_kek, derive_master_secret, derive_master_secret_recovery_kek,
-    derive_history_log_key, derive_migration_seed, derive_pack_key, derive_session_key,
+    derive_history_log_key, derive_migration_seed, derive_own_drive_key, derive_pack_key, derive_session_key,
     master_from_mnemonic,
     mnemonic_to_seed32,
     try_mnemonic_to_seed32,

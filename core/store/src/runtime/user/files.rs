@@ -227,7 +227,7 @@ impl<'a> PersonTree<'a> {
         };
         let key = person_key(path);
         let deleted = local.delete_kept(&[std::path::Path::new(&key)]).await;
-        self.user.removal_owed();
+        self.removal_owed();
         deleted.with_context(|| format!("Failed to delete file '{path}'"))
     }
 
@@ -268,7 +268,7 @@ impl<'a> PersonTree<'a> {
         let deleted = match self.keeping(&door) {
             Some(local) => {
                 let deleted = local.delete_kept(&keys).await;
-                self.user.removal_owed();
+                self.removal_owed();
                 deleted
             }
             None => {
@@ -289,7 +289,7 @@ impl<'a> PersonTree<'a> {
             return door.fs().write(path, data).await;
         };
         let replaced = local.replace_kept(std::path::Path::new(&person_key(path)), data).await;
-        self.user.removal_owed();
+        self.removal_owed();
         replaced.with_context(|| format!("Failed to replace file '{path}'"))
     }
 
@@ -315,7 +315,11 @@ impl<'a> PersonTree<'a> {
     pub async fn begin_new_file_write(&self, path: &str) -> Result<Option<Box<dyn kotton_sys::store::ObjectSink>>> {
         self.on_its_own_store(path)?;
         let sink = self.begin_file_write(path).await?;
-        let (tell, user_id) = (self.user.removal_owed.get().cloned(), self.user.user_id().to_owned());
+        let tell = match &self.own {
+            Some(_) => Some(self.user.own_removal_signal()),
+            None => self.user.removal_owed.get().cloned(),
+        };
+        let user_id = self.user.user_id().to_owned();
         Ok(sink.map(|sink| Box::new(TellsWhatIsOwed { sink, tell, user_id }) as _))
     }
 
@@ -366,11 +370,22 @@ impl<'a> PersonTree<'a> {
     /// Delete deleted files for good, now, each by its id. None can be put
     /// back, on any device of the person's once it syncs, and their bytes are
     /// owed removal from this one, which whoever runs its passes is told
-    /// ([`UserStore::on_removal_owed`]). An id no longer kept is passed over.
+    /// ([`UserStore::on_removal_owed`]) or, for a drive of this device's own,
+    /// finds at its next loop ([`UserStore::take_own_removal_owed`]). An id no longer kept is passed over.
     pub async fn delete_now(&self, ids: &[String]) -> Result<()> {
         let deleted = self.store()?.delete_for_good(ids).await;
-        self.user.removal_owed();
+        self.removal_owed();
         deleted.map_err(|e| anyhow!("{e}"))
+    }
+
+    /// Say that removal may be owed in this tree. Whoever runs the passes is
+    /// told of the tree in `data`; of a drive of this device's own it is noted
+    /// and nobody is woken, since such a drive syncs with nothing.
+    fn removal_owed(&self) {
+        match &self.own {
+            Some(_) => (self.user.own_removal_signal())(self.user.user_id()),
+            None => self.user.removal_owed(),
+        }
     }
 
     /// The store that keeps what is deleted through `door`: this tree's own,
@@ -975,7 +990,7 @@ impl UserStore {
 }
 
 /// A person's file being written as a stream, which says that removal may be
-/// owed once it has replaced one ([`UserStore::removal_owed`]).
+/// owed once it has replaced one ([`PersonTree::removal_owed`]).
 struct TellsWhatIsOwed {
     sink: Box<dyn kotton_sys::store::ObjectSink>,
     tell: Option<super::RemovalOwed>,

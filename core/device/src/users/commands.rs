@@ -3761,6 +3761,38 @@ mod tests {
         assert_eq!(routing.routes.len(), 0);
     }
 
+    /// **A person's removal takes the drives of this device's own with it**, and the record of
+    /// them: they rest in the person's directory, and it goes whole.
+    #[tokio::test]
+    async fn a_removal_leaves_no_drive_of_the_devices_own() {
+        let temp = TempDir::new().unwrap();
+        let rt = make_runtime(&temp).await;
+        create_user(&rt, "alice", TEST_PASSPHRASE).await.unwrap();
+        let theirs = temp.path().join("users").join("alice");
+        let shelves = kotton_store::LocalShelves(kotton_fs::OsFilesystem);
+        let store = kotton_store::runtime::user::UserStore::load(
+            "alice",
+            "did:key:zAlice",
+            theirs.clone(),
+            kotton_store::runtime::keys::UserKeys::new(Some([7u8; 32])),
+            &shelves,
+        )
+        .await
+        .unwrap();
+        let desk = store.make_own_drive("Desk", &shelves).unwrap().id;
+        store.own_drive(&desk).unwrap().write_file("/a.md", b"alpha").await.unwrap();
+        assert!(theirs.join("drives").exists() && theirs.join("own-drives.sealed").exists(), "the premise");
+
+        logout_user(&rt, "alice").await.unwrap();
+
+        assert!(!theirs.exists());
+        // Nor is it made again by the handle that had it open.
+        assert!(store.make_own_drive("Shed", &shelves).is_err());
+        assert!(store.own_drive(&desk).unwrap().write_file("/b.md", b"bravo").await.is_err());
+        store.maintain_own_drives(0).await;
+        assert!(!theirs.exists());
+    }
+
     /// **A person's removal takes their lock policy with it.** The policy is kept under the
     /// device's directory, apart from the person's; after the removal nothing of it stands
     /// for whoever next holds the name.

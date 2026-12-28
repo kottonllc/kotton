@@ -248,6 +248,18 @@ pub mod kdf_labels {
     ///
     /// **Stability contract:** fixed forever; a change re-seals every pack.
     pub const PACK: &str = "kotton:pack:v1";
+
+    /// HKDF info string for deriving the keys of **one drive of a device's own**
+    /// from the person's: the drive's content key from the CEK and its
+    /// path-blinding key from the person's, each under this one label with the
+    /// drive's id after it. Both inputs are object-domain and so are both keys.
+    ///
+    /// **Stability contract:** fixed forever; a change leaves every such drive
+    /// sealed under keys nothing derives, and each is the one copy there is.
+    pub fn own_drive(drive_id: &str) -> String {
+        format!("kotton/own-drive/v1\0{drive_id}")
+    }
+
     /// HKDF info string for deriving an **ephemeral session key** from the CEK,
     /// one per session id (RFC-0075).
     ///
@@ -662,6 +674,7 @@ mod tests {
             L::user_agent_db(owner),
             L::app_db(owner),
             L::seed32_keychain_key(owner),
+            L::own_drive(owner),
             L::session(owner),
             L::identity_signing_key(owner),
             L::master_secret_keychain_key(owner),
