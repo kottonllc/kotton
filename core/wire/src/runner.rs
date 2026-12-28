@@ -543,6 +543,8 @@ pub enum RunnerOutsideState {
     /// no program for the file. `trouble` says which.
     NotOpened,
     Open,
+    /// Open, and a save is coming in: the copy has changed and is not in the file yet.
+    Saving,
     /// The open ended, and its copy is removed.
     Closed,
     /// Over, and the copy is still there.
@@ -568,7 +570,12 @@ pub struct RunnerOutsideFile {
 impl RunnerOutsideFile {
     /// Whether it counts toward [`OUTSIDE_OPEN_MAX`], and may not be asked for again.
     pub fn is_open(&self) -> bool {
-        matches!(self.state, RunnerOutsideState::Asking | RunnerOutsideState::Open)
+        self.state == RunnerOutsideState::Asking || self.is_started()
+    }
+
+    /// Whether the program was started for it and the open has not ended, a save coming in or not.
+    pub fn is_started(&self) -> bool {
+        matches!(self.state, RunnerOutsideState::Open | RunnerOutsideState::Saving)
     }
 }
 
@@ -1805,6 +1812,7 @@ mod outside_tests {
             (RunnerOutsideState::Asking, "asking"),
             (RunnerOutsideState::NotOpened, "not_opened"),
             (RunnerOutsideState::Open, "open"),
+            (RunnerOutsideState::Saving, "saving"),
             (RunnerOutsideState::Closed, "closed"),
             (RunnerOutsideState::NotRemoved, "not_removed"),
         ] {

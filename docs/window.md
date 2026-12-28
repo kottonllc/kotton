@@ -178,7 +178,8 @@ the clause *never weaken capability confinement*. An id is the name of one delet
 each of the person's devices; it opens nothing, and it is given only where the path is given too.
 
 An app built against the contract before these calls, or before those that follow, loads as it did: the host links a function by
-its name, and none that was there has changed. An app that imports one of them does not load in a
+its name, and none that was there has changed but `outside-status`: it gained a state, so an app that
+imports it is built again. An app that imports one of them does not load in a
 host built before it.
 
 ## What an app saves out
@@ -299,8 +300,8 @@ among them. What is not on the list is refused.
 answers from the daemon's memory, for each file the app asked for through that directory since it
 started, by the app's name for it beneath that directory, so files of one name in two directories are
 told apart. A file two directories hold is told by the one it was asked through. The answer is whether
-the person is being asked, it was not opened, it is open, it is closed, or it is closed and its copy
-could not be removed; how many saves came back; whether the version from before is in Trash; the name
+the person is being asked, it was not opened, it is open, it is open and a save is coming in, it is
+closed, or it is closed and its copy could not be removed; how many saves came back; whether the version from before is in Trash; the name
 an edit was saved under where the file had changed; and why the open or the last save did not go
 through. A file whose ask was refused, that the person declined, or that the computer has no program
 for is one that was not opened, with the reason: closed says only that an open ended and its copy is
@@ -330,7 +331,9 @@ moment in a way it refuses while a program has it open to write, and nothing is 
 that opens the copy to write in that moment is refused once. Where Windows does not open it for Kotton,
 for whatever reason, the two seconds hold, and Linux and macOS are not asked. So a save written in two
 goes, with the copy let go of for longer than a look between them, may come back as two. A program that
-saves by writing another file and renaming it over the copy is brought back the same. The first save
+saves by writing another file and renaming it over the copy is brought back the same. From the first look that sees the
+copy changed until what it has is in the file, `outside-status` says that a save is coming in, for as
+long as a program goes on saving, and it says nothing else of the copy. The first save
 keeps the file as it was before in Trash, and the later ones of that open keep nothing more.
 
 **A file that changed in Kotton meanwhile is not written over, and the edit is kept beside it.** A save

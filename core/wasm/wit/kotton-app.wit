@@ -120,6 +120,7 @@ interface files {
     asking,        // Kotton's window is asking the person
     not-opened,    // over, and no program was started: `trouble` says why
     open,          // the program was started; saves come back
+    saving,        // open, and a save is coming in: the copy has changed and is not in the file yet
     closed,        // done: the open ended and the copy on the computer is removed
     not-removed,   // done, and the copy is still there: a program is holding it
   }

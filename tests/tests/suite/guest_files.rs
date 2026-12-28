@@ -833,7 +833,9 @@ async fn a_file_opened_outside_brings_its_saves_back_and_keeps_the_version_befor
     assert_eq!((&told["path"], &told["saves"], &told["trouble"]), (&json!(name), &json!(0), &Value::Null), "{told}");
 
     std::fs::write(&copy, "saved once").unwrap();
-    let told = asking.outside(|file| file["saves"] == 1).await;
+    let told = asking.outside(|file| file["state"] == "OutsideState::Saving").await;
+    assert_eq!((&told["saves"], &told["trouble"]), (&json!(0), &Value::Null), "it is told as it comes in: {told}");
+    let told = asking.outside(|file| file["saves"] == 1 && file["state"] == "OutsideState::Open").await;
     assert_eq!((&told["kept-before"], &told["trouble"]), (&json!(true), &Value::Null), "{told}");
     asking.holds(&name, b"saved once").await;
     let new = copy.with_extension("tmp");

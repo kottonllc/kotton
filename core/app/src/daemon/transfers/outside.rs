@@ -197,6 +197,13 @@ impl Opened {
         stands.trouble = trouble.map(str::to_owned);
     }
 
+    /// Say whether a save of it is coming in, and answer whether that was said otherwise.
+    fn has_a_save_coming_in(&self, coming: bool) -> bool {
+        let state = if coming { RunnerOutsideState::Saving } else { RunnerOutsideState::Open };
+        let mut stands = self.stands.lock().unwrap();
+        stands.is_started() && std::mem::replace(&mut stands.state, state) != state
+    }
+
     fn is_open(&self) -> bool {
         self.stands.lock().unwrap().is_open()
     }
@@ -330,7 +337,7 @@ impl Opens {
     fn done(&self, person: &str, app_id: &str, drive: &str, path: &str) -> bool {
         let is_it = |one: &&Arc<Opened>| one.place.is(drive, path);
         let theirs = self.of(person, app_id);
-        let Some(opened) = theirs.iter().find(is_it).filter(|one| one.stands().state == RunnerOutsideState::Open) else {
+        let Some(opened) = theirs.iter().find(is_it).filter(|one| one.stands().is_started()) else {
             return false;
         };
         opened.end.send_if_modified(|end| end.is_none() && end.replace(End::Done).is_none());
@@ -344,7 +351,7 @@ impl Opens {
     pub(crate) async fn look_once_more(&self, which: impl Fn(&str, &str) -> bool) {
         let looking: Vec<_> = {
             let open = self.open.lock().unwrap();
-            let is_it = |one: &&Arc<Opened>| which(&one.place.person, &one.place.app_id) && one.stands().state == RunnerOutsideState::Open;
+            let is_it = |one: &&Arc<Opened>| which(&one.place.person, &one.place.app_id) && one.stands().is_started();
             open.0.iter().flatten().filter(is_it).map(|one| (Arc::clone(one), one.ask_to_look())).collect()
         };
         let all = async {
@@ -885,6 +892,10 @@ impl Opening {
             if ends.is_none() && asked.is_none() {
                 let now = folder.stamp().await.filter(|now| Some(*now) != known.read);
                 seen = now.map(|now| seen.filter(|(was, _)| *was == now).unwrap_or_else(|| (now, Instant::now())));
+                // Told from the look that sees the copy changed until what it has is in the file.
+                if self.opened().has_a_save_coming_in(seen.is_some()) {
+                    changed.send_replace(());
+                }
                 let Some((now, since)) = seen else { continue };
                 let Some(why) = limits.takes(since.elapsed(), folder.has_no_writer()).await else { continue };
                 taken = Some((why, now));
@@ -1474,6 +1485,43 @@ mod tests {
             // The next one's database is waited for by the clock.
             tokio::time::resume();
         }
+    }
+
+    /// **An app is told that a save is coming in from the first look that sees the copy changed until it is
+    /// in**, however long the program goes on saving, and not of a copy that has again what it had. Done
+    /// said meanwhile brings the save back.
+    #[tokio::test]
+    async fn a_save_coming_in_is_told_until_it_is_taken() {
+        use RunnerOutsideState::{Closed, Open, Saving};
+        let writing = Writing::where_they_say(Some(OutsideAnswer::Started)).await.by_the_real_limits().await;
+        let (running, card) = writing.opened(LETTER).await;
+        writing.no_writer(|| false);
+        let now = || writing.told().pop().map(|file| (file.state, file.saves)).unwrap();
+        let mut written = b"dear ana".to_vec();
+        for _ in 0..6 {
+            written.push(b'a');
+            std::fs::write(&card.copy, &written).unwrap();
+            // Two looks, for the clock and the one that sees it.
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            for _ in 0..3 {
+                assert_eq!(now(), (Saving, 0), "saves faster than the rule takes one");
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+        }
+        assert_eq!(writing.saves(1).await.state, Open, "it goes when the save is in");
+        assert_eq!(writing.holds(LETTER), written);
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        assert_eq!(now(), (Open, 1));
+
+        std::fs::write(&card.copy, &written).unwrap();
+        writing.stands(|file| file.state == Saving).await;
+        writing.stands(|file| (file.state, file.saves) == (Open, 1)).await;
+
+        std::fs::write(&card.copy, "dear bo").unwrap();
+        writing.stands(|file| file.state == Saving).await;
+        assert!(writing.open.started.done_outside(FIRST_DRIVE_ID, LETTER), "it is open, to be done with");
+        running.await.unwrap();
+        assert_eq!((now(), writing.holds(LETTER)), ((Closed, 2), b"dear bo".to_vec()));
     }
 
     /// **A program half way through writing is never taken as a save**: not while it has the copy open to

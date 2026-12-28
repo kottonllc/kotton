@@ -739,6 +739,7 @@ impl HostDirectory for AppState {
                     RunnerOutsideState::Asking => OutsideState::Asking,
                     RunnerOutsideState::NotOpened => OutsideState::NotOpened,
                     RunnerOutsideState::Open => OutsideState::Open,
+                    RunnerOutsideState::Saving => OutsideState::Saving,
                     RunnerOutsideState::Closed => OutsideState::Closed,
                     RunnerOutsideState::NotRemoved => OutsideState::NotRemoved,
                 },
