@@ -1,0 +1,84 @@
+# Builds the headless system, the CLI and the four daemons, for macOS on Apple silicon and on
+# Intel, and keeps each as a download for fourteen days. A person starts it by hand; it runs on
+# no pull request, no push and no tag, and gates nothing.
+#
+# The binaries are the five `just headless::build-release` builds and `cargo xtask release`
+# packs, by the same command: `kotton`, and `kuserd`, which starts `kquicd` (the network) and
+# `ksyncd` (the sync) by name from beside its own executable, with `kdeviced`, so all five stay
+# together. `kotton-runner` is not among them: it runs apps, `core/proc` has no sandbox on
+# macOS, and files are synced without it.
+#
+# This is a build and not a release: nothing is tested, signed or notarised. Each artifact is
+# one tar, because an artifact does not keep a file's executable bit and a tar does.
+#
+# `cargo xtask actions-check`, in `just lint`, does not admit this file: it refuses a workflow
+# with no pushed tag, a matrix outside suite.yml and a runner that is not Linux outside
+# windows.yml, because a macOS minute is billed at ten Linux ones.
+#
+# The labels are the standard runners of one macOS version on both architectures. The database
+# links the system's CommonCrypto here, not OpenSSL (libsqlite3-sys, with no OPENSSL_DIR set),
+# so nothing is installed first. The toolchain is the one `rust-toolchain.toml` names, which
+# the runner's rustup reads. No cache is read or saved, as in release.yml.
+#
+# Every `uses:` is pinned to a full commit SHA with its version in a trailing comment, as in
+# release.yml; do not "update" it back to a tag. The commits are the ones suite.yml uses:
+#   https://github.com/actions/checkout        | grep 11d5960a  -> v4, v4.4.0
+#   https://github.com/actions/upload-artifact | grep cf430e03  -> v7, v7.0.2
+
+name: mac-build
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mac-build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  mac-build:
+    strategy:
+      # One architecture's red does not hide the other's answer.
+      fail-fast: false
+      matrix:
+        include:
+          - arch: aarch64
+            runner: macos-15
+          - arch: x86_64
+            runner: macos-15-intel
+    runs-on: ${{ matrix.runner }}
+    # A ceiling against a hung step, not an estimate: five binaries, each optimised whole at
+    # link time, not yet timed on either runner.
+    timeout-minutes: 120
+    permissions:
+      contents: read
+    env:
+      CARGO_INCREMENTAL: '0'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          # Every tag, so `kotton-version`'s build script derives the version from them as it
+          # does on a contributor's clone.
+          fetch-depth: 0
+          persist-credentials: false
+
+      # `--keep-going`: every crate that fails to compile is named, not the first.
+      - name: Build the CLI and the four daemons
+        run: >-
+          cargo build --release --locked --keep-going
+          --bin kotton --bin kdeviced --bin kuserd --bin ksyncd --bin kquicd
+
+      - name: Pack them
+        run: |
+          set -euo pipefail
+          tar -czf "$RUNNER_TEMP/kotton-macos-${{ matrix.arch }}.tar.gz" -C out/target/release \
+            kotton kdeviced kuserd ksyncd kquicd
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: kotton-macos-${{ matrix.arch }}-${{ github.sha }}
+          path: ${{ runner.temp }}/kotton-macos-${{ matrix.arch }}.tar.gz
+          retention-days: 14
+          if-no-files-found: error
