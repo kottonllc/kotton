@@ -880,7 +880,7 @@ impl Opening {
                     // A program may begin to write just after it was asked whether one does.
                     let only = taken.and_then(|(why, now)| (why == Taken::NoWriter).then_some(now));
                     let brought = self.bring_back(host, folder, &mut known, only).await;
-                    if let (Ok(()), Some((why, _))) = (&brought, taken) {
+                    if let Some((why, _)) = taken.filter(|_| self.opened().stands().saves > before.saves) {
                         tracing::debug!(?why, "a copy that changed outside was taken as a save");
                     }
                     brought
