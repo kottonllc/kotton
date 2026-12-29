@@ -19,6 +19,15 @@ pub struct SealedListEntry {
     pub modified: Option<u64>,
 }
 
+/// What a device admitted on a recovery claim reads, whatever it was refused. A host older
+/// than `RecoveryMaterial`'s `user_id` answers it to a fetch that names nobody.
+pub const CLAIM_REFUSAL: &str = "a device admitted on a recovery claim may only fetch the identity it claimed";
+
+/// The refusal of a `Recover` that named nobody, where the host did not say the name either:
+/// a door that can ask the person for it asks, and sends the request again with it.
+pub const RECOVERY_NEEDS_THE_NAME: &str = "the host this line names does not say which name it keeps you under, so \
+     recovering from it takes that name too: `kotton id recover <name>`; nothing was changed";
+
 /// Responses from the system daemon
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum UserResponse {
@@ -205,13 +214,23 @@ pub enum UserResponse {
         /// wire where it had one of its own for them already.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         first_drive: Option<crate::ipc::FirstDrive>,
+        /// The name this device files the person under: the one asked for, or, where the
+        /// request named nobody, the one the host answered.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        user_id: Option<String>,
     },
     /// Answer to `RecoveryFetch`: the identity's public chain and, when this node
     /// holds one, its phrase-sealed recovery copy as the JSON it was written in.
+    ///
+    /// `user_id` is the name this node keeps the person's space under. It is the node's word:
+    /// nothing the phrase commits covers it. Absent from a node older than the field, whose
+    /// recovery then asks the person for the name.
     RecoveryMaterial {
         kel: Vec<crate::kel::KelEvent>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         bundle: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        user_id: Option<String>,
     },
     /// Answer to `HoldDoors`: how many doors this vault now holds for the person, and
     /// the last epoch they reach.

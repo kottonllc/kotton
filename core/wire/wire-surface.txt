@@ -438,7 +438,8 @@ RecordSyncAvailable
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     nsids: Vec<String>
 Recover
-    user_id: String
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    user_id: Option<String>
     recovery_key: crate::ipc::vault_request::SecretText
     passphrase: crate::ipc::vault_request::SecretText
     vault_line: String

@@ -30,6 +30,8 @@ use super::{KottonClient, UserRequest, UserResponse};
 /// What [`KottonClient::recover`] reports.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Recovery {
+    /// The name this device files the person under.
+    pub user_id: String,
     /// The `did:kel` AID, unchanged by recovery.
     pub did: String,
     /// The identity's new operational key — this device's own, hex.
@@ -114,7 +116,7 @@ impl Identity<'_> {
     /// See [`KottonClient::recover`].
     pub async fn recover(&mut self, recovery_key: &str, passphrase: &str, vault_line: &str) -> io::Result<Recovery> {
         let u = self.user_id.clone();
-        self.client.recover(&u, recovery_key, passphrase, vault_line).await
+        self.client.recover(u.as_str(), recovery_key, passphrase, vault_line).await
     }
 
     /// Rotate to a new key, retiring the old one. See [`KottonClient::rotate_identity`].
@@ -320,22 +322,28 @@ impl KottonClient {
     ///
     /// Needs no session and no claim before it: the phrase is what it is asked
     /// under. Rotates every time it runs, so run it once.
+    ///
+    /// `user_id` is `None` where the person is known by the words alone; the vault then says
+    /// the name, which [`Recovery::user_id`] answers. One too old to say it is refused with
+    /// [`kotton_wire::ipc::RECOVERY_NEEDS_THE_NAME`].
     pub async fn recover(
         &mut self,
-        user_id: &str,
+        user_id: impl Into<Option<&str>>,
         recovery_key: &str,
         passphrase: &str,
         vault_line: &str,
     ) -> io::Result<Recovery> {
+        let named = user_id.into().map(str::to_string);
         let request = UserRequest::Recover {
-            user_id: user_id.to_string(),
+            user_id: named.clone(),
             recovery_key: kotton_wire::ipc::SecretText::new(recovery_key),
             passphrase: kotton_wire::ipc::SecretText::new(passphrase),
             vault_line: vault_line.trim().to_string(),
         };
         match self.client.send(&request).await? {
-            UserResponse::Recovered { did, new_key_hex, sealed_copy_removed, words_retired, drive_not_recorded, not_taken, first_drive } => {
-                Ok(Recovery { did, new_key_hex, sealed_copy_removed, words_retired, drive_not_recorded, not_taken, first_drive })
+            UserResponse::Recovered { did, new_key_hex, sealed_copy_removed, words_retired, drive_not_recorded, not_taken, first_drive, user_id } => {
+                let user_id = user_id.or(named).unwrap_or_default();
+                Ok(Recovery { user_id, did, new_key_hex, sealed_copy_removed, words_retired, drive_not_recorded, not_taken, first_drive })
             }
             UserResponse::Error { message } => Err(io::Error::other(message)),
             got => Err(crate::protocol::unexpected(got)),

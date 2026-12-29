@@ -1332,7 +1332,7 @@ async fn answer_request(
             passphrase,
             vault_line,
         } => {
-            if let Some(refused) = not_a_user_id(&user_id) {
+            if let Some(refused) = user_id.as_deref().and_then(not_a_user_id) {
                 return Ok(refused);
             }
             let resp =
@@ -1344,7 +1344,7 @@ async fn answer_request(
                     stands,
                     sessions,
                     &holders,
-                    user_id.clone(),
+                    user_id,
                     recovery_key.expose().to_owned(),
                     passphrase.expose().to_owned(),
                     vault_line,
@@ -1355,7 +1355,7 @@ async fn answer_request(
             // is what put the keys back, so the connection stops being told it has
             // none — the same refresh an unlock does. A session of anyone else's on
             // the connection is left as it is.
-            if matches!(resp, UserResponse::Recovered { .. }) {
+            if let UserResponse::Recovered { user_id: Some(user_id), .. } = &resp {
                 if let Some(s) = conn_session
                     .lock()
                     .unwrap()
@@ -1363,7 +1363,7 @@ async fn answer_request(
                     .filter(|s| sessions::live_user(sessions, &s.token).as_deref() == Some(user_id.as_str()))
                 {
                     s.cek_available =
-                        kotton_peer::daemon::nodes::user_has_cek(&user_id, runtime.secrets());
+                        kotton_peer::daemon::nodes::user_has_cek(user_id, runtime.secrets());
                 }
             }
             Ok(resp)

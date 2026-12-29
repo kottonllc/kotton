@@ -2394,7 +2394,7 @@ mod tests {
                 .unwrap()
                 .to_text();
             UserRequest::Recover {
-                user_id: "alice".into(),
+                user_id: Some("alice".into()),
                 recovery_key: SecretText::new(phrase.to_owned()),
                 passphrase: SecretText::new(NEW_PASSPHRASE),
                 vault_line,

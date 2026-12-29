@@ -172,12 +172,12 @@ impl Recovery {
         Self { base, chains }
     }
 
-    /// The chain and the sealed copy, verbatim; empty when absent.
+    /// The chain and the sealed copy, verbatim, empty when absent, and the name they are kept under.
     pub(super) fn fetch(&self, user_id: &UserId) -> UserResponse {
         let kel = self.chains.chain(user_id.as_str());
         let bundle = kotton_identity::provisioning::read_recovery_bundle_raw(&self.base, user_id.as_str())
             .unwrap_or_default();
-        UserResponse::RecoveryMaterial { kel, bundle }
+        UserResponse::RecoveryMaterial { kel, bundle, user_id: Some(user_id.as_str().to_owned()) }
     }
 
     /// Adopt the events that authorize a delivered copy, then keep the copy.

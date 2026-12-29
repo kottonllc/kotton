@@ -121,7 +121,7 @@ fn doors(user_id: &str) -> Vec<UserRequest> {
         },
         UserRequest::BindDeviceHardware { user_id: user_id.into(), credential: SecretText::new(PASSPHRASE) },
         UserRequest::Recover {
-            user_id: user_id.into(),
+            user_id: Some(user_id.into()),
             recovery_key: SecretText::new("abandon ability able about above absent"),
             passphrase: SecretText::new(NEW_PASSPHRASE),
             vault_line,

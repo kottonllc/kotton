@@ -56,7 +56,8 @@ fn is_claim_refusal(response: &UserResponse) -> bool {
 }
 
 /// **A claimant is served its identity's recovery fetch, and nothing else.**
-/// A claim for alice's identifier fetches alice's recovery material. The same
+/// A claim for alice's identifier fetches alice's recovery material, and the
+/// fetch served whatever name it carries is hers, by the name she is kept under. A
 /// fetch under a claim for another identifier, and any other verb for alice
 /// under her own, is refused with the one refusal, and the material is not
 /// handed out.
@@ -70,6 +71,14 @@ async fn a_claimant_is_served_its_own_recovery_fetch_and_nothing_else() {
     let own = Peer::Claim { aid: aid.clone() };
     let answer = served(&handler, &own, &fetch).await;
     assert!(matches!(answer, UserResponse::RecoveryMaterial { .. }), "the claimed identity's fetch is served: {answer:?}");
+
+    for name in ["", "Ana", "bob"] {
+        let answer = served(&handler, &own, &PeerRequest::RecoveryFetch { user_id: name.into() }).await;
+        assert!(
+            matches!(&answer, UserResponse::RecoveryMaterial { user_id: Some(kept), .. } if kept == "alice"),
+            "{name:?}: {answer:?}"
+        );
+    }
 
     let other = Peer::Claim { aid: "did:kel:someone-else".into() };
     let answer = served(&handler, &other, &fetch).await;
