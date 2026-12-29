@@ -89,11 +89,21 @@ impl Saving {
         told["transfer"].clone()
     }
 
+    /// What the app is told when the transfer is over, after what it is told of the files left.
+    async fn ends(&mut self) -> Value {
+        loop {
+            let told = self.told().await;
+            if told["state"] != "running" {
+                return told;
+            }
+        }
+    }
+
     /// [`Self::begins`], and what the app is told when it is over.
     async fn crosses(&mut self) -> Value {
         let running = self.begins().await;
         assert_eq!(running["state"], "running", "{running}");
-        self.told().await
+        self.ends().await
     }
 }
 
@@ -280,8 +290,12 @@ async fn a_move_an_app_stops_leaves_nothing_where_it_was_going() {
         tokio::time::sleep(Duration::from_millis(1)).await;
     }
     stop(&mut asking).await;
-    assert_eq!(asking.reported().await, json!({"stopped": null}));
-    let told = asking.told().await;
+    let mut stopped = asking.reported().await;
+    while stopped["transfer"]["state"] == "running" {
+        stopped = asking.reported().await;
+    }
+    assert_eq!(stopped, json!({"stopped": null}));
+    let told = asking.ends().await;
     let said = (&told["state"], &told["copied"], &told["cut-short"], &told["removed"]);
     assert_eq!(said, (&json!("over"), &json!(0), &json!(false), &json!(false)), "{told}");
     assert_eq!(ids(&asking.env, STARTING_NAME, "/trip", &FILES).await, was);

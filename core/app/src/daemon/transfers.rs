@@ -22,10 +22,12 @@ use kotton_wire::runner::{
 use kotton_wire::{ComputerPick, CopiesAsked, SurfaceHandle};
 use sqlx::SqlitePool;
 use std::fs::{File, OpenOptions};
+use std::future::Future;
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 use tempfile::TempPath;
 use tokio::sync::{watch, MutexGuard};
 
@@ -75,6 +77,9 @@ const NAME_MAX: usize = CopiesAsked::NAME_CHARS;
 
 /// How many numbers are tried for a name that is taken.
 const NUMBERS: u32 = 10_000;
+
+/// The least time from one word to the app that fewer files are left to the next.
+const COUNT_EVERY: Duration = Duration::from_millis(500);
 
 /// An app's one transfer, as it is told of it.
 #[derive(Default)]
@@ -197,6 +202,19 @@ impl Asks {
 async fn tell_or_say(host: &dyn AppHost, live: &LiveInstances, started: &Arc<Started>, frame: &'static str, occupant: Option<&dyn OccupantHost>) {
     if let Err(e) = tell(host, live, started, frame, occupant).await {
         tracing::warn!(app_id = %started.app_id(), error = %e, "an app was not told that what it asked for changed");
+    }
+}
+
+/// Tell the app that a transfer between drives began, and again as the count of files `left` changes: at
+/// once, and then no more often than [`COUNT_EVERY`]. It ends when what counts them is done.
+async fn tell_of_the_count<F: Future<Output = ()>>(tell: impl Fn() -> F, mut left: watch::Receiver<u32>) {
+    tell().await;
+    // A count that changed last before the files were done is not told: how it ended is.
+    while left.changed().await.is_ok() && left.has_changed().is_ok() {
+        tell().await;
+        // Until the time has passed, or no more are counted. This one's own place is not moved on.
+        let mut counts = left.clone();
+        let _ = tokio::time::timeout(COUNT_EVERY, counts.wait_for(|_| false)).await;
     }
 }
 
@@ -338,7 +356,8 @@ impl Transfer {
 
     /// Ask the person which or where, copy what they picked, and tell the app: once when the
     /// pick is answered and once when the transfer is over, which for a pick of nothing is one
-    /// moment and one frame.
+    /// moment and one frame. Of a folder that goes to another drive it is told also as the count of
+    /// files left falls ([`tell_of_the_count`]).
     ///
     /// It ends with the app's last window, its runner, a lock, and a grant of the app taken back:
     /// the file in flight leaves nothing, and what is recorded is left for the app's next start.
@@ -350,7 +369,8 @@ impl Transfer {
             Moves::Picked(picks) => picks,
             Moves::Across(crossing) => {
                 let direction = crossing.direction();
-                let crossed = asked.under_way(&started, direction, tell(), asked.cross(host, &started, &crossing)).await;
+                let (counts, left) = watch::channel(0);
+                let crossed = asked.under_way(&started, direction, tell_of_the_count(tell, left), asked.cross(host, &started, &crossing, counts)).await;
                 match crossed {
                     Some(outcome) => started.stands(direction, RunnerTransferState::Over { outcome }),
                     None => {
@@ -488,14 +508,14 @@ impl Asked {
         started.is_over() || started.is_gone() || self.closed.has_changed().unwrap_or(true)
     }
 
-    /// Do `copying`, recorded as under way until it is over by itself, beside the app being told that
-    /// it began (`tell`), so that an app slow to answer holds up no file.
+    /// Do `copying`, recorded as under way until it is over by itself, beside the app being told of it
+    /// (`tell`), so that an app slow to answer holds up no file.
     async fn under_way(
         &self,
         started: &Started,
         direction: TransferDirection,
-        tell: impl std::future::Future<Output = ()>,
-        copying: impl std::future::Future<Output = Option<RunnerTransferOutcome>>,
+        tell: impl Future<Output = ()>,
+        copying: impl Future<Output = Option<RunnerTransferOutcome>>,
     ) -> Option<RunnerTransferOutcome> {
         if let Err(e) = transfers_db::begin(&self.db, started.app_id(), direction).await {
             tracing::warn!(app_id = %started.app_id(), error = %e, "a transfer was not recorded as under way");

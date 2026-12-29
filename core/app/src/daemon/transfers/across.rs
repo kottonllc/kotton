@@ -21,6 +21,7 @@ use std::collections::HashSet;
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use tokio::sync::watch;
 
 const NOT_A_FOLDER: &str = "Files are copied into a folder, and this is not one.";
 const GRANTED_ITSELF: &str = "This folder is itself what this app was given, so it is not moved.";
@@ -144,8 +145,9 @@ struct Made {
 
 impl Asked {
     /// Copy the thing, check it, and where it moves remove it. `None` where what asked ended first.
-    pub(super) async fn cross(&self, host: &dyn AppHost, started: &Started, crossing: &Crossing) -> Option<RunnerTransferOutcome> {
-        Mover { asked: self, host, started, crossing }.run().await.ok()
+    /// How many files of a folder are left goes to `counts`, which is let go when this is done.
+    pub(super) async fn cross(&self, host: &dyn AppHost, started: &Started, crossing: &Crossing, counts: watch::Sender<u32>) -> Option<RunnerTransferOutcome> {
+        Mover { asked: self, host, started, crossing, counts }.run().await.ok()
     }
 }
 
@@ -155,6 +157,8 @@ struct Mover<'a> {
     host: &'a dyn AppHost,
     started: &'a Started,
     crossing: &'a Crossing,
+    /// How many files of a folder are left.
+    counts: watch::Sender<u32>,
 }
 
 impl Mover<'_> {
@@ -183,6 +187,15 @@ impl Mover<'_> {
             (false, _) => Err(Halt::CutShort),
             (true, true) => Err(Halt::TakenBack),
             (true, false) => Ok(()),
+        }
+    }
+
+    /// Say how many files of what the thing `holds` are left. One file is said to be under way and no
+    /// more.
+    fn has_left(&self, holds: &Holds, left: usize) {
+        self.started.has_left(left);
+        if !holds.folders.is_empty() {
+            self.counts.send_if_modified(|was| std::mem::replace(was, left as u32) != left as u32);
         }
     }
 
@@ -222,7 +235,7 @@ impl Mover<'_> {
             Err(Halt::TakenBack) => return Ok(self.told(&Holds::default(), &made, false)),
             Err(cut_short) => return Err(cut_short),
         };
-        self.started.has_left(holds.files.len());
+        self.has_left(&holds, holds.files.len());
         made.files.resize_with(holds.files.len(), || Became::Waits);
         let removed = match self.copied_and_checked(&holds, &mut made).await {
             Ok(removed) => removed,
@@ -343,7 +356,7 @@ impl Mover<'_> {
             if let Became::LeftOut(LeftOutReason::NotReadable | LeftOutReason::NotWritten) = made.files[n] {
                 return Err(Halt::TakenBack);
             }
-            self.started.has_left(holds.files.len() - n - 1);
+            self.has_left(holds, holds.files.len() - n - 1);
         }
         Ok(())
     }
@@ -609,11 +622,12 @@ async fn there(tree: &dyn PersonalTree, path: String, number: u32) -> Became {
 mod tests {
     use super::super::outside::tests::opened_outside;
     use super::super::tests::{holding, Desk, Logged, Open, Tree, APP, OWN};
-    use super::super::{accept, Moves, Transfer};
+    use super::super::{accept, tell_of_the_count, Moves, Transfer};
     use super::*;
     use crate::daemon::db::transfers_db;
     use kotton_schemas::{CapabilityGrant, GrantDrive, FIRST_DRIVE_ID};
     use kotton_wire::runner::{RunnerPutBackAsk, RunnerTransfer, RunnerTransferAsk, RunnerTransferState};
+    use std::time::Duration;
 
     fn on(kind: CapabilityKind, drive: &str, path: &str) -> CapabilityGrant {
         CapabilityGrant::vfs(kind, GrantDrive::One(drive.into()), path)
@@ -716,8 +730,7 @@ mod tests {
     /// One that waits while it is read, asked for beside another ask.
     #[tokio::test]
     async fn a_second_transfer_is_refused_while_a_move_runs() {
-        let film = vec![7; MAX_FILE_READ + 1];
-        let tree = Tree { waits_at: Some("/film".into()), ..holding(&[("/film", &film), ("/a", b"a")]) };
+        let tree = Tree { waits_at: Some("/film".into()), ..holding(&[("/film", &a_film()), ("/a", b"a")]) };
         let (desk, open) = between(tree, Tree::default(), all()).await;
         let moving = open.asks(&desk, true, ask("/film", "/", true)).unwrap();
         // It stands as running from the ask on.
@@ -727,7 +740,7 @@ mod tests {
             assert!(open.asks(&desk, true, ask("/a", "/", false)).is_none());
             assert!(open.asks(&desk, true, RunnerTransferAsk::SavingOut { drive: 0, paths: vec!["/a".into()] }).is_none());
             let now = open.started.transfer_status(true).await;
-            assert_eq!(now, Some(RunnerTransfer { direction: TransferDirection::MovingAcross, state: RunnerTransferState::Running { files: 1 } }));
+            assert_eq!(now, moves(1));
             desk.files.go.notify_one();
         };
         tokio::join!(moving.run(&desk, &open.live, None), beside);
@@ -735,35 +748,173 @@ mod tests {
         assert_eq!((desk.files.paths(), desk.own.paths()), (vec!["/a".to_owned()], vec!["/film".to_owned()]));
     }
 
-    /// Once at each, the same bytes both times, and another app of the same person's nothing. What the app
-    /// is answered in between is how many files are left, and after, how it ended.
+    /// The apps running, each writing what it is told to a file of its name in a folder.
     #[cfg(unix)]
-    #[tokio::test]
-    async fn the_app_is_told_when_a_move_starts_and_when_it_ends() {
-        use crate::daemon::apps::desk_tests::an_instance_running;
-        const ANOTHER: &str = "sh.kotton.another";
-        let (desk, open) = between(a_trip(), Tree::default(), all()).await;
-        let heard = tempfile::tempdir().unwrap();
-        let another = open.live.start(&desk, ANOTHER, Some("ana"), 0).unwrap();
-        for (app, started) in [(APP, &open.started), (ANOTHER, &another)] {
-            let writes = format!("while read -r op; do echo \"$op\" >> '{}'; echo '{{\"result\":\"message_handled\",\"patches\":[],\"launches\":[],\"raises\":[]}}'; done", heard.path().join(app).display());
-            let mut instance = an_instance_running(&writes);
+    struct Hearing(tempfile::TempDir);
+
+    #[cfg(unix)]
+    impl Hearing {
+        /// `started` runs as `app` and answers each word, the second and later ones only once
+        /// [`Self::lets_answer`] where it `is_slow`.
+        async fn runs(&self, open: &Open, app: &str, started: &Arc<Started>, is_slow: bool) {
+            use crate::daemon::apps::desk_tests::an_instance_running;
+            let (heard, may) = (self.0.path().join(app), self.0.path().join("may-answer"));
+            let waits = format!("[ $(wc -l < '{0}') -lt 2 ] || while [ ! -e '{1}' ]; do sleep 0.01; done;", heard.display(), may.display());
+            let waits = if is_slow { &waits } else { "" };
+            let answer = r#"{"result":"message_handled","patches":[],"launches":[],"raises":[]}"#;
+            let mut instance = an_instance_running(&format!("while read -r op; do echo \"$op\" >> '{}'; {waits} echo '{answer}'; done", heard.display()));
             (instance.started, instance.app_id) = (Arc::clone(started), app.to_owned());
             open.live.lock().await.insert(app.to_owned(), instance);
         }
+
+        fn lets_answer(&self) {
+            std::fs::write(self.0.path().join("may-answer"), "").unwrap();
+        }
+
+        /// How often `app` was told, always the same bytes.
+        fn told(&self, app: &str) -> usize {
+            let told = std::fs::read_to_string(self.0.path().join(app)).unwrap_or_default();
+            let told: Vec<_> = told.split_inclusive('\n').filter(|line| line.ends_with('\n')).collect();
+            assert!(told.iter().all(|line| line == &told[0] && line.contains("kotton:transfer-changed")), "{told:?}");
+            told.len()
+        }
+
+        /// Until the app that asked was told so often.
+        async fn hears(&self, times: usize) {
+            let hears = async {
+                while self.told(APP) < times {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            };
+            tokio::time::timeout(Duration::from_secs(20), hears).await.expect("the app was not told");
+        }
+    }
+
+    fn moves(files: u32) -> Option<RunnerTransfer> {
+        Some(RunnerTransfer { direction: TransferDirection::MovingAcross, state: RunnerTransferState::Running { files } })
+    }
+
+    /// Bytes read and written in two pieces, the second of which can be waited at.
+    fn a_film() -> Vec<u8> {
+        vec![7; MAX_FILE_READ + 1]
+    }
+
+    /// What the app is answered in between is how many files are left, and after, how it ended. Another app
+    /// of the same person's is told nothing.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_app_is_told_as_a_folders_count_falls() {
+        const ANOTHER: &str = "sh.kotton.another";
+        let film = a_film();
+        let here = Tree { waits_at: Some("/trip/b".into()), ..holding(&[("/trip/a", b"a"), ("/trip/b", &film), ("/trip/c", &film), ("/trip/d", b"d")]) };
+        let there = Tree { waits_at: Some("/trip/c".into()), streams: true, ..Default::default() };
+        here.folders.lock().unwrap().insert("/trip".into());
+        let (desk, open) = between(here, there, all()).await;
+        let hearing = Hearing(tempfile::tempdir().unwrap());
+        let another = open.live.start(&desk, ANOTHER, Some("ana"), 0).unwrap();
+        hearing.runs(&open, APP, &open.started, false).await;
+        hearing.runs(&open, ANOTHER, &another, false).await;
+        let mut moving = open.asks(&desk, true, ask("/trip", "/", true)).unwrap();
+        crossing(&mut moving).landing.limits.whole = 1;
+        let meanwhile = async {
+            desk.files.began.notified().await;
+            // Told that it began, and at once of the count.
+            hearing.hears(2).await;
+            assert_eq!(open.started.transfer_status(true).await, moves(3));
+            let told = hearing.told(APP);
+            desk.files.go.notify_one();
+            desk.own.began.notified().await;
+            hearing.hears(told + 1).await;
+            assert_eq!(open.started.transfer_status(true).await, moves(2));
+            desk.own.go.notify_one();
+        };
+        tokio::join!(moving.run(&desk, &open.live, None), meanwhile);
+        assert_eq!(counts(&open.outcome().await), (4, 0, 0, true));
+        assert_eq!(hearing.told(ANOTHER), 0, "an app that asked for nothing was told");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_move_of_one_file_is_told_at_its_start_and_its_end() {
+        let here = Tree { waits_at: Some("/film".into()), ..holding(&[("/film", &a_film())]) };
+        let (desk, open) = between(here, Tree::default(), all()).await;
+        let hearing = Hearing(tempfile::tempdir().unwrap());
+        hearing.runs(&open, APP, &open.started, false).await;
+        let moving = open.asks(&desk, true, ask("/film", "/", true)).unwrap();
+        let meanwhile = async {
+            desk.files.began.notified().await;
+            hearing.hears(1).await;
+            // As long as a count would have been told in.
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert_eq!(open.started.transfer_status(true).await, moves(1));
+            desk.files.go.notify_one();
+        };
+        tokio::join!(moving.run(&desk, &open.live, None), meanwhile);
+        assert_eq!(counts(&open.outcome().await), (1, 0, 0, true));
+        assert_eq!(hearing.told(APP), 2);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_app_slow_to_answer_the_count_holds_up_no_file() {
+        let here = Tree { waits_at: Some("/trip/b".into()), ..holding(&[("/trip/a", b"a"), ("/trip/b", &a_film()), ("/trip/c", b"c")]) };
+        here.folders.lock().unwrap().insert("/trip".into());
+        let (desk, open) = between(here, Tree::default(), all()).await;
+        let hearing = Hearing(tempfile::tempdir().unwrap());
+        hearing.runs(&open, APP, &open.started, true).await;
+        let moving = open.asks(&desk, true, ask("/trip", "/", true)).unwrap();
+        let meanwhile = async {
+            desk.files.began.notified().await;
+            hearing.hears(2).await;
+            desk.files.go.notify_one();
+            let moved = async {
+                while !desk.files.paths().is_empty() {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            };
+            tokio::time::timeout(Duration::from_secs(20), moved).await.expect("the files wait for the app");
+            assert_eq!(hearing.told(APP), 2);
+            hearing.lets_answer();
+        };
+        tokio::join!(moving.run(&desk, &open.live, None), meanwhile);
+        assert_eq!(counts(&open.outcome().await), (3, 0, 0, true));
+        assert_eq!(hearing.told(APP), 3, "its end is told once it answers");
+    }
+
+    /// A file each 10 ms: the first count at once, then each half second the one there is, and none once the
+    /// files are done.
+    #[tokio::test(start_paused = true)]
+    async fn a_count_that_falls_fast_is_told_twice_a_second_at_most() {
+        let (falls, left) = tokio::sync::watch::channel(0);
+        let (began, seen) = (tokio::time::Instant::now(), left.clone());
+        let told = std::sync::Mutex::new(Vec::new());
+        let tell = || async { told.lock().unwrap().push((began.elapsed().as_millis(), *seen.borrow())) };
+        let falling = async move {
+            for left in (0..=120).rev() {
+                falls.send_replace(left);
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        tokio::join!(tell_of_the_count(tell, left), falling);
+        let (at, counts): (Vec<_>, Vec<_>) = told.into_inner().unwrap().into_iter().unzip();
+        assert_eq!(at.len(), 4, "{at:?}, {counts:?}");
+        // The first is that it began, and what follows it the first count.
+        assert!(at[1] <= 10 && at[1..].windows(2).all(|two| two[1] - two[0] >= 500), "{at:?}");
+        assert!(counts[1..].windows(2).all(|two| two[0] > two[1]), "{counts:?}");
+        assert!(began.elapsed() < Duration::from_millis(1300), "its end waited: {:?}", began.elapsed());
+    }
+
+    /// What the app is answered as each drive is packed is how many files are left.
+    #[tokio::test]
+    async fn the_count_left_is_of_all_the_files_and_then_of_none() {
+        let (desk, open) = between(a_trip(), Tree::default(), all()).await;
         let started = Arc::clone(&open.started);
         let left = Arc::new(std::sync::Mutex::new(Vec::new()));
         let seen = Arc::clone(&left);
-        *desk.own.at_pack.lock().unwrap() = Some(Box::new(move |_, _| seen.lock().unwrap().push(started.transfer.lock().unwrap().now.clone().unwrap())));
+        *desk.own.at_pack.lock().unwrap() = Some(Box::new(move |_, _| seen.lock().unwrap().push(started.transfer.lock().unwrap().now.clone())));
         assert_eq!(counts(&ran(&desk, &open, ask("/trip", "/", true)).await), (3, 0, 0, true));
 
-        let runs = |files| RunnerTransfer { direction: TransferDirection::MovingAcross, state: RunnerTransferState::Running { files } };
-        assert_eq!(*left.lock().unwrap(), [runs(3), runs(0)]);
-        let told = std::fs::read_to_string(heard.path().join(APP)).unwrap();
-        let told: Vec<_> = told.lines().collect();
-        assert_eq!(told.len(), 2, "{told:?}");
-        assert!(told[0] == told[1] && told[0].contains("kotton:transfer-changed"), "{told:?}");
-        assert!(!heard.path().join(ANOTHER).exists(), "an app that asked for nothing was told");
+        assert_eq!(*left.lock().unwrap(), [moves(3), moves(0)]);
     }
 
     /// Written whole, streamed, and into a store that takes a large file only whole.
