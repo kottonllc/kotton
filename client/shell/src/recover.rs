@@ -20,7 +20,11 @@
 //! and then marked it a drive with a flag any local session could set, and the REPL's
 //! door, which added the vault with `peer add`, never marked it (#76).
 
-use std::io;
+use std::fs::File;
+use std::io::{self, Read};
+use std::path::Path;
+
+use kotton_wire::line::{InstanceLine, LINE_PREFIX};
 
 use crate::out::Out;
 use crate::secret::{choose_new_passphrase, recovery_phrase_question, require_phrase, NewPassphrase};
@@ -31,14 +35,18 @@ use crate::Asking;
 pub const NAME_QUESTION: &str = "the name recovery was set up for, which the host at that line does not say";
 
 /// The question the line is asked with, by either door.
-pub const LINE_QUESTION: &str = "the line under the words (kotton-instance:vault:…)";
+pub const LINE_QUESTION: &str = "the line under the words (kotton-instance:vault:…), or the path of a file that holds it";
+
+/// The most a file that holds the line may be, in bytes.
+const LINE_FILE_MAX: u64 = 4096;
+
 
 /// What the card gives back: the words, the vault's line, and the passphrase chosen
 /// for this device.
 pub struct Card {
     /// The twenty-four words, checked to be a phrase.
     pub phrase: String,
-    /// The vault's line, as given and read as a vault's
+    /// The vault's line, as given or as the file given holds it, read as a vault's
     /// ([`kotton_wire::line::InstanceLine::vault`]).
     pub line: String,
     /// The passphrase chosen for this device, offered and confirmed as every new one is.
@@ -86,10 +94,10 @@ pub fn ask(name: Option<&str>, asking: &mut Asking, said: &mut Vec<Out>) -> io::
     let Some(typed) = asking.line_after(said, LINE_QUESTION)? else {
         return Ok(Err(NotAsked::NobodyToAsk("the vault's line")));
     };
-    let line = typed.trim().to_string();
-    if let Err(why) = kotton_wire::line::InstanceLine::vault(&line) {
-        return Ok(Err(NotAsked::Refused(format!("{why}; nothing was changed"))));
-    }
+    let line = match line_given(typed.trim()) {
+        Ok(line) => line,
+        Err(why) => return Ok(Err(NotAsked::Refused(format!("{why}; nothing was changed")))),
+    };
 
     said.push(Out::Note(
         "Choose the passphrase that unlocks your keys on this device. It replaces any passphrase \
@@ -104,6 +112,32 @@ pub fn ask(name: Option<&str>, asking: &mut Asking, said: &mut Vec<Out>) -> io::
         NewPassphrase::Refused(why) => return Ok(Err(NotAsked::Refused(format!("{why}; nothing was changed")))),
     };
     Ok(Ok(Card { phrase, line, passphrase }))
+}
+
+/// The host's line, from what was `given` where it is asked for: the line itself, or, where that
+/// does not read as one and names a file, the file's first line that is not blank. Read here, by
+/// the program the person runs, and refused before anything is sent. The path is taken as typed.
+fn line_given(given: &str) -> Result<String, String> {
+    let Err(not_a_line) = InstanceLine::vault(given) else { return Ok(given.to_string()) };
+    let path = Path::new(given);
+    if !path.is_file() {
+        return Err(not_a_line);
+    }
+    let expected = format!("a small file whose first line is a host's line, which starts with {LINE_PREFIX}:");
+    let mut held = Vec::new();
+    // One byte past the most there may be says the file is over it, whatever its size was said to be.
+    File::open(path)
+        .and_then(|file| file.take(LINE_FILE_MAX + 1).read_to_end(&mut held))
+        .map_err(|e| format!("the file '{given}' could not be read ({e}); recovery takes {expected}"))?;
+    if held.len() as u64 > LINE_FILE_MAX {
+        return Err(format!("the file '{given}' is over 4 KB; recovery takes {expected}"));
+    }
+    let held = String::from_utf8_lossy(&held);
+    let line = held.lines().map(str::trim).find(|line| !line.is_empty()).unwrap_or_default();
+    // What the file holds is not repeated: it may be any file, the words among them.
+    InstanceLine::vault(line)
+        .map(|_| line.to_string())
+        .map_err(|_| format!("the file '{given}' does not start with a line recovery can use; it takes {expected}"))
 }
 
 /// Send the card as one `Recover`, which needs no session: for `name`, or for whoever the words
@@ -158,7 +192,6 @@ pub fn nothing_came_back(held_here: bool) -> Out {
 mod tests {
     use super::*;
     use kotton_wire::ipc::OperatedService;
-    use kotton_wire::line::InstanceLine;
 
     /// Twenty-four words of the list, with the checksum right: the phrase every test
     /// vector of BIP-39 starts from.
@@ -221,6 +254,61 @@ mod tests {
             let Err(NotAsked::Refused(why)) = got else { panic!("`{bad}`: {got:?}") };
             assert!(why.contains(says) && why.contains("nothing was changed"), "`{bad}`: {why}");
             assert_eq!(left, 1, "`{bad}`: the passphrase was asked after a line that is not a vault's");
+        }
+    }
+
+    /// **A file that holds the line is the line**, its first that is not blank, trimmed.
+    #[test]
+    fn a_file_that_holds_the_line_is_read_for_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("my host.txt");
+        std::fs::write(&file, format!("\n  \r\n  {} \r\n\nkept by sam\n", line())).unwrap();
+        let (got, left) = asked(&[PHRASE, &format!("{}\n", file.display()), ""]);
+        assert_eq!((got.expect("the file holds the line").line, left), (line(), 0));
+        assert_eq!(line_given(&line()), Ok(line()), "a line is itself");
+
+        // At the most a file may be, it is read.
+        let mut full = format!("{}\n", line()).into_bytes();
+        full.resize(LINE_FILE_MAX as usize, b'\n');
+        std::fs::write(&file, full).unwrap();
+        assert_eq!(line_given(file.to_str().unwrap()), Ok(line()));
+    }
+
+    /// **A file that is not the line's is refused by name**, before the next question, saying what
+    /// was expected and nothing of what it holds. The words are not read from one, and what
+    /// names no file is refused as it was given.
+    #[test]
+    fn a_file_that_does_not_hold_the_line_is_refused_by_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("host.txt");
+        let given = file.to_str().unwrap();
+        let relay = InstanceLine::new(OperatedService::Relay, "http://203.0.113.9:7700", [7; 32]).unwrap().to_text();
+        let over = format!("{}\n{}", line(), " ".repeat(LINE_FILE_MAX as usize));
+        for (held, says) in [
+            (over.as_str(), "is over 4 KB"),
+            (PHRASE, "does not start with a line"),
+            (&format!("my host\n{}\n", line()), "does not start with a line"),
+            (&relay, "does not start with a line"),
+            ("", "does not start with a line"),
+        ] {
+            std::fs::write(&file, held).unwrap();
+            let (got, left) = asked(&[PHRASE, given, ""]);
+            let Err(NotAsked::Refused(why)) = got else { panic!("`{held}`: {got:?}") };
+            for part in [says, given, "a host's line, which starts with kotton-instance:", "nothing was changed"] {
+                assert!(why.contains(part), "`{part}` is not in: {why}");
+            }
+            assert!(!why.contains("abandon") && !why.contains("vault"), "{why}");
+            assert_eq!(left, 1, "the passphrase was asked after a file that does not hold the line");
+        }
+
+        std::fs::write(&file, PHRASE).unwrap();
+        let (got, left) = asked(&[given, &line(), ""]);
+        assert!(matches!(got, Err(NotAsked::Refused(_))), "the words were read from a file");
+        assert_eq!(left, 2);
+
+        let nowhere = dir.path().join("nowhere");
+        for neither in [nowhere.to_str().unwrap(), dir.path().to_str().unwrap()] {
+            assert_eq!(line_given(neither), InstanceLine::vault(neither).map(|_| String::new()), "{neither}");
         }
     }
 

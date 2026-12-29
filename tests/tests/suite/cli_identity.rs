@@ -532,10 +532,14 @@ async fn recover_from_the_card(someone_else: Option<&str>, door: Door) {
 
             // The recovery: the words, the line, then a
             // passphrase and its confirmation, all asked before anything is sent.
+            // Where someone else is here, the line is given as the path of a file that holds it.
             let (name, phrase, line) = (name.as_str(), phrase.as_str(), line.as_str());
+            let line_file = fresh.base_dir.join("host-line.txt");
+            std::fs::write(&line_file, format!("\n{line}\n")).expect("write the line's file");
+            let line_file = line_file.to_str().expect("a test's path is text");
             let (args, answers): (Vec<&str>, Vec<&str>) = match someone_else {
                 None => (vec!["id", "recover"], vec![phrase, line, NEW_PASSPHRASE, NEW_PASSPHRASE]),
-                Some(_) => (vec!["id", "recover", name], vec![phrase, line, NEW_PASSPHRASE, NEW_PASSPHRASE]),
+                Some(_) => (vec!["id", "recover", name], vec![phrase, line_file, NEW_PASSPHRASE, NEW_PASSPHRASE]),
             };
             let recovered = new_cli.run_on_a_terminal(&args, &answers);
             assert!(recovered.ok, "recovery failed on a device given only the printout.\n{recovered}");
