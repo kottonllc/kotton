@@ -229,9 +229,17 @@
 //!   write to its path replaces it.
 //!
 //! The count and the floor are kept sealed at `_floor` ([`FloorRecord`]), and
-//! [`Loose`] is the only reader and writer of the loose side. The record is
-//! saved for each commit before its superblock is written, at the one place a
-//! superblock is ([`Loose::commit`]). A record that does not open refuses
+//! [`Loose`] is the only reader of what is loose: nothing else decides whether
+//! an object or a pending delete is read. It writes each put at the store's
+//! count, and saves the set and the record. Some of what writes and removes
+//! goes to the shelf directly, and reads nothing by it: a packing pass, a
+//! streamed write, a delete, a purge and an opening remove loose objects, and
+//! the sealed door removes what it is told to, replaces the set, and lands as
+//! it came a loose object that does not open. One that opens, which it finds
+//! from the bytes it was handed, it puts through the gate.
+//!
+//! The record is saved for each commit before its superblock is written, at the
+//! one place a superblock is ([`Loose::commit`]). A record that does not open refuses
 //! every read of what is loose, a listing of a folder that holds any, every
 //! put and delete, which would have no count to carry, and every commit, and
 //! deletes nothing. A file the manifest names still reads where nothing is
@@ -691,8 +699,10 @@ impl PackedChildren<'_> {
 /// A store whose loose objects can be enumerated with their logical names —
 /// what the packer consumes — each with the count it carries.
 ///
-/// The pack layer calls these, and this store's `get`, `get_range`, `metadata`
-/// and `list`, from its gate alone ([`Loose`]).
+/// The pack layer reads the shelf by these, and by this store's `get`,
+/// `get_range`, `metadata` and `list`, from its gate alone ([`Loose`]).
+/// `holds_sealed`, and `open_loose` of bytes already in hand, the sealed door
+/// asks too.
 ///
 /// Only a store that can recover logical paths implements this (for a blinding
 /// store, the name lives inside each object's seal, so enumeration reads the
@@ -3238,10 +3248,11 @@ async fn hold_committed<S: SealedObjectAccess + ?Sized>(
 }
 
 /// **The gate over the loose side.** Every read of a loose object or of the
-/// tombstone set is one of these, and so is every write of either and of the
-/// floor record: what is below its floor is passed over here, once, and no
-/// caller asks the floor itself (the module docs, "What is loose is read
-/// through one gate").
+/// tombstone set is one of these: what is below its floor is passed over here,
+/// once, and no caller asks the floor itself. So is every put, and every save
+/// of the floor record. What removes a loose object, and what the sealed door
+/// lands as it came, goes to the shelf directly (the module docs, "What is
+/// loose is read through one gate").
 ///
 /// What changes the set or the record is called with the store's
 /// `tombstone_lock` held, and what raises the count with its `loose_lock` held

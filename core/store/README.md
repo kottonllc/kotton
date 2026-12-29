@@ -88,11 +88,12 @@ steps aside, having changed nothing.
 (`provider/local.rs`). A put returns once it has written its copy beside the object, synced it,
 renamed it into place, and synced the directory that names it, with any directory above it, up to
 the shelf's root, whose own name is not on the disk yet. A delete returns once its directory is
-synced. So packs are on the disk before the superblock that names them is written, that superblock
-is on the disk before anything is deleted. A superblock is whole or absent, and after power is lost
-a store opens on the new generation or on the one before, never on neither. Tests cut the power
-after every step of a packing pass, a compaction, a streamed write and a delete, each sync and each
-save of the floor among them, and read every file.
+synced. So packs are on the disk before the superblock that names them is written, and that
+superblock is on the disk before anything is deleted. A superblock is whole or absent, and after
+power is lost a store opens on the new generation or on the one before, never on neither. Tests
+cut the power after every step of a packing pass, a compaction, a streamed
+write and a deletion that is a commit of its own (`delete_kept`), each sync and each save of the
+floor among them, and read every file.
 
 **A loose original that a pass has packed is not read again**, nor is a delete that a pass has
 applied, whether or not its going lasted, wherever the floor that was saved after the commit
