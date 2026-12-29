@@ -72,9 +72,11 @@ again for each commit, before its superblock is written.
 **A floor record that cannot be opened reads as none does.** The store opens, reads, lists, writes,
 deletes, packs and commits. Everything loose on the shelf is read, and every delete in the set is
 pending, since nothing says what a commit has replaced; nothing is deleted. The log says so once,
-and the next commit saves the record whole. Where the shelf holds the record and fails to read it,
-the call that asked is refused and the next asks again, and a file that the index names still reads
-where nothing is loose at its path and no pending delete names it.
+and the next commit saves the record whole. Until a pass has raised the floor again, a pass keeps
+the version it displaces, as a version of the file, and turns on the file's keeping of versions,
+since what it packs may be the older of the two. Where the shelf holds the record and fails to read
+it, the call that asked is refused and the next asks again, and a file that the index names still
+reads where nothing is loose at its path and no pending delete names it.
 
 ## When a pass is cut off
 
