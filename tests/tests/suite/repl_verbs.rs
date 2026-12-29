@@ -264,7 +264,7 @@ async fn id_rotate_at_the_repl_asks_at_hidden_prompts_and_keeps_neither_secret_i
 /// this device's key and not under the old one; the history file holds neither.
 ///
 /// The line asked for between the phrase and the passphrase is the line of the vault
-/// this device enrolled, as the card prints it: `Recover` takes it, and finds the
+/// this device enrolled, given as the path of a file that holds it: `Recover` takes it, and finds the
 /// vault paired where the line says. Multi-threaded because the vault runs in this
 /// process while the REPL's process waits on it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -282,7 +282,9 @@ async fn id_recover_where_a_sealed_copy_was_kept_asks_for_a_new_passphrase_at_a_
     let mut alice = crate::common::connect_when_ready(&env.endpoint, "alice's device").await;
     alice.authenticate(&token).await.expect("present the session");
     let (_alice, identity) = crate::vault::enrol_vault(alice, &vault, USER, "vault").await;
-    let line = identity.line();
+    let line_file = env.base_dir.join("host-line.txt");
+    std::fs::write(&line_file, format!("\n{}\n", identity.line())).expect("write the line's file");
+    let line_file = line_file.to_str().expect("a test's path is text");
     let cli = Cli::for_env(&env);
     cli.seed_session(USER, &token);
     let used = cli.run(&["id", "use", USER]);
@@ -297,7 +299,7 @@ async fn id_recover_where_a_sealed_copy_was_kept_asks_for_a_new_passphrase_at_a_
     // the run would be an answer short at `exit` and would not end cleanly.
     let session = cli.run_on_a_terminal(
         &[],
-        &["id recover", &phrase, &line, NEW_PASSPHRASE, NEW_PASSPHRASE, "exit"],
+        &["id recover", &phrase, line_file, NEW_PASSPHRASE, NEW_PASSPHRASE, "exit"],
     );
     assert!(session.ok, "the REPL did not exit cleanly.\n{session}");
     assert!(
@@ -340,7 +342,7 @@ async fn id_recover_where_a_sealed_copy_was_kept_asks_for_a_new_passphrase_at_a_
 
 /// **`id recover` refuses before anything happens when no passphrase is chosen.**
 /// The phrase, the line and the passphrase are all read before `Recover` is sent,
-/// so a line nobody is here to give, or a passphrase not confirmed, refuses with
+/// so a line nobody is here to give, a file that does not hold it, or a passphrase not confirmed, refuses with
 /// the key log and the sealed copy as they were: there is no recovered device
 /// waiting for a passphrase.
 #[tokio::test]
@@ -356,9 +358,15 @@ async fn id_recover_refuses_before_anything_when_no_passphrase_is_chosen() {
     let events = || kotton_identity::kel_store::load_chain(&env.base_dir, USER).expect("the key log").len();
     let (events_before, copy_before) = (events(), std::fs::read(&sealed).expect("the sealed copy"));
     let executor = kotton_cli::bridge::repl_executor();
+    let other = env.base_dir.join("other.txt");
+    std::fs::write(&other, "something else\n").expect("write a file that holds no line");
 
     for (answers, refusal) in [
         (vec![phrase.clone()], "kotton id recover alice"),
+        (
+            vec![phrase.clone(), other.to_str().expect("a test's path is text").to_string()],
+            "a host's line, which starts with",
+        ),
         (
             vec![
                 phrase.clone(),
