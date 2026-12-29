@@ -69,10 +69,12 @@ is passed over by every read and by every pass, whatever put it on the shelf. A 
 passed over (`loose_superseded`), and the next write to the path replaces it. The record is saved
 again for each commit, before its superblock is written.
 
-**While the floor record cannot be opened**, what is loose is not read, and puts, deletes, passes
-and every other commit are refused, as is a listing of a folder with anything loose in it. Nothing
-is deleted. A file that the index names still reads where nothing is loose at its path and no
-delete is pending. No way back from such a record is built yet.
+**A floor record that cannot be opened reads as none does.** The store opens, reads, lists, writes,
+deletes, packs and commits. Everything loose on the shelf is read, and every delete in the set is
+pending, since nothing says what a commit has replaced; nothing is deleted. The log says so once,
+and the next commit saves the record whole. Where the shelf holds the record and fails to read it,
+the call that asked is refused and the next asks again, and a file that the index names still reads
+where nothing is loose at its path and no pending delete names it.
 
 ## When a pass is cut off
 
@@ -97,8 +99,8 @@ floor among them, and read every file.
 
 **A loose original that a pass has packed is not read again**, nor is a delete that a pass has
 applied, whether or not its going lasted, wherever the floor that was saved after the commit
-lasted. The floor is saved before anything loose is deleted, and on a shelf that syncs its
-directories it is on the disk by then, name and all, so what comes back is below it.
+lasted and opens. The floor is saved before anything loose is deleted, and on a shelf that syncs
+its directories it is on the disk by then, name and all, so what comes back is below it.
 
 What that rests on, and where it ends:
 
