@@ -65,9 +65,13 @@ its packs (`_floor`, sealed, this device's own): the count below which everythin
 packed, written over or applied by a commit of this store, for the whole store and for a path a
 streamed write has since committed on. What is at or above its floor is read, and what is below it
 is passed over by every read and by every pass, whatever put it on the shelf. A pass counts what it
-passed over (`loose_superseded`), and the next write to the path replaces it. A floor record that
-does not open refuses what is loose and every pass, and deletes nothing; what the index names, with
-nothing loose at its path, still reads.
+passed over (`loose_superseded`), and the next write to the path replaces it. The record is saved
+again for each commit, before its superblock is written.
+
+**While the floor record cannot be opened**, what is loose is not read, and puts, deletes, passes
+and every other commit are refused, as is a listing of a folder with anything loose in it. Nothing
+is deleted. A file that the index names still reads where nothing is loose at its path and no
+delete is pending. No way back from such a record is built yet.
 
 ## When a pass is cut off
 
@@ -90,8 +94,9 @@ after every step of a packing pass, a compaction, a streamed write and a delete,
 save of the floor among them, and read every file.
 
 **A loose original that a pass has packed is not read again**, nor is a delete that a pass has
-applied, on every shelf and whether or not its going lasted. The floor is saved after the commit
-and before anything loose is deleted, so what comes back is below it.
+applied, whether or not its going lasted, wherever the floor that was saved after the commit
+lasted. The floor is saved before anything loose is deleted, and on a shelf that syncs its
+directories it is on the disk by then, name and all, so what comes back is below it.
 
 What that rests on, and where it ends:
 
@@ -101,8 +106,9 @@ What that rests on, and where it ends:
   rename there too, so an object is whole or as it was; the rename and a delete last from when the
   file system next writes its own journal, and a loss of power before then may undo them, a put
   that has returned among them. So after power is lost such a store may open on neither
-  generation. A loose original that comes back there is below its floor and is not read. A file
-  system that cannot sync a file refuses the put.
+  generation. The floor record's own name is no exception: a loose original that comes back is
+  not read where the saved floor lasted, and is read where the floor's rename was undone with
+  it. A file system that cannot sync a file refuses the put.
 - **What is written and not yet packed** is ordered by the shelf alone until the next pass, about
   an hour. A delete of a file not yet packed, and a write over one, last as the file system makes
   them last.
@@ -111,8 +117,9 @@ What that rests on, and where it ends:
 - **The root's own name** is not synced by anything here: whoever makes a shelf's root makes it
   and does not sync the directory that names it, and a put syncs up to the root and not above
   it. A root made just before power is lost may be gone, with everything put in it.
-- **A put costs one file sync and one directory sync**, and a delete one directory sync. A packing
-  pass saves the floor record twice, and a streamed write over something loose saves it once.
+- **A put costs one file sync and one directory sync**, and a delete one directory sync. A commit
+  saves the floor record once, at the cost of a put. A packing pass saves it twice more, and a
+  streamed write over something loose once more.
 
 An S3-compatible shelf answers for what it has accepted.
 

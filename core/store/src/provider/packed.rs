@@ -229,10 +229,14 @@
 //!   write to its path replaces it.
 //!
 //! The count and the floor are kept sealed at `_floor` ([`FloorRecord`]), and
-//! [`Loose`] is the only reader and writer of the loose side. A record that
-//! does not open refuses every read of what is loose, every put, which would
-//! have no count to carry, and every packing pass, and deletes nothing; a file
-//! the manifest names and no loose copy shadows still reads.
+//! [`Loose`] is the only reader and writer of the loose side. The record is
+//! saved for each commit before its superblock is written, at the one place a
+//! superblock is ([`Loose::commit`]). A record that does not open refuses
+//! every read of what is loose, a listing of a folder that holds any, every
+//! put and delete, which would have no count to carry, and every commit, and
+//! deletes nothing. A file the manifest names still reads where nothing is
+//! loose at its path and no delete is pending. Nothing here makes such a
+//! record anew.
 //!
 //! The record is this store's own and crosses in no pass, and neither does the
 //! set of pending deletes. Where a pass carries a loose object, which it does
@@ -795,13 +799,14 @@ impl Floor {
 /// The floor and the count, as they rest at [`FLOOR_KEY`].
 ///
 /// `was` and `will` are the floor on either side of the commit `generation`.
-/// Here the record is written once the commit has landed, so the two are one.
+/// The record is saved for each commit before its superblock is written, and
+/// the floor a commit leaves is saved once it has landed, so the two are one.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 struct FloorRecord {
     /// Where the store's count is: what the next loose object carries.
     count: u64,
-    /// The generation of the commit of this store the floor was last written
-    /// for, or 0.
+    /// The generation of the last commit of this store to reach its
+    /// superblock's write, or 0.
     generation: u64,
     was: Floor,
     will: Floor,
@@ -1723,11 +1728,8 @@ impl<S: LooseObjectSource + 'static> PackedObjectStorage<S> {
             // two cannot drift on the ordering that keeps a crash lossless.
             let intact = "loose originals left in place";
             match commit_new_state(
-                &*self.inner,
-                &self.k_pack,
-                &self.commit_lock,
+                &self.loose,
                 self.log.as_deref(),
-                &self.state,
                 &mut writer,
                 &base_manifest,
                 &mut new_manifest,
@@ -1767,7 +1769,7 @@ impl<S: LooseObjectSource + 'static> PackedObjectStorage<S> {
             cache_state(&self.manifest_cache, Some((generation, Arc::new(new_manifest))));
             let unsettled =
                 loose.iter().map(|e| &e.path).chain(tombs.deleted.keys()).filter(|path| !settled.contains(*path));
-            self.loose.floor_after_a_pass(generation, count, unsettled).await?;
+            self.loose.floor_after_a_pass(count, unsettled).await?;
             self.loose.clear_pending().await?;
         }
 
@@ -2220,7 +2222,7 @@ impl<S: LooseObjectSource + 'static> PackedObjectStorage<S> {
         }
 
         // 3. Commit.
-        let committed_key = commit_on_base(&*self.inner, &self.k_pack, &self.commit_lock, base_gen, manifest_ref)
+        let committed_key = commit_on_base(&self.loose, base_gen, manifest_ref)
             .await?
             .map_err(|moved| moved.refused("compaction", "no pack retired"))?;
         // The state is this one from the superblock's write on, whatever
@@ -2522,7 +2524,7 @@ impl<S: LooseObjectSource + 'static> PackedObjectStorage<S> {
             ));
         }
 
-        let committed_key = commit_on_base(&*self.inner, &self.k_pack, &self.commit_lock, base_gen, manifest_ref)
+        let committed_key = commit_on_base(&self.loose, base_gen, manifest_ref)
             .await?
             .map_err(|moved| moved.refused("snapshot", "log left unchanged"))?;
         if let Err(e) = retire_superseded(&*self.inner, &self.k_pack, &self.known, &committed_key, &reading).await {
@@ -2866,7 +2868,7 @@ impl<S: LooseObjectSource + 'static> PackedObjectStorage<S> {
             ));
         }
 
-        let committed_key = commit_on_base(&*self.inner, &self.k_pack, &self.commit_lock, base_gen, manifest_ref)
+        let committed_key = commit_on_base(&self.loose, base_gen, manifest_ref)
             .await?
             .map_err(|moved| moved.refused("reconcile", "state left unchanged"))?;
         if let Err(e) = retire_superseded(&*self.inner, &self.k_pack, &self.known, &committed_key, &reading).await {
@@ -2948,7 +2950,7 @@ impl<S: LooseObjectSource + 'static> PackedObjectStorage<S> {
             ));
         }
 
-        let committed_key = commit_on_base(&*self.inner, &self.k_pack, &self.commit_lock, base_gen, manifest_ref)
+        let committed_key = commit_on_base(&self.loose, base_gen, manifest_ref)
             .await?
             .map_err(|moved| moved.refused("record segment", "state left unchanged"))?;
         if let Err(e) = retire_superseded(&*self.inner, &self.k_pack, &self.known, &committed_key, &reading).await {
@@ -3086,16 +3088,7 @@ impl<S: LooseObjectSource + 'static> PackedObjectStorage<S> {
             if !superblock_keys(&*self.inner).await?.is_empty() {
                 return Ok(None);
             }
-            commit_superblock(
-                &*self.inner,
-                &self.k_pack,
-                &Superblock {
-                    version: 1,
-                    generation,
-                    manifest: manifest_ref,
-                },
-            )
-            .await?;
+            self.loose.commit(None, generation, manifest_ref).await?;
             let files_recovered = manifest.files.len();
             // What recovery commits is the state, whatever was cached before
             // the shelf lost its superblocks.
@@ -3267,8 +3260,8 @@ impl<S: LooseObjectSource + 'static> Loose<S> {
         }
         let record: FloorRecord = load_local(&*self.shelf, &self.k_pack, FLOOR_KEY).await.map_err(|e| {
             ObjectStorageError::BackendError(format!(
-                "this store cannot say which of what is not yet packed is current, so none of it is read or \
-                 packed, and nothing was deleted ({e})"
+                "this store cannot say which of what is not yet packed is current, so none of it is read, \
+                 nothing is written, and nothing was deleted ({e})"
             ))
         })?;
         // One saved while this was read is the newer.
@@ -3288,6 +3281,40 @@ impl<S: LooseObjectSource + 'static> Loose<S> {
         }
         *self.state.floor.lock().unwrap() = Some(Arc::new(record));
         Ok(())
+    }
+
+    /// **The one place this store writes a superblock**: point it at
+    /// `manifest` as `generation`, the floor record saved for that generation
+    /// first, its floors as they are. A record that does not open or is not
+    /// saved refuses the commit, with nothing committed. The key it wrote.
+    ///
+    /// Called with the commit lock held. `held` is the tombstone lock, where
+    /// the caller holds it; it is taken here for the save where it does not.
+    async fn commit(
+        &self,
+        held: Option<&tokio::sync::MutexGuard<'_, ()>>,
+        generation: u64,
+        manifest: PackChunkRef,
+    ) -> ObjectStorageResult<String> {
+        {
+            let _held = match held {
+                Some(_) => None,
+                None => Some(self.state.tombstone_lock.lock().await),
+            };
+            let record = self.record().await?;
+            self.save_record(FloorRecord { generation, ..(*record).clone() }).await?;
+        }
+        commit_superblock(&*self.shelf, &self.k_pack, &Superblock { version: 1, generation, manifest }).await
+    }
+
+    /// The size of what is on the shelf at `key`, read or not. It opens
+    /// nothing.
+    async fn size_at_rest(&self, key: &Path) -> ObjectStorageResult<Option<u64>> {
+        match self.shelf.metadata(key).await {
+            Ok(meta) => Ok((!meta.is_dir).then_some(meta.size)),
+            Err(ObjectStorageError::NotFound(_)) => Ok(None),
+            Err(e) => Err(e),
+        }
     }
 
     /// What is on the shelf at `key`, read or not, and the count it carries.
@@ -3450,12 +3477,12 @@ impl<S: LooseObjectSource + 'static> Loose<S> {
     }
 
     /// The floor after a packing pass that raised the count to `count` and
-    /// committed `generation`: that count, except that a path of `unsettled`
-    /// keeps the floor it has, and one a streamed write has raised past it
-    /// since keeps that.
+    /// committed: that count, except that a path of `unsettled` keeps the
+    /// floor it has, and one a streamed write has raised past it since keeps
+    /// that. The generation stays, since the commit saved it, or a later one
+    /// has since.
     async fn floor_after_a_pass(
         &self,
-        generation: u64,
         count: u64,
         unsettled: impl Iterator<Item = &String>,
     ) -> ObjectStorageResult<()> {
@@ -3464,13 +3491,12 @@ impl<S: LooseObjectSource + 'static> Loose<S> {
             record.was.paths.iter().filter(|(_, own)| **own > count).map(|(path, own)| (path.clone(), *own)).collect();
         paths.extend(unsettled.map(|path| (path.clone(), record.was.of(path))));
         let floor = Floor { all: count, paths };
-        self.save_record(FloorRecord { count: record.count, generation, was: floor.clone(), will: floor }).await
+        self.save_record(FloorRecord { was: floor.clone(), will: floor, ..(*record).clone() }).await
     }
 
-    /// The floor after a streamed write that committed `generation` on `path`:
-    /// a count above the loose copy and the pending delete it supersedes,
+    /// The floor after a streamed write that committed on `path`: a count above the loose copy and the pending delete it supersedes,
     /// where it supersedes either.
-    async fn floor_after_a_stream(&self, generation: u64, path: &str) -> ObjectStorageResult<()> {
+    async fn floor_after_a_stream(&self, path: &str) -> ObjectStorageResult<()> {
         let record = self.record().await?;
         let copy = self.at_rest(Path::new(path)).await?.map(|(count, _)| count);
         let delete = self.pending().await?.deleted.get(path).map(|delete| delete.count);
@@ -3480,7 +3506,7 @@ impl<S: LooseObjectSource + 'static> Loose<S> {
         let count = record.above(highest)?;
         let mut floor = record.was.clone();
         floor.paths.insert(path.to_owned(), count);
-        self.save_record(FloorRecord { count, generation, was: floor.clone(), will: floor }).await
+        self.save_record(FloorRecord { count, was: floor.clone(), will: floor, ..(*record).clone() }).await
     }
 }
 
@@ -3974,12 +4000,9 @@ async fn read_framed_chunk_from<S: SealedObjectAccess + ?Sized>(
 /// or [`Superseded`], with nothing committed, when `base_gen` is no longer the
 /// current generation by the time the commit is made ([`commit_on_base`]).
 #[allow(clippy::too_many_arguments)]
-async fn commit_new_state<S: SealedObjectAccess + ?Sized>(
-    store: &S,
-    k_pack: &[u8; 32],
-    commit_lock: &tokio::sync::Mutex<()>,
+async fn commit_new_state<S: LooseObjectSource + 'static>(
+    loose: &Loose<S>,
     log: Option<&LogWriter>,
-    state: &PackState,
     writer: &mut PackWriter<S>,
     base_manifest: &Manifest,
     new_manifest: &mut Manifest,
@@ -3990,6 +4013,7 @@ async fn commit_new_state<S: SealedObjectAccess + ?Sized>(
     intact: &str,
     only_where: Option<OnlyWhere<'_>>,
 ) -> ObjectStorageResult<Result<(u64, usize, String), Superseded>> {
+    let (store, k_pack, state) = (&*loose.shelf, &loose.k_pack, &*loose.state);
     // Stamped before serialization so the sealed manifest carries the
     // generation it is about to be committed at — the only thing a recovery scan
     // can order manifests by once the superblock is gone.
@@ -4128,7 +4152,7 @@ async fn commit_new_state<S: SealedObjectAccess + ?Sized>(
         )));
     }
 
-    Ok(commit_only_where(store, k_pack, commit_lock, base_gen, manifest_ref, only_where)
+    Ok(commit_only_where(loose, base_gen, manifest_ref, only_where)
         .await?
         .map(|key| (generation, packs_written, key)))
 }
@@ -4363,17 +4387,15 @@ const BUILDS_ON_A_MOVED_BASE: usize = 8;
 /// builds on (`Committed::base_generation`). Otherwise commit nothing and
 /// return [`Superseded`].
 ///
-/// One commit at a time on a store: `commit_lock` is held from the check to
+/// One commit at a time on a store: its commit lock is held from the check to
 /// the superblock's write, so no other commit of this store lands between
 /// them.
-async fn commit_on_base<S: SealedObjectAccess + ?Sized>(
-    store: &S,
-    k_pack: &[u8; 32],
-    commit_lock: &tokio::sync::Mutex<()>,
+async fn commit_on_base<S: LooseObjectSource + 'static>(
+    loose: &Loose<S>,
     base_gen: u64,
     manifest: PackChunkRef,
 ) -> ObjectStorageResult<Result<String, Superseded>> {
-    commit_only_where(store, k_pack, commit_lock, base_gen, manifest, None).await
+    commit_only_where(loose, base_gen, manifest, None).await
 }
 
 /// What a streamed write may land on.
@@ -4412,16 +4434,14 @@ struct OnlyWhere<'a> {
 /// [`commit_on_base`], and with `only_where`, its refusal and nothing
 /// committed once anything has landed on its path. No put and no delete lands
 /// between that check and the superblock's write.
-async fn commit_only_where<S: SealedObjectAccess + ?Sized>(
-    store: &S,
-    k_pack: &[u8; 32],
-    commit_lock: &tokio::sync::Mutex<()>,
+async fn commit_only_where<S: LooseObjectSource + 'static>(
+    loose: &Loose<S>,
     base_gen: u64,
     manifest: PackChunkRef,
     only_where: Option<OnlyWhere<'_>>,
 ) -> ObjectStorageResult<Result<String, Superseded>> {
-    let _one_commit = commit_lock.lock().await;
-    let _nothing_lands = match only_where {
+    let _one_commit = loose.state.commit_lock.lock().await;
+    let nothing_lands = match only_where {
         Some(only_where) => {
             let held = (only_where.tombstone_lock.lock().await, only_where.loose_lock.write().await);
             if !only_where.claim.decides() {
@@ -4431,7 +4451,7 @@ async fn commit_only_where<S: SealedObjectAccess + ?Sized>(
         }
         None => None,
     };
-    let current = superblock_keys(store)
+    let current = superblock_keys(&*loose.shelf)
         .await?
         .first()
         .map_or(0, |(generation, _)| *generation);
@@ -4441,17 +4461,8 @@ async fn commit_only_where<S: SealedObjectAccess + ?Sized>(
             current,
         }));
     }
-    let key = commit_superblock(
-        store,
-        k_pack,
-        &Superblock {
-            version: 1,
-            generation: base_gen + 1,
-            manifest,
-        },
-    )
-    .await?;
-    Ok(Ok(key))
+    let held = nothing_lands.as_ref().map(|(no_delete_lands, _)| no_delete_lands);
+    loose.commit(held, base_gen + 1, manifest).await.map(Ok)
 }
 
 /// Whether anything but a loose copy has `path`, by `manifest`, which the
@@ -4512,8 +4523,6 @@ struct PackStreamSink<S: LooseObjectSource + 'static> {
     /// The store's, where this write claims its path when it commits
     /// ([`StreamClaim`]).
     packing: Arc<Mutex<InFlight>>,
-    /// The store's: one commit at a time ([`commit_on_base`]).
-    commit_lock: Arc<tokio::sync::Mutex<()>>,
     known: Arc<Known>,
     /// The store's sweep lock, held shared from `begin_stream` until the sink
     /// is dropped: the packs it writes are named by no commit until it
@@ -4620,7 +4629,11 @@ impl<S: LooseObjectSource + 'static> ObjectSink for PackStreamSink<S> {
 impl<S: LooseObjectSource + 'static> PackStreamSink<S> {
     /// [`commit`](ObjectSink::commit), the path claimed. The content id of what
     /// it wrote.
+    ///
+    /// Refused before anything more is written where the floor record does not
+    /// open, as a put is: the floor it leaves at its path is read from it.
     async fn commit_claimed(&mut self, claim: StreamClaim) -> ObjectStorageResult<String> {
+        self.of.loose.record().await?;
         let mut chunker = std::mem::take(&mut self.chunker);
         for chunk in chunker.finish() {
             self.place(&chunk).await?;
@@ -4712,11 +4725,8 @@ impl<S: LooseObjectSource + 'static> PackStreamSink<S> {
             }
 
             match commit_new_state(
-                &*self.store,
-                &self.k_pack,
-                &self.commit_lock,
+                &self.of.loose,
                 self.log.as_deref(),
-                &self._state,
                 &mut writer,
                 &base_manifest,
                 &mut new_manifest,
@@ -4771,7 +4781,7 @@ impl<S: LooseObjectSource + 'static> PackStreamSink<S> {
                 let _no_put_lands = self.loose_lock.write().await;
                 let decides = claim.decides();
                 if decides {
-                    self.of.loose.floor_after_a_stream(generation, &self.path).await?;
+                    self.of.loose.floor_after_a_stream(&self.path).await?;
                 }
                 decides
             };
@@ -5197,7 +5207,7 @@ impl<S: LooseObjectSource + 'static> PackedObjectStorage<S> {
         // Built on the cached generation: one another writer to the shelf
         // has moved past is refused, and the cache dropped so the next ask
         // builds on what is current.
-        let committed_key = match commit_on_base(&*self.inner, &self.k_pack, &self.commit_lock, base_gen, manifest_ref).await? {
+        let committed_key = match commit_on_base(&self.loose, base_gen, manifest_ref).await? {
             Ok(key) => key,
             Err(moved) => {
                 *self.manifest_cache.lock().unwrap() = CacheState::Unloaded;
@@ -5562,11 +5572,8 @@ impl<S: LooseObjectSource + 'static> PackedObjectStorage<S> {
         keep_what_was_superseded(&base, &mut next);
         let intact = "the current version is untouched";
         let committed = commit_new_state(
-            &*self.inner,
-            &self.k_pack,
-            &self.commit_lock,
+            &self.loose,
             self.log.as_deref(),
-            &self.state,
             &mut writer,
             &base,
             &mut next,
@@ -5705,11 +5712,8 @@ impl<S: LooseObjectSource + 'static> PackedObjectStorage<S> {
         let Change { mut next, written, mut deleted, mut made_from } = change;
         let logged = !written.is_empty() || !deleted.is_empty();
         let committed = commit_new_state(
-            &*self.inner,
-            &self.k_pack,
-            &self.commit_lock,
+            &self.loose,
             self.log.as_deref().filter(|_| logged),
-            &self.state,
             writer,
             base,
             &mut next,
@@ -6176,7 +6180,6 @@ impl<S: LooseObjectSource + 'static> PackedObjectStorage<S> {
             tombstone_lock: Arc::clone(&self.tombstone_lock),
             loose_lock: Arc::clone(&self.loose_lock),
             packing: Arc::clone(&self.packing),
-            commit_lock: Arc::clone(&self.commit_lock),
             known: Arc::clone(&self.known),
             _writing: Arc::clone(&self.sweep_lock).read_owned().await,
             _state: Arc::clone(&self.state),
@@ -6248,9 +6251,10 @@ impl<S: LooseObjectSource + 'static> ObjectStorage for PackedObjectStorage<S> {
         Ok((bytes, entry.size))
     }
 
-    /// A loose object is one envelope, opened whole; a packed one is read by its chunks.
+    /// A loose object is one envelope, opened whole; a packed one is read by its chunks. One
+    /// below its floor is opened too, to be passed over, so its size is the answer as well.
     async fn opened_whole(&self, key: &Path) -> ObjectStorageResult<Option<u64>> {
-        Ok(self.loose.metadata(key).await?.map(|meta| meta.size))
+        self.loose.size_at_rest(key).await
     }
 
     /// A page out of the manifest, whose names are in order, with what is loose beneath `dir`
@@ -7129,7 +7133,7 @@ impl<S: LooseObjectSource + 'static> StandingStore<S> {
 
         // 4. The superblock: from here the standing tree is the store.
         let generation = opening.generation;
-        commit_superblock(&*store.inner, &store.k_pack, &Superblock { version: 1, generation, manifest: manifest_ref }).await?;
+        store.loose.commit(None, generation, manifest_ref).await?;
         cache_state(&store.manifest_cache, Some((generation, Arc::new(opening))));
         Ok(true)
     }
@@ -9292,7 +9296,8 @@ mod tests {
     /// (kotton #1209).
     ///
     /// One shelf is compacted without a stop, and what changed on it is each
-    /// pack put, the superblock put, and each pack and superblock deleted. Then
+    /// pack put, the floor record saved, the superblock put, and each pack and
+    /// superblock deleted. Then
     /// the same shelf is compacted once for each of those writes, with only the
     /// writes before it let through. Every file reads whole, through the store
     /// the pass ran in and through one opened anew, before the next pass and
@@ -9340,7 +9345,7 @@ mod tests {
         let summary = s.compact().await.unwrap().unwrap();
         assert!(summary.packs_rewritten >= 2 && summary.packs_retired >= 1, "{summary:?}");
         let (puts, deletes) = changed(&at_rest(&backing.objects).await);
-        assert_eq!(puts, summary.packs_written + 1, "the packs and the superblock");
+        assert_eq!(puts, summary.packs_written + 2, "the packs, the floor record and the superblock");
         assert!(deletes > summary.packs_retired, "no superblock was retired: {deletes}, {summary:?}");
 
         for writes in 0..puts + deletes {
@@ -15889,8 +15894,9 @@ mod tests {
             assert_eq!(as_the_person_reads(&*standing).await, as_it_was, "asked again after write {stopped_at}");
             stopped_at += 1;
         }
-        // The tombstone set, two loose objects, one index pack, the superblock.
-        assert_eq!(stopped_at, 5, "the opening made other writes than the five");
+        // The tombstone set, two loose objects, one index pack, the floor
+        // record, the superblock.
+        assert_eq!(stopped_at, 6, "the opening made other writes than the six");
     }
 
     /// **An opening asked again after the standing tree took a write changes
@@ -16168,11 +16174,10 @@ mod tests {
 
     /// Every read the gate stands behind. Those from `set_keep_versions` on
     /// change the store too, and their answer ends with what it then reads.
-    const EVERY_READ: [&str; 18] = [
+    const EVERY_READ: [&str; 17] = [
         "get",
         "get_range",
         "metadata",
-        "opened_whole",
         "list",
         "list_page",
         "content_id",
@@ -16215,7 +16220,6 @@ mod tests {
                         "get" => format!("{:?}", s.get(path).await),
                         "get_range" => format!("{:?}", s.get_range(path, 1, 4).await),
                         "metadata" => format!("{:?}", s.metadata(path).await),
-                        "opened_whole" => format!("{:?}", s.opened_whole(path).await),
                         "content_id" => format!("{:?}", s.content_id(path).await),
                         "versions" => format!("{:?}", s.versions(path).await),
                         "read_version" => format!("{:?}", s.read_version(path, &first).await),
@@ -16267,6 +16271,26 @@ mod tests {
             }
         }
         assert!(reads.is_empty(), "read what a pass has packed: {reads:#?}");
+    }
+
+    /// **What a ranged read opens whole is answered with nothing opened**: the
+    /// size of what is loose at the path, below its floor or not, since the
+    /// read opens either.
+    #[tokio::test]
+    async fn what_a_read_opens_whole_is_answered_with_nothing_opened() {
+        let (backing, back) = packed_since().await;
+        put_at_rest(&backing, &back).await;
+        opened(&backing).put(Path::new("notes/new.md"), b"new").await.unwrap();
+        let stop = Stop::default();
+        let s = stopping_over(StoppingStore { objects: backing, stop: stop.clone() });
+        stop.hold_read_after(0);
+        for (key, size) in [(REWRITTEN, Some(5)), ("notes/new.md", Some(3)), ("notes/none.md", None)] {
+            tokio::select! {
+                biased;
+                () = stop.held() => panic!("{key}: an object was read"),
+                said = s.opened_whole(Path::new(key)) => assert_eq!(said.unwrap(), size, "{key}"),
+            }
+        }
     }
 
     /// **A pass does not pack a loose object below its floor**: beside one
@@ -16541,6 +16565,22 @@ mod tests {
             }
             assert!(at_rest(&backing).await == before, "the shelf changed, {what}");
         }
+        // A streamed write and any other commit are refused before they commit.
+        backing.put(Path::new(FLOOR_KEY), b"not a record").await.unwrap();
+        let s = opened(&backing);
+        let superblocks = |held: BTreeMap<String, Vec<u8>>| -> Vec<String> {
+            held.into_keys().filter(|key| kind(key) == ObjectKind::Superblock).collect()
+        };
+        let before = superblocks(at_rest(&backing).await);
+        let mut sink = s.begin_stream(Path::new("notes/streamed.md")).await.unwrap().unwrap();
+        sink.push(b"streamed").await.unwrap();
+        for (verb, done) in [
+            ("a streamed write", sink.commit().await),
+            ("a record segment", s.append_record_segment(&[b"a row".to_vec()]).await.map(drop)),
+        ] {
+            assert!(matches!(&done, Err(ObjectStorageError::BackendError(m)) if m.contains("nothing was deleted")), "{verb}: {done:?}");
+        }
+        assert_eq!(superblocks(at_rest(&backing).await), before, "one committed");
         // With no delete pending, what the index names is asked of nothing else.
         backing.delete(Path::new(TOMBSTONES_KEY)).await.unwrap();
         assert_eq!(opened(&backing).get(Path::new(REWRITTEN)).await.unwrap().as_ref(), b"second one");

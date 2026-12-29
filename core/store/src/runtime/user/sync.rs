@@ -862,23 +862,24 @@ mod keep_tests {
             on_b.pack_loose().await.unwrap();
         }
         on_b.delete(Path::new("files/b.md")).await.unwrap();
-        let mut held = Vec::new();
-        for shelf in [&on_a, &on_b] {
-            for key in own {
-                held.push(shelf.get_sealed(key).await.unwrap());
+        let resting = || async {
+            let mut resting = Vec::new();
+            for shelf in [&on_a, &on_b] {
+                for key in own {
+                    resting.push(shelf.get_sealed(key).await.unwrap());
+                }
             }
-        }
+            resting
+        };
+        let held = resting().await;
 
         let pass = a.sync_mount("local", "drive", None, Outbound::Everything).await.unwrap();
         let own_names = own.map(|key| key.to_string_lossy().into_owned());
         assert!(pass.transfers.iter().all(|(_, key, _)| !own_names.contains(key)), "{pass:?}");
-        let mut after = Vec::new();
-        for shelf in [&on_a, &on_b] {
-            for key in own {
-                after.push(shelf.get_sealed(key).await.unwrap());
-            }
-        }
-        assert!(held == after, "a pass changed what a store keeps to itself");
+        // A commit of A's in the pass saves A's own floor record again.
+        let after = resting().await;
+        assert!(held[1..] == after[1..], "a pass changed what a store keeps to itself");
+        assert!(!held[1..].contains(&after[0]), "A's floor record is another's");
         assert_eq!(on_b.get(Path::new("files/new.md")).await.unwrap().as_ref(), b"new");
         let landed = loose(list_sealed_recursive(on_b.as_ref(), "B").await.unwrap().0);
         assert_eq!(landed.len(), 1, "what A no longer reads was sent: {landed:?}");

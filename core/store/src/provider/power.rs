@@ -500,9 +500,11 @@ mod tests {
                     }
                 }
                 let saves = match work {
-                    Work::Pass => 2,
-                    Work::StreamOverALooseCopy | Work::StreamOverADelete => 1,
-                    Work::Commit => 0,
+                    // One before each superblock, and what the work itself
+                    // changes: the count and the floor, or a path's floor.
+                    Work::Pass => 3,
+                    Work::StreamOverALooseCopy | Work::StreamOverADelete => 2,
+                    Work::Commit => 1,
                 };
                 assert_eq!(floor_saves, saves, "{work:?} saved the floor {floor_saves} times");
             }

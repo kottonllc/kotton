@@ -423,8 +423,7 @@ pub trait ObjectStorage: Send + Sync {
     /// The size of the object a ranged read of `key` opens whole, or `None` where it opens
     /// only the pieces the range touches. `None` too where nothing is kept at `key`.
     ///
-    /// For a caller that bounds what one range may cost. It reads no object but, in a store
-    /// that says inside an object whether it is still current, the one at `key`. The default
+    /// For a caller that bounds what one range may cost. It reads no object. The default
     /// refuses, and asks the store nothing: only a store that can say what a range costs may
     /// answer.
     async fn opened_whole(&self, key: &Path) -> ObjectStorageResult<Option<u64>> {
