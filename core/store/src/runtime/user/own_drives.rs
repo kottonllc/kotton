@@ -545,12 +545,12 @@ mod tests {
         store.write_file("/notes/a.md", b"alpha").await.unwrap();
         drop(store);
         let marked = std::fs::read_to_string(&config).unwrap();
-        assert!(marked.contains("layout = 2\n"), "{marked}");
+        assert!(marked.contains("layout = 3\n"), "{marked}");
         load(temp.path(), keys()).await.unwrap();
 
-        for spelled in [Some(""), Some("layout = 1\n"), Some("layout = 3\n"), None] {
+        for spelled in [Some(""), Some("layout = 2\n"), Some("layout = 4\n"), None] {
             match spelled {
-                Some(mark) => std::fs::write(&config, marked.replacen("layout = 2\n", mark, 1)).unwrap(),
+                Some(mark) => std::fs::write(&config, marked.replacen("layout = 3\n", mark, 1)).unwrap(),
                 None => std::fs::remove_file(&config).unwrap(),
             }
             let before = everything(temp.path());

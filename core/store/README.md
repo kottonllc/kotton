@@ -59,6 +59,16 @@ and recovers a mount by scanning its packs.
 pending deletes and every other name of a device's own are written by that device's own writes. A
 key of any other kind that a drive lists is counted as skipped and is not asked for.
 
+**What is loose is read through one gate.** A loose object says, inside its seal, the count its
+store was at when it was written, and so does each pending delete. The store keeps a floor beside
+its packs (`_floor`, sealed, this device's own): the count below which everything loose has been
+packed, written over or applied by a commit of this store, for the whole store and for a path a
+streamed write has since committed on. What is at or above its floor is read, and what is below it
+is passed over by every read and by every pass, whatever put it on the shelf. A pass counts what it
+passed over (`loose_superseded`), and the next write to the path replaces it. A floor record that
+does not open refuses what is loose and every pass, and deletes nothing; what the index names, with
+nothing loose at its path, still reads.
+
 ## When a pass is cut off
 
 Compaction writes its new packs, reads them back, commits a superblock that names them, and only
@@ -74,10 +84,14 @@ steps aside, having changed nothing.
 renamed it into place, and synced the directory that names it, with any directory above it, up to
 the shelf's root, whose own name is not on the disk yet. A delete returns once its directory is
 synced. So packs are on the disk before the superblock that names them is written, that superblock
-is on the disk before anything is deleted, and a loose original that a pass has packed does not
-come back in front of a newer version. A superblock is whole or absent, and after power is lost a
-store opens on the new generation or on the one before, never on neither. A test cuts the power
-after every step of a packing pass and of a compaction, a sync among them, and reads every file.
+is on the disk before anything is deleted. A superblock is whole or absent, and after power is lost
+a store opens on the new generation or on the one before, never on neither. Tests cut the power
+after every step of a packing pass, a compaction, a streamed write and a delete, each sync and each
+save of the floor among them, and read every file.
+
+**A loose original that a pass has packed is not read again**, nor is a delete that a pass has
+applied, on every shelf and whether or not its going lasted. The floor is saved after the commit
+and before anything loose is deleted, so what comes back is below it.
 
 What that rests on, and where it ends:
 
@@ -86,13 +100,19 @@ What that rests on, and where it ends:
 - **Windows, and a file system with no sync of a directory.** The copy is synced before the
   rename there too, so an object is whole or as it was; the rename and a delete last from when the
   file system next writes its own journal, and a loss of power before then may undo them, a put
-  that has returned among them. So the two sentences above are not held there: after power is
-  lost such a store may open on neither generation, and a loose original that a pass has packed
-  may come back. A file system that cannot sync a file refuses the put.
+  that has returned among them. So after power is lost such a store may open on neither
+  generation. A loose original that comes back there is below its floor and is not read. A file
+  system that cannot sync a file refuses the put.
+- **What is written and not yet packed** is ordered by the shelf alone until the next pass, about
+  an hour. A delete of a file not yet packed, and a write over one, last as the file system makes
+  them last.
+- **A directory put back whole** is the earlier state it was, and opens as that. A drive that a
+  storage keeps takes the later state again at its next pass; a drive of a device's own is one copy.
 - **The root's own name** is not synced by anything here: whoever makes a shelf's root makes it
   and does not sync the directory that names it, and a put syncs up to the root and not above
   it. A root made just before power is lost may be gone, with everything put in it.
-- **A put costs one file sync and one directory sync**, and a delete one directory sync.
+- **A put costs one file sync and one directory sync**, and a delete one directory sync. A packing
+  pass saves the floor record twice, and a streamed write over something loose saves it once.
 
 An S3-compatible shelf answers for what it has accepted.
 

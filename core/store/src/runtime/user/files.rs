@@ -190,7 +190,8 @@ impl<'a> PersonTree<'a> {
     }
 
     /// The size of the file a ranged read of `path` opens whole, or `None` where the read opens
-    /// only the pieces its range touches, as it does of a packed file. It opens nothing. An
+    /// only the pieces its range touches, as it does of a packed file. It opens nothing but a
+    /// file not yet packed, once, to say whether that is the one read. An
     /// error on a mount that is not a sealed store of this device's own, which cannot say.
     pub async fn opened_whole(&self, path: &str) -> Result<Option<u64>> {
         let door = self.door(path);

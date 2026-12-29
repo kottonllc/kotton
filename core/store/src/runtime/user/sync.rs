@@ -42,7 +42,7 @@
 use super::UserStore;
 use crate::StorageKey;
 use anyhow::{anyhow, Result};
-use kotton_sys::store::SyncableStore;
+use kotton_sys::store::{ObjectStorageError, SyncableStore};
 use kotton_wire::ipc::SyncDirection;
 pub use kotton_wire::remote::SyncResult;
 use std::collections::{BTreeMap, BTreeSet};
@@ -216,9 +216,10 @@ impl UserStore {
         let names_its_packs = local.packs_named().await?.is_some();
 
         for key in &all_keys {
-            // When this device first held each delete is its own, and crosses
-            // neither way.
-            if key.as_str() == crate::packed::HELD_KEY {
+            // A reserved name that is no pack and no superblock is the state
+            // of the store it is on, the set of pending deletes and the floor
+            // record among them, and crosses neither way.
+            if crate::packed::kind(key.as_str()) == crate::packed::ObjectKind::Reserved {
                 skipped += 1;
                 continue;
             }
@@ -263,14 +264,20 @@ impl UserStore {
             let pull = pull && outbound.admits(key) && !pack_on_both && !(keep.is_some() && crate::packed::is_content_pack(key.as_str()));
 
             if push {
-                let bytes = transfer_sealed(local.as_ref(), remote.as_ref(), key).await?;
+                let Some(bytes) = transfer_listed(local.as_ref(), remote.as_ref(), key).await? else {
+                    skipped += 1;
+                    continue;
+                };
                 pushed += 1;
                 transfers.push((SyncDirection::Push, key.to_string(), bytes));
                 on_remote.insert(key.clone());
             } else if pull && names_its_packs && crate::packed::is_content_pack(key.as_str()) {
                 after_reconcile.push(key);
             } else if pull {
-                let bytes = transfer_sealed(remote.as_ref(), local.as_ref(), key).await?;
+                let Some(bytes) = transfer_listed(remote.as_ref(), local.as_ref(), key).await? else {
+                    skipped += 1;
+                    continue;
+                };
                 pulled += 1;
                 transfers.push((SyncDirection::Pull, key.to_string(), bytes));
             } else {
@@ -543,6 +550,22 @@ fn admit(key: &str, side: &str) -> Option<StorageKey> {
     }
 }
 
+/// [`transfer_sealed`], or `None` for a loose object `from` lists and does not
+/// read: one its own commits have replaced (`crate::packed`), or one that has
+/// gone since it was listed.
+async fn transfer_listed(from: &dyn SyncableStore, to: &dyn SyncableStore, key: &StorageKey) -> Result<Option<u64>> {
+    let moved = transfer_sealed(from, to, key).await;
+    match moved {
+        Err(e)
+            if crate::packed::kind(key.as_str()) == crate::packed::ObjectKind::File
+                && matches!(e.downcast_ref(), Some(ObjectStorageError::NotFound(_))) =>
+        {
+            Ok(None)
+        }
+        moved => moved.map(Some),
+    }
+}
+
 /// Move one object between stores as a **sealed blob**, returning its size.
 ///
 /// The read and the write both go through the sealed view, so the envelope
@@ -571,7 +594,7 @@ mod keep_tests {
     use super::*;
     use crate::runtime::{pack_mount, UserKeys};
     use kotton_crypto::derive_cek;
-    use kotton_sys::store::{ObjectMetadata, ObjectStorageError, ObjectStorageResult};
+    use kotton_sys::store::{ObjectMetadata, ObjectStorageResult};
     use kotton_wire::remote::{KeyFormat, RemoteBackend, RemoteConfig};
     use std::sync::Arc;
 
@@ -795,6 +818,72 @@ mod keep_tests {
                 assert_eq!(pass.skipped as usize, every.len() - crossed, "a pass {told} did not count it: {pass:?}");
             }
         }
+    }
+
+    /// **What a store keeps to itself crosses in no pass, either way**: the
+    /// floor record and the set of pending deletes stay on the shelf that
+    /// wrote them, in a pass that carries everything between two directories
+    /// of the person's. A loose object, which such a pass does carry, is a put
+    /// where it lands: it reads there whatever count it was written at, and
+    /// one the sender no longer reads is not sent.
+    #[tokio::test]
+    async fn what_a_store_keeps_to_itself_crosses_in_no_pass() {
+        let dirs = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
+        let (a, b) = (device(&dirs[0], "did:key:zA"), device(&dirs[1], "did:key:zB"));
+        let (on_a, on_b) = (a.get_remote("local").unwrap(), b.get_remote("local").unwrap());
+        reach(&a, &on_b, &dirs[1]);
+        let own = [crate::packed::FLOOR_KEY, crate::packed::TOMBSTONES_KEY].map(Path::new);
+
+        // A's own: a set of pending deletes, a floor past nought, one loose
+        // object it reads and one it does not.
+        for key in ["files/old.md", "files/gone.md"] {
+            on_a.put(Path::new(key), b"first").await.unwrap();
+        }
+        let loose = |listed: BTreeMap<StorageKey, Option<u64>>| -> Vec<StorageKey> {
+            listed.into_keys().filter(|key| crate::packed::kind(key.as_ref()) == crate::packed::ObjectKind::File).collect()
+        };
+        let old = loose(list_sealed_recursive(on_a.as_ref(), "A").await.unwrap().0);
+        let mut back = Vec::new();
+        for key in &old {
+            back.push(on_a.get_sealed(key.as_path()).await.unwrap());
+        }
+        on_a.pack_loose().await.unwrap();
+        let shelf = dirs[0].path().join("data");
+        for (key, blob) in old.iter().zip(&back) {
+            let at = shelf.join(key.as_path());
+            std::fs::create_dir_all(at.parent().unwrap()).unwrap();
+            std::fs::write(at, blob).unwrap();
+        }
+        on_a.put(Path::new("files/new.md"), b"new").await.unwrap();
+        on_a.delete(Path::new("files/gone.md")).await.unwrap();
+        // B's own floor, past A's count.
+        for n in 0..3u8 {
+            on_b.put(Path::new("files/b.md"), &[n]).await.unwrap();
+            on_b.pack_loose().await.unwrap();
+        }
+        on_b.delete(Path::new("files/b.md")).await.unwrap();
+        let mut held = Vec::new();
+        for shelf in [&on_a, &on_b] {
+            for key in own {
+                held.push(shelf.get_sealed(key).await.unwrap());
+            }
+        }
+
+        let pass = a.sync_mount("local", "drive", None, Outbound::Everything).await.unwrap();
+        let own_names = own.map(|key| key.to_string_lossy().into_owned());
+        assert!(pass.transfers.iter().all(|(_, key, _)| !own_names.contains(key)), "{pass:?}");
+        let mut after = Vec::new();
+        for shelf in [&on_a, &on_b] {
+            for key in own {
+                after.push(shelf.get_sealed(key).await.unwrap());
+            }
+        }
+        assert!(held == after, "a pass changed what a store keeps to itself");
+        assert_eq!(on_b.get(Path::new("files/new.md")).await.unwrap().as_ref(), b"new");
+        let landed = loose(list_sealed_recursive(on_b.as_ref(), "B").await.unwrap().0);
+        assert_eq!(landed.len(), 1, "what A no longer reads was sent: {landed:?}");
+        let refused = on_b.put_sealed(own[0], &held[0]).await;
+        assert!(matches!(refused, Err(kotton_sys::store::ObjectStorageError::PermissionDenied(_))), "{refused:?}");
     }
 
     /// **A pass takes only packs and superblocks from a drive**: of a drive

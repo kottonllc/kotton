@@ -2197,7 +2197,7 @@ mod tests {
         create_user(&rt, "alice", TEST_PASSPHRASE).await.unwrap();
         let config = rt.base_dir().join("users/alice/config.toml");
         let marked = std::fs::read_to_string(&config).unwrap();
-        std::fs::write(&config, marked.replacen("layout = 2\n", "", 1)).unwrap();
+        std::fs::write(&config, marked.replacen("layout = 3\n", "", 1)).unwrap();
 
         let refused = rt.reload_user_runtime("alice").await.err().expect("a folder without the mark was opened");
         assert_eq!(refused.to_string(), kotton_store::runtime::EarlierLayout.to_string());
@@ -3995,7 +3995,7 @@ mod tests {
         std::fs::create_dir_all(user_dir.join("data")).unwrap();
 
         let config_content = format!(
-            "layout = 2\nuser_id = \"alice\"\ndid = \"{}\"\n\n[remotes.local.backend]\ntype = \"local\"\npath = \"{}\"\n",
+            "layout = 3\nuser_id = \"alice\"\ndid = \"{}\"\n\n[remotes.local.backend]\ntype = \"local\"\npath = \"{}\"\n",
             creation.did,
             user_dir.join("data").to_string_lossy().replace('\\', "\\\\")
         );

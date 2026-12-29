@@ -24,9 +24,9 @@
 //!
 //! # Reserved storage namespace
 //!
-//! Packs, superblocks, the tombstone set and the held deletes live under
-//! `_`-prefixed storage keys (`_pack/…`, `_superblock/…`, `_tombstones`,
-//! `_held`). Blinded components are
+//! Packs, superblocks, the tombstone set, the held deletes and the floor
+//! record live under `_`-prefixed storage keys (`_pack/…`, `_superblock/…`,
+//! `_tombstones`, `_held`, `_floor`). Blinded components are
 //! base32, an alphabet with no `_`, so collision with a blinded object key is
 //! structurally impossible.
 //!
@@ -35,13 +35,14 @@
 //! [`PackId`]):
 //!
 //! ```text
-//! reserved     := pack | superblock | tombstones | held
+//! reserved     := pack | superblock | tombstones | held | floor
 //! pack         := "_pack/" index-id | "_pack/" content-id
 //! index-id     := hex32
 //! content-id   := "c-" hex32
 //! superblock   := "_superblock/" gen "-" hex16
 //! tombstones   := "_tombstones"
 //! held         := "_held"
+//! floor        := "_floor"
 //! gen          := 20 decimal digits, zero-padded
 //! hexN         := N characters of 0-9a-f
 //! ```
@@ -56,7 +57,7 @@
 //! them. So a pack id is the reserved name admitted as a value, [`PackId`],
 //! where it is decoded, and where a pass that reads, rewrites or deletes packs
 //! lists them. A superblock's name is read from a listing by
-//! `crate::superblock`'s loader, and the other two are constants.
+//! `crate::superblock`'s loader, and the other three are constants.
 //! [`crate::StorageKey`] does not yet hold this grammar for every key
 //! (kotton #276).
 //!
@@ -200,6 +201,44 @@
 //! A delete writes the tombstone before it removes the loose copy, so a delete
 //! that stops partway leaves the file deleted or whole, never its earlier
 //! packed version standing in its place (`delete`).
+//!
+//! # What is loose is read through one gate
+//!
+//! The rule: **a loose object, or a pending delete, is read only while this
+//! store's own commits have not replaced it.** Once a commit has packed an
+//! object, written over it or applied a delete, neither is read again,
+//! whatever the shelf holds.
+//!
+//! - **The store keeps a count**, and each loose object carries, inside its
+//!   seal, the count the store was at when it was written, as each pending
+//!   delete does. A put costs nothing for it: the count is read from memory.
+//! - **The store keeps a floor** ([`Floor`]): the count below which everything
+//!   loose has been packed or replaced, for the whole store and for the paths
+//!   that differ. What is at or above its path's floor is read, and what is
+//!   below it is passed over.
+//! - **A packing pass raises the count** above everything it lists, under the
+//!   locks it lists under, so what lands while it runs is above what it
+//!   packs. Its commit made, and before it removes an original, it raises the
+//!   floor to that count. A path it listed and did not settle, because a
+//!   streamed write took it, keeps the floor it had: what is there is still
+//!   the store's, until a commit names it.
+//! - **A streamed write** that lands over a loose copy or a pending delete
+//!   raises the count and makes it that path's floor, before it clears either.
+//! - **An object below its floor is left** where it is, counted
+//!   (`PackSummary::loose_superseded`) and named once in the log. The next
+//!   write to its path replaces it.
+//!
+//! The count and the floor are kept sealed at `_floor` ([`FloorRecord`]), and
+//! [`Loose`] is the only reader and writer of the loose side. A record that
+//! does not open refuses every read of what is loose, every put, which would
+//! have no count to carry, and every packing pass, and deletes nothing; a file
+//! the manifest names and no loose copy shadows still reads.
+//!
+//! The record is this store's own and crosses in no pass, and neither does the
+//! set of pending deletes. Where a pass carries a loose object, which it does
+//! only between this device and a directory of the person's, the object is
+//! read through the gate of the store it leaves, and is a put on the store it
+//! reaches, at that store's count (`get_sealed`, `put_sealed`).
 //!
 //! # One commit at a time
 //!
@@ -373,7 +412,8 @@ pub enum ObjectKind {
     /// before the split among them.
     IndexPack,
     /// Any other key in the reserved `_` namespace: the tombstone set
-    /// ([`TOMBSTONES_KEY`]), the held deletes ([`HELD_KEY`]), a directory
+    /// ([`TOMBSTONES_KEY`]), the held deletes ([`HELD_KEY`]), the floor record
+    /// ([`FLOOR_KEY`]), a directory
     /// entry such as `_pack` itself, or a
     /// name this rule does not know. Never a person's file.
     Reserved,
@@ -431,6 +471,10 @@ pub const TOMBSTONES_KEY: &str = "_tombstones";
 /// Storage key of the sealed record of when this device first held each
 /// delete of a person's file. This device's own: no sync pass carries it.
 pub const HELD_KEY: &str = "_held";
+
+/// Storage key of the sealed floor record ([`FloorRecord`]). This device's
+/// own: no sync pass carries it, and the sealed door does not write it.
+pub const FLOOR_KEY: &str = "_floor";
 
 /// How many lowercase hex digits name a pack, after `_pack/` and a content
 /// pack's `c-` (the reserved grammar, module doc).
@@ -534,6 +578,14 @@ pub struct LooseEntry {
     pub size: u64,
     /// Last-modified Unix seconds, if the backing store tracks it.
     pub modified: Option<u64>,
+    /// The count its store was at when it was written, from inside its seal.
+    pub count: u64,
+}
+
+impl From<LooseEntry> for ObjectMetadata {
+    fn from(entry: LooseEntry) -> Self {
+        Self { key: entry.path, is_dir: false, size: entry.size, modified: entry.modified }
+    }
 }
 
 /// The most a listing may open to name what it lists.
@@ -569,7 +621,7 @@ impl Within {
 struct PackedChildren<'a> {
     files: &'a BTreeMap<String, FileEntry>,
     /// Files the manifest names and the store no longer has.
-    deleted: &'a BTreeMap<String, u64>,
+    deleted: &'a BTreeMap<String, PendingDelete>,
     /// The folder's key and a `/`, or nothing for the root.
     base: String,
     /// Whether a name is a directory that holds something, for each asked about, so that one
@@ -633,7 +685,10 @@ impl PackedChildren<'_> {
 }
 
 /// A store whose loose objects can be enumerated with their logical names —
-/// what the packer consumes.
+/// what the packer consumes — each with the count it carries.
+///
+/// The pack layer calls these, and this store's `get`, `get_range`, `metadata`
+/// and `list`, from its gate alone ([`Loose`]).
 ///
 /// Only a store that can recover logical paths implements this (for a blinding
 /// store, the name lives inside each object's seal, so enumeration reads the
@@ -645,7 +700,17 @@ pub trait LooseObjectSource: ObjectStorage + SealedObjectAccess {
 
     /// [`ObjectStorage::list`], refused where what lies beneath `prefix` is more than `most`.
     /// It is measured from the listing, so a refusal opens no object.
-    async fn list_within(&self, prefix: &Path, most: Within) -> ObjectStorageResult<Vec<ObjectMetadata>>;
+    async fn list_within(&self, prefix: &Path, most: Option<Within>) -> ObjectStorageResult<Vec<LooseEntry>>;
+
+    /// The object at `key`, and the count it carries.
+    async fn loose_at(&self, key: &Path) -> ObjectStorageResult<(u64, Bytes)>;
+
+    /// Write `data` at `key`, carrying `count`.
+    async fn put_at(&self, key: &Path, count: u64, data: &[u8]) -> ObjectStorageResult<()>;
+
+    /// What `blob` holds, as the loose object under the **storage** key
+    /// `key`. Nothing is read from the shelf or written to it.
+    async fn open_loose(&self, key: &Path, blob: &[u8]) -> ObjectStorageResult<(LooseEntry, Bytes)>;
 
     /// Whether this store's own shelf holds an object under the **storage**
     /// key `key`, the key space `get_sealed` addresses. It reads no object,
@@ -690,8 +755,70 @@ pub(crate) async fn land_pack<S: SealedObjectAccess + ?Sized>(
 /// Pending deletes of packed files, applied at the next packing pass.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct Tombstones {
-    /// path → deletion time (Unix seconds), for a future LWW merge.
-    deleted: BTreeMap<String, u64>,
+    deleted: BTreeMap<String, PendingDelete>,
+}
+
+/// One pending delete.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+struct PendingDelete {
+    /// When it was made (Unix seconds), for a future LWW merge.
+    at: u64,
+    /// The count the store was at, as a loose object carries it.
+    count: u64,
+}
+
+/// The pending deletes that `set` holds and `record` has not put behind them.
+struct Pending {
+    set: Arc<Tombstones>,
+    record: Arc<FloorRecord>,
+    deletes: Arc<Tombstones>,
+}
+
+/// The count below which everything loose has been packed or replaced by a
+/// commit of this store.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct Floor {
+    /// For every path not in `paths`.
+    all: u64,
+    /// For a path whose floor is its own: above `all`, where a streamed write
+    /// has committed on it since; below it, where a packing pass listed what
+    /// is there and did not settle it.
+    paths: BTreeMap<String, u64>,
+}
+
+impl Floor {
+    fn of(&self, path: &str) -> u64 {
+        self.paths.get(path).copied().unwrap_or(self.all)
+    }
+}
+
+/// The floor and the count, as they rest at [`FLOOR_KEY`].
+///
+/// `was` and `will` are the floor on either side of the commit `generation`.
+/// Here the record is written once the commit has landed, so the two are one.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct FloorRecord {
+    /// Where the store's count is: what the next loose object carries.
+    count: u64,
+    /// The generation of the commit of this store the floor was last written
+    /// for, or 0.
+    generation: u64,
+    was: Floor,
+    will: Floor,
+}
+
+impl FloorRecord {
+    /// Whether what is loose at `path`, written at `count`, is read.
+    fn reads(&self, path: &str, count: u64) -> bool {
+        count >= self.was.of(path)
+    }
+
+    /// The count above both this store's and `seen`.
+    fn above(&self, seen: u64) -> ObjectStorageResult<u64> {
+        self.count.max(seen).checked_add(1).ok_or_else(|| {
+            ObjectStorageError::BackendError("this store's count is at its end, so nothing loose is ordered".into())
+        })
+    }
 }
 
 /// When this device first held each delete of a person's file, by its own
@@ -927,11 +1054,12 @@ pub struct PackedObjectStorage<S: LooseObjectSource + 'static> {
     /// Shared with any live sink, for the same reason `inner` is: the sink
     /// commits a generation, and the store's next read must see it.
     manifest_cache: Arc<Mutex<CacheState>>,
-    tombstone_cache: Arc<Mutex<Option<Arc<Tombstones>>>>,
-    /// Held by every change to the tombstone set — a delete, a packing pass
-    /// reading the set and saving what is left of it, a streaming write
-    /// clearing its path — so none of them saves over a tombstone another
-    /// wrote. Shared with any live sink, which clears a tombstone too.
+    /// What is loose, read and written through its one gate.
+    loose: Loose<S>,
+    /// Held by every change to the tombstone set and to the floor record — a
+    /// delete, a packing pass reading the set and saving what is left of it, a
+    /// streaming write clearing its path — so none of them saves over what
+    /// another wrote. Shared with any live sink, which does both too.
     tombstone_lock: Arc<tokio::sync::Mutex<()>>,
     /// The paths the packing passes in flight name and decide ([`InFlight`]).
     /// A put or a delete on a path a pass decides takes it out, so the pass
@@ -986,7 +1114,15 @@ pub struct PackedObjectStorage<S: LooseObjectSource + 'static> {
 #[derive(Default)]
 struct PackState {
     manifest_cache: Arc<Mutex<CacheState>>,
-    tombstone_cache: Arc<Mutex<Option<Arc<Tombstones>>>>,
+    /// The tombstone set as it rests, whatever the floor says of it.
+    tombstone_cache: Mutex<Option<Arc<Tombstones>>>,
+    /// The tombstone set less what is below its floor.
+    pending: Mutex<Option<Pending>>,
+    /// The floor record. Filled once from the shelf and, from then on, only by
+    /// what is saved there.
+    floor: Mutex<Option<Arc<FloorRecord>>>,
+    /// The objects below their floor the log has named, each once.
+    superseded: Mutex<BTreeSet<String>>,
     tombstone_lock: Arc<tokio::sync::Mutex<()>>,
     packing: Arc<Mutex<InFlight>>,
     loose_lock: Arc<tokio::sync::RwLock<()>>,
@@ -1094,11 +1230,11 @@ impl<S: LooseObjectSource + 'static> PackedObjectStorage<S> {
 
     fn with_state(inner: Arc<S>, k_pack: [u8; 32], state: Arc<PackState>) -> Self {
         Self {
+            loose: Loose { shelf: Arc::clone(&inner), k_pack, state: Arc::clone(&state) },
             inner,
             k_pack,
             log: None,
             manifest_cache: Arc::clone(&state.manifest_cache),
-            tombstone_cache: Arc::clone(&state.tombstone_cache),
             tombstone_lock: Arc::clone(&state.tombstone_lock),
             packing: Arc::clone(&state.packing),
             loose_lock: Arc::clone(&state.loose_lock),
@@ -1376,15 +1512,10 @@ impl<S: LooseObjectSource + 'static> PackedObjectStorage<S> {
 
     // ── tombstones ──────────────────────────────────────────────────────────
 
+    /// The pending deletes, through the gate ([`Loose::pending`]).
     async fn load_tombstones(&self) -> ObjectStorageResult<Arc<Tombstones>> {
-        load_tombstones_from(&*self.inner, &self.k_pack, &self.tombstone_cache).await
+        self.loose.pending().await
     }
-
-    /// Persist the tombstone set; an empty set is deleted, not written.
-    async fn save_tombstones(&self, tombs: &Tombstones) -> ObjectStorageResult<()> {
-        save_tombstones_to(&*self.inner, &self.k_pack, &self.tombstone_cache, tombs).await
-    }
-
 
     /// Take `canon` out of the hands of any packing pass or streamed write in
     /// flight; what held it.
@@ -1400,7 +1531,7 @@ impl<S: LooseObjectSource + 'static> PackedObjectStorage<S> {
     /// Whether `canon` is about to be packed: a streamed write is committing
     /// on it, or a packing pass in flight names it and its loose copy is still
     /// there to be packed. Either way, neither decides it any more.
-    async fn being_packed(&self, key: &Path, canon: &str) -> ObjectStorageResult<bool> {
+    async fn being_packed(&self, canon: &str) -> ObjectStorageResult<bool> {
         let taken = self.take_out_of_flight(canon);
         if taken.streaming {
             return Ok(true);
@@ -1408,11 +1539,7 @@ impl<S: LooseObjectSource + 'static> PackedObjectStorage<S> {
         if !taken.named_by_a_pass {
             return Ok(false);
         }
-        match self.inner.metadata(key).await {
-            Ok(_) => Ok(true),
-            Err(ObjectStorageError::NotFound(_)) => Ok(false),
-            Err(e) => Err(e),
-        }
+        self.loose.is_at(canon).await
     }
 
     // ── the packing pass ────────────────────────────────────────────────────
@@ -1423,7 +1550,8 @@ impl<S: LooseObjectSource + 'static> PackedObjectStorage<S> {
     /// 1. chunk + write packs (loose untouched)
     /// 2. verify every chunk the new manifest depends on for this pass's files
     /// 3. commit the superblock
-    /// 4. save the tombstone set less what the commit applied or superseded
+    /// 4. save the floor at the count the pass raised, then the tombstone set
+    ///    less what that is past
     /// 5. only then delete the loose originals it packed, and no object a put
     ///    or a delete has landed on since the pass listed it
     ///
@@ -1431,20 +1559,28 @@ impl<S: LooseObjectSource + 'static> PackedObjectStorage<S> {
     /// write it acknowledged: before step 3 the previous superblock (or none)
     /// is current and loose objects and tombstones still serve; between 3 and
     /// 4 the loose copies and the tombstones a loose write superseded are both
-    /// still there, and loose-first reads serve the loose copy; from 4 on the
-    /// committed manifest names every file whose loose original goes. A re-run
-    /// deduplicates against the committed manifest and converges.
+    /// still there, and loose-first reads serve the loose copy; from the floor
+    /// on neither is read, and the committed manifest names every file whose
+    /// loose original goes. A re-run deduplicates against the committed
+    /// manifest and converges.
+    ///
+    /// The pass raises the count above everything it lists, and saves it
+    /// there, before the locks it lists under go: a put or a delete that lands
+    /// while it runs carries that count, and the floor it leaves is not past
+    /// it.
     ///
     /// A delete may land while a pass runs. The pass reads the tombstone set
-    /// and the loose listing together, and afterwards removes from the set only
-    /// tombstones it read, on paths no delete has landed on since, so a
-    /// delete during the pass still holds after it; a delete of a path the pass
-    /// is packing tombstones it, since by the commit that path is packed.
+    /// and the loose listing together, and the floor it leaves is past only
+    /// what it read, so a delete during the pass still holds after it; a
+    /// delete of a path the pass is packing tombstones it, since by the commit
+    /// that path is packed.
     ///
     /// A streamed write may commit while a pass runs. The pass commits only on
     /// the generation it built on, and builds again on the current one when a
     /// stream's commit has moved it; each build names no path a stream has
-    /// taken since the listing, and applies no tombstone there.
+    /// taken since the listing, and applies no tombstone there. Such a path
+    /// keeps its own floor: the stream may yet fail, and what is there is then
+    /// what the store reads.
     async fn run_pack_pass(&self) -> ObjectStorageResult<PackSummary> {
         // One pass at a time on a store: a delete that packs first is not
         // under the mount's lock, which keeps the other callers apart.
@@ -1454,15 +1590,20 @@ impl<S: LooseObjectSource + 'static> PackedObjectStorage<S> {
         // registered before the lock goes: a delete either lands before and is
         // read here, or after and finds its path registered.
         let mut packing = PackingPaths::new(Arc::clone(&self.packing));
-        let (tombs, loose) = {
+        let (tombs, loose, loose_superseded, count) = {
             let _held = self.tombstone_lock.lock().await;
             let _listing = self.loose_lock.write().await;
             let tombs = self.load_tombstones().await?;
-            let mut loose = self.inner.list_loose().await?;
+            let (mut loose, superseded) = self.loose.listed().await?;
             loose.sort_by(|a, b| a.path.cmp(&b.path));
             let listed: Vec<String> = loose.iter().map(|e| e.path.clone()).collect();
             packing.register(&listed, tombs.deleted.keys().cloned());
-            (tombs, loose)
+            let counts = loose.iter().map(|e| e.count).chain(tombs.deleted.values().map(|d| d.count));
+            let count = match counts.max() {
+                Some(highest) => self.loose.raise_above(highest).await?,
+                None => 0,
+            };
+            (tombs, loose, superseded.len(), count)
         };
         // One superblock load, since the pass needs both halves of the root
         // pointer: the manifest to build on, and the log head to chain to.
@@ -1474,6 +1615,7 @@ impl<S: LooseObjectSource + 'static> PackedObjectStorage<S> {
         if loose.is_empty() && tombs.deleted.is_empty() {
             return Ok(PackSummary {
                 generation: (base_gen > 0).then_some(base_gen),
+                loose_superseded,
                 ..Default::default()
             });
         }
@@ -1507,11 +1649,9 @@ impl<S: LooseObjectSource + 'static> PackedObjectStorage<S> {
             if !packing.names(&entry.path) {
                 continue;
             }
-            let data = match self.inner.get(Path::new(&entry.path)).await {
-                Ok(data) => data,
-                // Deleted since it was listed: not this pass's to pack.
-                Err(ObjectStorageError::NotFound(_)) => continue,
-                Err(e) => return Err(e),
+            // Deleted since it was listed: not this pass's to pack.
+            let Some(data) = self.loose.get(Path::new(&entry.path)).await? else {
+                continue;
             };
             let mut chunks = Vec::new();
             for (off, len) in chunk_boundaries(&data) {
@@ -1546,7 +1686,7 @@ impl<S: LooseObjectSource + 'static> PackedObjectStorage<S> {
         // applies only the tombstones it still decides.
         let (mut base_gen, mut reading, mut base_manifest) = (base_gen, reading, base_manifest);
         let mut builds = 0;
-        let (generation, packs_written, committed_key, new_manifest, planned) = loop {
+        let (generation, packs_written, committed_key, new_manifest, planned, settled) = loop {
             let mut new_manifest = base_manifest.clone();
             let mut planned: Vec<String> = Vec::with_capacity(packed.len());
             for (path, entry) in &packed {
@@ -1562,12 +1702,15 @@ impl<S: LooseObjectSource + 'static> PackedObjectStorage<S> {
             // path since the pass read the set: what landed is newer.
             let packed_now: BTreeSet<&str> = planned.iter().map(String::as_str).collect();
             let mut deleted_paths: Vec<Deletes> = Vec::new();
-            for (path, at) in &tombs.deleted {
-                if packing.decides(path)
-                    && !packed_now.contains(path.as_str())
-                    && new_manifest.files.remove(path).is_some()
-                {
-                    deleted_paths.push(Deletes { path: path.clone(), at: *at, for_good: None });
+            // What this commit settles: every path it names, and every
+            // delete it applies.
+            let mut settled: BTreeSet<String> = planned.iter().cloned().collect();
+            for (path, delete) in &tombs.deleted {
+                if packing.decides(path) && !packed_now.contains(path.as_str()) {
+                    settled.insert(path.clone());
+                    if new_manifest.files.remove(path).is_some() {
+                        deleted_paths.push(Deletes { path: path.clone(), at: delete.at, for_good: None });
+                    }
                 }
             }
             // What this pass superseded, kept where the file keeps its versions
@@ -1598,7 +1741,7 @@ impl<S: LooseObjectSource + 'static> PackedObjectStorage<S> {
             .await?
             {
                 Ok((generation, packs_written, key)) => {
-                    break (generation, packs_written, key, new_manifest, planned)
+                    break (generation, packs_written, key, new_manifest, planned, settled)
                 }
                 Err(moved) => {
                     builds += 1;
@@ -1615,22 +1758,17 @@ impl<S: LooseObjectSource + 'static> PackedObjectStorage<S> {
         };
 
         // The commit is durable. Record it before anything is retired: every
-        // tombstone this pass read was either applied by the commit or
-        // superseded by a loose write the commit now names, so the set keeps
-        // only what a delete wrote while the pass ran, or stood by since.
+        // object and every tombstone this pass read was packed or applied by
+        // the commit, or superseded by a loose write the commit now names,
+        // except on a path the commit did not settle. So the floor goes past
+        // all but those, and then the set keeps only what it is not past.
         {
             let _held = self.tombstone_lock.lock().await;
             cache_state(&self.manifest_cache, Some((generation, Arc::new(new_manifest))));
-            let current = self.load_tombstones().await?;
-            let mut left = (*current).clone();
-            for (path, at) in &tombs.deleted {
-                if packing.decides(path) && left.deleted.get(path) == Some(at) {
-                    left.deleted.remove(path);
-                }
-            }
-            if left.deleted.len() != current.deleted.len() {
-                self.save_tombstones(&left).await?;
-            }
+            let unsettled =
+                loose.iter().map(|e| &e.path).chain(tombs.deleted.keys()).filter(|path| !settled.contains(*path));
+            self.loose.floor_after_a_pass(generation, count, unsettled).await?;
+            self.loose.clear_pending().await?;
         }
 
         // Now — and only now — retire the loose side: each original this pass
@@ -1657,6 +1795,7 @@ impl<S: LooseObjectSource + 'static> PackedObjectStorage<S> {
             files_packed: planned.len(),
             packs_written,
             loose_deleted,
+            loose_superseded,
             generation: Some(generation),
         })
     }
@@ -3105,38 +3244,244 @@ async fn hold_committed<S: SealedObjectAccess + ?Sized>(
     }
 }
 
-/// The tombstone set, from the cache when it is warm.
-async fn load_tombstones_from<S: SealedObjectAccess + ?Sized>(
-    store: &S,
-    k_pack: &[u8; 32],
-    cache: &Mutex<Option<Arc<Tombstones>>>,
-) -> ObjectStorageResult<Arc<Tombstones>> {
-    if let Some(t) = &*cache.lock().unwrap() {
-        return Ok(t.clone());
-    }
-    let loaded: Arc<Tombstones> = Arc::new(load_local(store, k_pack, TOMBSTONES_KEY).await?);
-    *cache.lock().unwrap() = Some(loaded.clone());
-    Ok(loaded)
+/// **The gate over the loose side.** Every read of a loose object or of the
+/// tombstone set is one of these, and so is every write of either and of the
+/// floor record: what is below its floor is passed over here, once, and no
+/// caller asks the floor itself (the module docs, "What is loose is read
+/// through one gate").
+///
+/// What changes the set or the record is called with the store's
+/// `tombstone_lock` held, and what raises the count with its `loose_lock` held
+/// alone besides, so no put is under way.
+struct Loose<S: LooseObjectSource + 'static> {
+    shelf: Arc<S>,
+    k_pack: [u8; 32],
+    state: Arc<PackState>,
 }
 
-/// Persist the tombstone set; an empty set is deleted, not written.
-async fn save_tombstones_to<S: SealedObjectAccess + ?Sized>(
-    store: &S,
-    k_pack: &[u8; 32],
-    cache: &Mutex<Option<Arc<Tombstones>>>,
-    tombs: &Tombstones,
-) -> ObjectStorageResult<()> {
-    if tombs.deleted.is_empty() {
-        match store.delete_sealed(Path::new(TOMBSTONES_KEY)).await {
-            Ok(()) | Err(ObjectStorageError::NotFound(_)) => {}
-            Err(e) => return Err(e),
+impl<S: LooseObjectSource + 'static> Loose<S> {
+    /// The floor record, from the shelf the first time it is asked for.
+    async fn record(&self) -> ObjectStorageResult<Arc<FloorRecord>> {
+        if let Some(record) = &*self.state.floor.lock().unwrap() {
+            return Ok(Arc::clone(record));
         }
-    } else {
-        let blob = seal_local(k_pack, TOMBSTONES_KEY, tombs)?;
-        store.put_sealed(Path::new(TOMBSTONES_KEY), &blob).await?;
+        let record: FloorRecord = load_local(&*self.shelf, &self.k_pack, FLOOR_KEY).await.map_err(|e| {
+            ObjectStorageError::BackendError(format!(
+                "this store cannot say which of what is not yet packed is current, so none of it is read or \
+                 packed, and nothing was deleted ({e})"
+            ))
+        })?;
+        // One saved while this was read is the newer.
+        Ok(Arc::clone(self.state.floor.lock().unwrap().get_or_insert(Arc::new(record))))
     }
-    *cache.lock().unwrap() = Some(Arc::new(tombs.clone()));
-    Ok(())
+
+    async fn save_record(&self, record: FloorRecord) -> ObjectStorageResult<()> {
+        let blob = seal_local(&self.k_pack, FLOOR_KEY, &record)?;
+        if let Err(e) = self.shelf.put_sealed(Path::new(FLOOR_KEY), &blob).await {
+            // The shelf may hold it all the same, and is then read by the next
+            // start. What is written until then carries its count, and so is
+            // read there.
+            let held = self.record().await?;
+            let count = held.count.max(record.count);
+            *self.state.floor.lock().unwrap() = Some(Arc::new(FloorRecord { count, ..(*held).clone() }));
+            return Err(e);
+        }
+        *self.state.floor.lock().unwrap() = Some(Arc::new(record));
+        Ok(())
+    }
+
+    /// What is on the shelf at `key`, read or not, and the count it carries.
+    async fn at_rest(&self, key: &Path) -> ObjectStorageResult<Option<(u64, Bytes)>> {
+        match self.shelf.loose_at(key).await {
+            Ok(found) => Ok(Some(found)),
+            Err(ObjectStorageError::NotFound(_)) => Ok(None),
+            // A directory a shelf keeps other objects in is no object.
+            Err(_) if self.shelf.metadata(key).await.is_ok_and(|meta| meta.is_dir) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// The object at `key`, or `None` where nothing is there to be read.
+    async fn get(&self, key: &Path) -> ObjectStorageResult<Option<Bytes>> {
+        let Some((count, data)) = self.at_rest(key).await? else {
+            return Ok(None);
+        };
+        let path = PackedObjectStorage::<S>::canon(key);
+        Ok(self.record().await?.reads(&path, count).then_some(data))
+    }
+
+    async fn metadata(&self, key: &Path) -> ObjectStorageResult<Option<ObjectMetadata>> {
+        // Asked first, so that where nothing is, nothing is opened.
+        let meta = match self.shelf.metadata(key).await {
+            Ok(meta) if meta.is_dir => return Ok(None),
+            Ok(meta) => meta,
+            Err(ObjectStorageError::NotFound(_)) => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        let data = self.get(key).await?;
+        Ok(data.map(|data| ObjectMetadata { size: data.len() as u64, ..meta }))
+    }
+
+    async fn is_at(&self, path: &str) -> ObjectStorageResult<bool> {
+        Ok(self.metadata(Path::new(path)).await?.is_some())
+    }
+
+    /// What is beneath `prefix`, refused where the shelf holds more than
+    /// `most` there.
+    async fn list(&self, prefix: &Path, most: Option<Within>) -> ObjectStorageResult<Vec<ObjectMetadata>> {
+        let listed = self.shelf.list_within(prefix, most).await?;
+        if listed.is_empty() {
+            return Ok(Vec::new());
+        }
+        let record = self.record().await?;
+        Ok(listed.into_iter().filter(|e| record.reads(&e.path, e.count)).map(ObjectMetadata::from).collect())
+    }
+
+    /// Every loose object that is read, and every one that is not, each of
+    /// which the log names the first time it is seen.
+    async fn listed(&self) -> ObjectStorageResult<(Vec<LooseEntry>, Vec<LooseEntry>)> {
+        let record = self.record().await?;
+        let (read, superseded): (Vec<_>, Vec<_>) =
+            self.shelf.list_loose().await?.into_iter().partition(|e| record.reads(&e.path, e.count));
+        let mut named = self.state.superseded.lock().unwrap();
+        for entry in &superseded {
+            if named.insert(entry.path.clone()) {
+                tracing::warn!(
+                    path = %entry.path,
+                    "a loose object this store has already packed or replaced is on its shelf; it is not read, and \
+                     is left there until the next write to its path"
+                );
+            }
+        }
+        Ok((read, superseded))
+    }
+
+    /// Write `data` at `key`, at the store's count.
+    async fn put(&self, key: &Path, data: &[u8]) -> ObjectStorageResult<()> {
+        let count = self.record().await?.count;
+        self.shelf.put_at(key, count, data).await
+    }
+
+    /// Whether the sealed object `blob`, under the storage key `key`, is one
+    /// this store reads. One that does not open is nothing the gate can read,
+    /// and is not kept from a caller who asks for it sealed.
+    async fn reads_sealed(&self, key: &Path, blob: &[u8]) -> ObjectStorageResult<bool> {
+        Ok(match self.shelf.open_loose(key, blob).await {
+            Ok((entry, _)) => self.record().await?.reads(&entry.path, entry.count),
+            Err(_) => true,
+        })
+    }
+
+    /// The tombstone set as it rests.
+    async fn set(&self) -> ObjectStorageResult<Arc<Tombstones>> {
+        if let Some(set) = &*self.state.tombstone_cache.lock().unwrap() {
+            return Ok(Arc::clone(set));
+        }
+        let loaded: Arc<Tombstones> = Arc::new(load_local(&*self.shelf, &self.k_pack, TOMBSTONES_KEY).await?);
+        *self.state.tombstone_cache.lock().unwrap() = Some(Arc::clone(&loaded));
+        Ok(loaded)
+    }
+
+    /// The pending deletes: the tombstone set less what is below its floor.
+    async fn pending(&self) -> ObjectStorageResult<Arc<Tombstones>> {
+        let set = self.set().await?;
+        if set.deleted.is_empty() {
+            return Ok(set);
+        }
+        let record = self.record().await?;
+        if let Some(made) = &*self.state.pending.lock().unwrap() {
+            if Arc::ptr_eq(&made.set, &set) && Arc::ptr_eq(&made.record, &record) {
+                return Ok(Arc::clone(&made.deletes));
+            }
+        }
+        let mut deletes = (*set).clone();
+        deletes.deleted.retain(|path, delete| record.reads(path, delete.count));
+        let deletes = Arc::new(deletes);
+        *self.state.pending.lock().unwrap() = Some(Pending { set, record, deletes: Arc::clone(&deletes) });
+        Ok(deletes)
+    }
+
+    /// Persist the tombstone set; an empty set is deleted, not written.
+    async fn save_set(&self, set: Tombstones) -> ObjectStorageResult<()> {
+        if set.deleted.is_empty() {
+            match self.shelf.delete_sealed(Path::new(TOMBSTONES_KEY)).await {
+                Ok(()) | Err(ObjectStorageError::NotFound(_)) => {}
+                Err(e) => return Err(e),
+            }
+        } else {
+            let blob = seal_local(&self.k_pack, TOMBSTONES_KEY, &set)?;
+            self.shelf.put_sealed(Path::new(TOMBSTONES_KEY), &blob).await?;
+        }
+        *self.state.tombstone_cache.lock().unwrap() = Some(Arc::new(set));
+        Ok(())
+    }
+
+    /// Hold a delete of `path`, made at `at`, at the store's count.
+    async fn delete_pending(&self, path: &str, at: u64) -> ObjectStorageResult<()> {
+        let mut set = (*self.pending().await?).clone();
+        set.deleted.insert(path.to_owned(), PendingDelete { at, count: self.record().await?.count });
+        self.save_set(set).await
+    }
+
+    /// Make `deletes`, each a path and when it was made, the pending deletes,
+    /// at the store's count.
+    async fn carry_pending(&self, deletes: Tombstones) -> ObjectStorageResult<()> {
+        let count = self.record().await?.count;
+        let deleted = deletes.deleted.into_iter().map(|(path, d)| (path, PendingDelete { count, ..d })).collect();
+        self.save_set(Tombstones { deleted }).await
+    }
+
+    /// Take out of the set what is below its floor.
+    async fn clear_pending(&self) -> ObjectStorageResult<()> {
+        let (set, pending) = (self.set().await?, self.pending().await?);
+        if set.deleted.len() != pending.deleted.len() {
+            self.save_set((*pending).clone()).await?;
+        }
+        Ok(())
+    }
+
+    /// Raise the store's count above `highest`, and save it before anything is
+    /// written at it. The count.
+    async fn raise_above(&self, highest: u64) -> ObjectStorageResult<u64> {
+        let record = self.record().await?;
+        let count = record.above(highest)?;
+        self.save_record(FloorRecord { count, ..(*record).clone() }).await?;
+        Ok(count)
+    }
+
+    /// The floor after a packing pass that raised the count to `count` and
+    /// committed `generation`: that count, except that a path of `unsettled`
+    /// keeps the floor it has, and one a streamed write has raised past it
+    /// since keeps that.
+    async fn floor_after_a_pass(
+        &self,
+        generation: u64,
+        count: u64,
+        unsettled: impl Iterator<Item = &String>,
+    ) -> ObjectStorageResult<()> {
+        let record = self.record().await?;
+        let mut paths: BTreeMap<String, u64> =
+            record.was.paths.iter().filter(|(_, own)| **own > count).map(|(path, own)| (path.clone(), *own)).collect();
+        paths.extend(unsettled.map(|path| (path.clone(), record.was.of(path))));
+        let floor = Floor { all: count, paths };
+        self.save_record(FloorRecord { count: record.count, generation, was: floor.clone(), will: floor }).await
+    }
+
+    /// The floor after a streamed write that committed `generation` on `path`:
+    /// a count above the loose copy and the pending delete it supersedes,
+    /// where it supersedes either.
+    async fn floor_after_a_stream(&self, generation: u64, path: &str) -> ObjectStorageResult<()> {
+        let record = self.record().await?;
+        let copy = self.at_rest(Path::new(path)).await?.map(|(count, _)| count);
+        let delete = self.pending().await?.deleted.get(path).map(|delete| delete.count);
+        let Some(highest) = copy.max(delete).filter(|count| record.reads(path, *count)) else {
+            return Ok(());
+        };
+        let count = record.above(highest)?;
+        let mut floor = record.was.clone();
+        floor.paths.insert(path.to_owned(), count);
+        self.save_record(FloorRecord { count, generation, was: floor.clone(), will: floor }).await
+    }
 }
 
 /// One framed chunk out of an opened pack's plaintext, checked against the
@@ -4109,15 +4454,6 @@ async fn commit_only_where<S: SealedObjectAccess + ?Sized>(
     Ok(Ok(key))
 }
 
-/// Whether a loose copy is at `path`.
-async fn is_loose<S: ObjectStorage + ?Sized>(store: &S, path: &str) -> ObjectStorageResult<bool> {
-    match store.metadata(Path::new(path)).await {
-        Ok(_) => Ok(true),
-        Err(ObjectStorageError::NotFound(_)) => Ok(false),
-        Err(e) => Err(e),
-    }
-}
-
 /// Whether anything but a loose copy has `path`, by `manifest`, which the
 /// caller read before it asks: a file shown there, a conflict held there, or a
 /// streamed write committing there beyond the caller's `own` claims.
@@ -4125,10 +4461,8 @@ async fn is_loose<S: ObjectStorage + ?Sized>(store: &S, path: &str) -> ObjectSto
 /// The claims are looked at before the tombstones: a stream clears the
 /// tombstone at its path before it lets its claim go, so a tombstone read here
 /// is of a delete, and not of a file a stream has just replaced.
-async fn is_taken<S: SealedObjectAccess + ?Sized>(
-    store: &S,
-    k_pack: &[u8; 32],
-    tombstone_cache: &Mutex<Option<Arc<Tombstones>>>,
+async fn is_taken<S: LooseObjectSource>(
+    loose: &Loose<S>,
     packing: &Mutex<InFlight>,
     manifest: &Manifest,
     path: &str,
@@ -4139,7 +4473,7 @@ async fn is_taken<S: SealedObjectAccess + ?Sized>(
         return Ok(true);
     }
     Ok(manifest.files.contains_key(path)
-        && !load_tombstones_from(store, k_pack, tombstone_cache).await?.deleted.contains_key(path))
+        && !loose.pending().await?.deleted.contains_key(path))
 }
 
 /// One object being written as a stream, sealed into packs as it arrives.
@@ -4171,7 +4505,6 @@ struct PackStreamSink<S: LooseObjectSource + 'static> {
     k_pack: [u8; 32],
     log: Option<Arc<LogWriter>>,
     manifest_cache: Arc<Mutex<CacheState>>,
-    tombstone_cache: Arc<Mutex<Option<Arc<Tombstones>>>>,
     tombstone_lock: Arc<tokio::sync::Mutex<()>>,
     /// The store's, so the loose copy this write supersedes is removed only
     /// while no put on its path can land.
@@ -4268,7 +4601,7 @@ impl<S: LooseObjectSource + 'static> ObjectSink for PackStreamSink<S> {
         self.lands_on = LandsOn::Nothing;
         let claim = {
             let _no_put_lands = self.loose_lock.write().await;
-            if is_loose(&*self.store, &self.path).await? {
+            if self.of.loose.is_at(&self.path).await? {
                 return Err(ObjectStorageError::AlreadyExists(self.path.clone()));
             }
             StreamClaim::take(Arc::clone(&self.packing), self.path.clone())
@@ -4323,14 +4656,13 @@ impl<S: LooseObjectSource + 'static> PackStreamSink<S> {
                 LandsOn::Anything => {}
                 LandsOn::Nothing => {
                     // Its own claim is on the path.
-                    if is_taken(&*self.store, &self.k_pack, &self.tombstone_cache, &self.packing, &base_manifest, &self.path, 1)
-                        .await?
+                    if is_taken(&self.of.loose, &self.packing, &base_manifest, &self.path, 1).await?
                     {
                         return Err(self.lands_on.refused(&self.path));
                     }
                 }
                 LandsOn::Content(expect) => {
-                    let tombs = load_tombstones_from(&*self.store, &self.k_pack, &self.tombstone_cache).await?;
+                    let tombs = self.of.loose.pending().await?;
                     let shown = base_manifest
                         .files
                         .get(&self.path)
@@ -4429,15 +4761,22 @@ impl<S: LooseObjectSource + 'static> PackStreamSink<S> {
         // normally the newer one. Here it is the older one, unless a put or a
         // delete has landed on the path since this commit began: then what
         // landed is the newer, and both stay.
+        //
+        // The path's floor goes past both first, so neither is read again
+        // however far the rest of this goes. No put lands while it does: one
+        // that lands after carries the count the floor is at.
         {
             let _held = self.tombstone_lock.lock().await;
-            let tombs =
-                load_tombstones_from(&*self.store, &self.k_pack, &self.tombstone_cache).await?;
-            if claim.decides() && tombs.deleted.contains_key(&self.path) {
-                let mut updated = (*tombs).clone();
-                updated.deleted.remove(&self.path);
-                save_tombstones_to(&*self.store, &self.k_pack, &self.tombstone_cache, &updated)
-                    .await?;
+            let superseded = {
+                let _no_put_lands = self.loose_lock.write().await;
+                let decides = claim.decides();
+                if decides {
+                    self.of.loose.floor_after_a_stream(generation, &self.path).await?;
+                }
+                decides
+            };
+            if superseded {
+                self.of.loose.clear_pending().await?;
             }
         }
         {
@@ -5007,16 +5346,11 @@ impl<S: LooseObjectSource + 'static> PackedObjectStorage<S> {
         };
         let mut state = self.manifest().await?;
         if !in_tree(&state) {
-            match self.inner.metadata(key).await {
-                Ok(_) => {
-                    self.run_pack_pass().await?;
-                    state = self.manifest().await?;
-                }
-                Err(ObjectStorageError::NotFound(_)) => {
-                    return Err(ObjectStorageError::NotFound(canon))
-                }
-                Err(e) => return Err(e),
+            if !self.loose.is_at(&canon).await? {
+                return Err(ObjectStorageError::NotFound(canon));
             }
+            self.run_pack_pass().await?;
+            state = self.manifest().await?;
         }
         let Some((generation, manifest)) = state else {
             return Err(ObjectStorageError::NotFound(canon));
@@ -5079,13 +5413,12 @@ impl<S: LooseObjectSource + 'static> PackedObjectStorage<S> {
         for kept in manifest.versions.get(&canon).into_iter().flatten() {
             readable.insert(kept.content_id(), kept.clone());
         }
-        let current = match self.inner.get(key).await {
-            Ok(loose) => {
+        let current = match self.loose.get(key).await? {
+            Some(loose) => {
                 readable.insert(entry.content_id(), entry.clone());
                 content_id_of(&loose)
             }
-            Err(ObjectStorageError::NotFound(_)) => entry.content_id(),
-            Err(e) => return Err(e),
+            None => entry.content_id(),
         };
         readable.remove(&current);
         Ok((readable, Some(current)))
@@ -5149,10 +5482,8 @@ impl<S: LooseObjectSource + 'static> PackedObjectStorage<S> {
         if self.load_tombstones().await?.deleted.contains_key(&canon) {
             return Ok(None);
         }
-        match self.inner.metadata(key).await {
-            Ok(_) => return Ok(None),
-            Err(ObjectStorageError::NotFound(_)) => {}
-            Err(e) => return Err(e),
+        if self.loose.is_at(&canon).await? {
+            return Ok(None);
         }
         let Some((_, manifest)) = self.manifest().await? else {
             return Ok(None);
@@ -5201,12 +5532,8 @@ impl<S: LooseObjectSource + 'static> PackedObjectStorage<S> {
     pub async fn restore_version(&self, key: &Path, content_id: &str) -> ObjectStorageResult<()> {
         let _writing = self.writing().await;
         let canon = Self::canon(key);
-        match self.inner.metadata(key).await {
-            Ok(_) => {
-                self.run_pack_pass().await?;
-            }
-            Err(ObjectStorageError::NotFound(_)) => {}
-            Err(e) => return Err(e),
+        if self.loose.is_at(&canon).await? {
+            self.run_pack_pass().await?;
         }
         let not_found = || ObjectStorageError::NotFound(canon.clone());
         let (base_gen, base) = self.manifest().await?.ok_or_else(not_found)?;
@@ -5406,11 +5733,6 @@ impl<S: LooseObjectSource + 'static> PackedObjectStorage<S> {
         Ok(Ok(()))
     }
 
-    /// Whether a loose copy is at `path`.
-    async fn is_loose(&self, path: &str) -> ObjectStorageResult<bool> {
-        is_loose(&*self.inner, path).await
-    }
-
     /// Whether a folder is at `path`: anything beneath it, its own entry among
     /// them.
     async fn is_folder(&self, path: &str) -> ObjectStorageResult<bool> {
@@ -5423,7 +5745,7 @@ impl<S: LooseObjectSource + 'static> PackedObjectStorage<S> {
     async fn settle(&self, paths: impl IntoIterator<Item = &String>) -> ObjectStorageResult<()> {
         let tombs = self.load_tombstones().await?;
         for path in paths {
-            if tombs.deleted.contains_key(path) || self.is_loose(path).await? {
+            if tombs.deleted.contains_key(path) || self.loose.is_at(path).await? {
                 self.run_pack_pass().await?;
                 break;
             }
@@ -5505,7 +5827,7 @@ impl<S: LooseObjectSource + 'static> PackedObjectStorage<S> {
             self.settle([path]).await?;
             let _no_delete_lands = self.tombstone_lock.lock().await;
             let _no_put_lands = self.loose_lock.write().await;
-            if !self.is_loose(path).await? {
+            if !self.loose.is_at(path).await? {
                 return Ok(StreamClaim::take(Arc::clone(&self.packing), path.clone()));
             }
         }
@@ -5530,22 +5852,20 @@ impl<S: LooseObjectSource + 'static> PackedObjectStorage<S> {
             Some((generation, manifest)) if generation == current => manifest,
             _ => Arc::new(self.base().await?.2),
         };
-        if self.is_loose(&path).await?
-            || is_taken(&*self.inner, &self.k_pack, &self.tombstone_cache, &self.packing, &manifest, &path, 0).await?
+        if self.loose.is_at(&path).await?
+            || is_taken(&self.loose, &self.packing, &manifest, &path, 0).await?
         {
             return Err(ObjectStorageError::AlreadyExists(path));
         }
         self.take_out_of_flight(&path);
-        self.inner.put(key, data).await
+        self.loose.put(key, data).await
     }
 
     /// The content id of what is at `key`. See
     /// [`SealedObjectAccess::content_id`].
     pub async fn content_id(&self, key: &Path) -> ObjectStorageResult<Option<String>> {
-        match self.inner.get(key).await {
-            Ok(loose) => return Ok(Some(content_id_of(&loose))),
-            Err(ObjectStorageError::NotFound(_)) => {}
-            Err(e) => return Err(e),
+        if let Some(loose) = self.loose.get(key).await? {
+            return Ok(Some(content_id_of(&loose)));
         }
         let path = Self::canon(key);
         if self.load_tombstones().await?.deleted.contains_key(&path) {
@@ -5558,17 +5878,8 @@ impl<S: LooseObjectSource + 'static> PackedObjectStorage<S> {
     /// file deleted from it: that file put back, which the pass that packs the
     /// copy commits ([`put_back_by_writing`]).
     async fn is_put_back_loose(&self, path: &str, newest: &FileEntry) -> ObjectStorageResult<bool> {
-        let key = Path::new(path);
-        let loose = match self.inner.metadata(key).await {
-            Ok(loose) if loose.size == newest.size => self.inner.get(key).await,
-            Ok(_) => return Ok(false),
-            Err(e) => Err(e),
-        };
-        match loose {
-            Ok(loose) => Ok(content_id_of(&loose) == newest.content_id()),
-            Err(ObjectStorageError::NotFound(_)) => Ok(false),
-            Err(e) => Err(e),
-        }
+        let loose = self.loose.get(Path::new(path)).await?;
+        Ok(loose.is_some_and(|loose| loose.len() as u64 == newest.size && content_id_of(&loose) == newest.content_id()))
     }
 
     /// The files deleted and still kept, newest first. See
@@ -5650,7 +5961,7 @@ impl<S: LooseObjectSource + 'static> PackedObjectStorage<S> {
         {
             let _no_put_lands = self.loose_lock.write().await;
             for path in &targets {
-                if self.is_loose(path).await? || self.is_folder(path).await? {
+                if self.loose.is_at(path).await? || self.is_folder(path).await? {
                     taken.insert(path);
                 } else {
                     claims.push(StreamClaim::take(Arc::clone(&self.packing), path.clone()));
@@ -5862,7 +6173,6 @@ impl<S: LooseObjectSource + 'static> PackedObjectStorage<S> {
             k_pack: self.k_pack,
             log: self.log.clone(),
             manifest_cache: Arc::clone(&self.manifest_cache),
-            tombstone_cache: Arc::clone(&self.tombstone_cache),
             tombstone_lock: Arc::clone(&self.tombstone_lock),
             loose_lock: Arc::clone(&self.loose_lock),
             packing: Arc::clone(&self.packing),
@@ -5887,10 +6197,8 @@ impl<S: LooseObjectSource + 'static> PackedObjectStorage<S> {
 impl<S: LooseObjectSource + 'static> ObjectStorage for PackedObjectStorage<S> {
     /// Loose first — a rewrite shadows its packed version — then the manifest.
     async fn get(&self, key: &Path) -> ObjectStorageResult<Bytes> {
-        match self.inner.get(key).await {
-            Ok(data) => return Ok(data),
-            Err(ObjectStorageError::NotFound(_)) => {}
-            Err(e) => return Err(e),
+        if let Some(data) = self.loose.get(key).await? {
+            return Ok(data);
         }
         let canon = Self::canon(key);
         let not_found = || ObjectStorageError::NotFound(canon.clone());
@@ -5920,10 +6228,11 @@ impl<S: LooseObjectSource + 'static> ObjectStorage for PackedObjectStorage<S> {
         offset: u64,
         length: u64,
     ) -> ObjectStorageResult<(Bytes, u64)> {
-        match self.inner.get_range(key, offset, length).await {
-            Ok(found) => return Ok(found),
-            Err(ObjectStorageError::NotFound(_)) => {}
-            Err(e) => return Err(e),
+        if let Some(data) = self.loose.get(key).await? {
+            let total = data.len() as u64;
+            let start = offset.min(total) as usize;
+            let end = offset.saturating_add(length).min(total) as usize;
+            return Ok((data.slice(start..end), total));
         }
         let canon = Self::canon(key);
         let not_found = || ObjectStorageError::NotFound(canon.clone());
@@ -5941,7 +6250,7 @@ impl<S: LooseObjectSource + 'static> ObjectStorage for PackedObjectStorage<S> {
 
     /// A loose object is one envelope, opened whole; a packed one is read by its chunks.
     async fn opened_whole(&self, key: &Path) -> ObjectStorageResult<Option<u64>> {
-        self.inner.opened_whole(key).await
+        Ok(self.loose.metadata(key).await?.map(|meta| meta.size))
     }
 
     /// A page out of the manifest, whose names are in order, with what is loose beneath `dir`
@@ -5957,7 +6266,7 @@ impl<S: LooseObjectSource + 'static> ObjectStorage for PackedObjectStorage<S> {
         limit: usize,
     ) -> ObjectStorageResult<Vec<ObjectMetadata>> {
         let canon = Self::canon(dir);
-        let loose = children_of(&canon, self.inner.list_within(dir, LOOSE_IN_A_PAGE).await?);
+        let loose = children_of(&canon, self.loose.list(dir, Some(LOOSE_IN_A_PAGE)).await?);
         let manifest = self.manifest().await?;
         let tombs = self.load_tombstones().await?;
         let mut packed = manifest.as_ref().map(|(_, manifest)| PackedChildren {
@@ -5998,7 +6307,7 @@ impl<S: LooseObjectSource + 'static> ObjectStorage for PackedObjectStorage<S> {
     async fn put(&self, key: &Path, data: &[u8]) -> ObjectStorageResult<()> {
         let _put = self.loose_lock.read().await;
         self.take_out_of_flight(&Self::canon(key));
-        self.inner.put(key, data).await
+        self.loose.put(key, data).await
     }
 
     /// A streaming write goes **straight into packs**, skipping the loose stage.
@@ -6036,27 +6345,28 @@ impl<S: LooseObjectSource + 'static> ObjectStorage for PackedObjectStorage<S> {
     async fn delete(&self, key: &Path) -> ObjectStorageResult<()> {
         let _held = self.tombstone_lock.lock().await;
         let canon = Self::canon(key);
-        let tombs = self.load_tombstones().await?;
-        let already_tombstoned = tombs.deleted.contains_key(&canon);
-        let being_packed = self.being_packed(key, &canon).await?;
-        let packed = !already_tombstoned
-            && (being_packed
-                || match self.manifest().await? {
+        let already_tombstoned = self.load_tombstones().await?.deleted.contains_key(&canon);
+        let being_packed = self.being_packed(&canon).await?;
+        // One that stands already is made again where a pass or a stream is
+        // about to name the path: the floor either leaves is past the one that
+        // stands, and not past one made now.
+        let packed = being_packed
+            || !already_tombstoned
+                && match self.manifest().await? {
                     Some((_, m)) => m.files.contains_key(&canon),
                     None => false,
-                });
+                };
 
         if packed {
-            let mut updated = (*tombs).clone();
-            updated.deleted.insert(canon.clone(), now_secs().unwrap_or(0));
-            self.save_tombstones(&updated).await?;
+            self.loose.delete_pending(&canon, now_secs().unwrap_or(0)).await?;
         }
 
-        let loose_existed = match self.inner.delete(key).await {
-            Ok(()) => true,
-            Err(ObjectStorageError::NotFound(_)) => false,
-            Err(e) => return Err(e),
-        };
+        let loose_existed = self.loose.is_at(&canon).await?
+            && match self.inner.delete(key).await {
+                Ok(()) => true,
+                Err(ObjectStorageError::NotFound(_)) => false,
+                Err(e) => return Err(e),
+            };
 
         if !loose_existed && !packed && !already_tombstoned {
             return Err(ObjectStorageError::NotFound(canon));
@@ -6070,7 +6380,7 @@ impl<S: LooseObjectSource + 'static> ObjectStorage for PackedObjectStorage<S> {
     /// matches what the flat backends already return; a loose entry wins over
     /// a packed one at the same path, because the loose copy is newer.
     async fn list(&self, prefix: &Path) -> ObjectStorageResult<Vec<ObjectMetadata>> {
-        let mut out = self.inner.list(prefix).await?;
+        let mut out = self.loose.list(prefix, None).await?;
         let seen: BTreeSet<String> = out.iter().map(|m| m.key.clone()).collect();
 
         let Some((_, manifest)) = self.manifest().await? else {
@@ -6100,10 +6410,8 @@ impl<S: LooseObjectSource + 'static> ObjectStorage for PackedObjectStorage<S> {
     }
 
     async fn metadata(&self, key: &Path) -> ObjectStorageResult<ObjectMetadata> {
-        match self.inner.metadata(key).await {
-            Ok(meta) => return Ok(meta),
-            Err(ObjectStorageError::NotFound(_)) => {}
-            Err(e) => return Err(e),
+        if let Some(meta) = self.loose.metadata(key).await? {
+            return Ok(meta);
         }
         let canon = Self::canon(key);
         if self.load_tombstones().await?.deleted.contains_key(&canon) {
@@ -6131,8 +6439,14 @@ impl<S: LooseObjectSource + 'static> ObjectStorage for PackedObjectStorage<S> {
 
 #[async_trait]
 impl<S: LooseObjectSource + 'static> SealedObjectAccess for PackedObjectStorage<S> {
+    /// Pass-through, but for a loose object, which is read through the gate as
+    /// every other read of one is: one below its floor is not found.
     async fn get_sealed(&self, key: &Path) -> ObjectStorageResult<Bytes> {
-        self.inner.get_sealed(key).await
+        let blob = self.inner.get_sealed(key).await?;
+        if kind(&key.to_string_lossy()) == ObjectKind::File && !self.loose.reads_sealed(key, &blob).await? {
+            return Err(ObjectStorageError::NotFound(key.to_string_lossy().into_owned()));
+        }
+        Ok(blob)
     }
 
     /// Pass-through, invalidating the local caches when replication rewrites
@@ -6148,6 +6462,12 @@ impl<S: LooseObjectSource + 'static> SealedObjectAccess for PackedObjectStorage<
     /// write.
     ///
     /// A pack this store holds is never replaced ([`land_pack`]).
+    ///
+    /// A loose object is a put of what it holds: the count inside its seal is
+    /// of the store that wrote it, and says nothing here. One that does not
+    /// open under this store's keys lands as it came, and nothing reads it.
+    ///
+    /// The floor record is this store's own, and is refused.
     async fn put_sealed(&self, key: &Path, blob: &[u8]) -> ObjectStorageResult<()> {
         let key_str = key.to_string_lossy();
         if kind(&key_str) == ObjectKind::Superblock {
@@ -6157,9 +6477,13 @@ impl<S: LooseObjectSource + 'static> SealedObjectAccess for PackedObjectStorage<
         } else if key_str == TOMBSTONES_KEY {
             let _held = self.tombstone_lock.lock().await;
             self.inner.put_sealed(key, blob).await?;
-            *self.tombstone_cache.lock().unwrap() = None;
+            *self.state.tombstone_cache.lock().unwrap() = None;
         } else if is_pack(&key_str) {
             land_pack(&*self.inner, &self.state.landing, self.inner.holds_sealed(key), key, blob).await?;
+        } else if key_str == FLOOR_KEY {
+            return Err(ObjectStorageError::PermissionDenied(format!("{FLOOR_KEY} is the store's own to write")));
+        } else if let (ObjectKind::File, Ok((entry, data))) = (kind(&key_str), self.inner.open_loose(key, blob).await) {
+            self.put(Path::new(&entry.path), &data).await?;
         } else {
             self.inner.put_sealed(key, blob).await?;
         }
@@ -6475,14 +6799,15 @@ impl<S: LooseObjectSource + 'static> OpenRetiring for RetiringTree<S> {
                 }
             }
         }
-        let tombstones = load_local(&*store.inner, &store.k_pack, TOMBSTONES_KEY).await?;
+        *store.state.tombstone_cache.lock().unwrap() = None;
+        let tombstones = (*store.load_tombstones().await?).clone();
         let held = store.held().await?;
-        let loose = store.inner.list_loose().await?.into_iter().map(|e| e.path).collect();
+        let loose = store.loose.listed().await?.0.into_iter().map(|e| e.path).collect();
         Ok(Carried { manifest, segments, tombstones, held, loose })
     }
 
     async fn loose(&self, path: &str) -> ObjectStorageResult<Bytes> {
-        self.store.inner.get(Path::new(path)).await
+        self.store.loose.get(Path::new(path)).await?.ok_or_else(|| ObjectStorageError::NotFound(path.to_owned()))
     }
 }
 
@@ -6694,7 +7019,8 @@ impl<S: LooseObjectSource + 'static> StandingStore<S> {
     /// standing shelf and in this order:
     ///
     /// 1. the tree's tombstone set and its held deletes, sealed again under the
-    ///    standing pack key, each deletion keeping its time. Carried as the set, not as
+    ///    standing pack key, each deletion keeping its time and taking the
+    ///    standing tree's count, as each loose object does. Carried as the set, not as
     ///    deletes: a delete tombstones only a path the manifest already
     ///    names, and stamps it now;
     /// 2. each of the tree's loose objects, as a put, so it reads afterwards
@@ -6734,7 +7060,7 @@ impl<S: LooseObjectSource + 'static> StandingStore<S> {
         // 1. The tombstone set, as the tree holds it now.
         {
             let _held = store.tombstone_lock.lock().await;
-            store.save_tombstones(&tombstones).await?;
+            store.loose.carry_pending(tombstones).await?;
         }
         if held != HeldDeletes::default() {
             store.save_held(&held).await?;
@@ -6742,7 +7068,8 @@ impl<S: LooseObjectSource + 'static> StandingStore<S> {
 
         // 2. The loose objects, as the tree holds them now.
         let carried: BTreeSet<&str> = loose.iter().map(String::as_str).collect();
-        for left in store.inner.list_loose().await? {
+        let (read, superseded) = store.loose.listed().await?;
+        for left in read.into_iter().chain(superseded) {
             if !carried.contains(left.path.as_str()) {
                 match store.inner.delete(Path::new(&left.path)).await {
                     Ok(()) | Err(ObjectStorageError::NotFound(_)) => {}
@@ -6752,7 +7079,7 @@ impl<S: LooseObjectSource + 'static> StandingStore<S> {
         }
         for path in &loose {
             let bytes = tree.loose(path).await?;
-            store.inner.put(Path::new(path), &bytes).await?;
+            store.loose.put(Path::new(path), &bytes).await?;
         }
 
         // 3. The index packs: the log sealed again, then the manifest.
@@ -7041,6 +7368,7 @@ mod tests {
             ("_superblock", ObjectKind::Reserved),
             ("_", ObjectKind::Reserved),
             (TOMBSTONES_KEY, ObjectKind::Reserved),
+            (FLOOR_KEY, ObjectKind::Reserved),
             (blinded.as_str(), ObjectKind::File),
         ] {
             assert_eq!(kind(key), want, "{key}");
@@ -7196,9 +7524,9 @@ mod tests {
             s.put(Path::new(&format!("top/{name}")), &[1; 100]).await.unwrap();
         }
         let all = Within { count: 3, bytes: 3 * 1024 };
-        assert_eq!(s.inner.list_within(Path::new("top"), all).await.unwrap().len(), 3);
+        assert_eq!(s.inner.list_within(Path::new("top"), Some(all)).await.unwrap().len(), 3);
         for less in [Within { count: 2, ..all }, Within { bytes: 300, ..all }] {
-            let why = s.inner.list_within(Path::new("top"), less).await.unwrap_err().to_string();
+            let why = s.inner.list_within(Path::new("top"), Some(less)).await.unwrap_err().to_string();
             assert!(why.contains("over the limit: ") && why.contains(&less.bytes.to_string()), "{why}");
         }
 
@@ -7271,7 +7599,8 @@ mod tests {
                 assert!(has_its_fixed_size(&m.key, m.size), "pack {} is {} bytes, not its class's fixed size", m.key, m.size);
             } else if kind(&m.key) == ObjectKind::Superblock {
                 superblock_sizes.push(m.size);
-            } else {
+            } else if m.key != FLOOR_KEY {
+                // The floor record is this store's own, and no pass offers it.
                 panic!("unexpected replica-visible object after packing: {}", m.key);
             }
         }
@@ -7415,16 +7744,22 @@ mod tests {
     fn stopping_store() -> (StoppingStack, Stop) {
         let backing = StoppingStore::default();
         let stop = backing.stop.clone();
-        let enc = EncryptedObjectStorage::new(backing, CEK);
-        let blinded = BlindedObjectStorage::new(enc, derive_path_blind_key(&CEK));
-        (PackedObjectStorage::new(blinded, derive_pack_key(&CEK)), stop)
+        (stopping_over(backing), stop)
     }
 
-    /// A fresh store holding everything `from` offers for replication.
+    /// The same composition over `backing`, as a start opens it.
+    fn stopping_over(backing: StoppingStore) -> StoppingStack {
+        let enc = EncryptedObjectStorage::new(backing, CEK);
+        let blinded = BlindedObjectStorage::new(enc, derive_path_blind_key(&CEK));
+        PackedObjectStorage::new(blinded, derive_pack_key(&CEK))
+    }
+
+    /// A fresh store holding everything `from` offers for replication, which
+    /// its floor record is not.
     async fn replica_of<S: SealedObjectAccess + ?Sized>(from: &S) -> TestStore {
         let to = store();
         for m in from.list_sealed(Path::new("")).await.unwrap() {
-            if m.is_dir {
+            if m.is_dir || m.key == FLOOR_KEY {
                 continue;
             }
             let blob = from.get_sealed(Path::new(&m.key)).await.unwrap();
@@ -7821,8 +8156,13 @@ mod tests {
             } => false,
         };
 
-        // The pass lists, reads the file, and is held at its first write.
-        stop.hold_after(0);
+        // The pass lists, saves its count, reads the file, and is held at its
+        // first pack.
+        if !put_held {
+            // The save of the count is a put too, and is not the one to hold.
+            stop.unhold();
+        }
+        stop.hold_after(1);
         stop.release_list();
         tokio::select! {
             biased;
@@ -7832,6 +8172,7 @@ mod tests {
 
         // The put writes, then the pass finishes.
         if !put_held {
+            stop.hold_put();
             tokio::select! {
                 biased;
                 done = &mut put => panic!("the put went through its hold: {done:?}"),
@@ -8623,9 +8964,9 @@ mod tests {
         let tombstoned_before = s.load_tombstones().await.unwrap().deleted.clone();
         assert!(!loose_before.is_empty() && !tombstoned_before.is_empty());
 
-        // Its first build writes its content pack and then its index pack;
-        // each later build, its index pack alone.
-        let (done, moved) = a_commit_lands_at_each_build(&s, &stop, s.pack_loose(), 1, BUILDS_ON_A_MOVED_BASE).await;
+        // It saves its count. Its first build then writes its content pack and
+        // its index pack; each later build, its index pack alone.
+        let (done, moved) = a_commit_lands_at_each_build(&s, &stop, s.pack_loose(), 2, BUILDS_ON_A_MOVED_BASE).await;
         refused_on_a_moved_base(&done, "packing pass");
         assert_eq!(moved, BUILDS_ON_A_MOVED_BASE, "the pass refused after {moved} builds");
         assert_eq!(loose().await, loose_before, "a refused pass removed a loose original");
@@ -14666,9 +15007,8 @@ mod tests {
         s.pack_loose().await.unwrap();
         s.delete(note).await.unwrap();
         let set = s.inner.get_sealed(Path::new(TOMBSTONES_KEY)).await.unwrap();
-        s.put(note, b"written again").await.unwrap();
-        s.pack_loose().await.unwrap();
-        assert!(!s.load_tombstones().await.unwrap().deleted.contains_key("notes/a.md"), "the pass left the tombstone");
+        s.loose.save_set(Tombstones::default()).await.unwrap();
+        assert!(!s.load_tombstones().await.unwrap().deleted.contains_key("notes/a.md"), "the set still holds the tombstone");
 
         // A peer's set, which still holds it, replaces this store's.
         let delete = s.tombstone_lock.lock().await;
@@ -15363,8 +15703,8 @@ mod tests {
     /// shelf. Not one object on it opens under the keys before the order: no
     /// pack, no superblock, no tombstone set, no loose object, and no history
     /// segment in any pack, the retiring tree's own carried over among them.
-    /// Each opens under the standing keys. The retiring shelf is byte for
-    /// byte what it was.
+    /// Nor does the floor record. Each opens under the standing keys. The
+    /// retiring shelf is byte for byte what it was.
     #[tokio::test]
     async fn what_is_filed_after_a_removal_does_not_open_under_the_keys_that_stood_before_it() {
         let (old, new) = (MemoryObjectStorage::new(), MemoryObjectStorage::new());
@@ -15392,7 +15732,7 @@ mod tests {
         assert_eq!(standing.scan_record_segments().await.unwrap().len(), 2, "the record segments before and after");
 
         let (old_pack, new_pack) = (derive_pack_key(&CEK), derive_pack_key(&NEW_CEK));
-        let (mut packs, mut segments, mut loose, mut superblocks, mut tombstones) = (0, 0, 0, 0, 0);
+        let (mut packs, mut segments, mut loose, mut superblocks, mut tombstones, mut floors) = (0, 0, 0, 0, 0, 0);
         for (key, blob) in shelf_bytes(&new).await {
             match kind(&key) {
                 ObjectKind::ContentPack | ObjectKind::IndexPack => {
@@ -15419,6 +15759,11 @@ mod tests {
                     assert!(open_local::<Tombstones>(&old_pack, TOMBSTONES_KEY, &blob).is_err(), "the tombstone set opens under the pack key before the order");
                     open_local::<Tombstones>(&new_pack, TOMBSTONES_KEY, &blob).unwrap();
                 }
+                _ if key == FLOOR_KEY => {
+                    floors += 1;
+                    assert!(open_local::<FloorRecord>(&old_pack, FLOOR_KEY, &blob).is_err(), "the floor record opens under the pack key before the order");
+                    open_local::<FloorRecord>(&new_pack, FLOOR_KEY, &blob).unwrap();
+                }
                 _ => {
                     loose += 1;
                     let under = |cek| EncryptedObjectStorage::new(new.clone(), cek);
@@ -15427,7 +15772,7 @@ mod tests {
                 }
             }
         }
-        assert!(packs >= 3 && segments >= 4 && loose >= 1 && superblocks >= 1 && tombstones == 1, "{packs} packs, {segments} segments, {loose} loose, {superblocks} superblocks, {tombstones} sets");
+        assert!(packs >= 3 && segments >= 4 && loose >= 1 && superblocks >= 1 && tombstones == 1 && floors == 1, "{packs} packs, {segments} segments, {loose} loose, {superblocks} superblocks, {tombstones} sets, {floors} floor records");
         let under_old = PackedObjectStorage::new(sealed_over(new.clone(), CEK), old_pack);
         assert!(!matches!(under_old.manifest().await, Ok(Some(_))), "the standing tree opens under the keys before the order");
         assert_eq!(shelf_bytes(&old).await, retiring_before, "the retiring shelf was written");
@@ -15631,8 +15976,8 @@ mod tests {
         before.put(Path::new("notes/a.md"), b"kept").await.unwrap();
         before.pack_loose().await.unwrap();
         let mut set = Tombstones::default();
-        set.deleted.insert("notes/gone.md".into(), deleted_at);
-        before.save_tombstones(&set).await.unwrap();
+        set.deleted.insert("notes/gone.md".into(), PendingDelete { at: deleted_at, count: 0 });
+        before.loose.carry_pending(set).await.unwrap();
 
         let tree = retiring_stack(&old, &old_named);
         let standing = standing_stack(&new, &new_named, &tree);
@@ -15763,5 +16108,441 @@ mod tests {
         let r = &placed.files["notes/first.md"].chunks[0];
         framed_from_plaintext(&plaintext, r).unwrap();
         assert!(!shelf_keys(&new).await.contains(pack.as_str()), "the pack was read from the standing shelf");
+    }
+
+    // ── the gate over what is loose ─────────────────────────────────────────
+
+    const REWRITTEN: &str = "notes/rewritten.md";
+    const GONE: &str = "notes/gone.md";
+    /// Under the person's files, whose deletes are kept.
+    const TRASHED: &str = "files/trashed.md";
+
+    /// What rests loose in `backing`, and the set of pending deletes, as they
+    /// rest.
+    async fn loose_side(backing: &MemoryObjectStorage) -> BTreeMap<String, Vec<u8>> {
+        let mut held = at_rest(backing).await;
+        held.retain(|key, _| kind(key) == ObjectKind::File || key == TOMBSTONES_KEY);
+        held
+    }
+
+    async fn put_at_rest(backing: &MemoryObjectStorage, objects: &BTreeMap<String, Vec<u8>>) {
+        for (key, bytes) in objects {
+            backing.put(Path::new(key), bytes).await.unwrap();
+        }
+    }
+
+    /// A shelf holding what `backing` does, and `back` over it.
+    async fn a_copy_with(backing: &MemoryObjectStorage, back: &BTreeMap<String, Vec<u8>>) -> MemoryObjectStorage {
+        let copy = MemoryObjectStorage::new();
+        put_at_rest(&copy, &at_rest(backing).await).await;
+        put_at_rest(&copy, back).await;
+        copy
+    }
+
+    /// The store over `backing`, keeping history, as a start opens it.
+    fn opened(backing: &MemoryObjectStorage) -> TestStore {
+        store_over(backing.clone()).with_log(WRITER, K_LOG)
+    }
+
+    /// A shelf after two passes and a commit, and what was loose on it before
+    /// the first: a file written over since that keeps its versions, one
+    /// deleted, and one moved to the trash. Nothing is loose on the shelf.
+    async fn packed_since() -> (MemoryObjectStorage, BTreeMap<String, Vec<u8>>) {
+        let backing = MemoryObjectStorage::new();
+        let s = opened(&backing);
+        for key in [REWRITTEN, GONE, TRASHED] {
+            s.put(Path::new(key), b"first").await.unwrap();
+        }
+        let loose = loose_side(&backing).await;
+        assert_eq!(loose.len(), 3);
+        s.pack_loose().await.unwrap();
+        s.set_keep_versions(Path::new(REWRITTEN), true).await.unwrap();
+        s.put(Path::new(REWRITTEN), b"second one").await.unwrap();
+        s.delete(Path::new(GONE)).await.unwrap();
+        s.pack_loose().await.unwrap();
+        s.delete_kept(&[Path::new(TRASHED)]).await.unwrap();
+        assert_eq!(s.deleted().await.unwrap().len(), 1, "the premise: what is deleted is kept");
+        assert!(loose_side(&backing).await.is_empty());
+        (backing, loose)
+    }
+
+    /// Every read the gate stands behind. Those from `set_keep_versions` on
+    /// change the store too, and their answer ends with what it then reads.
+    const EVERY_READ: [&str; 18] = [
+        "get",
+        "get_range",
+        "metadata",
+        "opened_whole",
+        "list",
+        "list_page",
+        "content_id",
+        "versions",
+        "read_version",
+        "logged",
+        "deleted",
+        "set_keep_versions",
+        "restore_version",
+        "delete",
+        "put_new",
+        "a stream where nothing is",
+        "a packing pass",
+        "the opening",
+    ];
+
+    /// What `read` answers of the three files on `s`, over `backing`.
+    async fn answer(s: &TestStore, backing: &MemoryObjectStorage, read: &str) -> String {
+        let paths = [REWRITTEN, GONE, TRASHED].map(Path::new);
+        let first = content_id_of(b"first");
+        let mut said = Vec::new();
+        let mut say = |what: String| said.push(what);
+        match read {
+            "list" => say(format!("{:?}", s.list(Path::new("")).await)),
+            "list_page" => say(format!("{:?}", s.list_page(Path::new("notes"), None, 10).await)),
+            "deleted" => say(format!("{:?}", s.deleted().await.unwrap().into_iter().map(|d| d.path).collect::<Vec<_>>())),
+            "a packing pass" => say(format!("{}", s.pack_loose().await.unwrap().unwrap().files_packed)),
+            "the opening" => {
+                let old_named = backing_named("what came back: the retiring tree");
+                let new_named = backing_named("what came back: the standing tree");
+                let standing = standing_stack(&MemoryObjectStorage::new(), &new_named, &retiring_stack(backing, &old_named));
+                standing.open().await.unwrap();
+                for path in [REWRITTEN, GONE, TRASHED] {
+                    say(format!("{:?}", as_read(&*standing, path).await));
+                }
+            }
+            _ => {
+                for path in paths {
+                    say(match read {
+                        "get" => format!("{:?}", s.get(path).await),
+                        "get_range" => format!("{:?}", s.get_range(path, 1, 4).await),
+                        "metadata" => format!("{:?}", s.metadata(path).await),
+                        "opened_whole" => format!("{:?}", s.opened_whole(path).await),
+                        "content_id" => format!("{:?}", s.content_id(path).await),
+                        "versions" => format!("{:?}", s.versions(path).await),
+                        "read_version" => format!("{:?}", s.read_version(path, &first).await),
+                        "logged" => format!("{:?}", s.logged(path).await),
+                        "set_keep_versions" => format!("{:?}", s.set_keep_versions(path, true).await),
+                        "restore_version" => format!("{:?}", s.restore_version(path, &first).await),
+                        "delete" => format!("{:?}", s.delete(path).await),
+                        "put_new" => format!("{:?}", s.put_new(path, b"new").await),
+                        "a stream where nothing is" => {
+                            let mut sink = s.begin_stream(path).await.unwrap().unwrap();
+                            sink.push(b"new").await.unwrap();
+                            format!("{:?}", sink.commit_new().await)
+                        }
+                        other => panic!("no such read: {other}"),
+                    });
+                }
+            }
+        }
+        if EVERY_READ.iter().position(|r| *r == read) >= EVERY_READ.iter().position(|r| *r == "set_keep_versions") {
+            for path in [REWRITTEN, GONE, TRASHED] {
+                say(format!("{:?}", as_read(s, path).await));
+            }
+        }
+        said.join("; ")
+    }
+
+    /// **A loose object that returns after its pass is not read**, by any read
+    /// the gate stands behind ([`EVERY_READ`]): each answers as it does where
+    /// none came back, of a store in use when they do and of one opened after.
+    #[tokio::test]
+    async fn a_loose_object_that_returns_after_its_pass_is_not_read() {
+        let (backing, back) = packed_since().await;
+        let nothing = BTreeMap::new();
+        let mut reads = Vec::new();
+        for read in EVERY_READ {
+            let as_it_was = a_copy_with(&backing, &nothing).await;
+            let expect = answer(&opened(&as_it_was), &as_it_was, read).await;
+
+            let shelf = a_copy_with(&backing, &back).await;
+            if answer(&opened(&shelf), &shelf, read).await != expect {
+                reads.push(format!("{read}, of a store opened after"));
+            }
+            let shelf = a_copy_with(&backing, &nothing).await;
+            let in_use = opened(&shelf);
+            in_use.list(Path::new("")).await.unwrap();
+            put_at_rest(&shelf, &back).await;
+            if answer(&in_use, &shelf, read).await != expect {
+                reads.push(format!("{read}, of a store in use"));
+            }
+        }
+        assert!(reads.is_empty(), "read what a pass has packed: {reads:#?}");
+    }
+
+    /// **A pass does not pack a loose object below its floor**: beside one
+    /// that is above it, it packs that one alone, names the other to nothing,
+    /// and leaves it where it was.
+    #[tokio::test]
+    async fn a_pass_does_not_pack_a_loose_object_below_its_floor() {
+        let (backing, back) = packed_since().await;
+        put_at_rest(&backing, &back).await;
+        let s = opened(&backing);
+        let before = s.manifest().await.unwrap().unwrap().1;
+        s.put(Path::new("notes/new.md"), b"new").await.unwrap();
+
+        let pass = s.pack_loose().await.unwrap().unwrap();
+        assert_eq!((pass.files_packed, pass.loose_deleted, pass.loose_superseded), (1, 1, 3));
+        let mut after = (*s.manifest().await.unwrap().unwrap().1).clone();
+        assert!(after.files.remove("notes/new.md").is_some());
+        assert_eq!(after.files, before.files);
+        assert_eq!(after.deleted, before.deleted);
+        assert_eq!(loose_side(&backing).await, back, "what is below its floor was not left as it was");
+    }
+
+    /// **An object below its floor is left, counted, and replaced by the next
+    /// write**: each pass counts it, the log names it once, and what is
+    /// written at its path is read, packed and taken off the shelf as any
+    /// other.
+    #[tokio::test]
+    async fn an_object_below_its_floor_is_left_counted_and_replaced_by_the_next_write() {
+        let (backing, back) = packed_since().await;
+        put_at_rest(&backing, &back).await;
+        let s = opened(&backing);
+        for _ in 0..2 {
+            let pass = s.pack_loose().await.unwrap().unwrap();
+            assert_eq!((pass.files_packed, pass.loose_superseded), (0, 3));
+            assert_eq!(loose_side(&backing).await, back);
+        }
+        assert_eq!(s.state.superseded.lock().unwrap().len(), 3);
+
+        for key in [REWRITTEN, GONE, TRASHED] {
+            s.put(Path::new(key), b"the next write").await.unwrap();
+            assert_eq!(s.get(Path::new(key)).await.unwrap().as_ref(), b"the next write");
+            assert_eq!(opened(&backing).get(Path::new(key)).await.unwrap().as_ref(), b"the next write");
+        }
+        let pass = s.pack_loose().await.unwrap().unwrap();
+        assert_eq!((pass.files_packed, pass.loose_deleted, pass.loose_superseded), (3, 3, 0));
+        assert!(loose_side(&backing).await.is_empty());
+        assert_eq!(opened(&backing).get(Path::new(GONE)).await.unwrap().as_ref(), b"the next write");
+    }
+
+    /// **A loose object that returns under a streamed write is not read**, nor
+    /// is a pending delete that does: the path's floor went past both when the
+    /// stream committed, before any pass raised the floor for the rest. A
+    /// file beside it that is still loose reads as it did.
+    #[tokio::test]
+    async fn a_loose_object_that_returns_under_a_streamed_write_is_not_read() {
+        let backing = MemoryObjectStorage::new();
+        let s = opened(&backing);
+        s.put(Path::new(GONE), b"first").await.unwrap();
+        s.pack_loose().await.unwrap();
+        s.put(Path::new(REWRITTEN), b"first").await.unwrap();
+        s.put(Path::new("notes/beside.md"), b"beside").await.unwrap();
+        s.delete(Path::new(GONE)).await.unwrap();
+        let back = loose_side(&backing).await;
+        assert_eq!(back.len(), 3, "two loose files and the set");
+        for key in [REWRITTEN, GONE] {
+            let mut sink = s.begin_stream(Path::new(key)).await.unwrap().unwrap();
+            sink.push(b"streamed").await.unwrap();
+            sink.commit().await.unwrap();
+        }
+        assert_eq!(loose_side(&backing).await.len(), 1);
+
+        put_at_rest(&backing, &back).await;
+        for when in ["when they return", "after the next pass"] {
+            for s in [&s, &opened(&backing)] {
+                for key in [REWRITTEN, GONE] {
+                    assert_eq!(s.get(Path::new(key)).await.unwrap().as_ref(), b"streamed", "{key}, {when}");
+                }
+                assert_eq!(s.get(Path::new("notes/beside.md")).await.unwrap().as_ref(), b"beside", "{when}");
+            }
+            s.pack_loose().await.unwrap();
+        }
+    }
+
+    /// **A path a stream took from a pass, and then let go, keeps what was
+    /// loose there**: the pass committed around it, so the floor it left does
+    /// not go past it, and the next pass packs it.
+    #[tokio::test]
+    async fn a_file_a_pass_left_to_a_stream_that_failed_is_still_read() {
+        let backing = StoppingStore::default();
+        let (objects, stop) = (backing.objects.clone(), backing.stop.clone());
+        let s = stopping_over(backing);
+        s.put(Path::new(REWRITTEN), b"loose").await.unwrap();
+        s.put(Path::new("notes/beside.md"), b"beside").await.unwrap();
+        // At the save of the count, its paths listed.
+        stop.hold_after(0);
+        let (pass, claim) = tokio::join!(s.pack_loose(), async {
+            stop.held().await;
+            let claim = StreamClaim::take(Arc::clone(&s.packing), REWRITTEN.to_owned());
+            stop.release();
+            claim
+        });
+        assert_eq!(pass.unwrap().unwrap().files_packed, 1, "the pass packed the path the stream had");
+        drop(claim);
+        for s in [&s, &stopping_over(StoppingStore { objects: objects.clone(), stop: stop.clone() })] {
+            assert_eq!(s.get(Path::new(REWRITTEN)).await.unwrap().as_ref(), b"loose");
+        }
+        assert_eq!(s.pack_loose().await.unwrap().unwrap().files_packed, 1);
+        assert_eq!(s.get(Path::new(REWRITTEN)).await.unwrap().as_ref(), b"loose");
+        assert!(s.loose.record().await.unwrap().was.paths.is_empty(), "the path kept a floor of its own");
+    }
+
+    /// **A write that lands while a pass runs is read after it and after a
+    /// restart**, wherever the pass then stops: a put over what the pass is
+    /// packing, a put where nothing was, a delete of a file it is packing, one
+    /// of a file packed before, and one made again of a file whose delete it
+    /// is applying.
+    #[tokio::test]
+    async fn a_write_that_lands_while_a_pass_runs_is_read_after_it_and_after_a_restart() {
+        let mut stopped = 0;
+        for writes in 0.. {
+            let backing = StoppingStore::default();
+            let (objects, stop) = (backing.objects.clone(), backing.stop.clone());
+            let restarted = || stopping_over(StoppingStore { objects: objects.clone(), stop: Stop::default() });
+            let s = stopping_over(backing);
+            for key in ["over.md", "packed.md", "twice.md", "applied.md"] {
+                s.put(Path::new(key), b"packed").await.unwrap();
+            }
+            s.pack_loose().await.unwrap();
+            s.delete(Path::new("applied.md")).await.unwrap();
+            s.put(Path::new("over.md"), b"loose").await.unwrap();
+            s.put(Path::new("dropped.md"), b"loose").await.unwrap();
+            s.delete(Path::new("twice.md")).await.unwrap();
+            s.put(Path::new("twice.md"), b"loose").await.unwrap();
+
+            // Past the save of the count, at the first pack.
+            stop.hold_after(1);
+            let (ran, ()) = tokio::join!(s.pack_loose(), async {
+                stop.held().await;
+                s.put(Path::new("over.md"), b"while it ran").await.unwrap();
+                s.put(Path::new("new.md"), b"while it ran").await.unwrap();
+                for key in ["dropped.md", "packed.md", "twice.md"] {
+                    s.delete(Path::new(key)).await.unwrap();
+                }
+                stop.after(writes);
+                stop.release();
+            });
+            stop.resume();
+            let owed: [(&str, Option<&[u8]>); 6] = [
+                ("over.md", Some(b"while it ran")),
+                ("new.md", Some(b"while it ran")),
+                ("dropped.md", None),
+                ("packed.md", None),
+                ("twice.md", None),
+                ("applied.md", None),
+            ];
+            let after = restarted();
+            reads_as(&s, &owed, &format!("after a pass stopped after {writes} writes")).await;
+            reads_as(&after, &owed, &format!("after a restart, {writes} writes")).await;
+            after.pack_loose().await.unwrap();
+            reads_as(&after, &owed, &format!("after the next pass, {writes} writes")).await;
+            reads_as(&restarted(), &owed, &format!("after it and a restart, {writes} writes")).await;
+            if ran.is_ok() {
+                break;
+            }
+            stopped += 1;
+        }
+        // Its two packs, the superblock, the floor and the set.
+        assert!(stopped >= 5, "the pass was stopped at only {stopped} points");
+    }
+
+    /// **A set of pending deletes that returns after its pass hides nothing**:
+    /// a file written again since its delete, and packed, reads; and a delete
+    /// made since still holds beside it.
+    #[tokio::test]
+    async fn a_set_of_pending_deletes_that_returns_after_its_pass_hides_nothing() {
+        let backing = MemoryObjectStorage::new();
+        let s = opened(&backing);
+        for key in [REWRITTEN, GONE] {
+            s.put(Path::new(key), b"first").await.unwrap();
+        }
+        s.pack_loose().await.unwrap();
+        s.delete(Path::new(REWRITTEN)).await.unwrap();
+        let back = loose_side(&backing).await;
+        assert_eq!(back.len(), 1, "the set");
+        s.pack_loose().await.unwrap();
+        s.put(Path::new(REWRITTEN), b"written again").await.unwrap();
+        s.pack_loose().await.unwrap();
+
+        put_at_rest(&backing, &back).await;
+        let s = opened(&backing);
+        assert_eq!(s.get(Path::new(REWRITTEN)).await.unwrap().as_ref(), b"written again");
+        assert_eq!(s.list(Path::new("notes")).await.unwrap().len(), 2);
+        s.delete(Path::new(GONE)).await.unwrap();
+        for s in [&s, &opened(&backing)] {
+            assert_eq!(s.get(Path::new(REWRITTEN)).await.unwrap().as_ref(), b"written again");
+            assert!(matches!(s.get(Path::new(GONE)).await, Err(ObjectStorageError::NotFound(_))));
+            s.pack_loose().await.unwrap();
+        }
+        assert!(loose_side(&backing).await.is_empty(), "the next pass left the set");
+    }
+
+    /// **The opening carries what is loose at the standing tree's own count**,
+    /// where the retiring tree's is past it: a loose object and a pending
+    /// delete each take the standing tree's, and the standing tree's own
+    /// passes order them from there.
+    #[tokio::test]
+    async fn the_opening_carries_what_is_loose_at_the_standing_trees_own_count() {
+        let (old, new) = (MemoryObjectStorage::new(), MemoryObjectStorage::new());
+        let (old_named, new_named) = (backing_named("its own count: the retiring tree"), backing_named("its own count: the standing tree"));
+        let before = store_before_the_order(&old, &old_named);
+        for key in [REWRITTEN, GONE, TRASHED] {
+            before.put(Path::new(key), b"first").await.unwrap();
+            before.pack_loose().await.unwrap();
+        }
+        before.put(Path::new(REWRITTEN), b"loose").await.unwrap();
+        before.delete(Path::new(GONE)).await.unwrap();
+        assert_eq!(before.inner.loose_at(Path::new(REWRITTEN)).await.unwrap().0, 3);
+
+        let standing = standing_stack(&new, &new_named, &retiring_stack(&old, &old_named));
+        standing.open().await.unwrap();
+        let count = standing.store.loose.record().await.unwrap().count;
+        assert_eq!(count, 0);
+        assert_eq!(standing.store.inner.loose_at(Path::new(REWRITTEN)).await.unwrap().0, count);
+        assert_eq!(standing.store.loose.set().await.unwrap().deleted[GONE].count, count);
+
+        let back = loose_side(&new).await;
+        assert_eq!(back.len(), 2, "the loose object and the set");
+        standing.pack_loose().await.unwrap();
+        standing.put(Path::new(REWRITTEN), b"written since").await.unwrap();
+        standing.put(Path::new(GONE), b"written since").await.unwrap();
+        standing.pack_loose().await.unwrap();
+        put_at_rest(&new, &back).await;
+        for key in [REWRITTEN, GONE] {
+            assert_eq!(standing.get(Path::new(key)).await.unwrap().as_ref(), b"written since", "{key}");
+        }
+    }
+
+    /// **A floor record that does not open is refused, and nothing is
+    /// deleted**: what is loose is not read or listed, nothing is written over
+    /// it, and no pass runs; every byte of the shelf stays as it was, and a
+    /// file the index names, with nothing loose at its path, reads.
+    #[tokio::test]
+    async fn a_floor_record_that_does_not_open_is_refused_and_nothing_is_deleted() {
+        let (backing, _) = packed_since().await;
+        let s = opened(&backing);
+        s.put(Path::new("notes/loose.md"), b"loose").await.unwrap();
+        s.put(Path::new(GONE), b"first").await.unwrap();
+        s.pack_loose().await.unwrap();
+        s.put(Path::new("notes/loose.md"), b"loose again").await.unwrap();
+        s.delete(Path::new(GONE)).await.unwrap();
+        let set = backing.get(Path::new(TOMBSTONES_KEY)).await.unwrap();
+
+        for (what, record) in [("no seal", b"not a record".to_vec()), ("another name's seal", set.to_vec())] {
+            backing.put(Path::new(FLOOR_KEY), &record).await.unwrap();
+            let before = at_rest(&backing).await;
+            let s = opened(&backing);
+            let loose = Path::new("notes/loose.md");
+            for (verb, done) in [
+                ("get", s.get(loose).await.map(drop)),
+                ("metadata", s.metadata(loose).await.map(drop)),
+                ("list", s.list(Path::new("")).await.map(drop)),
+                ("put", s.put(loose, b"new").await),
+                ("delete", s.delete(loose).await),
+                ("a packing pass", s.pack_loose().await.map(drop)),
+            ] {
+                match done {
+                    Err(ObjectStorageError::BackendError(m)) => {
+                        assert!(m.contains("nothing was deleted"), "{verb}, {what}: {m}")
+                    }
+                    other => panic!("{verb}, {what}: {other:?}"),
+                }
+            }
+            assert!(at_rest(&backing).await == before, "the shelf changed, {what}");
+        }
+        // With no delete pending, what the index names is asked of nothing else.
+        backing.delete(Path::new(TOMBSTONES_KEY)).await.unwrap();
+        assert_eq!(opened(&backing).get(Path::new(REWRITTEN)).await.unwrap().as_ref(), b"second one");
     }
 }

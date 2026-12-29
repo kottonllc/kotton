@@ -495,8 +495,8 @@ mod tests {
         let pool = agent_db().await;
         let (theirs, registry) = (temp.path().join("users/alice"), temp.path().join("system/users.json"));
         let marked = std::fs::read_to_string(theirs.join("config.toml")).unwrap();
-        assert!(marked.contains("layout = 2\n"), "the premise: {marked}");
-        std::fs::write(theirs.join("config.toml"), marked.replacen("layout = 2\n", "", 1)).unwrap();
+        assert!(marked.contains("layout = 3\n"), "the premise: {marked}");
+        std::fs::write(theirs.join("config.toml"), marked.replacen("layout = 3\n", "", 1)).unwrap();
         let log = kel_store::load_chain(rt.base_dir(), "alice").unwrap();
         let copy = read_recovery_bundle_raw(rt.base_dir(), "alice").unwrap().unwrap();
 

@@ -280,6 +280,9 @@ impl SealedObjectAccess for ArcStore {
     ) -> ObjectStorageResult<Vec<ObjectMetadata>> {
         self.0.list_sealed(prefix).await
     }
+    async fn open_sealed(&self, key: &std::path::Path, blob: &[u8]) -> ObjectStorageResult<bytes::Bytes> {
+        self.0.open_sealed(key, blob).await
+    }
     async fn migrate_blinding(&self) -> ObjectStorageResult<usize> {
         self.0.migrate_blinding().await
     }

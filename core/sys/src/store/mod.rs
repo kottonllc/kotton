@@ -77,6 +77,9 @@ pub struct PackSummary {
     pub packs_written: usize,
     /// Loose originals deleted after verification (P4).
     pub loose_deleted: usize,
+    /// Loose objects on the shelf that a commit of this store has already
+    /// packed or replaced: not packed again, not read, and left where they are.
+    pub loose_superseded: usize,
     /// The superblock generation committed, if the pass changed anything.
     pub generation: Option<u64>,
 }
@@ -420,7 +423,8 @@ pub trait ObjectStorage: Send + Sync {
     /// The size of the object a ranged read of `key` opens whole, or `None` where it opens
     /// only the pieces the range touches. `None` too where nothing is kept at `key`.
     ///
-    /// For a caller that bounds what one range may cost. It reads no object. The default
+    /// For a caller that bounds what one range may cost. It reads no object but, in a store
+    /// that says inside an object whether it is still current, the one at `key`. The default
     /// refuses, and asks the store nothing: only a store that can say what a range costs may
     /// answer.
     async fn opened_whole(&self, key: &Path) -> ObjectStorageResult<Option<u64>> {
@@ -605,6 +609,18 @@ pub trait SealedObjectAccess: ObjectStorage {
     /// is why the default simply forwards.
     async fn list_sealed(&self, prefix: &Path) -> ObjectStorageResult<Vec<ObjectMetadata>> {
         self.list(prefix).await
+    }
+
+    /// What `blob` holds, opened as the object at the storage key `key`, with
+    /// nothing read from the store or written to it. The default refuses: only
+    /// the layer that seals opens.
+    async fn open_sealed(&self, key: &Path, blob: &[u8]) -> ObjectStorageResult<Bytes> {
+        let _ = blob;
+        Err(ObjectStorageError::BackendError(format!(
+            "this store ({}) seals nothing, so it opens nothing: {}",
+            self.backend_name(),
+            key.display()
+        )))
     }
 
     /// Rewrite any objects still stored under a pre-blinding key scheme to the
