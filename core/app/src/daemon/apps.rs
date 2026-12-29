@@ -214,8 +214,8 @@ pub trait AppHost: Send + Sync {
         Err(DriveNameRefusal::Failed)
     }
 
-    /// The bytes `drive`, the id of one of this device's own, takes on its disk. `None` where they
-    /// could not be measured, and the log says why. For Kotton's card, and for no app.
+    /// The size of the files in `drive`, the id of one of this device's own, Trash included. `None`
+    /// where it could not be measured, and the log says why. For Kotton's card, and for no app.
     async fn drive_space(&self, user_id: &str, drive: &str) -> Option<u64> {
         let _ = (user_id, drive);
         None

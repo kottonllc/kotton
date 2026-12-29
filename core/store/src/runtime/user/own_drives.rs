@@ -39,7 +39,7 @@
 //! rest it in its directory here; shelves that rest it elsewhere, as a
 //! bucket's do, are refused before anything is written.
 
-use super::files::PersonTree;
+use super::files::{PersonTree, PERSON_TREE_ROOT};
 use super::UserStore;
 use crate::packed::DEFAULT_KEEP_FULL_SECS;
 use crate::runtime::roots::{new_root_id, write_durably};
@@ -350,37 +350,16 @@ impl UserStore {
         Ok(PersonTree::own(self, Arc::clone(store)))
     }
 
-    /// The bytes the drive of this device's own whose id is `id` takes on this
-    /// device: the length of every file under its directory, which is all of the
-    /// drive that is here, with what is deleted and still kept and what is kept of
-    /// earlier versions. No file is opened. It blocks for as long as the listing
-    /// takes.
-    pub fn own_drive_space(&self, id: &str) -> Result<u64> {
-        let dir = {
-            let held = self.own_drives.read().unwrap();
-            let open = held.as_ref().map_err(|why| anyhow!("{why}"))?;
-            open.iter().find(|drive| drive.recorded.id == id).ok_or_else(no_such_drive)?.recorded.dir.clone()
-        };
-        let top = self.base_dir().join(DIR).join(dir);
-        let mut bytes = 0;
-        let mut left = vec![(top, true)];
-        while let Some((dir, is_top)) = left.pop() {
-            let entries = match std::fs::read_dir(dir) {
-                // Upkeep may remove a directory or a file while this goes on.
-                Err(e) if !is_top && e.kind() == std::io::ErrorKind::NotFound => continue,
-                entries => entries?,
-            };
-            for entry in entries {
-                let entry = entry?;
-                match entry.metadata() {
-                    Ok(found) if found.is_dir() => left.push((entry.path(), false)),
-                    Ok(found) => bytes += found.len(),
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(e) => return Err(e.into()),
-                }
-            }
-        }
-        Ok(bytes)
+    /// The size of the files in the drive of this device's own whose id is `id`,
+    /// and of those deleted from it and still kept, as their contents and not as
+    /// what rests on this device, which is padded. It costs a listing: a packed
+    /// file's size is read from the index, and one not packed yet is opened for
+    /// its path, as every listing opens it.
+    pub async fn own_drive_space(&self, id: &str) -> Result<u64> {
+        let tree = self.own_drive(id)?;
+        let listed = tree.store()?.list(Path::new(PERSON_TREE_ROOT)).await?;
+        let deleted = tree.deleted_files().await?;
+        Ok(listed.iter().map(|file| file.size).chain(deleted.iter().map(|file| file.size)).sum())
     }
 
     /// Call the drive of this device's own whose id is `id` by `name` from now
@@ -872,26 +851,29 @@ mod tests {
         assert_eq!(load(temp.path(), keys()).await.unwrap().own_drives().unwrap(), [renamed, shed]);
     }
 
-    /// **The space a drive takes is every byte that rests in its folder**, packed, loose, deleted and
-    /// kept, and no other drive's.
+    /// **The space a drive is said to take is the size of the files in it**, packed or not, and of
+    /// those in its Trash until they are deleted for good; no other drive's, and nothing for a folder.
     #[tokio::test]
-    async fn a_drives_space_is_the_bytes_that_rest_in_its_folder() {
+    async fn a_drives_space_is_the_size_of_its_files_and_of_its_trash() {
         let temp = tempfile::tempdir().unwrap();
         let store = made(temp.path());
         let [desk, shed] = ["Desk", "Shed"].map(|name| store.make_own_drive(name, &SHELVES).unwrap().id);
-        let rests = |id: &str| everything(&dir_of(&store, id)).into_values().flatten().map(|bytes| bytes.len() as u64).sum::<u64>();
-        let empty = store.own_drive_space(&desk).unwrap();
-        assert_eq!(empty, rests(&desk));
         let tree = store.own_drive(&desk).unwrap();
-        tree.write_file("/a/big", &[7; 100_000]).await.unwrap();
+        assert_eq!(store.own_drive_space(&desk).await.unwrap(), 0);
+        tree.create_dir("/a").await.unwrap();
+        assert_eq!(store.own_drive_space(&desk).await.unwrap(), 0, "a folder has no size");
+        tree.write_file("/a/note", &[7; 46]).await.unwrap();
+        assert_eq!(store.own_drive_space(&desk).await.unwrap(), 46, "before it is packed");
         pack(&tree).await;
+        assert_eq!(store.own_drive_space(&desk).await.unwrap(), 46, "once it is packed");
         tree.write_file("/a/b/loose", b"beside it").await.unwrap();
-        tree.delete_file("/a/big").await.unwrap();
         store.own_drive(&shed).unwrap().write_file("/other", &[7; 50_000]).await.unwrap();
-        let used = store.own_drive_space(&desk).unwrap();
-        assert_eq!(used, rests(&desk));
-        assert!(used >= empty + 100_000, "what is in Trash was not counted: {used}");
-        assert!(store.own_drive_space("none").is_err());
+        assert_eq!(store.own_drive_space(&desk).await.unwrap(), 46 + 9);
+        tree.delete_file("/a/note").await.unwrap();
+        assert_eq!(store.own_drive_space(&desk).await.unwrap(), 46 + 9, "in Trash");
+        tree.delete_now(&deleted(&tree).await).await.unwrap();
+        assert_eq!(store.own_drive_space(&desk).await.unwrap(), 9, "deleted for good");
+        assert!(store.own_drive_space("none").await.is_err());
     }
 
     /// A record that does not open is said, and is not written over by a make;
