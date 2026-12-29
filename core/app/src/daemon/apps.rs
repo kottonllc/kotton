@@ -368,6 +368,10 @@ pub trait PersonalTree: Send + Sync {
     async fn delete_dir(&self, path: &str) -> Result<(), String>;
     /// Make an empty folder; `Err("already exists")` when anything is there.
     async fn create_dir(&self, path: &str) -> Result<(), String>;
+    /// Call the file or folder at `path` `name`, one name, in the folder it is in, in one step;
+    /// `Err("not found")` when nothing is there, and `Err("already exists")` when anything has the
+    /// name.
+    async fn rename(&self, path: &str, name: &str) -> Result<(), String>;
     /// At most `limit` of a directory's immediate children, in the order of the bytes of
     /// their names: those after the name `after`, or from the first.
     async fn list(&self, path: &str, after: Option<&str>, limit: usize) -> Result<Vec<RunnerDirEntry>, String>;
@@ -727,12 +731,15 @@ pub(crate) trait FilesOf: Sync {
     /// Say that the person is done with a file. Whether this app has it open outside
     /// ([`Started::done_outside`]).
     fn done_outside(&self, drive: &str, path: &str) -> bool;
+    /// Whether the person has the file at `path`, or one beneath it, open outside through any app
+    /// ([`Started::holds_outside`]).
+    fn holds_outside(&self, drive: &str, path: &str) -> bool;
 }
 
 /// The drives as `host` has them, for the app `started` is a start of.
-struct FilesAt<'a> {
-    host: &'a dyn AppHost,
-    started: &'a Started,
+pub(crate) struct FilesAt<'a> {
+    pub(crate) host: &'a dyn AppHost,
+    pub(crate) started: &'a Started,
 }
 
 #[async_trait::async_trait]
@@ -745,6 +752,9 @@ impl FilesOf for FilesAt<'_> {
     }
     fn done_outside(&self, drive: &str, path: &str) -> bool {
         self.started.done_outside(drive, path)
+    }
+    fn holds_outside(&self, drive: &str, path: &str) -> bool {
+        self.started.holds_outside(drive, path)
     }
 }
 
@@ -797,6 +807,7 @@ pub(crate) async fn service_files_call(
         | RunnerFileVerb::Delete { path }
         | RunnerFileVerb::DeleteDir { path }
         | RunnerFileVerb::CreateDir { path }
+        | RunnerFileVerb::Rename { path, .. }
         | RunnerFileVerb::CloseOutside { path } => (path, &[CapabilityKind::Write]),
         // Asked once per grant target to shape a handle, and a target granted
         // write alone is still a handle.
@@ -868,9 +879,19 @@ pub(crate) async fn service_files_call(
         );
         return refused(format!("permission denied: {path} is outside this app's grant"));
     }
-    // What was granted is the folder, for the person to delete, and not a folder in it.
-    if matches!(verb, RunnerFileVerb::DeleteDir { .. }) && reach.is_granted_itself(&drive, &path) {
+    // What was granted is the person's to delete and to rename, and not what is in it.
+    if matches!(verb, RunnerFileVerb::DeleteDir { .. } | RunnerFileVerb::Rename { .. }) && reach.is_granted_itself(&drive, &path) {
         return refused(format!("permission denied: {path} is itself what this app was granted"));
+    }
+    if let RunnerFileVerb::Rename { name, .. } = &verb {
+        let folder = path.rfind('/').map_or(0, |slash| slash + 1);
+        if !kotton_schemas::is_one_name(name) || folder + name.len() > reach.longest_path(&drive) {
+            return refused("permission denied: a file or a folder is called one name in the folder it is in".to_string());
+        }
+        // What another program saves comes back to the path it was opened at.
+        if files.holds_outside(&drive, &path) {
+            return refused(kotton_wire::runner::OPEN_ELSEWHERE.to_string());
+        }
     }
     if verb == RunnerFileVerb::Drive {
         return Ok(match files.facts(&reach.user_id, &drive).await {
@@ -895,6 +916,7 @@ pub(crate) async fn service_files_call(
         RunnerFileVerb::Delete { .. } => done(tree.delete(&path).await),
         RunnerFileVerb::DeleteDir { .. } => done(tree.delete_dir(&path).await),
         RunnerFileVerb::CreateDir { .. } => done(tree.create_dir(&path).await),
+        RunnerFileVerb::Rename { name, .. } => done(tree.rename(&path, &name).await),
         // One more than is asked for, which says whether the page is the last.
         RunnerFileVerb::List { after, limit, .. } => match tree.list(&path, after.as_deref(), limit as usize + 1).await {
             Ok(entries) => {
@@ -6412,6 +6434,9 @@ pub(super) mod desk_tests {
         async fn delete_dir(&self, _: &str) -> Result<(), String> {
             unreachable!("the hand-off only asks what a path names")
         }
+        async fn rename(&self, _: &str, _: &str) -> Result<(), String> {
+            unreachable!("the hand-off only asks what a path names")
+        }
         async fn deleted(&self) -> Result<Vec<RunnerDeletedEntry>, String> {
             unreachable!("the hand-off only asks what a path names")
         }
@@ -7351,6 +7376,9 @@ desc    = "The folder this editor reads and saves files in."
         async fn delete_dir(&self, _: &str) -> Result<(), String> {
             unreachable!("it is read")
         }
+        async fn rename(&self, _: &str, _: &str) -> Result<(), String> {
+            unreachable!("it is read")
+        }
         async fn deleted(&self) -> Result<Vec<RunnerDeletedEntry>, String> {
             unreachable!("it is read")
         }
@@ -7697,6 +7725,9 @@ desc    = "The folder this editor reads and saves files in."
             unreachable!()
         }
         async fn delete_dir(&self, _: &str) -> Result<(), String> {
+            unreachable!()
+        }
+        async fn rename(&self, _: &str, _: &str) -> Result<(), String> {
             unreachable!()
         }
         async fn deleted(&self) -> Result<Vec<RunnerDeletedEntry>, String> {
@@ -9216,6 +9247,10 @@ mod files_call_tests {
             self.asked.lock().unwrap().push(format!("delete-dir {path}"));
             Ok(())
         }
+        async fn rename(&self, path: &str, name: &str) -> Result<(), String> {
+            self.asked.lock().unwrap().push(format!("rename {path} {name}"));
+            Ok(())
+        }
         async fn deleted(&self) -> Result<Vec<RunnerDeletedEntry>, String> {
             self.asked.lock().unwrap().push("deleted".to_string());
             Ok(self.deleted.clone())
@@ -9256,6 +9291,9 @@ mod files_call_tests {
             Some(RunnerDriveFacts { name: name.into(), kept_by: kotton_wire::runner::RunnerKeeperKind::ThisDevice, keeper: None, copies: 1 })
         }
         fn done_outside(&self, _: &str, _: &str) -> bool {
+            false
+        }
+        fn holds_outside(&self, _: &str, _: &str) -> bool {
             false
         }
     }
@@ -9325,6 +9363,7 @@ mod files_call_tests {
                     RunnerFileVerb::Delete { path: path.clone() },
                     RunnerFileVerb::DeleteDir { path: path.clone() },
                     RunnerFileVerb::CreateDir { path: path.clone() },
+                    RunnerFileVerb::Rename { path: path.clone(), name: "b".into() },
                     RunnerFileVerb::List { path: path.clone(), after: None, limit: 1 },
                     RunnerFileVerb::Kind { path },
                 ]
@@ -9548,6 +9587,60 @@ mod files_call_tests {
         }
     }
 
+    /// **A rename is held to the grant**, to write, on the path the store will resolve, and to one
+    /// name in the folder the thing is in. No name takes it out of that folder.
+    #[tokio::test]
+    async fn a_rename_is_held_to_the_grant() {
+        let reach = granted(vec![CapabilityGrant::vfs(CapabilityKind::Write, GrantDrive::first(), "/documents")]);
+        let reads = granted(vec![CapabilityGrant::vfs(CapabilityKind::Read, GrantDrive::first(), "/documents")]);
+        let spy = Arc::new(Spy::default());
+        let rename = |path: &str, name: &str| RunnerFileVerb::Rename { path: path.into(), name: name.into() };
+        let trip = "/documents/./day/../trip";
+        assert_eq!(ask(rename(trip, "tour"), Some(&reach), &spy).await.unwrap(), RunnerHostReply::FileDone);
+        let longest = "a".repeat(MAX_FILE_PATH);
+        assert_eq!(ask(rename(trip, &longest), Some(&reach), &spy).await.unwrap(), RunnerHostReply::FileDone);
+        let asked = ["rename /documents/trip tour".to_string(), format!("rename /documents/trip {longest}")];
+        assert_eq!(std::mem::take(&mut *spy.asked.lock().unwrap()), asked);
+
+        let over = "a".repeat(MAX_FILE_PATH + 1);
+        let not_one = ["", ".", "..", "/", "a/b", "../photos", "a\\b", "..\\photos", "a/", &over].map(|name| (&reach, trip, name));
+        let outside = ["/documents/../photos/a", "/documents/..\\photos", "/photos/a", "/documents-private/a", "/"];
+        let refusals = not_one.into_iter().chain(outside.map(|path| (&reach, path, "tour"))).chain([(&reads, trip, "tour")]);
+        for (reach, path, name) in refusals {
+            let answer = ask(rename(path, name), Some(reach), &spy).await.unwrap();
+            assert!(
+                matches!(&answer, RunnerHostReply::FileFailed { message } if message.starts_with("permission denied: ")),
+                "{path} {name:.9}: {answer:?}"
+            );
+        }
+        assert!(spy.asked.lock().unwrap().is_empty(), "the tree was asked");
+    }
+
+    /// **What a grant is on is not renamed by the app that holds it**, a file or a folder, however the
+    /// grant or the call spells it. What is in it is.
+    #[tokio::test]
+    async fn what_was_granted_itself_is_not_renamed() {
+        for (granted, itself, inside) in [
+            ("/documents", &["/documents", "/documents/", "/documents/trip/..", "documents"][..], "/documents/trip"),
+            ("/documents/", &["/documents"], "/documents/trip"),
+            ("/", &["/", "", "/trip/.."], "/trip"),
+            ("/documents/one.md", &["/documents/one.md"], "/documents/one.md/a"),
+        ] {
+            let spy = Arc::new(Spy::default());
+            for path in itself {
+                let verb = RunnerFileVerb::Rename { path: path.to_string(), name: "other".into() };
+                let answer = ask(verb, Some(&both(granted)), &spy).await.unwrap();
+                assert!(
+                    matches!(&answer, RunnerHostReply::FileFailed { message } if message.starts_with("permission denied: ")),
+                    "{granted} {path:?}: {answer:?}"
+                );
+            }
+            assert!(spy.asked.lock().unwrap().is_empty(), "{granted}: the tree was asked");
+            let verb = RunnerFileVerb::Rename { path: inside.into(), name: "other".into() };
+            assert_eq!(ask(verb, Some(&both(granted)), &spy).await.unwrap(), RunnerHostReply::FileDone, "{granted}");
+        }
+    }
+
     /// A file that is not open outside is closed by nobody, and one the grant does not cover is refused
     /// first, in other words.
     #[tokio::test]
@@ -9574,6 +9667,7 @@ mod files_call_tests {
             RunnerFileVerb::DeleteDir { path: "/trip".into() },
             RunnerFileVerb::Delete { path: "/mine.md".into() },
             RunnerFileVerb::CreateDir { path: "/trip".into() },
+            RunnerFileVerb::Rename { path: "/trip".into(), name: "tour".into() },
             RunnerFileVerb::CloseOutside { path: "/mine.pdf".into() },
         ] {
             let answer = ask(verb, Some(&reach), &spy).await.unwrap();
@@ -9778,6 +9872,7 @@ mod files_call_tests {
             RunnerFileVerb::DeleteDir { path: "/trip".into() },
             RunnerFileVerb::Delete { path: "/a.md".into() },
             RunnerFileVerb::CreateDir { path: "/trip".into() },
+            RunnerFileVerb::Rename { path: "/trip".into(), name: "tour".into() },
         ] {
             let answer = ask(verb.clone(), Some(&reach), &spy).await.unwrap();
             assert!(
@@ -9821,6 +9916,7 @@ mod files_call_tests {
             RunnerFileVerb::Delete { path: path() },
             RunnerFileVerb::DeleteDir { path: path() },
             RunnerFileVerb::CreateDir { path: path() },
+            RunnerFileVerb::Rename { path: path(), name: "b".into() },
             RunnerFileVerb::List { path: path(), after: None, limit: 9 },
             RunnerFileVerb::Kind { path: path() },
             RunnerFileVerb::CloseOutside { path: path() },

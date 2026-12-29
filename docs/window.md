@@ -157,6 +157,16 @@ that was there; `write` over a file keeps nothing. The thirty days run on each d
 first held the delete. This device's own store keeps what is deleted from it. On any other mount a
 file is deleted as that mount deletes, and a folder on a paired device's mount is not deleted.
 
+**A rename is one step, and deletes nothing.** `rename` calls a file or a folder another name in the
+folder it is in, a folder with everything in it. A file keeps its content id and its earlier
+versions, and what it was called is not listed as deleted on any of the person's devices. What was
+deleted before from the old name goes back there. A name that a file or a folder has, or one whose
+delete the store has not finished, renames nothing. It needs what `delete-dir` needs, a grant to write that covers the thing and is
+not on the thing itself, and nothing that is open in another program is renamed, nor a folder that
+holds it: what that program saves comes back to the path it was opened at. On a paired device's mount
+nothing is renamed. Where one device renames a file and another writes it without having seen that, the
+renamed file and the write are both there, each at its name.
+
 **A write and a delete made without seeing each other leave the write.** Where a file is edited on
 one device and deleted on another that had not seen the edit, the edit is at its path on both once
 they sync, whatever the two clocks say, and a delete made after that holds. What the edit replaced
@@ -651,6 +661,9 @@ grants, where it was. Its first opening is then behind it, whatever was installe
   app granted a folder is refused all three calls in the same words before and after a file of
   that folder is deleted. The integration suite holds both. No app from outside this tree calls
   them yet: the app kits do not carry them.
+- An app renames a file and a folder in the folder it was granted, through a real daemon and the real
+  runner, and is refused a taken name, a name that climbs and the folder it was granted. The
+  integration suite holds it. No app from outside this tree calls `rename` yet.
 - An app saves copies of a person's files out to a folder they pick, through a real daemon and the
   real runner, with a test playing the compositor. The integration suite holds that the copies are
   the files byte for byte, that a taken name stays as it was with the copy beside it, that the window is sent the count and the

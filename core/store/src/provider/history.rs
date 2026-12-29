@@ -191,6 +191,17 @@ pub enum Entry {
         /// existed reads as it always did.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         written_from: Option<String>,
+        /// The path this file had, where this write is a file **renamed**: the
+        /// name it arrived at. The content is the file's own, and the segment
+        /// holds beside it the [`ObjectDelete`](Self::ObjectDelete) at the path
+        /// it left, whose `renamed_to` names this one. A version the file
+        /// retained has a pair of its own.
+        ///
+        /// Absent when `None`, as `written_from` is. A build that does not
+        /// know the two fields reads a write and a delete: the content is at
+        /// the new path, and at the old one is a deleted file it keeps.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        renamed_from: Option<String>,
     },
     /// A file was deleted. A delete is an entry, not an absence — which is the
     /// whole reason deletes can propagate and stop resurrecting.
@@ -202,6 +213,13 @@ pub enum Entry {
         parent: Option<String>,
         /// Wall-clock seconds.
         at: u64,
+        /// The path the file is at since, where it was **renamed** and not
+        /// deleted: nothing at this path is kept as deleted, and what a device
+        /// keeps of the file beside the log goes to that path
+        /// ([`ObjectWrite::renamed_from`](Self::ObjectWrite::renamed_from)).
+        /// Not part of the delete's id. Absent when `None`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        renamed_to: Option<String>,
     },
     /// An opaque record-layer changeset row.
     Record {
@@ -475,11 +493,13 @@ mod tests {
                 parent: None,
                 at: 1_700_000_000,
                 written_from: None,
+                renamed_from: None,
             },
             Entry::ObjectDelete {
                 path: "old/gone.txt".into(),
                 parent: Some("cafe".into()),
                 at: 1_700_000_001,
+                renamed_to: None,
             },
             Entry::Record {
                 payload: b"opaque row".to_vec(),
@@ -566,6 +586,7 @@ mod tests {
             parent: Some("deadbeef".into()),
             at: 1_700_000_003,
             written_from: Some("deadbeef".into()),
+            renamed_from: None,
         });
         let mut snapshot = Segment::new("did:kel:zAlice", 9);
         snapshot.snapshot = true;
@@ -577,6 +598,7 @@ mod tests {
             parent: None,
             at: 1_700_000_003,
             written_from: None,
+            renamed_from: None,
         }];
 
         for (segment, body, name) in [

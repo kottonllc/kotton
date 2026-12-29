@@ -53,6 +53,9 @@ pub trait FilePort: Send + Sync {
     async fn delete_dir(&self, drive: u32, path: String) -> Result<(), String>;
     /// Make an empty folder. `Err("already exists")` when anything is there.
     async fn create_dir(&self, drive: u32, path: String) -> Result<(), String>;
+    /// Call the file or folder at `path` `name`, in the folder it is in. `Err("not found")` when
+    /// nothing is there, and `Err("already exists")` when anything has the name.
+    async fn rename(&self, drive: u32, path: String, name: String) -> Result<(), String>;
     /// At most `limit` of a directory's immediate children, those after the name `after`.
     async fn list(&self, drive: u32, path: String, after: Option<String>, limit: u32) -> Result<Page, String>;
     /// Whether `path` names a file, a directory, or nothing.
@@ -171,6 +174,11 @@ where
 
     async fn create_dir(&self, drive: u32, path: String) -> Result<(), String> {
         self.done("files.create-dir", drive, RunnerFileVerb::CreateDir { path })
+            .await
+    }
+
+    async fn rename(&self, drive: u32, path: String, name: String) -> Result<(), String> {
+        self.done("files.rename", drive, RunnerFileVerb::Rename { path, name })
             .await
     }
 

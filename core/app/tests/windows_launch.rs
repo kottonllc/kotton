@@ -137,6 +137,10 @@ impl PersonalTree for Files {
         self.asked(path);
         Err("this tree is only read".to_owned())
     }
+    async fn rename(&self, path: &str, _: &str) -> Result<(), String> {
+        self.asked(path);
+        Err("this tree is only read".to_owned())
+    }
     async fn deleted(&self) -> Result<Vec<RunnerDeletedEntry>, String> {
         Err("this tree lists nothing".to_owned())
     }

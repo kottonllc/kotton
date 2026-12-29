@@ -1769,6 +1769,7 @@ impl<S: LooseObjectSource + 'static> PackedObjectStorage<S> {
                 base_gen,
                 &planned,
                 &mut deleted_paths,
+                &mut [],
                 &mut BTreeMap::new(),
                 intact,
                 None,
@@ -2425,7 +2426,10 @@ impl<S: LooseObjectSource + 'static> PackedObjectStorage<S> {
         let now = now_secs().unwrap_or(0);
         let deletes = deletes_in(segments.iter().map(|(_, s)| s));
         let held = self.first_held(deletes.iter().map(|d| (d.id.clone(), now))).await?;
-        let carried = deletes.iter().filter(|d| exclude != Some(d.path) && held.within(&d.id, DELETED_KEPT_SECS, now));
+        let carried = deletes
+            .iter()
+            .filter(|d| exclude != Some(d.path) && (exclude.is_none() || d.renamed_to != exclude))
+            .filter(|d| held.within(&d.id, DELETED_KEPT_SECS, now));
         kept.extend(carried.map(|d| d.path.to_owned()));
         // And a path with a conflict not settled yet: one entry for what is
         // shown there would leave what is held named by nothing.
@@ -2435,6 +2439,24 @@ impl<S: LooseObjectSource + 'static> PackedObjectStorage<S> {
         // write for good.
         let settled = chosen_again(segments.iter().map(|(_, s)| s));
         kept.extend(settled.into_iter().filter(|p| exclude != Some(*p)).map(str::to_owned));
+        // The two paths of a rename are carried together: what was written at
+        // the first names the versions kept at the second, and a delete that
+        // says where the file went is read beside the write that arrived.
+        let renames: Vec<(&str, &str)> =
+            segments.iter().flat_map(|(_, s)| renames_in(s)).filter(|(from, to)| exclude != Some(from) && exclude != Some(to)).collect();
+        let mut carried_with: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+        for (from, to) in renames {
+            carried_with.entry(from).or_default().push(to);
+            carried_with.entry(to).or_default().push(from);
+        }
+        let mut next: Vec<String> = kept.iter().cloned().collect();
+        while let Some(path) = next.pop() {
+            for other in carried_with.get(path.as_str()).into_iter().flatten() {
+                if kept.insert((*other).to_owned()) {
+                    next.push((*other).to_owned());
+                }
+            }
+        }
         for (path, v) in state.live() {
             if exclude == Some(path) || kept.contains(path) {
                 continue;
@@ -2454,6 +2476,8 @@ impl<S: LooseObjectSource + 'static> PackedObjectStorage<S> {
                 // written-from matters to a person keeps its versions, and its
                 // entries are carried below rather than collapsed here.
                 written_from: None,
+                // Nor the name it had: the path is the one the file has.
+                renamed_from: None,
             });
         }
         let files_captured = snapshot.entries.len()
@@ -2808,8 +2832,10 @@ impl<S: LooseObjectSource + 'static> PackedObjectStorage<S> {
             // not carry it — so a replay rebuilds `files` without it, and it is
             // carried from the manifest this device already had. What a peer's
             // write superseded is kept the same way any write's is.
+            // A file renamed since is read as if it had been here where it is
+            // now, so its switch and what it kept go with it.
             manifest.files = files;
-            keep_what_was_superseded(&base, &mut manifest);
+            keep_what_was_superseded(&where_files_went(&base, &state), &mut manifest);
             manifest.deleted.clear();
             manifest.conflicts = retained;
             manifest.log = segments.iter().map(|(r, _, _)| r.clone()).collect();
@@ -2839,7 +2865,10 @@ impl<S: LooseObjectSource + 'static> PackedObjectStorage<S> {
         let live = digests(holding.entries());
         let mut contents: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
         for d in &deletes {
-            contents.entry(d.path).or_default().extend(d.parent);
+            // A file that is at another name since was not let go of.
+            if d.renamed_to.is_none() || state.went_to(d.path).is_none() {
+                contents.entry(d.path).or_default().extend(d.parent);
+            }
         }
         // The log says which paths are deleted. One it has a file at whose place
         // is not known here yet is in no manifest, and is not one of them.
@@ -3414,6 +3443,24 @@ impl<S: LooseObjectSource + 'static> Loose<S> {
         }
         let record = self.record().await?;
         Ok(listed.into_iter().filter(|e| record.reads(&e.path, e.count)).map(ObjectMetadata::from).collect())
+    }
+
+    /// Whether anything read is loose at `path` or beneath it.
+    async fn is_within(&self, path: &str) -> ObjectStorageResult<bool> {
+        let beneath = format!("{path}/");
+        Ok(self.is_at(path).await? || self.list(Path::new(path), None).await?.iter().any(|m| m.key.starts_with(&beneath)))
+    }
+
+    /// Whether a delete is pending at `path` or beneath it.
+    async fn is_deleted_within(&self, path: &str) -> ObjectStorageResult<bool> {
+        Ok(any_within(&self.pending().await?.deleted, path))
+    }
+
+    /// Whether anything at `path` or beneath it is not in the index yet: loose,
+    /// deleted, or a streamed write being committed.
+    async fn moves_within(&self, path: &str) -> ObjectStorageResult<bool> {
+        let streaming = any_within(&self.state.packing.lock().unwrap().streaming, path);
+        Ok(streaming || self.is_deleted_within(path).await? || self.is_within(path).await?)
     }
 
     /// Every loose object that is read, and every one that is not, each of
@@ -4052,7 +4099,10 @@ async fn read_framed_chunk_from<S: SealedObjectAccess + ?Sized>(
 ///
 /// `written` names the paths this change writes and `deleted` the deletes it
 /// makes, each stamped here ([`stamp`]) — together they are the history
-/// segment's contents and the set verified before anything is deleted. `intact` says what a failure leaves untouched, because the caller
+/// segment's contents and the set verified before anything is deleted. `renamed`
+/// is the files it renames, each logged as a write and a delete that name each
+/// other ([`Renamed`]); no chunk of theirs is verified but one sealed again,
+/// since nothing they held is retired. `intact` says what a failure leaves untouched, because the caller
 /// knows what it has not yet retired and this does not.
 ///
 /// Returns the committed generation, how many packs were written, and the
@@ -4069,6 +4119,7 @@ async fn commit_new_state<S: LooseObjectSource + 'static>(
     base_gen: u64,
     written: &[String],
     deleted: &mut [Deletes],
+    renamed: &mut [Renamed],
     made_from: &mut BTreeMap<String, MadeFrom>,
     intact: &str,
     only_where: Option<OnlyWhere<'_>>,
@@ -4079,7 +4130,7 @@ async fn commit_new_state<S: LooseObjectSource + 'static>(
     // can order manifests by once the superblock is gone.
     let generation = base_gen + 1;
     new_manifest.generation = generation;
-    let stamps = stamp(store, k_pack, log, state, base_manifest, new_manifest, written, deleted, made_from).await;
+    let stamps = stamp(store, k_pack, log, state, base_manifest, new_manifest, written, deleted, renamed, made_from).await;
 
     // The content this change wrote is sealed in its own packs, and the index
     // — the segment and the manifest — in packs of its own
@@ -4108,8 +4159,9 @@ async fn commit_new_state<S: LooseObjectSource + 'static>(
     // `put` is deliberate: the caller already knows exactly what changed and
     // what the previous state was, so the log costs no change to the ordinary
     // write path, which stays a plain durable object write.
-    let segment_ref = match log {
-        None => None,
+    let mut segment_refs = Vec::new();
+    match log {
+        None => {}
         Some(log) => {
             // `seq` is the generation this segment is committed at.
             // Monotonic per writer, since a writer's own generations only
@@ -4141,6 +4193,7 @@ async fn commit_new_state<S: LooseObjectSource + 'static>(
                     digest,
                     size: entry.size,
                     written_from,
+                    renamed_from: None,
                     parent,
                     at,
                 });
@@ -4150,20 +4203,38 @@ async fn commit_new_state<S: LooseObjectSource + 'static>(
                     path: d.path.clone(),
                     parent: d.parent(base_manifest),
                     at: d.at,
+                    renamed_to: None,
                 });
             }
 
-            if segment.entries.is_empty() {
-                None
-            } else {
+            // A folder's renames can be more than one chunk holds, so they are
+            // in as many segments as they need, all named by the one manifest.
+            // The two entries of one version are in one segment.
+            let mut bytes = 0;
+            for pair in renamed.iter().flat_map(Renamed::entries) {
+                let said = serde_json::to_vec(&pair)
+                    .map_err(|e| ObjectStorageError::BackendError(format!("segment serialize: {e}")))?
+                    .len();
+                if bytes + said > RENAMES_IN_A_SEGMENT && bytes > 0 {
+                    let (name, framed) = segment.seal(&log.k_log)?;
+                    let digest = chunk_digest(&framed);
+                    segment_refs.push(index.push(framed, &digest).await?);
+                    segment = Segment::new(log.writer_did.clone(), generation);
+                    segment.parents = vec![name];
+                    bytes = 0;
+                }
+                bytes += said;
+                segment.entries.extend(pair);
+            }
+
+            if !segment.entries.is_empty() {
                 let framed = segment.to_chunk(&log.k_log)?;
                 let digest = chunk_digest(&framed);
-                let r = index.push(framed, &digest).await?;
-                new_manifest.log.push(r.clone());
-                Some(r)
+                segment_refs.push(index.push(framed, &digest).await?);
             }
+            new_manifest.log.extend(segment_refs.iter().cloned());
         }
-    };
+    }
 
     // The manifest itself is the final chunk. Its refs to chunks in the
     // still-open pack are already fixed — offsets are assigned at push —
@@ -4183,13 +4254,19 @@ async fn commit_new_state<S: LooseObjectSource + 'static>(
             to_verify.entry(r.pack_id.clone()).or_default().push(r.clone());
         }
     }
+    for r in renamed.iter() {
+        let held = base_manifest.files.get(&r.from).map(|entry| &entry.chunks);
+        for r in new_manifest.files[&r.to].chunks.iter().filter(|r| !held.is_some_and(|held| held.contains(r))) {
+            to_verify.entry(r.pack_id.clone()).or_default().push(r.clone());
+        }
+    }
     to_verify
         .entry(manifest_ref.pack_id.clone())
         .or_default()
         .push(manifest_ref.clone());
     // The segment is user history; it is verified before anything is retired,
     // exactly like the chunks the manifest depends on.
-    if let Some(r) = &segment_ref {
+    for r in &segment_refs {
         to_verify.entry(r.pack_id.clone()).or_default().push(r.clone());
     }
     for (pack_id, refs) in &to_verify {
@@ -4235,6 +4312,55 @@ impl Deletes {
     /// The delete's own id.
     fn id(&self, base: &Manifest) -> String {
         delete_id(&self.path, self.parent(base).as_deref(), self.at)
+    }
+}
+
+/// How many bytes of a commit's renames one history segment holds, as they
+/// serialize. A chunk is no larger than a pack ([`PackWriter::push`]).
+const RENAMES_IN_A_SEGMENT: usize = 4 * 1024 * 1024;
+
+/// A file a commit renames, for the log: each version of it goes, a delete at
+/// `from` and a write at `to` for each, so that none is left at the old path
+/// to be shown there.
+struct Renamed {
+    from: String,
+    to: String,
+    /// The newest delete kept from `to`, which the file is written after.
+    after: Option<String>,
+    /// The versions it retained, and last the one it shows.
+    versions: Vec<RenamedVersion>,
+}
+
+struct RenamedVersion {
+    content: String,
+    size: u64,
+    left: u64,
+    arrived: u64,
+}
+
+impl Renamed {
+    /// What the log says of each version ([`HistoryEntry::ObjectWrite`]'s
+    /// `renamed_from`).
+    fn entries(&self) -> impl Iterator<Item = [HistoryEntry; 2]> + '_ {
+        self.versions.iter().map(|v| {
+            [
+                HistoryEntry::ObjectDelete {
+                    path: self.from.clone(),
+                    parent: Some(v.content.clone()),
+                    at: v.left,
+                    renamed_to: Some(self.to.clone()),
+                },
+                HistoryEntry::ObjectWrite {
+                    path: self.to.clone(),
+                    digest: v.content.clone(),
+                    size: v.size,
+                    parent: self.after.clone(),
+                    at: v.arrived,
+                    written_from: None,
+                    renamed_from: Some(self.from.clone()),
+                },
+            ]
+        })
     }
 }
 
@@ -4320,9 +4446,10 @@ async fn stamp<S: SealedObjectAccess + ?Sized>(
     next: &mut Manifest,
     written: &[String],
     deleted: &mut [Deletes],
+    renamed: &mut [Renamed],
     made_from: &mut BTreeMap<String, MadeFrom>,
 ) -> Vec<u64> {
-    if written.is_empty() && deleted.is_empty() {
+    if written.is_empty() && deleted.is_empty() && renamed.is_empty() {
         return Vec::new();
     }
     let mut seen = state.stamps.lock().await;
@@ -4353,6 +4480,13 @@ async fn stamp<S: SealedObjectAccess + ?Sized>(
             from.parent = Some(d.id(base));
         }
     }
+    // In order, so the version a renamed file shows is its newest there.
+    for r in renamed {
+        for v in &mut r.versions {
+            v.left = after(&r.from, v.left);
+            v.arrived = after(&r.to, v.arrived);
+        }
+    }
     written.iter().map(|path| after(path, next.files[path].modified.or_else(now_secs).unwrap_or(0))).collect()
 }
 
@@ -4362,19 +4496,35 @@ struct LoggedDelete<'a> {
     path: &'a str,
     /// The contents it deleted, or the delete it lets go for good.
     parent: Option<&'a str>,
+    /// Where the file went, if it was renamed.
+    renamed_to: Option<&'a str>,
 }
 
-/// Every delete of a person's file in `segments`.
+/// Every delete of a person's file in `segments`, and every rename of one or
+/// of a folder's own entry.
 fn deletes_in<'a>(segments: impl Iterator<Item = &'a Segment>) -> Vec<LoggedDelete<'a>> {
     segments
         .flat_map(|segment| &segment.entries)
         .filter_map(|entry| match entry {
-            HistoryEntry::ObjectDelete { path, parent, at } if kept_when_deleted(path) => {
-                Some(LoggedDelete { id: delete_id(path, parent.as_deref(), *at), path, parent: parent.as_deref() })
+            HistoryEntry::ObjectDelete { path, parent, at, renamed_to } if kept_when_deleted(path) || renamed_to.is_some() => {
+                Some(LoggedDelete {
+                    id: delete_id(path, parent.as_deref(), *at),
+                    path,
+                    parent: parent.as_deref(),
+                    renamed_to: renamed_to.as_deref(),
+                })
             }
             _ => None,
         })
         .collect()
+}
+
+/// The path each file `segment` renames was at, and the one it went to.
+fn renames_in(segment: &Segment) -> impl Iterator<Item = (&str, &str)> {
+    segment.entries.iter().filter_map(|entry| match entry {
+        HistoryEntry::ObjectWrite { path, renamed_from: Some(from), .. } => Some((from.as_str(), path.as_str())),
+        _ => None,
+    })
 }
 
 /// The paths where `segments` write contents the path held already over other
@@ -4423,11 +4573,17 @@ fn owe<'a>(base: &Manifest, next: &mut Manifest, paths: impl Iterator<Item = &'a
 struct Superseded {
     built_on: u64,
     current: u64,
+    /// The generation is current, and what is not packed yet has moved instead
+    /// ([`OnlyWhere::Settled`]).
+    by_what_is_loose: bool,
 }
 
 impl Superseded {
     /// The refusal a commit that does not build again returns.
     fn refused(self, what: &str, intact: &str) -> ObjectStorageError {
+        if self.by_what_is_loose {
+            return ObjectStorageError::BackendError(format!("{what} not committed: it is being written, {intact}"));
+        }
         ObjectStorageError::BackendError(format!(
             "{what} not committed: built on generation {} while generation {} is current, {intact}",
             self.built_on, self.current
@@ -4483,12 +4639,14 @@ impl LandsOn {
 /// is held to: the locks every delete and every put hold, taken in that order
 /// after the commit lock, and the claim on the path, which a put or a delete
 /// landing there takes away.
+///
+/// A rename is held to the same locks, and to nothing being loose, being
+/// deleted or being streamed at the two paths or beneath them, so what the
+/// index says of both is all there is.
 #[derive(Clone, Copy)]
-struct OnlyWhere<'a> {
-    tombstone_lock: &'a tokio::sync::Mutex<()>,
-    loose_lock: &'a tokio::sync::RwLock<()>,
-    claim: &'a StreamClaim,
-    lands_on: &'a LandsOn,
+enum OnlyWhere<'a> {
+    Claimed { claim: &'a StreamClaim, lands_on: &'a LandsOn },
+    Settled { from: &'a str, to: &'a str },
 }
 
 /// [`commit_on_base`], and with `only_where`, its refusal and nothing
@@ -4503,9 +4661,15 @@ async fn commit_only_where<S: LooseObjectSource + 'static>(
     let _one_commit = loose.state.commit_lock.lock().await;
     let nothing_lands = match only_where {
         Some(only_where) => {
-            let held = (only_where.tombstone_lock.lock().await, only_where.loose_lock.write().await);
-            if !only_where.claim.decides() {
-                return Err(only_where.lands_on.refused(&only_where.claim.path));
+            let held = (loose.state.tombstone_lock.lock().await, loose.state.loose_lock.write().await);
+            match only_where {
+                OnlyWhere::Claimed { claim, lands_on } if !claim.decides() => {
+                    return Err(lands_on.refused(&claim.path));
+                }
+                OnlyWhere::Settled { from, to } if loose.moves_within(from).await? || loose.moves_within(to).await? => {
+                    return Ok(Err(Superseded { built_on: base_gen, current: base_gen, by_what_is_loose: true }));
+                }
+                _ => {}
             }
             Some(held)
         }
@@ -4519,6 +4683,7 @@ async fn commit_only_where<S: LooseObjectSource + 'static>(
         return Ok(Err(Superseded {
             built_on: base_gen,
             current,
+            by_what_is_loose: false,
         }));
     }
     let held = nothing_lands.as_ref().map(|(no_delete_lands, _)| no_delete_lands);
@@ -4793,14 +4958,10 @@ impl<S: LooseObjectSource + 'static> PackStreamSink<S> {
                 base_gen,
                 &written,
                 &mut deleted,
+                &mut [],
                 &mut made_from,
                 intact,
-                (self.lands_on != LandsOn::Anything).then_some(OnlyWhere {
-                    tombstone_lock: &self.tombstone_lock,
-                    loose_lock: &self.loose_lock,
-                    claim: &claim,
-                    lands_on: &self.lands_on,
-                }),
+                (self.lands_on != LandsOn::Anything).then_some(OnlyWhere::Claimed { claim: &claim, lands_on: &self.lands_on }),
             )
             .await?
             {
@@ -5032,6 +5193,16 @@ fn versions_in_log(
     // Every write of this path, each version's content to the contents it was
     // written over: what is held here is the log's order for the path.
     let mut parents: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    // A file renamed kept its versions, and each was written at a name it had.
+    let mut names = BTreeSet::from([canon.to_owned()]);
+    let mut next = vec![canon.to_owned()];
+    while let Some(name) = next.pop() {
+        for (from, _) in segments.iter().flat_map(renames_in).filter(|(_, to)| *to == name) {
+            if names.insert(from.to_owned()) {
+                next.push(from.to_owned());
+            }
+        }
+    }
     for segment in segments {
         for entry in segment.entries {
             let HistoryEntry::ObjectWrite {
@@ -5041,11 +5212,14 @@ fn versions_in_log(
                 at,
                 written_from,
                 parent,
+                renamed_from,
             } = entry
             else {
                 continue;
             };
-            if path != canon {
+            // A rename writes no version: its content was written at the
+            // earlier name.
+            if !names.contains(&path) || renamed_from.is_some() {
                 continue;
             }
             if let Some(parent) = parent {
@@ -5174,8 +5348,8 @@ impl<S: LooseObjectSource + 'static> PackedObjectStorage<S> {
             let change = Change {
                 next,
                 written: vec![canon.clone()],
-                deleted: Vec::new(),
                 made_from: BTreeMap::from([(canon.clone(), from)]),
+                ..Change::default()
             };
             self.commit_choice(&mut writer, (generation, &base), change, intact).await?;
         }
@@ -5196,7 +5370,7 @@ impl<S: LooseObjectSource + 'static> PackedObjectStorage<S> {
             if !left.is_empty() {
                 next.conflicts.insert(canon.clone(), left);
             }
-            let mut change = Change { next, written: Vec::new(), deleted: Vec::new(), made_from: BTreeMap::new() };
+            let mut change = Change { next, ..Change::default() };
             match released {
                 Some(released) if shown.is_some() => {
                     change.written.push(canon.clone());
@@ -5353,6 +5527,39 @@ fn keep_what_was_superseded(base: &Manifest, next: &mut Manifest) {
     }
 }
 
+/// `base` with each file that `state` says was renamed at the path it is at
+/// since, its switch and its kept versions with it: what this device keeps of
+/// a file and the log does not carry ([`FileEntry::keep_versions`]).
+///
+/// Where `base` holds another file at that path already, what the renamed one
+/// kept is kept there too, so none of it is let go of.
+fn where_files_went(base: &Manifest, state: &crate::replay::ReplayState) -> Manifest {
+    let mut went = base.clone();
+    for (path, entry) in base.files.iter().filter(|(_, entry)| entry.keep_versions) {
+        let Some(to) = state.went_to(path) else {
+            continue;
+        };
+        went.files.remove(path);
+        let mut kept = went.versions.remove(path).unwrap_or_default();
+        match went.files.get_mut(to) {
+            None => {
+                went.files.insert(to.to_owned(), entry.clone());
+            }
+            Some(there) => {
+                there.keep_versions = true;
+                kept.push(FileEntry { keep_versions: false, ..entry.clone() });
+            }
+        }
+        let there = went.versions.entry(to.to_owned()).or_default();
+        for version in kept {
+            if !there.iter().any(|e| e.content_id() == version.content_id()) {
+                there.push(version);
+            }
+        }
+    }
+    went
+}
+
 /// A write at `path`, where `base` held no file, of the contents of the newest
 /// file deleted from it is that file put back: it names the delete
 /// ([`MadeFrom::held`]), and the file is at its path, so it is no longer kept
@@ -5364,6 +5571,17 @@ fn put_back_by_writing(base: &Manifest, next: &mut Manifest, path: &str) {
             next.take_deleted(path, &newest.id(path));
         }
     }
+}
+
+/// What `paths` holds at `path`, and beneath it.
+fn within<'a, V>(paths: &'a BTreeMap<String, V>, path: &str) -> impl Iterator<Item = (&'a String, &'a V)> {
+    let beneath = format!("{path}/");
+    let inside = paths.range(beneath.clone()..).take_while(move |(at, _)| at.starts_with(&beneath));
+    paths.get_key_value(path).into_iter().chain(inside)
+}
+
+fn any_within<V>(paths: &BTreeMap<String, V>, path: &str) -> bool {
+    within(paths, path).next().is_some()
 }
 
 /// Every folder `path` is in, nearest first.
@@ -5640,6 +5858,7 @@ impl<S: LooseObjectSource + 'static> PackedObjectStorage<S> {
             base_gen,
             std::slice::from_ref(&canon),
             &mut [],
+            &mut [],
             &mut BTreeMap::from([(
                 canon.clone(),
                 MadeFrom { parent: Some(current.content_id()), written_from: Some(content_id.to_owned()) },
@@ -5737,11 +5956,14 @@ impl<S: LooseObjectSource + 'static> PackedObjectStorage<S> {
 }
 
 /// A commit of [`PackedObjectStorage`]'s own making: the state it builds, and
-/// what the log says of it. One that writes and deletes nothing is not logged.
+/// what the log says of it. One that writes, deletes and renames nothing is not
+/// logged.
+#[derive(Default)]
 struct Change {
     next: Manifest,
     written: Vec<String>,
     deleted: Vec<Deletes>,
+    renamed: Vec<Renamed>,
     made_from: BTreeMap<String, MadeFrom>,
 }
 
@@ -5769,8 +5991,20 @@ impl<S: LooseObjectSource + 'static> PackedObjectStorage<S> {
         change: Change,
         intact: &str,
     ) -> ObjectStorageResult<Result<(), Superseded>> {
-        let Change { mut next, written, mut deleted, mut made_from } = change;
-        let logged = !written.is_empty() || !deleted.is_empty();
+        self.commit_change_where(writer, (base_gen, reading, base), change, intact, None).await
+    }
+
+    /// [`commit_change`](Self::commit_change), held to `only_where`.
+    async fn commit_change_where(
+        &self,
+        writer: &mut PackWriter<S>,
+        (base_gen, reading, base): (u64, &ShelfReading, &Manifest),
+        change: Change,
+        intact: &str,
+        only_where: Option<OnlyWhere<'_>>,
+    ) -> ObjectStorageResult<Result<(), Superseded>> {
+        let Change { mut next, written, mut deleted, mut renamed, mut made_from } = change;
+        let logged = !written.is_empty() || !deleted.is_empty() || !renamed.is_empty();
         let committed = commit_new_state(
             &self.loose,
             self.log.as_deref().filter(|_| logged),
@@ -5780,9 +6014,10 @@ impl<S: LooseObjectSource + 'static> PackedObjectStorage<S> {
             base_gen,
             &written,
             &mut deleted,
+            &mut renamed,
             &mut made_from,
             intact,
-            None,
+            only_where,
         )
         .await?;
         let (generation, _, key) = match committed {
@@ -5855,7 +6090,7 @@ impl<S: LooseObjectSource + 'static> PackedObjectStorage<S> {
             }
             keep_what_was_superseded(&base, &mut next);
             owe(&base, &mut next, paths.iter());
-            let change = Change { next, written: Vec::new(), deleted, made_from: BTreeMap::new() };
+            let change = Change { next, deleted, ..Change::default() };
             match self.commit_change(&mut writer, (base_gen, &reading, &base), change, intact).await? {
                 Ok(()) => return Ok(()),
                 Err(moved) => {
@@ -6040,7 +6275,7 @@ impl<S: LooseObjectSource + 'static> PackedObjectStorage<S> {
             let tombs = self.load_tombstones().await?;
             let places = places(&base)?;
             let mut change =
-                Change { next: base.clone(), written: Vec::new(), deleted: Vec::new(), made_from: BTreeMap::new() };
+                Change { next: base.clone(), ..Change::default() };
             let mut left = Vec::new();
             let mut seen = BTreeSet::new();
             for id in back.iter().map(|b| b.id.clone()).filter(|id| seen.insert(id.clone())) {
@@ -6095,6 +6330,94 @@ impl<S: LooseObjectSource + 'static> PackedObjectStorage<S> {
                 }
             }
         }
+    }
+
+    /// Rename the file or folder at `from` to `to`. See
+    /// [`SealedObjectAccess::rename`].
+    ///
+    /// Each entry leaves one path and arrives at another over the chunks it
+    /// has: no content is read, and none is written but a chunk placed only in
+    /// a retiring pack ([`reused`](Self::reused)). What is loose there is
+    /// packed first, so the newest edit is what goes. The commit is made only
+    /// where nothing at either path is loose or on its way
+    /// ([`OnlyWhere::Settled`]), so nothing is left behind to be read at the
+    /// old path and nothing is written over at the new one.
+    pub async fn rename(&self, from: &Path, to: &Path) -> ObjectStorageResult<()> {
+        let _writing = self.writing().await;
+        let (from, to) = (Self::canon(from), Self::canon(to));
+        if Path::new(&from).parent() != Path::new(&to).parent() || !kept_when_deleted(&from) || !kept_when_deleted(&to) {
+            return Err(ObjectStorageError::InvalidKey(format!(
+                "{to} is not another name in the folder {from} is in; nothing was renamed"
+            )));
+        }
+        let mut writer = PackWriter::content(Arc::clone(&self.inner), self.k_pack);
+        let intact = "nothing was renamed";
+        let mut builds = 0;
+        loop {
+            let (base_gen, reading, base) = self.base().await?;
+            if self.loose.is_within(&from).await? || self.loose.is_deleted_within(&from).await? {
+                self.run_pack_pass().await?;
+                builds += 1;
+                if builds >= BUILDS_ON_A_MOVED_BASE {
+                    let moved = Superseded { built_on: base_gen, current: base_gen, by_what_is_loose: true };
+                    return Err(moved.refused("rename", intact));
+                }
+                continue;
+            }
+            if !any_within(&base.files, &from) {
+                return Err(ObjectStorageError::NotFound(from));
+            }
+            if any_within(&base.files, &to) || any_within(&base.conflicts, &to) || self.loose.moves_within(&to).await? {
+                return Err(ObjectStorageError::AlreadyExists(to));
+            }
+            let change = self.renaming(&base, &from, &to, &mut writer).await?;
+            let settled = Some(OnlyWhere::Settled { from: &from, to: &to });
+            match self.commit_change_where(&mut writer, (base_gen, &reading, &base), change, intact, settled).await? {
+                Ok(()) => return Ok(()),
+                Err(moved) => {
+                    builds += 1;
+                    if builds >= BUILDS_ON_A_MOVED_BASE {
+                        return Err(moved.refused("rename", intact));
+                    }
+                }
+            }
+        }
+    }
+
+    /// `base` with every file at `from` and beneath it at `to`, each with its
+    /// switch, its kept versions and the versions it retained. What was
+    /// deleted from there stays where it was deleted from.
+    async fn renaming(&self, base: &Manifest, from: &str, to: &str, writer: &mut PackWriter<S>) -> ObjectStorageResult<Change> {
+        let now = now_secs().unwrap_or(0);
+        let mut next = base.clone();
+        let mut renamed = Vec::new();
+        for (path, entry) in within(&base.files, from) {
+            let arrives = format!("{to}{}", &path[from.len()..]);
+            let shown = entry.content_id();
+            let after = base.newest_deleted(&arrives);
+            let version = |e: &FileEntry| RenamedVersion { content: e.content_id(), size: e.size, left: now, arrived: now };
+            let mut versions: Vec<RenamedVersion> =
+                base.conflicts.get(path).into_iter().flatten().filter(|e| e.content_id() != shown).map(version).collect();
+            versions.push(version(entry));
+
+            next.files.remove(path);
+            let chunks = self.reused(base, entry, writer).await?;
+            next.files.insert(arrives.clone(), FileEntry { chunks, ..entry.clone() });
+            if let Some(kept) = next.versions.remove(path) {
+                next.versions.insert(arrives.clone(), kept);
+            }
+            if let Some(retained) = next.conflicts.remove(path) {
+                next.conflicts.insert(arrives.clone(), retained);
+            }
+            // As a write there of what was deleted from there puts it back
+            // ([`put_back_by_writing`]).
+            if let Some(newest) = after.filter(|d| versions.iter().any(|v| v.content == d.entry.content_id())) {
+                next.take_deleted(&arrives, &newest.id(&arrives));
+            }
+            let after = after.map(|d| d.id(&arrives));
+            renamed.push(Renamed { from: path.clone(), to: arrives, after, versions });
+        }
+        Ok(Change { next, renamed, ..Change::default() })
     }
 
     /// Let go of deleted files. See [`SealedObjectAccess::delete_for_good`].
@@ -6171,7 +6494,7 @@ impl<S: LooseObjectSource + 'static> PackedObjectStorage<S> {
             let named = packs_named(&base);
             let mut next = base.clone();
             next.set_owed(base.owed.iter().filter(|p| here.contains(*p) && named.contains(*p)).cloned().collect());
-            let change = Change { next, written: Vec::new(), deleted: Vec::new(), made_from: BTreeMap::new() };
+            let change = Change { next, ..Change::default() };
             let mut writer = PackWriter::content(Arc::clone(&self.inner), self.k_pack);
             let intact = "what is owed removal still is";
             self.commit_change(&mut writer, (base_gen, &reading, &base), change, intact)
@@ -6217,7 +6540,7 @@ impl<S: LooseObjectSource + 'static> PackedObjectStorage<S> {
                 .into_iter()
                 .filter_map(|(path, id)| Some(Deletes { path, at: logged_at?, for_good: Some(id) }))
                 .collect();
-            let change = Change { next, written: Vec::new(), deleted, made_from: BTreeMap::new() };
+            let change = Change { next, deleted, ..Change::default() };
             match self.commit_change(&mut writer, (base_gen, &reading, &base), change, intact).await? {
                 Ok(()) => return Ok(ids),
                 Err(moved) => {
@@ -6687,6 +7010,10 @@ impl<S: LooseObjectSource + 'static> SealedObjectAccess for PackedObjectStorage<
         PackedObjectStorage::put_back(self, back).await
     }
 
+    async fn rename(&self, from: &Path, to: &Path) -> ObjectStorageResult<()> {
+        PackedObjectStorage::rename(self, from, to).await
+    }
+
     async fn delete_for_good(&self, ids: &[String]) -> ObjectStorageResult<()> {
         PackedObjectStorage::delete_for_good(self, ids).await
     }
@@ -6994,6 +7321,9 @@ impl<S: LooseObjectSource + 'static> SealedObjectAccess for RetiringTree<S> {
     }
     async fn put_back(&self, _back: &[PutBack]) -> ObjectStorageResult<Vec<String>> {
         Err(Self::refused("a put back", None))
+    }
+    async fn rename(&self, from: &Path, _to: &Path) -> ObjectStorageResult<()> {
+        Err(Self::refused("renaming", Some(from)))
     }
     async fn delete_for_good(&self, _ids: &[String]) -> ObjectStorageResult<()> {
         Err(Self::refused("a delete for good", None))
@@ -7367,6 +7697,9 @@ impl<S: LooseObjectSource + 'static> SealedObjectAccess for StandingStore<S> {
     }
     async fn put_back(&self, back: &[PutBack]) -> ObjectStorageResult<Vec<String>> {
         standing_write!(self, "a put back", None, put_back(back))
+    }
+    async fn rename(&self, from: &Path, to: &Path) -> ObjectStorageResult<()> {
+        standing_write!(self, "renaming", Some(from), rename(from, to))
     }
     async fn delete_for_good(&self, ids: &[String]) -> ObjectStorageResult<()> {
         standing_write!(self, "a delete for good", None, delete_for_good(ids))
@@ -10671,7 +11004,7 @@ mod tests {
         let entry = FileEntry { size: content.len() as u64, modified: Some(at), chunks, keep_versions: false };
         next.files.insert(key.to_owned(), entry);
         let change =
-            Change { next, written: vec![key.to_owned()], deleted: Vec::new(), made_from: BTreeMap::new() };
+            Change { next, written: vec![key.to_owned()], ..Change::default() };
         let done = s.commit_change(&mut writer, (base_gen, &reading, &base), change, "test").await.unwrap();
         assert!(done.is_ok());
     }
@@ -11939,6 +12272,446 @@ mod tests {
         for s in [&a, &b] {
             holds(s, TRIP, None, "deleted again").await;
             assert_eq!(deleted_ids(s).await, ids);
+        }
+    }
+
+    // ── renaming ────────────────────────────────────────────────────────────
+
+    const PLAN: &str = "files/notes/plan.md";
+    const IDEA: &str = "files/notes/idea.md";
+
+    async fn rename(s: &TestStore, from: &str, to: &str) -> ObjectStorageResult<()> {
+        s.rename(Path::new(from), Path::new(to)).await
+    }
+
+    fn is_taken_name(answer: &ObjectStorageResult<()>) -> bool {
+        matches!(answer, Err(ObjectStorageError::AlreadyExists(_)))
+    }
+
+    /// Every path the index and what is loose name in `s`, in order.
+    async fn paths(s: &TestStore) -> Vec<String> {
+        let mut paths: Vec<String> = s.list(Path::new("files")).await.unwrap().into_iter().map(|m| m.key).collect();
+        paths.sort();
+        paths
+    }
+
+    /// Two devices that hold `content` at `path`, and the drive they sync by.
+    async fn two_that_hold(path: &str, content: &[u8]) -> (TestStore, TestStore, MemoryObjectStorage) {
+        let (a, b, drive) = (device("did:kel:zA"), device("did:kel:zB"), MemoryObjectStorage::new());
+        write_packed(&a, path, content).await;
+        through(&drive, &a, &b).await;
+        (a, b, drive)
+    }
+
+    /// **A file renamed is the file it was**: its content id, its chunks where
+    /// they were, and when it was written. No content pack is written for it.
+    #[tokio::test]
+    async fn a_renamed_file_has_the_content_id_it_had() {
+        let s = logging_store();
+        let content = noise(300_000, 90);
+        write_packed(&s, TRIP, &content).await;
+        let (generation, before) = s.manifest().await.unwrap().unwrap();
+        let (id, packs) = (s.content_id(Path::new(TRIP)).await.unwrap(), content_packs(&s).await);
+
+        rename(&s, TRIP, PLAN).await.unwrap();
+        assert_eq!(s.content_id(Path::new(PLAN)).await.unwrap(), id);
+        assert_eq!(s.content_id(Path::new(TRIP)).await.unwrap(), None);
+        assert_eq!(content_packs(&s).await, packs, "content was written");
+        let (after, now) = s.manifest().await.unwrap().unwrap();
+        assert_eq!(now.files[PLAN], before.files[TRIP]);
+        assert_eq!(after, generation + 1, "it was not one commit");
+        holds(&s, PLAN, Some(&content), "renamed").await;
+        holds(&s, TRIP, None, "renamed").await;
+        assert_eq!(s.logged(Path::new(PLAN)).await.unwrap(), Some(after));
+
+        // The bytes are not needed to rename it: a device that keeps the index
+        // alone does.
+        for pack in &packs {
+            s.inner.delete_sealed(Path::new(pack)).await.unwrap();
+        }
+        rename(&s, PLAN, IDEA).await.unwrap();
+        assert_eq!(s.content_id(Path::new(IDEA)).await.unwrap(), id);
+    }
+
+    /// A chunk placed only in a retiring pack is sealed again under its own
+    /// digest, as any write of it is, and the file reads without the tree.
+    #[tokio::test]
+    async fn a_renamed_file_leaves_the_retiring_tree() {
+        let (old, new) = (MemoryObjectStorage::new(), MemoryObjectStorage::new());
+        let (named_old, named_new) = (backing_named("rename: retiring"), backing_named("rename: standing"));
+        a_tree_before_the_order(&old, &named_old, &[(TRIP, b"carried")]).await;
+        let tree = Arc::new(RetiringTree::over(sealed_over(old.clone(), CEK), derive_pack_key(&CEK), &named_old));
+        let s = standing_over(&new, &named_new, Some(Arc::clone(&tree)));
+        open_standing_on(&s, &tree, |_| {}).await;
+        let id = s.content_id(Path::new(TRIP)).await.unwrap();
+
+        s.rename(Path::new(TRIP), Path::new(PLAN)).await.unwrap();
+        assert_eq!(s.content_id(Path::new(PLAN)).await.unwrap(), id);
+        let (_, m) = s.manifest().await.unwrap().unwrap();
+        assert!(m.files[PLAN].chunks.iter().all(|r| m.reusable(r)));
+        assert_eq!(s.get(Path::new(PLAN)).await.unwrap().as_ref(), b"carried");
+    }
+
+    /// **What a file kept goes with it**, here and on another device that reads
+    /// the log, through more than one name: its switch, its kept versions, and
+    /// the versions it retained, none of which is left to be shown at a name it
+    /// had. A snapshot unnames none of them.
+    #[tokio::test]
+    async fn a_renamed_file_keeps_its_versions() {
+        let (a, b, drive) = two_that_hold(TRIP, b"one").await;
+        for s in [&a, &b] {
+            s.set_keep_versions(Path::new(TRIP), true).await.unwrap();
+        }
+        write_packed(&a, TRIP, b"two").await;
+        write_packed(&a, TRIP, b"three").await;
+        through(&drive, &a, &b).await;
+        // Two edits apart, so each device shows one and retains the other.
+        write_packed(&a, TRIP, b"four, on a").await;
+        write_packed(&b, TRIP, b"four, on b").await;
+        through(&drive, &a, &b).await;
+        through(&drive, &b, &a).await;
+        let shown = a.get(Path::new(TRIP)).await.unwrap();
+        let retained = a.retained_conflicts().await.unwrap().remove(TRIP).expect("one is retained");
+        assert_eq!(retained.len(), 1);
+        let mut were = BTreeMap::new();
+        for (name, s) in [("a", &a), ("b", &b)] {
+            let versions = s.versions(Path::new(TRIP)).await.unwrap();
+            assert!(versions.len() >= 2, "{versions:?}");
+            were.insert(name, versions);
+        }
+
+        rename(&a, TRIP, PLAN).await.unwrap();
+        rename(&a, PLAN, IDEA).await.unwrap();
+        for snapshot in [false, true] {
+            if snapshot {
+                a.snapshot(0, &[]).await.unwrap().unwrap();
+            }
+            through(&drive, &a, &b).await;
+            through(&drive, &b, &a).await;
+            for (name, s) in [("a", &a), ("b", &b)] {
+                let at = format!("{name}, snapshot {snapshot}");
+                assert_eq!(paths(s).await, [IDEA], "{at}");
+                holds(s, IDEA, Some(&shown), &at).await;
+                assert!(s.keeps_versions(Path::new(IDEA)).await.unwrap(), "{at}");
+                let versions = s.versions(Path::new(IDEA)).await.unwrap();
+                assert_eq!(versions, were[name], "{at}");
+                for v in &versions {
+                    s.read_version(Path::new(IDEA), &v.content_id).await.unwrap();
+                }
+                let conflicts = s.retained_conflicts().await.unwrap();
+                assert_eq!(conflicts, BTreeMap::from([(IDEA.to_owned(), retained.clone())]), "{at}");
+                assert!(s.deleted().await.unwrap().is_empty(), "{at}");
+            }
+        }
+        // It is the file still: an older version is restored at the new name.
+        let first = a.versions(Path::new(IDEA)).await.unwrap().last().unwrap().content_id.clone();
+        a.restore_version(Path::new(IDEA), &first).await.unwrap();
+        holds(&a, IDEA, Some(b"one"), "restored").await;
+    }
+
+    /// **The old name is in no device's list of deleted files**, whether the
+    /// file was edited since, or renamed back.
+    #[tokio::test]
+    async fn a_rename_leaves_nothing_in_trash_on_either_device() {
+        let (a, b, drive) = two_that_hold(TRIP, b"content").await;
+        for (from, to) in [(TRIP, PLAN), (PLAN, IDEA), (IDEA, TRIP), (TRIP, PLAN)] {
+            rename(&a, from, to).await.unwrap();
+            through(&drive, &a, &b).await;
+            for s in [&a, &b] {
+                assert_eq!(paths(s).await, [to]);
+                holds(s, to, Some(b"content"), "renamed").await;
+                assert!(s.deleted().await.unwrap().is_empty(), "{from} to {to}");
+                assert!(s.retained_conflicts().await.unwrap().is_empty(), "{from} to {to}");
+            }
+        }
+        // Nor is it once a file is made at the old name and deleted: that one is.
+        write_packed(&a, TRIP, b"another").await;
+        a.delete_kept(&[Path::new(TRIP)]).await.unwrap();
+        through(&drive, &a, &b).await;
+        for s in [&a, &b] {
+            let kept = s.deleted().await.unwrap();
+            assert_eq!(kept.iter().map(|d| (d.path.as_str(), d.size)).collect::<Vec<_>>(), [(TRIP, 7)]);
+            holds(s, PLAN, Some(b"content"), "beside it").await;
+        }
+    }
+
+    /// **A file deleted before a rename stays deleted from where it was**, and
+    /// goes back there: one from the name the file had, one from the name it
+    /// has, and one from a folder that has another name since.
+    #[tokio::test]
+    async fn what_was_deleted_before_a_rename_is_put_back_where_it_was() {
+        let (a, b, drive) = two_that_hold("files/trip/kept.md", b"kept").await;
+        for path in ["files/trip/gone.md", TRIP, PLAN] {
+            write_packed(&a, path, path.as_bytes()).await;
+            a.delete_kept(&[Path::new(path)]).await.unwrap();
+        }
+        write_packed(&a, TRIP, b"another").await;
+        rename(&a, TRIP, PLAN).await.unwrap();
+        rename(&a, "files/trip", "files/tour").await.unwrap();
+        through(&drive, &a, &b).await;
+        let deleted = |kept: Vec<DeletedFile>| kept.into_iter().map(|d| d.path).collect::<BTreeSet<_>>();
+        for s in [&a, &b] {
+            let kept = deleted(s.deleted().await.unwrap());
+            assert_eq!(kept, ["files/trip/gone.md", TRIP, PLAN].map(str::to_owned).into());
+        }
+
+        let back: Vec<PutBack> = b.deleted().await.unwrap().iter().map(|d| at_its_place(&d.id)).collect();
+        assert_eq!(b.put_back(&back).await.unwrap().len(), 1, "the name that is taken is left, and it alone");
+        through(&drive, &b, &a).await;
+        for s in [&a, &b] {
+            holds(s, "files/trip/gone.md", Some(b"files/trip/gone.md"), "put back").await;
+            holds(s, TRIP, Some(TRIP.as_bytes()), "put back").await;
+            holds(s, PLAN, Some(b"another"), "beside it").await;
+            holds(s, "files/tour/kept.md", Some(b"kept"), "beside it").await;
+            assert_eq!(deleted(s.deleted().await.unwrap()), [PLAN.to_owned()].into());
+        }
+    }
+
+    /// **A folder goes with all that is in it, its empty folders too, in one
+    /// commit**, and nothing beside it does.
+    #[tokio::test]
+    async fn a_folder_is_renamed_with_what_is_in_it() {
+        let (a, b, drive) = two_that_hold("files/trip/a.md", b"a").await;
+        a.put(Path::new("files/trip/day/b.md"), b"b").await.unwrap();
+        a.put(Path::new("files/trip/empty/."), b"").await.unwrap();
+        for beside in ["files/trip-2/c.md", "files/trip.md", "files/trip 2"] {
+            a.put(Path::new(beside), b"beside").await.unwrap();
+        }
+        a.pack_loose().await.unwrap();
+        let (generation, _) = a.manifest().await.unwrap().unwrap();
+        rename(&a, "files/trip", "files/tour").await.unwrap();
+        assert_eq!(a.manifest().await.unwrap().unwrap().0, generation + 1, "it was not one commit");
+        through(&drive, &a, &b).await;
+        let owed = ["files/tour/a.md", "files/tour/day/b.md", "files/tour/empty/.", "files/trip 2", "files/trip-2/c.md", "files/trip.md"];
+        for s in [&a, &b] {
+            assert_eq!(paths(s).await, owed);
+            holds(s, "files/tour/day/b.md", Some(b"b"), "renamed").await;
+            assert!(s.deleted().await.unwrap().is_empty());
+        }
+        // An empty folder alone has a name to give too.
+        rename(&a, "files/tour/empty", "files/tour/still empty").await.unwrap();
+        assert!(paths(&a).await.contains(&"files/tour/still empty/.".to_owned()));
+        assert!(matches!(rename(&a, "files/trip", "files/none").await, Err(ObjectStorageError::NotFound(_))));
+    }
+
+    /// **A name that is taken renames nothing**: by a file, by a folder, by a
+    /// write not packed yet, by a delete a pass has not applied yet, and by the
+    /// thing itself. Neither does a name in another folder.
+    #[tokio::test]
+    async fn a_taken_name_renames_nothing() {
+        let s = logging_store();
+        for path in [TRIP, "files/notes/file", "files/notes/folder/x", "files/notes/deleted", "files/notes/thing/y"] {
+            s.put(Path::new(path), path.as_bytes()).await.unwrap();
+        }
+        s.pack_loose().await.unwrap();
+        s.put(Path::new("files/notes/loose"), b"loose").await.unwrap();
+        s.put(Path::new("files/notes/loose folder/z"), b"loose").await.unwrap();
+        s.delete(Path::new("files/notes/deleted")).await.unwrap();
+        let (generation, _) = s.manifest().await.unwrap().unwrap();
+        let before = paths(&s).await;
+        for from in [TRIP, "files/notes/thing"] {
+            for name in ["file", "folder", "loose", "loose folder", "deleted"] {
+                let answer = rename(&s, from, &format!("files/notes/{name}")).await;
+                assert!(is_taken_name(&answer), "{from} to {name}: {answer:?}");
+            }
+            assert!(is_taken_name(&rename(&s, from, from).await));
+        }
+        for elsewhere in ["files/plan.md", "files/notes/folder/plan.md", "notes/plan.md"] {
+            assert!(matches!(rename(&s, TRIP, elsewhere).await, Err(ObjectStorageError::InvalidKey(_))), "{elsewhere}");
+        }
+        assert_eq!(s.manifest().await.unwrap().unwrap().0, generation, "something was committed");
+        assert_eq!(paths(&s).await, before);
+        holds(&s, "files/notes/loose", Some(b"loose"), "taken").await;
+        // Once a pass has applied the delete, the name is free.
+        s.pack_loose().await.unwrap();
+        rename(&s, TRIP, "files/notes/deleted").await.unwrap();
+        holds(&s, "files/notes/deleted", Some(TRIP.as_bytes()), "renamed").await;
+    }
+
+    /// **A rename here and a write there to the old name, made apart, lose
+    /// nothing**: once both have reconciled, the write is at the old name and
+    /// the file that was renamed at the new one, whichever clock is ahead.
+    #[tokio::test]
+    async fn a_rename_and_a_write_made_apart_keep_both() {
+        for ahead in [-60i64, 60] {
+            let (a, b, drive) = two_that_hold(TRIP, b"content").await;
+            rename(&a, TRIP, PLAN).await.unwrap();
+            let at = now_secs().unwrap().saturating_add_signed(ahead);
+            write_at(&b, TRIP, b"edited there", at).await;
+            through(&drive, &a, &b).await;
+            through(&drive, &b, &a).await;
+            for s in [&a, &b] {
+                assert_eq!(paths(s).await, [TRIP, PLAN].map(str::to_owned).into_iter().collect::<BTreeSet<_>>().into_iter().collect::<Vec<_>>());
+                holds(s, TRIP, Some(b"edited there"), "the write").await;
+                holds(s, PLAN, Some(b"content"), "the rename").await;
+                assert!(s.deleted().await.unwrap().is_empty());
+            }
+        }
+        // So do two renames of one file, and a rename and a delete.
+        let (a, b, drive) = two_that_hold(TRIP, b"content").await;
+        b.set_keep_versions(Path::new(TRIP), true).await.unwrap();
+        rename(&a, TRIP, PLAN).await.unwrap();
+        b.delete_kept(&[Path::new(TRIP)]).await.unwrap();
+        through(&drive, &a, &b).await;
+        through(&drive, &b, &a).await;
+        for s in [&a, &b] {
+            assert_eq!(paths(s).await, [PLAN]);
+            holds(s, PLAN, Some(b"content"), "renamed and deleted apart").await;
+        }
+    }
+
+    /// **The newest edit is what goes, packed or not**, and no loose copy is
+    /// read at the old name after, or stands in for the file at the new one.
+    /// One written while the rename is made is not left behind: the commit is
+    /// refused for it, and made again with it.
+    #[tokio::test]
+    async fn a_file_not_yet_packed_is_renamed_with_its_newest_edit() {
+        let s = logging_store();
+        s.put(Path::new(TRIP), b"never packed").await.unwrap();
+        rename(&s, TRIP, PLAN).await.unwrap();
+        holds(&s, PLAN, Some(b"never packed"), "loose alone").await;
+        s.put(Path::new(PLAN), b"edited since").await.unwrap();
+        s.put(Path::new("files/trip/a.md"), b"a").await.unwrap();
+        rename(&s, PLAN, IDEA).await.unwrap();
+        rename(&s, "files/trip", "files/tour").await.unwrap();
+        holds(&s, IDEA, Some(b"edited since"), "loose over packed").await;
+        holds(&s, "files/tour/a.md", Some(b"a"), "in a folder").await;
+        assert_eq!(paths(&s).await, [IDEA, "files/tour/a.md"]);
+
+        // Copies a pass has packed, back on the shelf at both names.
+        for name in [IDEA, TRIP] {
+            s.inner.put_at(Path::new(name), 0, b"packed long since").await.unwrap();
+        }
+        assert_eq!(paths(&s).await, [IDEA, "files/tour/a.md"]);
+        rename(&s, IDEA, TRIP).await.unwrap();
+        holds(&s, TRIP, Some(b"edited since"), "over a copy put behind it").await;
+        holds(&s, IDEA, None, "a copy left at the old name").await;
+
+        // An edit, or a delete, that lands between the look and the commit.
+        let (base_gen, reading, base) = s.base().await.unwrap();
+        for lands in [TRIP, PLAN] {
+            let mut writer = PackWriter::content(Arc::clone(&s.inner), s.k_pack);
+            let change = s.renaming(&base, TRIP, PLAN, &mut writer).await.unwrap();
+            s.put(Path::new(lands), b"landed").await.unwrap();
+            let settled = Some(OnlyWhere::Settled { from: TRIP, to: PLAN });
+            let on = (base_gen, &reading, &base);
+            let moved = s.commit_change_where(&mut writer, on, change, "test", settled).await.unwrap().unwrap_err();
+            assert!(moved.by_what_is_loose, "{lands}: {moved:?}");
+            assert_eq!(s.manifest().await.unwrap().unwrap().0, base_gen);
+            s.inner.delete(Path::new(lands)).await.unwrap();
+        }
+    }
+
+    /// `s`'s log as a build that does not know the two fields a rename adds
+    /// reads it: every segment without them, planted on `to`'s shelf with the
+    /// packs that hold no segment.
+    async fn ship_without_the_two_fields(s: &TestStore, to: &TestStore) {
+        for pack in content_packs(s).await {
+            let blob = s.inner.get_sealed(Path::new(&pack)).await.unwrap();
+            to.inner.put_sealed(Path::new(&pack), &blob).await.unwrap();
+        }
+        let (_, m) = s.manifest().await.unwrap().unwrap();
+        plant_index_chunk(to, 1, &m.to_chunk().unwrap()).await;
+        let mut stripped = 0;
+        for (n, r) in m.log.iter().enumerate() {
+            let mut segment = Segment::from_chunk(&K_LOG, &s.read_framed_chunk(r).await.unwrap()).unwrap();
+            for entry in &mut segment.entries {
+                let field = match entry {
+                    HistoryEntry::ObjectWrite { renamed_from, .. } => renamed_from,
+                    HistoryEntry::ObjectDelete { renamed_to, .. } => renamed_to,
+                    HistoryEntry::Record { .. } => continue,
+                };
+                stripped += usize::from(field.take().is_some());
+            }
+            plant_index_chunk(to, 2 + n as u32, &segment.to_chunk(&K_LOG).unwrap()).await;
+        }
+        assert!(stripped > 0, "the log says nothing of a rename");
+    }
+
+    /// **A log that holds a rename, read without the two fields that say so,
+    /// loses no contents**: the file is at its new name, whole, with what it
+    /// retained, and the old name is a deleted file. That is what a build made
+    /// before them reads.
+    #[tokio::test]
+    async fn a_rename_read_as_a_write_and_a_delete_loses_no_contents() {
+        let (a, b, drive) = two_that_hold(TRIP, b"content").await;
+        write_packed(&a, TRIP, b"edited on a").await;
+        write_packed(&b, TRIP, b"edited on b").await;
+        through(&drive, &a, &b).await;
+        through(&drive, &b, &a).await;
+        let shown = a.get(Path::new(TRIP)).await.unwrap();
+        rename(&a, TRIP, PLAN).await.unwrap();
+
+        let old = device("did:kel:zOld");
+        ship_without_the_two_fields(&a, &old).await;
+        let read = old.reconcile().await.unwrap().unwrap();
+        assert_eq!(read.paths_pending_content, 0);
+        assert_eq!(paths(&old).await, [PLAN], "a version is shown at the old name");
+        holds(&old, PLAN, Some(&shown), "read without the fields").await;
+        let retained = old.retained_conflicts().await.unwrap();
+        assert_eq!(retained[PLAN].len(), 1);
+        let mut both = vec![shown.to_vec(), old.read_retained(Path::new(PLAN), &retained[PLAN][0]).await.unwrap().to_vec()];
+        both.sort();
+        assert_eq!(both, [b"edited on a".to_vec(), b"edited on b".to_vec()]);
+        assert!(old.deleted().await.unwrap().iter().all(|d| d.path == TRIP));
+        assert!(!old.deleted().await.unwrap().is_empty(), "this reads the fields after all");
+        old.put(Path::new("files/later.md"), b"later").await.unwrap();
+        old.pack_loose().await.unwrap();
+        old.snapshot(0, &[]).await.unwrap().unwrap();
+        holds(&old, PLAN, Some(&shown), "after a pass and a snapshot").await;
+    }
+
+    /// A file renamed and then let go of for good is gone from a device that
+    /// hears of both at once, its bytes with it, though it held them at the
+    /// name before.
+    #[tokio::test]
+    async fn a_file_let_go_of_after_a_rename_leaves_every_device() {
+        let content = noise(200_000, 91);
+        let (a, b, drive) = two_that_hold(TRIP, &content).await;
+        let chunks = chunks_of(&b, TRIP).await;
+        rename(&a, TRIP, PLAN).await.unwrap();
+        a.delete_kept(&[Path::new(PLAN)]).await.unwrap();
+        a.delete_for_good(&deleted_ids(&a).await).await.unwrap();
+        // The log alone crosses, as from a drive that has let go of it too.
+        for m in a.inner.list_sealed(Path::new(PACK_PREFIX)).await.unwrap() {
+            if !is_content_pack(&m.key) {
+                let blob = a.inner.get_sealed(Path::new(&m.key)).await.unwrap();
+                b.inner.put_sealed(Path::new(&m.key), &blob).await.unwrap();
+            }
+        }
+        b.reconcile().await.unwrap().unwrap();
+        assert!(paths(&b).await.is_empty() && b.deleted().await.unwrap().is_empty());
+        assert!(held_anywhere(&b, &chunks).await, "the bytes went with no pass, so this shows nothing");
+        b.remove_owed().await.unwrap();
+        assert!(!held_anywhere(&b, &chunks).await, "the bytes are here still");
+        drop(drive);
+    }
+
+    /// **A folder of 10,000 files is renamed in one commit**, its renames in as
+    /// many segments as they need, and another device reads them all. What it
+    /// took is printed.
+    #[tokio::test]
+    async fn a_folder_of_ten_thousand_files_is_renamed() {
+        const FILES: usize = 10_000;
+        let (a, b, drive) = (device("did:kel:zA"), device("did:kel:zB"), MemoryObjectStorage::new());
+        for n in 0..FILES {
+            a.put(Path::new(&format!("files/photos/2026/summer/IMG_{n:05}.jpg")), &n.to_le_bytes()).await.unwrap();
+        }
+        a.pack_loose().await.unwrap();
+        through(&drive, &a, &b).await;
+        let (generation, before) = a.manifest().await.unwrap().unwrap();
+        let began = std::time::Instant::now();
+        rename(&a, "files/photos", "files/pictures").await.unwrap();
+        eprintln!("a folder of {FILES} files was renamed in {:?}", began.elapsed());
+        let (after, m) = a.manifest().await.unwrap().unwrap();
+        assert_eq!(after, generation + 1);
+        assert!(m.log.len() > before.log.len() + 1, "one segment held them all, so this shows nothing of more");
+        through(&drive, &a, &b).await;
+        for s in [&a, &b] {
+            let (_, m) = s.manifest().await.unwrap().unwrap();
+            assert_eq!(within(&m.files, "files/pictures").count(), FILES);
+            assert_eq!(m.files.len(), FILES);
+            assert!(s.deleted().await.unwrap().is_empty());
         }
     }
 
@@ -13463,6 +14236,7 @@ mod tests {
             parent: parent.map(Into::into),
             at,
             written_from: parent.map(Into::into),
+            renamed_from: None,
         };
         let kept = |digest: &str| {
             (
@@ -13528,6 +14302,7 @@ mod tests {
             parent: Some(parent.into()),
             at: 7,
             written_from: Some(parent.into()),
+            renamed_from: None,
         };
         let kept = |digest: &str| {
             (

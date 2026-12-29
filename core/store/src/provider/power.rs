@@ -95,15 +95,20 @@ impl PowerFs {
 
     /// Whether a reader finds here just what it finds in `other`.
     pub fn holds_what(&self, other: &Self) -> bool {
-        let held = |fs: &Self| -> Vec<(PathBuf, Option<Vec<u8>>)> {
-            let disk = fs.0.lock().unwrap();
-            let bytes = |named: &Named| match named {
-                Named::Dir => None,
-                Named::File(at) => Some(disk.files[*at].now.clone()),
-            };
-            disk.now.iter().map(|(path, named)| (path.clone(), bytes(named))).collect()
+        if Arc::ptr_eq(&self.0, &other.0) {
+            return true;
+        }
+        let (here, there) = (self.0.lock().unwrap(), other.0.lock().unwrap());
+        // Compared where they are: a disk holds megabytes, and a test asks of many.
+        let same = |(mine, theirs): ((&PathBuf, &Named), (&PathBuf, &Named))| {
+            mine.0 == theirs.0
+                && match (mine.1, theirs.1) {
+                    (Named::Dir, Named::Dir) => true,
+                    (Named::File(a), Named::File(b)) => here.files[*a].now == there.files[*b].now,
+                    _ => false,
+                }
         };
-        held(self) == held(other)
+        here.now.len() == there.now.len() && here.now.iter().zip(&there.now).all(same)
     }
 
     /// The verbs done since the last call, in order.
@@ -508,6 +513,71 @@ mod tests {
                 };
                 assert_eq!(floor_saves, saves, "{work:?} saved the floor {floor_saves} times");
             }
+        }
+    }
+
+    /// **A rename cut off at any step leaves the folder whole under one name or
+    /// the other**: every file in it, the newest edit of one not packed yet
+    /// among them, and nothing at the other name. Where it was answered, the
+    /// name is the new one. So it is after the next pass, and the folder can be
+    /// renamed then.
+    #[tokio::test]
+    async fn a_rename_cut_off_at_any_step_leaves_the_folder_whole_under_one_name() {
+        const IN_IT: [(&str, &[u8]); 3] = [("a.md", b"packed"), ("day/b.md", b"edited"), ("day/c.md", b"loose")];
+        let under = |folder: &str| IN_IT.map(|(name, bytes)| (format!("files/{folder}/{name}"), bytes.to_vec())).to_vec();
+        async fn all(s: &Store) -> Vec<(String, Vec<u8>)> {
+            let mut found = Vec::new();
+            for m in s.list(Path::new("files")).await.unwrap() {
+                let bytes = read(s, &m.key).await.expect("what is listed reads");
+                found.push((m.key, bytes));
+            }
+            found.sort();
+            found
+        }
+        for (built, cuts) in [
+            (PowerFs::with_root(Path::new("shelf")), &Cut::EACH[..]),
+            (PowerFs::with_no_directory_sync(Path::new("shelf")), &Cut::KEEPING_WRITES[..]),
+        ] {
+            let s = opened(built.clone());
+            s.put(Path::new("files/trip/a.md"), b"packed").await.unwrap();
+            s.put(Path::new("files/trip/day/b.md"), b"first").await.unwrap();
+            s.pack_loose().await.unwrap();
+            s.put(Path::new("files/trip/day/b.md"), b"edited").await.unwrap();
+            s.put(Path::new("files/trip/day/c.md"), b"loose").await.unwrap();
+            // Long enough ago to have reached the disk, name and all.
+            let before = built.after_a_cut(Cut::KeepsNames);
+            let (mut old, mut new) = (0, 0);
+            let mut opened_before: Vec<PowerFs> = Vec::new();
+            for steps in 0.. {
+                let (fs, stop) = (before.copy(), Stop::default());
+                let s = opened(StoppingFs { fs: fs.clone(), stop: stop.clone() });
+                stop.after(steps);
+                let ran = s.rename(Path::new("files/trip"), Path::new("files/tour")).await;
+                for cut in cuts {
+                    let at = format!("cut after {steps} steps, {cut:?}, answered {ran:?}");
+                    let disk = fs.after_a_cut(*cut);
+                    // Many cuts leave the same, which is owed the same until it is answered.
+                    if ran.is_err() && opened_before.iter().any(|d| d.holds_what(&disk)) {
+                        continue;
+                    }
+                    opened_before.push(disk.copy());
+                    let left = opened(disk);
+                    let found = all(&left).await;
+                    let renamed = found == under("tour");
+                    assert!(renamed || (ran.is_err() && found == under("trip")), "{at}: {found:?}");
+                    *(if renamed { &mut new } else { &mut old }) += 1;
+                    left.pack_loose().await.unwrap_or_else(|e| panic!("{at}: the next pass: {e}"));
+                    assert_eq!(all(&left).await, found, "{at}, after the next pass");
+                    let now = if renamed { "files/tour" } else { "files/trip" };
+                    left.rename(Path::new(now), Path::new("files/again")).await.unwrap_or_else(|e| panic!("{at}: again: {e}"));
+                    assert_eq!(all(&left).await, under("again"), "{at}, renamed again");
+                }
+                if !stop.is_spent() {
+                    ran.unwrap();
+                    break;
+                }
+            }
+            assert!(old > 1 && new > 1, "{old} cuts left the old name and {new} the new");
         }
     }
 }

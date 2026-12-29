@@ -592,6 +592,24 @@ impl kotton_app::daemon::apps::PersonalTree for DaemonPersonalTree {
         self.tree()?.create_dir(path).await.map_err(|e| format!("{e:#}"))
     }
 
+    /// And the signal [`Self::write`] gives, where what is renamed is in Inbox after it.
+    async fn rename(&self, path: &str, name: &str) -> Result<(), String> {
+        if is_the_record_of_what_is_kept(path) {
+            return Err("not found".to_string());
+        }
+        let folder = path.rfind('/').map_or("", |slash| &path[..slash]);
+        let to = format!("{folder}/{name}");
+        if is_the_record_of_what_is_kept(&to) {
+            return Err(THE_RECORD_IS_KOTTONS.to_string());
+        }
+        self.tree()?.rename(path, name).await.map_err(|e| format!("{e:#}"))?;
+        // What is beneath it, where it is a folder that is now Inbox itself.
+        if self.is_a_hand_over(&format!("{to}/.")) {
+            self.hand_overs.landed(&self.user_id);
+        }
+        Ok(())
+    }
+
     async fn list(
         &self,
         path: &str,
@@ -1393,9 +1411,13 @@ mod tests {
             assert_eq!(tree.read(path, 0, 9).await, Err("not found".to_string()));
             assert_eq!(tree.delete(path).await, Err("not found".to_string()));
             assert_eq!(tree.delete_dir(path).await, Err("not found".to_string()));
+            assert_eq!(tree.rename(path, "mine").await, Err("not found".to_string()));
             tree.replace(path, b"x").await.expect_err("an app wrote there");
             tree.write(path, b"x").await.expect_err("an app wrote there");
             tree.create_dir(path).await.expect_err("an app made a folder there");
+        }
+        for path in ["/z", "/folder"] {
+            tree.rename(path, ".kept").await.expect_err("an app put something there");
         }
         assert_eq!(tree.store.read_file(&record).await.unwrap(), b"{}");
 

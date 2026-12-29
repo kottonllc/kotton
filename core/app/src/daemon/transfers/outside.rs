@@ -524,6 +524,12 @@ impl Started {
     pub(crate) fn done_outside(&self, drive: &str, path: &str) -> bool {
         self.person().is_some_and(|person| self.opens.done(person, self.app_id(), drive, path))
     }
+
+    /// Whether the person has the file at `path` in `drive`, an id, or one beneath it, open outside
+    /// through any app.
+    pub(crate) fn holds_outside(&self, drive: &str, path: &str) -> bool {
+        self.person().is_some_and(|person| self.opens.holds(person, drive, path))
+    }
 }
 
 /// An ask that was taken: a file to open, or a refusal to tell the app of.
@@ -1128,9 +1134,10 @@ pub(super) mod tests {
     use super::super::tests::{content_id, holding, Card, Desk, Logged, Open, APP, OWN};
     use super::folder::{HELD, OUTSIDE};
     use super::*;
+    use crate::daemon::apps::{service_files_call, FilesAt};
     use crate::daemon::started::OpenApps;
     use kotton_schemas::{CapabilityGrant, GrantDrive, FIRST_DRIVE_ID};
-    use kotton_wire::runner::RunnerTransferAsk;
+    use kotton_wire::runner::{RunnerFileVerb, RunnerHostReply, RunnerTransferAsk, OPEN_ELSEWHERE};
     use tokio::task::JoinHandle;
 
     const LETTER: &str = "/notes/letter.pdf";
@@ -1148,6 +1155,29 @@ pub(super) mod tests {
     pub(in super::super) fn opened_outside(started: &Started, drive: &str, path: &str) -> impl Send + use<> {
         let place = Place { person: "ana".into(), app_id: "sh.kotton.another".into(), drive: drive.into(), path: path.into() };
         started.opens.keep(&Opened::new(place, RunnerOutsideState::Open, None)).unwrap()
+    }
+
+    /// **A file open in another program is not renamed**, whichever app it was opened through, and nor
+    /// is a folder that holds it. What is beside it is, and so is it once it is closed.
+    #[tokio::test]
+    async fn a_file_open_outside_is_not_renamed() {
+        let asked = Writing::where_they_say(None).await;
+        let started = &asked.open.started;
+        asked.desk.files.write_new("/notes/day/c.pdf", b"c").await.unwrap();
+        let rename = async |path: &str, name: &str| {
+            let verb = RunnerFileVerb::Rename { path: path.into(), name: name.into() };
+            service_files_call(verb, 0, Some(&that_writes("/notes")), &FilesAt { host: &*asked.desk, started }).await.unwrap()
+        };
+        let refused = RunnerHostReply::FileFailed { message: OPEN_ELSEWHERE.into() };
+        let kept = opened_outside(started, FIRST_DRIVE_ID, "/notes/day/c.pdf");
+        for (path, name) in [("/notes/day/c.pdf", "d.pdf"), ("/notes/day", "night")] {
+            assert_eq!(rename(path, name).await, refused, "{path}");
+        }
+        assert!(asked.desk.files.paths().iter().any(|path| path == "/notes/day/c.pdf"));
+        assert_eq!(rename("/notes/other.pdf", "beside.pdf").await, RunnerHostReply::FileDone);
+        drop(kept);
+        assert_eq!(rename("/notes/day", "night").await, RunnerHostReply::FileDone);
+        assert!(asked.desk.files.paths().iter().any(|path| path == "/notes/night/c.pdf"));
     }
 
     fn standing(path: &str, state: RunnerOutsideState) -> Arc<Opened> {
