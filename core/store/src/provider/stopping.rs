@@ -3,8 +3,8 @@
 //!
 //! Both share one [`Stop`]. Armed with [`Stop::after`], the next `n` writes go
 //! through and every write after them is refused, as if the process had
-//! stopped there; [`Stop::resume`] lets writes through again. Reads always go
-//! through, so a test reads exactly what a stopped call left behind. A write is
+//! stopped there; [`Stop::resume`] lets writes through again. A stop refuses no
+//! read, so a test reads exactly what a stopped call left behind. A write is
 //! anything that changes what is held: a put or a delete for the store; a
 //! write, create, delete, copy, move or sync for the filesystem.
 //!
@@ -17,6 +17,9 @@
 //! Two more holds have signals of their own, so they can wait beside the one
 //! above: the store's next listing ([`Stop::hold_list`]), and its next put
 //! ([`Stop::hold_put`]).
+//!
+//! One object's reads can be made to fail, as where a disk does not give it
+//! ([`Stop::refuse_reads_of`]).
 
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -29,7 +32,7 @@ use crate::MemoryObjectStorage;
 
 /// How many more writes go through before the stop; `None` is not armed.
 #[derive(Clone, Default)]
-pub struct Stop(Arc<Mutex<Option<usize>>>, Arc<Hold>, Arc<Gate>, Arc<Gate>);
+pub struct Stop(Arc<Mutex<Option<usize>>>, Arc<Hold>, Arc<Gate>, Arc<Gate>, Arc<Mutex<Option<String>>>);
 
 /// One hold with signals of its own: armed, reached, released.
 #[derive(Default)]
@@ -183,6 +186,18 @@ impl Stop {
         }
     }
 
+    /// Fail every store read of the object at `key`, or of none.
+    pub fn refuse_reads_of(&self, key: Option<&str>) {
+        *self.4.lock().unwrap() = key.map(str::to_owned);
+    }
+
+    fn store_read(&self, key: &Path) -> ObjectStorageResult<()> {
+        if self.4.lock().unwrap().as_deref().is_some_and(|refused| Path::new(refused) == key) {
+            return Err(ObjectStorageError::BackendError("not read".into()));
+        }
+        Ok(())
+    }
+
     fn store_write(&self) -> ObjectStorageResult<()> {
         if self.admits() {
             Ok(())
@@ -211,6 +226,7 @@ pub struct StoppingStore {
 impl ObjectStorage for StoppingStore {
     async fn get(&self, key: &Path) -> ObjectStorageResult<Bytes> {
         self.stop.hold_read_here().await;
+        self.stop.store_read(key)?;
         self.objects.get(key).await
     }
     async fn put(&self, key: &Path, data: &[u8]) -> ObjectStorageResult<()> {
