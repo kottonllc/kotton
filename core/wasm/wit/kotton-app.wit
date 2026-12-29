@@ -346,12 +346,13 @@ interface files {
   ///
   /// `on-message` is given `{"kind":"kotton:transfer-changed","body":null}`, always those bytes,
   /// when the pick is answered, or a transfer between drives starts, and when the transfer is
-  /// over. It says only to ask this again.
+  /// over. While a folder goes to another drive it is given too when the files are counted and as
+  /// the count falls, at most twice a second. It says only to ask this again.
   transfer-status: func() -> option<transfer>;
 
   /// Stop this app's transfer between drives. The file being written leaves nothing where it was
   /// going, and what the transfer had put there is taken back. Nothing is removed from where it
-  /// was. `err` where no such transfer is running.
+  /// was. `err` where no such transfer is running, or its removal has begun.
   stop-transfer: func() -> result<_, string>;
 
   /// The roots this app holds, one handle each: of every drive a grant of its reaches, what was

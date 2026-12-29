@@ -286,8 +286,9 @@ transfer to or from the computer.
 **How a transfer stands is asked, and what is sent says only to ask.** `transfer-status` answers
 from the daemon's memory: the dialog is open, so many files are being copied, or it is over and
 how. The app is sent `{"kind":"kotton:transfer-changed","body":null}`, always those bytes, when the
-pick is answered, or a transfer between drives starts, and when the transfer is over. The files move in a task of their own, so other
-windows, and the app itself, go on meanwhile.
+pick is answered, or a transfer between drives starts, and when the transfer is over. While a folder
+goes to another drive it is sent too when the files are counted and as the count falls, at most twice a
+second. The files move in a task of their own, so other windows, and the app itself, go on meanwhile.
 
 **A transfer ends with its window.** It ends too with a lock, with a grant of the app taken back and
 with the daemon. The files already whole stay, and nothing that was moving is removed. One row in the person's own database on this device
