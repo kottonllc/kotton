@@ -2106,7 +2106,7 @@ mod tests {
             let beneath = Arc::new(Beneath::default());
             alice_created(temp.path(), &beneath).await;
             let config = temp.path().join("users/alice/config.toml");
-            let earlier = std::fs::read_to_string(&config).unwrap().replacen("layout = 2\n", "", 1);
+            let earlier = std::fs::read_to_string(&config).unwrap().replacen("layout = 3\n", "", 1);
             assert!(!earlier.contains("layout"), "the premise: her folder has no mark");
             std::fs::write(&config, &earlier).unwrap();
             let held = || {

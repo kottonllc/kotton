@@ -25,7 +25,9 @@ use std::sync::Arc;
 /// How a person's folder is laid out, as this version makes one and the only
 /// way it opens one: `data/` holds the tree a pass carries, and each drive of
 /// the device's own is a store of its own beside it (`super::user::own_drives`).
-pub const LAYOUT: u32 = 2;
+/// Each loose object and each pending delete in them carries its store's count
+/// (`crate::packed`).
+pub const LAYOUT: u32 = 3;
 
 /// Why a folder without [`LAYOUT`]'s mark is not opened, in the words a person
 /// is shown. A door that adds words of its own to an error passes this one on
@@ -207,6 +209,26 @@ mod tests {
         let back = load_config(temp.path()).unwrap();
         assert!(back.auto_accept_devices);
         assert!(back.sync_enabled);
+    }
+
+    /// **A folder of layout 2 is refused** in the words an earlier folder is,
+    /// as is one that says no layout, and nothing in it is changed; one of this
+    /// layout opens.
+    #[test]
+    fn a_folder_of_layout_2_is_refused() {
+        let temp = tempfile::tempdir().unwrap();
+        for layout in [0, 2, LAYOUT] {
+            save_config(temp.path(), &UserConfig { layout, ..Default::default() }).unwrap();
+            let before = std::fs::read(temp.path().join("config.toml")).unwrap();
+            match load_config_to_open(temp.path()) {
+                Ok(opened) => assert_eq!((layout, opened.layout), (LAYOUT, LAYOUT)),
+                Err(refused) => {
+                    assert_ne!(layout, LAYOUT, "{refused:#}");
+                    assert_eq!(refused.to_string(), EarlierLayout.to_string());
+                }
+            }
+            assert_eq!(std::fs::read(temp.path().join("config.toml")).unwrap(), before);
+        }
     }
 
     #[tokio::test]

@@ -7,7 +7,7 @@
 //!
 //! ```text
 //! BlindedObjectStorage      caller says  notes/trip.md
-//!   └── EncryptedObjectStorage   stores  7bqk…/x2vn…  →  AEAD([path][data])
+//!   └── EncryptedObjectStorage   stores  7bqk…/x2vn…  →  AEAD([count][path][data])
 //!         └── LocalObjectStorage
 //! ```
 //!
@@ -17,6 +17,11 @@
 //! the existing AEAD already covers it, so a replica can neither read the name
 //! nor alter it undetected, and `path_aad` now binds the **blinded** key, which
 //! keeps the sealed objects' anti-relocation property exactly as it was.
+//!
+//! The body begins with a **count**: where the pack layer's store was when it
+//! wrote the object, which that layer reads it by (`crate::packed`, "What is
+//! loose is read through one gate"). This layer carries the count and decides
+//! nothing by it. An object put here with none given carries zero.
 //!
 //! # The cost of `list`
 //!
@@ -39,8 +44,19 @@ use kotton_sys::store::{
 use kotton_crypto::path_blind::blind_object_key;
 use std::path::Path;
 
+/// The count a body begins with, in bytes.
+const COUNT_BYTES: usize = 8;
 /// Length prefix for the embedded path, in bytes.
 const PATH_LEN_BYTES: usize = 2;
+/// What precedes the embedded path in a body.
+const HEAD_BYTES: usize = COUNT_BYTES + PATH_LEN_BYTES;
+
+/// One object's body, read apart.
+struct Framed<'a> {
+    count: u64,
+    path: String,
+    data: &'a [u8],
+}
 
 /// Wraps `S` so stored keys disclose nothing about the caller's paths.
 pub struct BlindedObjectStorage<S: ObjectStorage> {
@@ -88,7 +104,7 @@ impl<S: ObjectStorage + 'static> BlindedObjectStorage<S> {
     /// blind to `notes/a.md` either.
     fn is_migrated(&self, stored_key: &str, blob: &[u8]) -> bool {
         match Self::unframe(blob) {
-            Ok((path, _)) => blind_object_key(&self.path_key, &path) == stored_key,
+            Ok(framed) => blind_object_key(&self.path_key, &framed.path) == stored_key,
             Err(_) => false,
         }
     }
@@ -135,12 +151,12 @@ impl<S: ObjectStorage + 'static> BlindedObjectStorage<S> {
 
             let trimmed = key.as_str();
             let blinded = blind_object_key(&self.path_key, trimmed);
-            let framed = Self::frame(trimmed, &blob)?;
+            let framed = Self::frame(0, trimmed, &blob)?;
             self.inner.put(Path::new(&blinded), &framed).await?;
 
             // Read back before removing the original.
             let check = self.inner.get(Path::new(&blinded)).await?;
-            let (recovered, data) = Self::unframe(&check)?;
+            let Framed { path: recovered, data, .. } = Self::unframe(&check)?;
             if recovered != trimmed || data != blob.as_ref() {
                 return Err(ObjectStorageError::BackendError(format!(
                     "migration read-back mismatch for {key}; original left in place"
@@ -234,7 +250,7 @@ impl<S: ObjectStorage + 'static> BlindedObjectStorage<S> {
 
     /// Every object beneath `prefix` by the name it carries, refused before any is opened where
     /// they are more than `most`.
-    async fn list_named(&self, prefix: &Path, most: Option<crate::packed::Within>) -> ObjectStorageResult<Vec<ObjectMetadata>> {
+    async fn list_named(&self, prefix: &Path, most: Option<crate::packed::Within>) -> ObjectStorageResult<Vec<crate::packed::LooseEntry>> {
         let blinded_prefix = self.blind(prefix);
         // Leaves at every depth. A directory carries no object and therefore no
         // embedded path — its contents are reached by descending into it, never
@@ -255,7 +271,7 @@ impl<S: ObjectStorage + 'static> BlindedObjectStorage<S> {
         }
 
         let mut out = Vec::with_capacity(entries.len());
-        for (key, mut meta) in entries {
+        for (key, meta) in entries {
             // An object deleted between the listing above and this read was
             // deleted during the listing, and is not in it: a listing is what
             // the prefix held at some moment, not a promise each entry still
@@ -267,10 +283,8 @@ impl<S: ObjectStorage + 'static> BlindedObjectStorage<S> {
                 Err(ObjectStorageError::NotFound(_)) => continue,
                 Err(e) => return Err(e),
             };
-            let (path, data) = Self::unframe(&blob)?;
-            meta.size = data.len() as u64;
-            meta.key = path;
-            out.push(meta);
+            let Framed { count, path, data } = Self::unframe(&blob)?;
+            out.push(crate::packed::LooseEntry { path, size: data.len() as u64, modified: meta.modified, count });
         }
         Ok(out)
     }
@@ -280,60 +294,21 @@ impl<S: ObjectStorage + 'static> BlindedObjectStorage<S> {
         blind_object_key(&self.path_key, canonical.trim_start_matches('/'))
     }
 
-    /// `[path_len: u16 BE][path][data]`.
-    fn frame(path: &str, data: &[u8]) -> ObjectStorageResult<Vec<u8>> {
-        let path_bytes = path.as_bytes();
-        let len = u16::try_from(path_bytes.len()).map_err(|_| {
-            ObjectStorageError::BackendError(format!(
-                "path exceeds {} bytes and cannot be embedded: {path}",
-                u16::MAX
-            ))
-        })?;
-        let mut out = Vec::with_capacity(PATH_LEN_BYTES + path_bytes.len() + data.len());
-        out.extend_from_slice(&len.to_be_bytes());
-        out.extend_from_slice(path_bytes);
-        out.extend_from_slice(data);
-        Ok(out)
-    }
-
-    fn unframe(blob: &[u8]) -> ObjectStorageResult<(String, &[u8])> {
-        if blob.len() < PATH_LEN_BYTES {
-            return Err(ObjectStorageError::BackendError(
-                "object too short to carry a path header".into(),
-            ));
-        }
-        let len = u16::from_be_bytes([blob[0], blob[1]]) as usize;
-        let end = PATH_LEN_BYTES + len;
-        if blob.len() < end {
-            return Err(ObjectStorageError::BackendError(
-                "object path header is longer than the object".into(),
-            ));
-        }
-        let path = std::str::from_utf8(&blob[PATH_LEN_BYTES..end])
-            .map_err(|_| ObjectStorageError::BackendError("object path is not UTF-8".into()))?
-            .to_string();
-        Ok((path, &blob[end..]))
-    }
-}
-
-#[async_trait]
-impl<S: ObjectStorage + 'static> ObjectStorage for BlindedObjectStorage<S> {
-    async fn get(&self, key: &Path) -> ObjectStorageResult<Bytes> {
+    /// The object at `key`, with the count it carries.
+    async fn read(&self, key: &Path) -> ObjectStorageResult<(u64, Bytes)> {
         let blinded = self.blind(key);
         let blob = match self.inner.get(Path::new(&blinded)).await {
             Ok(b) => b,
             Err(ObjectStorageError::NotFound(_)) if self.plaintext_fallback => {
                 // Mid-migration: not yet rewritten, so it still sits under the
-                // caller's own key and carries no embedded path.
+                // caller's own key and carries no embedded path and no count.
                 let canonical = key.to_string_lossy().replace('\\', "/");
-                return self
-                    .inner
-                    .get(Path::new(canonical.trim_start_matches('/')))
-                    .await;
+                let whole = self.inner.get(Path::new(canonical.trim_start_matches('/'))).await?;
+                return Ok((0, whole));
             }
             Err(e) => return Err(e),
         };
-        let (stored_path, data) = Self::unframe(&blob)?;
+        let Framed { count, path: stored_path, data } = Self::unframe(&blob)?;
 
         // Defence in depth. The path is already inside the AEAD and the blinded
         // key is already bound as AAD, so a mismatch here should be unreachable —
@@ -345,16 +320,55 @@ impl<S: ObjectStorage + 'static> ObjectStorage for BlindedObjectStorage<S> {
                 "object at {blinded} carries another path than the one it was asked for by"
             )));
         }
-        Ok(Bytes::copy_from_slice(data))
+        Ok((count, Bytes::copy_from_slice(data)))
+    }
+
+    /// Write `data` at `key`, carrying `count`.
+    async fn write(&self, key: &Path, count: u64, data: &[u8]) -> ObjectStorageResult<()> {
+        let canonical = key.to_string_lossy().replace('\\', "/");
+        let framed = Self::frame(count, canonical.trim_start_matches('/'), data)?;
+        self.inner.put(Path::new(&self.blind(key)), &framed).await
+    }
+
+    /// `[count: u64 BE][path_len: u16 BE][path][data]`.
+    fn frame(count: u64, path: &str, data: &[u8]) -> ObjectStorageResult<Vec<u8>> {
+        let path_bytes = path.as_bytes();
+        let len = u16::try_from(path_bytes.len()).map_err(|_| {
+            ObjectStorageError::BackendError(format!(
+                "path exceeds {} bytes and cannot be embedded: {path}",
+                u16::MAX
+            ))
+        })?;
+        let mut out = Vec::with_capacity(HEAD_BYTES + path_bytes.len() + data.len());
+        out.extend_from_slice(&count.to_be_bytes());
+        out.extend_from_slice(&len.to_be_bytes());
+        out.extend_from_slice(path_bytes);
+        out.extend_from_slice(data);
+        Ok(out)
+    }
+
+    fn unframe(blob: &[u8]) -> ObjectStorageResult<Framed<'_>> {
+        let short = || ObjectStorageError::BackendError("object too short to carry a count and a path header".into());
+        let (count, rest) = blob.split_first_chunk::<COUNT_BYTES>().ok_or_else(short)?;
+        let (len, rest) = rest.split_first_chunk::<PATH_LEN_BYTES>().ok_or_else(short)?;
+        let (path, data) = rest.split_at_checked(u16::from_be_bytes(*len).into()).ok_or_else(|| {
+            ObjectStorageError::BackendError("object path header is longer than the object".into())
+        })?;
+        let path = std::str::from_utf8(path)
+            .map_err(|_| ObjectStorageError::BackendError("object path is not UTF-8".into()))?
+            .to_string();
+        Ok(Framed { count: u64::from_be_bytes(*count), path, data })
+    }
+}
+
+#[async_trait]
+impl<S: ObjectStorage + 'static> ObjectStorage for BlindedObjectStorage<S> {
+    async fn get(&self, key: &Path) -> ObjectStorageResult<Bytes> {
+        Ok(self.read(key).await?.1)
     }
 
     async fn put(&self, key: &Path, data: &[u8]) -> ObjectStorageResult<()> {
-        let canonical = key.to_string_lossy().replace('\\', "/");
-        let canonical = canonical.trim_start_matches('/');
-        let framed = Self::frame(canonical, data)?;
-        self.inner
-            .put(Path::new(&self.blind(key)), &framed)
-            .await
+        self.write(key, 0, data).await
     }
 
     async fn delete(&self, key: &Path) -> ObjectStorageResult<()> {
@@ -364,19 +378,19 @@ impl<S: ObjectStorage + 'static> ObjectStorage for BlindedObjectStorage<S> {
     /// Lists by blinding the prefix, then recovering each name from the object
     /// that carries it. See the module docs on why this is O(n) reads.
     async fn list(&self, prefix: &Path) -> ObjectStorageResult<Vec<ObjectMetadata>> {
-        self.list_named(prefix, None).await
+        Ok(self.list_named(prefix, None).await?.into_iter().map(ObjectMetadata::from).collect())
     }
 
     async fn metadata(&self, key: &Path) -> ObjectStorageResult<ObjectMetadata> {
         let blinded = self.blind(key);
         let mut meta = self.inner.metadata(Path::new(&blinded)).await?;
-        // Report the caller's key and a size net of the embedded path, so the
+        // Report the caller's key and a size net of the count and the path, so the
         // blinding is invisible above this layer.
         let canonical = key.to_string_lossy().replace('\\', "/");
         let canonical = canonical.trim_start_matches('/').to_string();
         meta.size = meta
             .size
-            .saturating_sub((PATH_LEN_BYTES + canonical.len()) as u64);
+            .saturating_sub((HEAD_BYTES + canonical.len()) as u64);
         meta.key = canonical;
         Ok(meta)
     }
@@ -452,8 +466,33 @@ impl<S: ObjectStorage + SealedObjectAccess + 'static> crate::packed::LooseObject
         self.inner.exists(key).await
     }
 
-    async fn list_within(&self, prefix: &Path, most: crate::packed::Within) -> ObjectStorageResult<Vec<ObjectMetadata>> {
-        self.list_named(prefix, Some(most)).await
+    async fn loose_at(&self, key: &Path) -> ObjectStorageResult<(u64, Bytes)> {
+        self.read(key).await
+    }
+
+    async fn put_at(&self, key: &Path, count: u64, data: &[u8]) -> ObjectStorageResult<()> {
+        self.write(key, count, data).await
+    }
+
+    async fn open_loose(&self, key: &Path, blob: &[u8]) -> ObjectStorageResult<(crate::packed::LooseEntry, Bytes)> {
+        let body = self.inner.open_sealed(key, blob).await?;
+        let Framed { count, path, data } = Self::unframe(&body)?;
+        if Path::new(&blind_object_key(&self.path_key, &path)) != key {
+            return Err(ObjectStorageError::BackendError(format!(
+                "object at {} carries a path that is not kept there",
+                key.display()
+            )));
+        }
+        let entry = crate::packed::LooseEntry { path, size: data.len() as u64, modified: None, count };
+        Ok((entry, Bytes::copy_from_slice(data)))
+    }
+
+    async fn list_within(
+        &self,
+        prefix: &Path,
+        most: Option<crate::packed::Within>,
+    ) -> ObjectStorageResult<Vec<crate::packed::LooseEntry>> {
+        self.list_named(prefix, most).await
     }
 
     async fn list_loose(&self) -> ObjectStorageResult<Vec<crate::packed::LooseEntry>> {
@@ -461,7 +500,7 @@ impl<S: ObjectStorage + SealedObjectAccess + 'static> crate::packed::LooseObject
         let mut out = Vec::with_capacity(leaves.len());
         for (key, meta) in leaves {
             let blob = self.inner.get(key.as_path()).await?;
-            let (path, data) = Self::unframe(&blob).map_err(|_| {
+            let Framed { count, path, data } = Self::unframe(&blob).map_err(|_| {
                 ObjectStorageError::BackendError(format!(
                     "object at {key} carries no path frame — an unmigrated (RFC-0044) \
                      object; run the blinding migration before packing"
@@ -471,6 +510,7 @@ impl<S: ObjectStorage + SealedObjectAccess + 'static> crate::packed::LooseObject
                 path,
                 size: data.len() as u64,
                 modified: meta.modified,
+                count,
             });
         }
         Ok(out)
@@ -746,7 +786,7 @@ mod tests {
         }
 
         let entry = |key: &str, is_dir: bool| ObjectMetadata { key: key.into(), is_dir, size: 0, modified: Some(7) };
-        let framed = BlindedObjectStorage::<MemoryObjectStorage>::frame("notes/a.md", b"one").unwrap();
+        let framed = BlindedObjectStorage::<MemoryObjectStorage>::frame(0, "notes/a.md", b"one").unwrap();
         let objects = MemoryObjectStorage::new();
         objects.put(Path::new("a/b"), &framed).await.unwrap();
         // Were either refused key asked for, it would be served.
@@ -771,7 +811,7 @@ mod tests {
         assert_eq!(loose, ["notes/a.md"]);
         let before = s.inner.asked.lock().unwrap().len();
         let none = crate::packed::Within { count: 0, bytes: 0 };
-        s.list_within(Path::new(""), none).await.expect_err("one object is more than none");
+        s.list_within(Path::new(""), Some(none)).await.expect_err("one object is more than none");
         let asked = s.inner.asked.lock().unwrap()[before..].to_vec();
         assert_eq!(asked, ["", "a"], "a refused listing opened an object");
         assert_eq!(s.migrate_from_plaintext().await.unwrap(), 1, "the canonical leaf migrates");
@@ -910,7 +950,7 @@ mod tests {
         // Write the blinded copy without removing the original.
         let blinded = store.blind(key);
         let framed =
-            BlindedObjectStorage::<MemoryObjectStorage>::frame("notes/a.md", b"one").unwrap();
+            BlindedObjectStorage::<MemoryObjectStorage>::frame(0, "notes/a.md", b"one").unwrap();
         store.inner.put(Path::new(&blinded), &framed).await.unwrap();
 
         assert_eq!(store.get(key).await.unwrap().as_ref(), b"one");

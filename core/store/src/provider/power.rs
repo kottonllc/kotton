@@ -27,10 +27,17 @@ pub enum Cut {
     /// Every name as it stood, and none of the bytes under one: a file never
     /// synced is torn.
     KeepsNames,
+    /// All but the deletes: every write and rename stands, and a name that was
+    /// deleted, and whose going was not synced, is back.
+    UndoesDeletes,
 }
 
 impl Cut {
-    pub const EACH: [Cut; 3] = [Cut::Drops, Cut::KeepsDeletes, Cut::KeepsNames];
+    pub const EACH: [Cut; 4] = [Cut::Drops, Cut::KeepsDeletes, Cut::KeepsNames, Cut::UndoesDeletes];
+
+    /// The cuts that keep every name a write made: all that can be asked where
+    /// no sync of a directory says when a name lasts.
+    pub const KEEPING_WRITES: [Cut; 2] = [Cut::KeepsNames, Cut::UndoesDeletes];
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -52,6 +59,9 @@ struct Disk {
     /// Every name as a reader finds it, and as a loss of power leaves it.
     now: BTreeMap<PathBuf, Named>,
     synced: BTreeMap<PathBuf, Named>,
+    /// Whether a sync of a directory does nothing, as on a filesystem that has
+    /// none.
+    no_directory_sync: bool,
     /// Each verb that changed something, or synced it, and the path it was on.
     done: Vec<(&'static str, PathBuf)>,
 }
@@ -68,6 +78,14 @@ impl PowerFs {
         disk.now.insert(root.to_path_buf(), Named::Dir);
         disk.synced = disk.now.clone();
         Self(Arc::new(Mutex::new(disk)))
+    }
+
+    /// [`Self::with_root`], where a directory has no sync: one is answered as
+    /// done and makes no name last.
+    pub fn with_no_directory_sync(root: &Path) -> Self {
+        let fs = Self::with_root(root);
+        fs.0.lock().unwrap().no_directory_sync = true;
+        fs
     }
 
     /// Another filesystem holding what this one does, synced and not.
@@ -102,6 +120,11 @@ impl PowerFs {
                 was.synced.iter().filter(|(p, _)| was.now.contains_key(*p)).map(|(p, n)| (p.clone(), *n)).collect()
             }
             Cut::KeepsNames => was.now.clone(),
+            Cut::UndoesDeletes => {
+                let mut names = was.synced.clone();
+                names.extend(was.now.iter().map(|(p, n)| (p.clone(), *n)));
+                names
+            }
         };
         // A name is found only through the directories above it. Sorted, so a
         // directory is decided before what is in it; the root has none above.
@@ -121,7 +144,13 @@ impl PowerFs {
                 File { now: left.clone(), synced: Some(left) }
             })
             .collect();
-        Self(Arc::new(Mutex::new(Disk { files, now: found.clone(), synced: found, done: Vec::new() })))
+        Self(Arc::new(Mutex::new(Disk {
+            files,
+            now: found.clone(),
+            synced: found,
+            no_directory_sync: was.no_directory_sync,
+            done: Vec::new(),
+        })))
     }
 
     fn change<T>(
@@ -283,6 +312,7 @@ impl Filesystem for PowerFs {
                     let file = &mut disk.files[at];
                     file.synced = Some(file.now.clone());
                 }
+                Named::Dir if disk.no_directory_sync => {}
                 Named::Dir => {
                     disk.synced.retain(|p, _| p.parent() != Some(path));
                     let held = disk.now.iter().filter(|(p, _)| p.parent() == Some(path));
@@ -292,5 +322,192 @@ impl Filesystem for PowerFs {
             }
             Ok(())
         })
+    }
+}
+
+/// What a store on a directory shelf reads after its power is cut.
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::provider::packed::PackedObjectStorage;
+    use kotton_crypto::{derive_pack_key, path_blind::derive_path_blind_key};
+    use crate::stopping::{Stop, StoppingFs};
+    use crate::{BlindedObjectStorage, EncryptedObjectStorage, LocalObjectStorage};
+    use kotton_sys::store::{ObjectStorage, ObjectStorageError, ObjectStorageResult, SealedObjectAccess};
+
+    type Store = PackedObjectStorage<BlindedObjectStorage<EncryptedObjectStorage<LocalObjectStorage>>>;
+
+    const CEK: [u8; 32] = [3; 32];
+
+    /// The store in the directory `shelf`, as a start opens it.
+    fn opened(fs: impl Filesystem + 'static) -> Store {
+        let shelf = EncryptedObjectStorage::new(LocalObjectStorage::new(PathBuf::from("shelf"), fs), CEK);
+        PackedObjectStorage::new(BlindedObjectStorage::new(shelf, derive_path_blind_key(&CEK)), derive_pack_key(&CEK))
+    }
+
+    async fn read(s: &Store, key: &str) -> Option<Vec<u8>> {
+        match s.get(Path::new(key)).await {
+            Ok(bytes) => Some(bytes.to_vec()),
+            Err(ObjectStorageError::NotFound(_)) => None,
+            Err(e) => panic!("{key}: {e}"),
+        }
+    }
+
+    async fn stream(s: &Store, key: &str, bytes: &[u8]) -> ObjectStorageResult<()> {
+        let mut sink = s.begin_stream(Path::new(key)).await?.expect("a pack store streams");
+        sink.push(bytes).await?;
+        sink.commit().await
+    }
+
+    /// **A loose original that comes back when power is lost is not read**,
+    /// where a directory has no sync and so nothing says when a delete lasts:
+    /// one a pass packed and a later one wrote over, one whose file was then
+    /// deleted, and one a streamed write replaced. Every read answers from the
+    /// index, and so it does after the next pass, which counts all three.
+    #[tokio::test]
+    async fn a_loose_original_that_comes_back_when_power_is_lost_is_not_read() {
+        let fs = PowerFs::with_no_directory_sync(Path::new("shelf"));
+        let s = opened(fs.clone());
+        for key in ["notes/rewritten.md", "notes/deleted.md", "notes/streamed.md"] {
+            s.put(Path::new(key), b"first").await.unwrap();
+        }
+        // Written long enough ago to have reached the disk, name and all.
+        let fs = fs.after_a_cut(Cut::KeepsNames);
+        let s = opened(fs.clone());
+        stream(&s, "notes/streamed.md", b"streamed").await.unwrap();
+        s.pack_loose().await.unwrap();
+        s.put(Path::new("notes/rewritten.md"), b"second").await.unwrap();
+        s.delete(Path::new("notes/deleted.md")).await.unwrap();
+        s.pack_loose().await.unwrap();
+
+        let left = opened(fs.after_a_cut(Cut::UndoesDeletes));
+        for when in ["at the start after", "after the next pass"] {
+            assert_eq!(read(&left, "notes/rewritten.md").await.as_deref(), Some(&b"second"[..]), "{when}");
+            assert_eq!(read(&left, "notes/deleted.md").await, None, "{when}");
+            assert_eq!(read(&left, "notes/streamed.md").await.as_deref(), Some(&b"streamed"[..]), "{when}");
+            assert_eq!(left.list(Path::new("")).await.unwrap().len(), 2, "{when}");
+            let pass = left.pack_loose().await.unwrap().unwrap();
+            assert_eq!((pass.files_packed, pass.loose_superseded), (0, 3), "the three are not all back, {when}");
+        }
+    }
+
+    /// What a test cuts the power in.
+    #[derive(Clone, Copy, Debug)]
+    enum Work {
+        Pass,
+        StreamOverALooseCopy,
+        StreamOverADelete,
+        /// A commit of neither: a file taken out of the index.
+        Commit,
+    }
+
+    impl Work {
+        const EACH: [Work; 4] = [Work::Pass, Work::StreamOverALooseCopy, Work::StreamOverADelete, Work::Commit];
+
+        async fn run(self, s: &Store) -> ObjectStorageResult<()> {
+            match self {
+                Work::Pass => s.pack_loose().await.map(drop),
+                Work::StreamOverALooseCopy => stream(s, "notes/loose.md", b"streamed").await,
+                Work::StreamOverADelete => stream(s, "notes/deleted.md", b"streamed").await,
+                Work::Commit => s.delete_kept(&[Path::new("notes/packed.md")]).await,
+            }
+        }
+
+        /// The path it changes, and what that reads once it is done.
+        fn changes(self) -> Option<(&'static str, Option<&'static [u8]>)> {
+            match self {
+                Work::Pass => None,
+                Work::StreamOverALooseCopy => Some(("notes/loose.md", Some(b"streamed"))),
+                Work::StreamOverADelete => Some(("notes/deleted.md", Some(b"streamed"))),
+                Work::Commit => Some(("notes/packed.md", None)),
+            }
+        }
+    }
+
+    /// **A pass, a streamed write or a commit cut off at any step reads every
+    /// write**, the saves of the floor among the steps, on a shelf that syncs
+    /// its directories and on one that has no such sync. What the work changes
+    /// reads as before it or after it, and as after it where it was answered;
+    /// everything else reads as it was written. So it does after the next
+    /// pass, and so does a write made between the two, after a second start.
+    #[tokio::test]
+    async fn a_pass_a_stream_or_a_commit_cut_off_at_any_step_reads_every_write() {
+        for (built, cuts) in [
+            (PowerFs::with_root(Path::new("shelf")), &Cut::EACH[..]),
+            (PowerFs::with_no_directory_sync(Path::new("shelf")), &Cut::KEEPING_WRITES[..]),
+        ] {
+            let s = opened(built.clone());
+            for key in ["notes/packed.md", "notes/rewritten.md", "notes/deleted.md"] {
+                s.put(Path::new(key), b"first").await.unwrap();
+            }
+            s.pack_loose().await.unwrap();
+            s.put(Path::new("notes/rewritten.md"), b"second").await.unwrap();
+            s.put(Path::new("notes/loose.md"), b"loose").await.unwrap();
+            s.delete(Path::new("notes/deleted.md")).await.unwrap();
+            // Long enough ago to have reached the disk, name and all.
+            let before = built.after_a_cut(Cut::KeepsNames);
+            let was: [(&str, Option<&[u8]>); 4] = [
+                ("notes/packed.md", Some(b"first")),
+                ("notes/rewritten.md", Some(b"second")),
+                ("notes/deleted.md", None),
+                ("notes/loose.md", Some(b"loose")),
+            ];
+
+            for work in Work::EACH {
+                let mut floor_saves = 0;
+                let mut opened_before: Vec<PowerFs> = Vec::new();
+                for steps in 0.. {
+                    let (fs, stop) = (before.copy(), Stop::default());
+                    let s = opened(StoppingFs { fs: fs.clone(), stop: stop.clone() });
+                    stop.after(steps);
+                    let ran = work.run(&s).await;
+                    let done = fs.take_done();
+                    floor_saves = done.iter().filter(|(verb, path)| *verb == "rename" && path.ends_with("_floor")).count();
+                    for cut in cuts {
+                        let at = format!("{work:?} cut after {steps} steps, {cut:?}, {done:?}");
+                        let disk = fs.after_a_cut(*cut);
+                        // Many cuts leave the same, and it is owed the same
+                        // until the work is answered.
+                        if ran.is_err() && opened_before.iter().any(|d| d.holds_what(&disk)) {
+                            continue;
+                        }
+                        opened_before.push(disk.copy());
+                        let left = opened(disk.clone());
+                        let mut owed = was;
+                        for (key, bytes) in &mut owed {
+                            let found = read(&left, key).await;
+                            match work.changes() {
+                                Some((changed, after)) if changed == *key && (ran.is_ok() || found.as_deref() != *bytes) => {
+                                    *bytes = after
+                                }
+                                _ => {}
+                            }
+                            assert_eq!(found.as_deref(), *bytes, "{at}: {key}");
+                        }
+                        left.put(Path::new("notes/after.md"), b"after").await.unwrap();
+                        left.pack_loose().await.unwrap_or_else(|e| panic!("{at}: the next pass: {e}"));
+                        left.put(Path::new("notes/after.md"), b"after the pass").await.unwrap();
+                        let again = opened(disk);
+                        for (key, bytes) in owed.into_iter().chain([("notes/after.md", Some(&b"after the pass"[..]))]) {
+                            for s in [&left, &again] {
+                                assert_eq!(read(s, key).await.as_deref(), bytes, "{at}, after the next pass: {key}");
+                            }
+                        }
+                    }
+                    if !stop.is_spent() {
+                        ran.unwrap();
+                        break;
+                    }
+                }
+                let saves = match work {
+                    // One before each superblock, and what the work itself
+                    // changes: the count and the floor, or a path's floor.
+                    Work::Pass => 3,
+                    Work::StreamOverALooseCopy | Work::StreamOverADelete => 2,
+                    Work::Commit => 1,
+                };
+                assert_eq!(floor_saves, saves, "{work:?} saved the floor {floor_saves} times");
+            }
+        }
     }
 }

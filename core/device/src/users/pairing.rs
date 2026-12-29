@@ -3323,8 +3323,8 @@ mod handed_drive_tests {
             .unwrap();
         let theirs = temp.path().join("users/alice");
         let marked = std::fs::read_to_string(theirs.join("config.toml")).unwrap();
-        assert!(marked.contains("layout = 2\n"), "the premise: {marked}");
-        std::fs::write(theirs.join("config.toml"), marked.replacen("layout = 2\n", "", 1)).unwrap();
+        assert!(marked.contains("layout = 3\n"), "the premise: {marked}");
+        std::fs::write(theirs.join("config.toml"), marked.replacen("layout = 3\n", "", 1)).unwrap();
         let held = || {
             let mut files = std::collections::BTreeMap::new();
             let mut walk = vec![theirs.clone(), temp.path().join("system")];

@@ -44,6 +44,7 @@ mod tests {
             "_superblock/00000000000000000007-00ff",
             crate::packed::TOMBSTONES_KEY,
             crate::packed::HELD_KEY,
+            crate::packed::FLOOR_KEY,
             // A key outside the blinded alphabet is not refused here (`kotton_sys::store::key`'s doc).
             "a/big.bin",
         ] {

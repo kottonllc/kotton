@@ -52,10 +52,11 @@ const HEADER_LEN: usize = WRAPPED_DEK_LEN + NONCE_LEN;
 /// may hold the VFS path `/notes/x`) derive identical AAD for the same object.
 /// `pub` so guest-side decryption can reconstruct it.
 ///
-/// Authenticates the *path*, not freshness: rollback to a stale version at the
-/// *same* path is not covered — that needs a version/epoch in the AAD plus a
-/// client freshness expectation, which the stateless `ObjectStorage` interface
-/// does not yet carry (tracked as an H5 follow-up).
+/// Authenticates the *path*; which of the versions sealed at one path is the
+/// newest is not this layer's to say. The layers above say it: a loose object
+/// carries, inside its seal, the count its store was at when it was written,
+/// and the pack layer reads it only while its own log has not replaced it
+/// (`crate::packed`, "What is loose is read through one gate").
 pub fn path_aad(key: &Path) -> Vec<u8> {
     let unix = key.to_string_lossy().replace('\\', "/");
     let mut parts: Vec<&str> = Vec::new();
@@ -293,6 +294,10 @@ impl<S: ObjectStorage + 'static> SealedObjectAccess for EncryptedObjectStorage<S
 
     async fn put_sealed(&self, key: &Path, blob: &[u8]) -> ObjectStorageResult<()> {
         self.inner.put(key, blob).await
+    }
+
+    async fn open_sealed(&self, key: &Path, blob: &[u8]) -> ObjectStorageResult<Bytes> {
+        open_envelope(&self.cek, &path_aad(key), blob).map(Bytes::from)
     }
 }
 

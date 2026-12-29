@@ -289,7 +289,8 @@ async fn sync_pushes_files_in_subdirectories() {
 /// Push twice: the second pass pushes every object the first did but the pack
 /// the remote now lists, which is immutable and is never pushed again. The file
 /// and the superblock are pushed again: a push does not compare content (it
-/// overwrites remote with local). The `skipped` count is 1, that pack.
+/// overwrites remote with local). The `skipped` count is 2, that
+/// pack and the floor record the device's store keeps to itself (`kotton_store::packed`).
 ///
 /// What is pushed is the file, the two folders and, from the first pass on, the history log
 /// segment carrying this device's whole-keeper claim (one index pack, one
@@ -342,7 +343,7 @@ async fn sync_mount_push_is_repeatable() {
         Pushed { index_packs: BTreeSet::new(), ..pushed(&r1) },
         "second sync re-pushes what the first did but the pack the remote lists, and no new segment"
     );
-    assert_eq!(r2.skipped, 1, "the pack the remote lists is skipped: {r2:?}");
+    assert_eq!(r2.skipped, 2, "the pack the remote lists, and the store's own floor record, are skipped: {r2:?}");
     assert_eq!(r2.pulled, 0, "push-only: no pulls");
 }
 

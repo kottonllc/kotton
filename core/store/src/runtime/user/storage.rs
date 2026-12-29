@@ -758,9 +758,10 @@ mod packing_tests {
             b"a small note"
         );
 
-        // What rests on disk — what a replica would hold — is only packs of
+        // What rests on disk is what a replica would hold — only packs of
         // their class's fixed size (`crate::packed::has_its_fixed_size`) and
-        // superblocks of one constant size.
+        // superblocks of one constant size — and this device's own floor
+        // record, which no pass carries.
         let files = walk_files(&temp.path().join("data"));
         assert!(!files.is_empty());
         let mut superblock_sizes = Vec::new();
@@ -773,7 +774,7 @@ mod packing_tests {
                 );
             } else if kind(path) == ObjectKind::Superblock {
                 superblock_sizes.push(*size);
-            } else {
+            } else if path != crate::packed::FLOOR_KEY {
                 panic!("unexpected file on disk after packing: {path}");
             }
         }
