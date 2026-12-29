@@ -57,8 +57,8 @@ use kotton::app::files::{
 /// `delete-now` name a deleted file by where it was, and the id is looked up; one that is not
 /// listed is asked for by the name itself. Several are named with a `|` between them, in one
 /// call. In `put-back` each may have another name after a `>`, and what it left is under `left`,
-/// by the names it was asked for.
-const ACTS: [&str; 6] = ["replace", "delete", "delete-dir", "deleted", "put-back", "delete-now"];
+/// by the names it was asked for. `rename` names what is there and, after a `>`, its new name.
+const ACTS: [&str; 7] = ["rename", "replace", "delete", "delete-dir", "deleted", "put-back", "delete-now"];
 
 /// What the probe was launched with, kept for as long as it runs. An app is told of no event on a
 /// surface it let go of.
@@ -131,6 +131,10 @@ fn act(directory: &Directory, act: &str, name: &str) -> String {
         "replace" => directory.replace_file(name, b"replaced"),
         "delete" => directory.delete_file(name),
         "delete-dir" => directory.delete_dir(name),
+        "rename" => match name.split_once('>') {
+            Some((name, other)) => directory.rename(name, other),
+            None => Err("two names".to_string()),
+        },
         "delete-now" => directory.delete_now(&ids_of(directory, name)),
         "put-back" => {
             let named = |ask: &str| match ask.split_once('>') {

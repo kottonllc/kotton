@@ -290,6 +290,7 @@ async fn an_app_built_before_a_files_call_was_added_loads() {
     let added = [
         "replace-file",
         "delete-dir",
+        "rename",
         "list-deleted",
         "put-back",
         "delete-now",
@@ -445,6 +446,26 @@ impl FilePort for Tree {
         if files.len() == before {
             return Err("not found".into());
         }
+        Ok(())
+    }
+    async fn rename(&self, drive: u32, path: String, name: String) -> Result<(), String> {
+        let from = self.at("rename", drive, &path);
+        let to = format!("{}/{name}", from.rsplit_once('/').unwrap().0);
+        if from.ends_with("/open.md") {
+            return Err(kotton_wire::runner::OPEN_ELSEWHERE.into());
+        }
+        if name == "long" {
+            return Err(kotton_wire::runner::PATHS_TOO_LONG.into());
+        }
+        let mut files = self.files.lock().unwrap();
+        let is_at = |file: &str, path: &str| file == path || file.starts_with(&format!("{path}/"));
+        for (path, there, why) in [(&from, true, "not found"), (&to, false, "already exists")] {
+            if files.keys().any(|file| is_at(file, path)) != there {
+                return Err(why.into());
+            }
+        }
+        let moved: Vec<_> = files.extract_if(.., |file, _| is_at(file, &from)).collect();
+        files.extend(moved.into_iter().map(|(file, bytes)| (format!("{to}{}", &file[from.len()..]), bytes)));
         Ok(())
     }
     async fn list_deleted(&self, drive: u32, after: Option<String>, limit: u32) -> Result<DeletedPage, String> {
@@ -648,13 +669,14 @@ async fn preopens_orders_drives_by_when_they_came() {
     tree.asked.lock().unwrap().clear();
     state.replace_file(lent(other), "a.md".into(), vec![]).await.unwrap();
     state.create_dir(lent(other), "trip".into()).await.unwrap();
+    state.rename(lent(other), "new.md".into(), "newer.md".into()).await.unwrap();
     state.delete_file(lent(other), "a.md".into()).await.unwrap();
     let _ = state.delete_dir(lent(other), "trip".into()).await;
     state.list_deleted(lent(other), None, 9).await.unwrap();
     state.put_back(lent(other), vec![]).await.unwrap();
     state.delete_now(lent(other), vec!["1".into()]).await.unwrap();
     let asked = [
-        "replace #8/a.md", "create-dir #8/trip", "delete #8/a.md", "delete-dir #8/trip", "list-deleted #8", "put-back #8", "delete-now #8 1",
+        "replace #8/a.md", "create-dir #8/trip", "rename #8/new.md", "delete #8/a.md", "delete-dir #8/trip", "list-deleted #8", "put-back #8", "delete-now #8 1",
     ];
     assert_eq!(*tree.asked.lock().unwrap(), asked);
     assert_eq!(tree.files.lock().unwrap()["/a.md"], b"first");
@@ -1205,6 +1227,7 @@ async fn a_name_resolves_beneath_its_handle_and_nowhere_else() {
             .await;
         let _ = state.delete_file(lent(&dir), name.into()).await;
         let _ = state.delete_dir(lent(&dir), name.into()).await;
+        let _ = state.rename(lent(&dir), name.into(), "other".into()).await;
 
         let at = format!("/notes/{beneath}");
         let expected = [
@@ -1215,6 +1238,7 @@ async fn a_name_resolves_beneath_its_handle_and_nowhere_else() {
             "replace",
             "delete",
             "delete-dir",
+            "rename",
         ]
         .map(|verb| format!("{verb} {at}"));
         assert_eq!(*tree.asked.lock().unwrap(), expected, "{name}");
@@ -1295,6 +1319,7 @@ async fn a_read_only_handle_asks_for_no_change() {
             .replace_file(lent(&dir), "ok.txt".into(), b"x".to_vec())
             .await,
         state.delete_dir(lent(&dir), "trip".into()).await,
+        state.rename(lent(&dir), "ok.txt".into(), "other.txt".into()).await,
     ];
     for refusal in refusals {
         assert!(refusal.unwrap_err().starts_with("permission denied"));
@@ -1354,6 +1379,8 @@ async fn a_handle_on_one_file_reaches_that_file_alone() {
             "{name}"
         );
         let why = state.delete_dir(lent(&dir), name.into()).await.unwrap_err();
+        assert!(why.starts_with("permission denied"), "{name}: {why}");
+        let why = state.rename(lent(&dir), name.into(), "other.md".into()).await.unwrap_err();
         assert!(why.starts_with("permission denied"), "{name}: {why}");
     }
     assert_eq!(
@@ -1453,6 +1480,7 @@ async fn a_files_call_over_a_cap_is_refused_by_name_and_not_asked() {
     named(state.delete_file(on(), long()).await.unwrap_err(), PATH_MAX);
     named(state.create_dir(on(), long()).await.unwrap_err(), PATH_MAX);
     named(state.delete_dir(on(), long()).await.unwrap_err(), PATH_MAX);
+    named(state.rename(on(), long(), ok()).await.unwrap_err(), PATH_MAX);
     let replaced = state.replace_file(on(), long(), vec![]).await;
     named(replaced.unwrap_err(), PATH_MAX);
     for (path, after) in [(long(), None), (String::new(), Some(long()))] {
@@ -1495,6 +1523,37 @@ async fn a_folder_is_deleted_and_the_root_of_a_handle_is_not() {
     assert_eq!(tree.paths(), [kept.0]);
     let again = state.delete_dir(lent(&dir), trip()).await;
     assert_eq!(again, Err("not found".into()));
+}
+
+/// **A file or a folder is renamed in the folder it is in**, and what a handle is on is not, by any of
+/// its spellings. A name that is not one name is refused here, and the answers the contract promises
+/// come as they are.
+#[tokio::test]
+async fn a_thing_is_renamed_in_its_folder_and_the_root_of_a_handle_is_not() {
+    let tree = Tree::holding(&[("/notes/trip/1.md", "a"), ("/notes/trip/day/2.md", "b"), ("/notes/open.md", "o")]);
+    let mut state = over(&tree, "", approved(both("/notes")));
+    let dir = the_one(&mut state).await;
+    tree.asked.lock().unwrap().clear();
+    let longest = "a".repeat(PATH_MAX - "trip/".len());
+    let over_long = format!("{longest}a");
+    let refused = [("", "x"), ("/", "x"), (".", "x"), ("..", "x"), ("trip/..", "x")];
+    let not_names = ["", ".", "..", "/", "a/b", "../secrets", "a\\b", &over_long].map(|name| ("trip/1.md", name));
+    for (path, name) in refused.into_iter().chain(not_names) {
+        let why = state.rename(lent(&dir), path.into(), name.into()).await.unwrap_err();
+        assert!(why.starts_with("permission denied: "), "{path} {name:.9}: {why}");
+        assert!(!why.contains("/notes"), "{why}");
+    }
+    assert!(tree.asked.lock().unwrap().is_empty(), "the daemon was asked");
+
+    let mut rename = async |path: &str, name: &str| state.rename(lent(&dir), path.into(), name.into()).await;
+    rename("trip/1.md", &longest).await.unwrap();
+    rename(&format!("trip/{longest}"), "one.md").await.unwrap();
+    rename("trip", "tour").await.unwrap();
+    assert_eq!(tree.paths(), ["/notes/open.md", "/notes/tour/day/2.md", "/notes/tour/one.md"]);
+    assert_eq!(rename("trip", "tour").await, Err("not found".into()));
+    assert_eq!(rename("tour", "open.md").await, Err("already exists".into()));
+    assert!(rename("open.md", "shut.md").await.unwrap_err().starts_with("permission denied: "));
+    assert_eq!(rename("tour", "long").await, Err(kotton_wire::runner::PATHS_TOO_LONG.into()));
 }
 
 fn back(id: &str, other_name: Option<&str>) -> PutBackAsk {

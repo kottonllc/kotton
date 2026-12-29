@@ -39,6 +39,14 @@
 //! that names the delete it undoes; a delete for good is a delete that names
 //! the delete whose file it lets go. [`heads_by_id`] settles a path where any
 //! entry names a delete; the rest of this settles every other.
+//!
+//! A file **renamed** is a write at the path it has and a delete at the one it
+//! had, each naming the other's path, and is read as one only as that pair
+//! ([`Segment::renames_in_pairs`]). Both settle as any write and any delete
+//! do, so a write made at the old path without seeing the rename stands there
+//! beside the file at its new one. Only what follows from a delete differs: a
+//! rename's is never among those a person can undo ([`ReplayState::deleted`]),
+//! and what the file kept is at the path it went to ([`ReplayState::went_to`]).
 
 use crate::history::{delete_id, is_delete_id, Entry, Segment, SegmentName};
 use std::collections::{BTreeMap, BTreeSet};
@@ -60,6 +68,8 @@ pub struct Version {
     /// The version this writer held when it wrote — `None` means it believed
     /// the path did not exist.
     pub parent: Option<String>,
+    /// Where the file went, when this version is the delete of a rename.
+    pub renamed_to: Option<String>,
 }
 
 impl Version {
@@ -256,7 +266,7 @@ fn still_deleted(versions: &[Recorded<'_>], made_out_of: &[Option<usize>], heads
     let mut out = Vec::new();
     for (i, d) in versions.iter().enumerate() {
         let delete = &d.version;
-        let Some(content) = delete.parent.as_deref().filter(|_| delete.is_delete() && !delete.is_for_good()) else {
+        let Some(content) = delete.parent.as_deref().filter(|_| delete.is_delete() && !delete.is_for_good() && delete.renamed_to.is_none()) else {
             continue;
         };
         // Let go for good, put back, or written again after it with the same
@@ -383,6 +393,23 @@ impl ReplayState {
             .map(|(p, v)| (p.as_str(), v))
     }
 
+    /// Where the file that was at `path` is, if it was renamed and is a file
+    /// there still, through however many names. `None` where a file is at
+    /// `path`, and where the file was deleted, before a rename or after one.
+    pub fn went_to(&self, path: &str) -> Option<&str> {
+        let mut been = BTreeSet::new();
+        let (mut at, _) = self.current.get_key_value(path)?;
+        while self.current.get(at)?.is_delete() {
+            if !been.insert(at) {
+                return None;
+            }
+            // Deleted and renamed apart, it was renamed too.
+            let heads = self.current.get(at).into_iter().chain(self.conflicts.get(at).into_iter().flatten());
+            at = heads.filter_map(|v| v.renamed_to.as_ref()).next()?;
+        }
+        (at != path).then_some(at.as_str())
+    }
+
     /// Whether any path ended with a retained losing version.
     pub fn has_conflicts(&self) -> bool {
         !self.conflicts.is_empty()
@@ -419,7 +446,7 @@ pub fn replay(segments: &[(SegmentName, Segment)]) -> ReplayState {
     let mut by_path: BTreeMap<String, Vec<Recorded<'_>>> = BTreeMap::new();
     for (_, seg) in segments {
         for (place, entry) in seg.entries.iter().enumerate() {
-            let (path, digest, size, parent, at) = match entry {
+            let (path, digest, size, parent, at, renamed_to) = match entry {
                 Entry::ObjectWrite {
                     path,
                     digest,
@@ -427,8 +454,8 @@ pub fn replay(segments: &[(SegmentName, Segment)]) -> ReplayState {
                     parent,
                     at,
                     ..
-                } => (path, Some(digest.clone()), *size, parent, *at),
-                Entry::ObjectDelete { path, parent, at } => (path, None, 0, parent, *at),
+                } => (path, Some(digest.clone()), *size, parent, *at, None),
+                Entry::ObjectDelete { path, parent, at, renamed_to } => (path, None, 0, parent, *at, renamed_to.clone()),
                 Entry::Record { payload, .. } => {
                     state.records.push(payload.clone());
                     continue;
@@ -442,6 +469,7 @@ pub fn replay(segments: &[(SegmentName, Segment)]) -> ReplayState {
                     writer: seg.writer.clone(),
                     at,
                     parent: parent.clone(),
+                    renamed_to,
                 },
                 segment: seg,
                 place,
@@ -513,6 +541,7 @@ mod tests {
             parent: parent.map(Into::into),
             at,
             written_from: parent.map(Into::into),
+            renamed_from: None,
         }
     }
 
@@ -521,6 +550,7 @@ mod tests {
             path: path.into(),
             parent: parent.map(Into::into),
             at,
+            renamed_to: None,
         }
     }
 

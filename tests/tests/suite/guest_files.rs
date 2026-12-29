@@ -238,6 +238,38 @@ async fn an_app_given_the_whole_tree_puts_back_what_it_deleted() {
     env.client.read_file(USER, &format!("/{secret}")).await.expect_err("a file let go of was read");
 }
 
+/// **An app granted a folder renames a file and a folder in it**, through the real runner. The person
+/// reads each at its new name and nothing at the old one, and the folder that was granted, a name that
+/// is taken and one that climbs are refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_app_renames_what_is_in_the_folder_it_was_granted() {
+    let (mut env, app_id) = a_person_whose_probe_asks(|manifest| {
+        format!("{manifest}\"files.write\" = [\"/{GRANTED}\"]\n")
+    })
+    .await;
+    let (folder, file) = NESTED.split_once('/').expect("it is in a folder");
+    let asks = [
+        (format!("{folder}>last year"), None),
+        (format!("last year/{file}>kept.txt"), None),
+        (format!("{NOTE}>last year"), Some("already exists")),
+        (format!("{folder}>again"), Some("not found")),
+        (format!("{NOTE}>../{NOTE}"), Some("permission denied: ")),
+        (">Other".to_string(), Some("permission denied: ")),
+    ];
+    let acts: Vec<_> = asks.iter().map(|(names, _)| ("rename", names.as_str())).collect();
+    let did = asked_to_do(&mut env, &app_id, &acts).await;
+    for (answer, (names, refused)) in did.iter().zip(&asks) {
+        match (answer.get("error").and_then(Value::as_str), refused) {
+            (None, None) => {}
+            (Some(error), Some(words)) if error.starts_with(words) => {}
+            _ => panic!("{names}: {answer}"),
+        }
+    }
+    assert_eq!(env.client.read_file(USER, &format!("/{GRANTED}/last year/kept.txt")).await.expect("at its new name"), NESTED_BYTES);
+    assert_eq!(env.client.read_file(USER, &format!("/{GRANTED}/{NOTE}")).await.expect("where it was"), note_bytes());
+    env.client.read_file(USER, &format!("/{GRANTED}/{NESTED}")).await.expect_err("nothing is at the old name");
+}
+
 /// **An app granted a folder is told nothing of what was deleted**, a file it deleted from that
 /// folder itself among it: the three calls answer the same refusal before the delete and after.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

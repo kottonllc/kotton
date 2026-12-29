@@ -977,6 +977,28 @@ pub trait SealedObjectAccess: ObjectStorage {
         Ok(back.iter().map(|b| b.id.clone()).collect())
     }
 
+    /// Give the file or folder at `from` the name it has at `to`, in the same
+    /// folder, in one step. A file goes with its content, which is not written
+    /// again, its content id, its kept versions, its switch and the versions it
+    /// retained; a folder with everything in it. Nothing is left at `from`, in
+    /// [`deleted`](Self::deleted) least of all, and a file deleted from there
+    /// before stays where it was deleted from. No other device's list of
+    /// deleted files gains it either.
+    ///
+    /// `NotFound` where nothing is at `from`, and `AlreadyExists` where a file
+    /// or a folder is at `to`, a write not packed yet, or a delete not
+    /// finished. `OverTheLimit` where a path, `to` or one beneath it, would be
+    /// over `longest` bytes. Each way nothing is renamed.
+    ///
+    /// The default refuses: such a store has no step that does both.
+    async fn rename(&self, from: &Path, to: &Path, longest: usize) -> ObjectStorageResult<()> {
+        let _ = (to, longest);
+        Err(ObjectStorageError::BackendError(format!(
+            "{} is in a store that renames nothing",
+            from.to_string_lossy()
+        )))
+    }
+
     /// Let go of deleted files now, by id, on this device and on each other at
     /// its next reconcile: none can be put back. An id no longer kept is
     /// passed over. Their bytes are owed removal, which

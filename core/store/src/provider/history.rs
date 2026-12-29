@@ -80,6 +80,7 @@ use chacha20poly1305::{
 use kotton_sys::store::{ObjectStorageError, ObjectStorageResult};
 use rand::RngCore as _;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 use std::fmt;
 
 /// ChaCha20-Poly1305 nonce length.
@@ -191,6 +192,19 @@ pub enum Entry {
         /// existed reads as it always did.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         written_from: Option<String>,
+        /// The path this file had, where this write is a file **renamed**: the
+        /// name it arrived at. The content is the file's own, and the segment
+        /// holds beside it the [`ObjectDelete`](Self::ObjectDelete) at the path
+        /// it left, whose `renamed_to` names this one. A version the file
+        /// retained has a pair of its own.
+        ///
+        /// The two are read as a rename only as that pair
+        /// ([`Segment::renames_in_pairs`]). Absent when `None`, as
+        /// `written_from` is. A build that does not
+        /// know the two fields reads a write and a delete: the content is at
+        /// the new path, and at the old one is a deleted file it keeps.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        renamed_from: Option<String>,
     },
     /// A file was deleted. A delete is an entry, not an absence — which is the
     /// whole reason deletes can propagate and stop resurrecting.
@@ -202,6 +216,15 @@ pub enum Entry {
         parent: Option<String>,
         /// Wall-clock seconds.
         at: u64,
+        /// The path the file is at since, where it was **renamed** and not
+        /// deleted: nothing at this path is kept as deleted, and what a device
+        /// keeps of the file beside the log goes to that path
+        /// ([`ObjectWrite::renamed_from`](Self::ObjectWrite::renamed_from)).
+        /// Read as that only beside the write that arrived, in one segment
+        /// ([`Segment::renames_in_pairs`]). Not part of the delete's id.
+        /// Absent when `None`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        renamed_to: Option<String>,
     },
     /// An opaque record-layer changeset row.
     Record {
@@ -316,6 +339,47 @@ impl Segment {
         }
     }
 
+    /// This segment with the two fields that tell a rename read only as a
+    /// pair: a delete that names the path the file went to, and beside it the
+    /// write there, of the contents deleted, that names the path it came from.
+    /// The two are made in one commit and lie in one segment. Without the
+    /// other, the delete is a delete and the write is a write.
+    ///
+    /// Every segment read from the store is read so, and one that carries
+    /// entries of others is written so.
+    pub(crate) fn renames_in_pairs(mut self) -> Self {
+        // From, to, and the contents.
+        type Told = BTreeSet<(String, String, String)>;
+        let (mut left, mut arrived) = (Told::new(), Told::new());
+        for entry in &self.entries {
+            match entry {
+                Entry::ObjectDelete { path, parent: Some(content), renamed_to: Some(to), .. } => {
+                    left.insert((path.clone(), to.clone(), content.clone()));
+                }
+                Entry::ObjectWrite { path, digest, renamed_from: Some(from), .. } => {
+                    arrived.insert((from.clone(), path.clone(), digest.clone()));
+                }
+                _ => {}
+            }
+        }
+        let paired = |from: &str, to: &str, content: &str| {
+            let told = (from.to_owned(), to.to_owned(), content.to_owned());
+            left.contains(&told) && arrived.contains(&told)
+        };
+        for entry in &mut self.entries {
+            match entry {
+                Entry::ObjectDelete { path, parent, renamed_to, .. } => {
+                    renamed_to.take_if(|to| !parent.as_ref().is_some_and(|content| paired(path, to, content)));
+                }
+                Entry::ObjectWrite { path, digest, renamed_from, .. } => {
+                    renamed_from.take_if(|from| !paired(from, path, digest));
+                }
+                Entry::Record { .. } => {}
+            }
+        }
+        self
+    }
+
     /// The body this build serializes this segment to.
     fn body(&self) -> ObjectStorageResult<Vec<u8>> {
         serde_json::to_vec(self)
@@ -373,8 +437,8 @@ impl Segment {
 pub struct OpenedSegment {
     /// The segment's name, over the body that was opened.
     pub name: SegmentName,
-    /// What this build reads of it. A field it does not know is not here, and
-    /// is still in the body.
+    /// What this build reads of it ([`Segment::renames_in_pairs`]). A field it
+    /// does not know is not here, and is still in the body.
     pub segment: Segment,
     body: Vec<u8>,
 }
@@ -453,7 +517,7 @@ fn parse_body(body: &[u8]) -> ObjectStorageResult<Segment> {
             segment.version
         )));
     }
-    Ok(segment)
+    Ok(segment.renames_in_pairs())
 }
 
 #[cfg(test)]
@@ -475,11 +539,13 @@ mod tests {
                 parent: None,
                 at: 1_700_000_000,
                 written_from: None,
+                renamed_from: None,
             },
             Entry::ObjectDelete {
                 path: "old/gone.txt".into(),
                 parent: Some("cafe".into()),
                 at: 1_700_000_001,
+                renamed_to: None,
             },
             Entry::Record {
                 payload: b"opaque row".to_vec(),
@@ -566,6 +632,7 @@ mod tests {
             parent: Some("deadbeef".into()),
             at: 1_700_000_003,
             written_from: Some("deadbeef".into()),
+            renamed_from: None,
         });
         let mut snapshot = Segment::new("did:kel:zAlice", 9);
         snapshot.snapshot = true;
@@ -577,6 +644,7 @@ mod tests {
             parent: None,
             at: 1_700_000_003,
             written_from: None,
+            renamed_from: None,
         }];
 
         for (segment, body, name) in [

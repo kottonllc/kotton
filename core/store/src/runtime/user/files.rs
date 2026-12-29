@@ -540,6 +540,55 @@ impl<'a> PersonTree<'a> {
             .map_err(|e| anyhow!("Failed to make folder '{path}': {e}"))
     }
 
+    /// Call the file or folder at `path` `name`, in the folder it is in: a
+    /// folder with everything in it, its empty folders too, in one step. A file
+    /// goes with its kept versions, its switch and the versions it retained,
+    /// and none of it is written again. What it had been called is not among
+    /// the [`Self::deleted_files`], and a file deleted from there before is
+    /// still among them, at the path it was deleted from.
+    ///
+    /// `not found`, in those words, where nothing is, and for the root;
+    /// `already exists` where a file or a folder has the name, and nothing is
+    /// renamed. Refused on a paired device's mount, whose wire has no verb for
+    /// it, for a `name` that is not one name, and, as
+    /// [`PATHS_TOO_LONG`](kotton_wire::runner::PATHS_TOO_LONG), where a path,
+    /// the thing's own or one beneath it, would be over `longest` bytes in the
+    /// tree, its leading `/` among them.
+    pub async fn rename(&self, path: &str, name: &str, longest: usize) -> Result<()> {
+        use kotton_sys::store::ObjectStorageError::{AlreadyExists, NotFound, OverTheLimit};
+        let door = self.door(path);
+        if door.addressing() == crate::runtime::router::Addressing::Names {
+            return Err(anyhow!("'{path}' is on a paired device's mount, which cannot rename a file or a folder yet"));
+        }
+        if !kotton_schemas::is_one_name(name) {
+            return Err(anyhow!("'{name}' is not one name in a folder"));
+        }
+        let Some(local) = self.keeping(&door) else {
+            return Err(anyhow!("'{path}' is not on this device's own store, and a file or a folder is renamed only there"));
+        };
+        if kotton_schemas::to_object_key(path).is_empty() {
+            return Err(anyhow!("not found"));
+        }
+        let from = person_key(path);
+        let beside = |path: &str| match path.rsplit_once('/') {
+            Some((folder, _)) => format!("{folder}/{name}"),
+            None => name.to_owned(),
+        };
+        // Another mount is at that name, and would stand in front of what was renamed.
+        if self.keeping(&self.door(&beside(&kotton_schemas::to_object_key(path)))).is_none() {
+            return Err(anyhow!("already exists"));
+        }
+        let to = beside(&from);
+        // The key of a path is the path beneath the tree's root.
+        let longest = longest.saturating_add(PERSON_TREE_ROOT.len());
+        match local.rename(std::path::Path::new(&from), std::path::Path::new(&to), longest).await {
+            Err(NotFound(_)) => Err(anyhow!("not found")),
+            Err(AlreadyExists(_)) => Err(anyhow!("already exists")),
+            Err(OverTheLimit(_)) => Err(anyhow!(kotton_wire::runner::PATHS_TOO_LONG)),
+            renamed => renamed.with_context(|| format!("Failed to rename '{path}'")),
+        }
+    }
+
     /// The conflicts retained in this person's tree, each by
     /// its path in the tree (without the leading `/`, as the store's own
     /// listing spells it) and the versions kept for it.
@@ -738,6 +787,11 @@ impl UserStore {
     /// [`PersonTree::create_dir`], of the tree in `data`.
     pub async fn create_dir(&self, path: &str) -> Result<()> {
         self.tree_in_data().create_dir(path).await
+    }
+
+    /// [`PersonTree::rename`], of the tree in `data`.
+    pub async fn rename(&self, path: &str, name: &str, longest: usize) -> Result<()> {
+        self.tree_in_data().rename(path, name, longest).await
     }
 
     /// [`PersonTree::file_conflicts`], of the tree in `data`.
@@ -1962,6 +2016,89 @@ mod tests {
         assert_eq!(to_object_key("/notes/../../etc/identity"), "etc/identity");
         assert_eq!(to_object_key("/a/./b/../c"), "a/c");
         assert_eq!(to_object_key("/"), "");
+    }
+
+    /// A person's file or folder is renamed by their own paths, in the folder it
+    /// is in, and nothing of it is among what was deleted. What has no place to
+    /// go, or is not there, stays as it was.
+    #[tokio::test]
+    async fn a_person_renames_a_file_and_a_folder() {
+        use super::PathKind;
+        let temp = tempfile::tempdir().unwrap();
+        let store = UserStore::create(
+            "alice",
+            "did:key:z6Mk...",
+            temp.path().to_path_buf(),
+            unlocked_keys(),
+            &crate::LocalShelves(kotton_fs::OsFilesystem),
+        )
+        .unwrap();
+        store.create_dir("/trip/empty").await.unwrap();
+        for path in ["/trip/a.md", "/trip/deep/b.md", "/trip.md"] {
+            store.write_file(path, path.as_bytes()).await.unwrap();
+        }
+        store.rename("/trip/deep/../a.md", "z.md", 4096).await.unwrap();
+        store.rename("/trip", "tour", 4096).await.unwrap();
+        store.rename("/trip.md", "about.md", 4096).await.unwrap();
+        for (path, bytes) in [("/tour/z.md", "/trip/a.md"), ("/tour/deep/b.md", "/trip/deep/b.md"), ("/about.md", "/trip.md")] {
+            assert_eq!(store.read_file(path).await.unwrap(), bytes.as_bytes(), "{path}");
+        }
+        assert_eq!(store.path_kind("/tour/empty").await.unwrap(), Some(PathKind::Dir));
+        for gone in ["/trip", "/trip.md", "/tour/a.md"] {
+            assert_eq!(store.path_kind(gone).await.unwrap(), None, "{gone}");
+        }
+        assert!(store.deleted_files().await.unwrap().is_empty());
+
+        for (path, name, why) in [
+            ("/", "x", "not found"),
+            ("/none", "x", "not found"),
+            ("/none", "tour", "not found"),
+            ("/tour", "about.md", "already exists"),
+            ("/about.md", "tour", "already exists"),
+            ("/tour/z.md", "deep", "already exists"),
+        ] {
+            assert_eq!(store.rename(path, name, 4096).await.unwrap_err().to_string(), why, "{path} {name}");
+        }
+        for name in ["", ".", "..", "a/b", "a\\b"] {
+            store.rename("/about.md", name, 4096).await.expect_err(name);
+        }
+        assert_eq!(store.read_file("/about.md").await.unwrap(), b"/trip.md");
+
+        // The longest path there would be, and a byte less.
+        let longest = "/voyage/deep/b.md".len();
+        let refused = store.rename("/tour", "voyage", longest - 1).await.unwrap_err().to_string();
+        assert_eq!(refused, kotton_wire::runner::PATHS_TOO_LONG);
+        assert_eq!(store.path_kind("/voyage").await.unwrap(), None);
+        store.rename("/tour", "voyage", longest).await.unwrap();
+        assert_eq!(store.read_file("/voyage/deep/b.md").await.unwrap(), b"/trip/deep/b.md");
+    }
+
+    /// **On a paired device's mount a rename is refused in words**, as making a
+    /// folder there is, and nothing is renamed to where a mount is.
+    #[tokio::test]
+    async fn a_paired_devices_mount_renames_nothing() {
+        use crate::runtime::router::{Addressing, UserStorageRouter};
+        let temp = tempfile::tempdir().unwrap();
+        let store = UserStore::create(
+            "alice",
+            "did:key:z6Mk...",
+            temp.path().to_path_buf(),
+            unlocked_keys(),
+            &crate::LocalShelves(kotton_fs::OsFilesystem),
+        )
+        .unwrap();
+        store.write_file("/trip/a.md", b"a").await.unwrap();
+        let mut router = UserStorageRouter::new(store.get_remote("local").unwrap());
+        let peer = crate::MemoryObjectStorage::new();
+        router.add_mount_addressed("/laptop", std::sync::Arc::new(peer), Addressing::Names);
+        *store.mount_router.write().unwrap() = Some(std::sync::Arc::new(router));
+
+        for refused in [store.rename("/laptop/a.md", "b.md", 4096).await, store.create_dir("/laptop/trip").await] {
+            let why = refused.unwrap_err().to_string();
+            assert!(why.contains("is on a paired device's mount"), "{why}");
+        }
+        assert_eq!(store.rename("/trip", "laptop", 4096).await.unwrap_err().to_string(), "already exists");
+        assert_eq!(store.read_file("/trip/a.md").await.unwrap(), b"a");
     }
 
     /// A person's delete is kept and put back by their own paths: a file, a

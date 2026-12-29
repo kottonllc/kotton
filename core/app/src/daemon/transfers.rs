@@ -1055,6 +1055,14 @@ mod tests {
             let beneath = format!("{path}/");
             self.lets_go(|one| one == path || one.starts_with(&beneath))
         }
+        async fn rename(&self, path: &str, name: &str, _: usize) -> Result<(), String> {
+            let to = format!("{}/{name}", path.rsplit_once('/').expect("it is absolute").0);
+            let beneath = format!("{path}/");
+            let mut files = self.files.lock().unwrap();
+            let renamed: Vec<_> = files.extract_if(|one, _| one == path || one.starts_with(&beneath)).collect();
+            files.extend(renamed.into_iter().map(|(one, bytes)| (format!("{to}{}", &one[path.len()..]), bytes)));
+            Ok(())
+        }
         async fn create_dir(&self, path: &str) -> Result<(), String> {
             if self.kind(path).await?.is_some() {
                 return Err("already exists".into());

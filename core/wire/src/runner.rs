@@ -389,6 +389,13 @@ pub enum RunnerFileVerb {
     /// `already exists` when anything is at the path. Write authority, as
     /// `Write` and `Delete` are.
     CreateDir { path: String },
+    /// Call the file or folder at `path` `name`, in the folder it is in, in one
+    /// step, a folder with everything in it. `not found` where nothing is, and
+    /// `already exists` where a file or a folder has the name. Write authority
+    /// on `path`, and the daemon refuses what is itself what was granted, a
+    /// name that is not one name, as [`PATHS_TOO_LONG`] one that makes a path
+    /// too long, and, as [`OPEN_ELSEWHERE`], what is open outside.
+    Rename { path: String, name: String },
     /// At most `limit` immediate children of a directory, in the order of the
     /// bytes of their names: those after the name `after`, or from the first.
     /// The daemon holds a cap on `limit` of its own and refuses more.
@@ -610,6 +617,14 @@ impl RunnerOutsideFile {
 /// The most files an app may have open outside at once, one the person is being asked about among
 /// them. Each is a copy in the clear and a program's window: a person works in a few.
 pub const OUTSIDE_OPEN_MAX: usize = 8;
+
+/// What a rename is answered that would make a path longer than one may be, the thing's own or one of
+/// what is in it.
+pub const PATHS_TOO_LONG: &str = "permission denied: a path here would be longer than one may be";
+
+/// What a rename of a file that is open outside is answered, through whichever app, and of a folder
+/// holding one: what is saved there comes back to the name it was opened by.
+pub const OPEN_ELSEWHERE: &str = "permission denied: this is open in another program, or holds a file that is";
 
 /// The most files an app is told of as asked for outside. The first asked for of those that are over
 /// is let go for one more, so that an app that goes on asking is held to a bound.
