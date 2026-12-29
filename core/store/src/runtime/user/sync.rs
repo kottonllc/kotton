@@ -19,7 +19,9 @@
 //! mounts — a delete is a segment rather than an absence, so it propagates
 //! instead of resurrecting, and a concurrent overwrite keeps its loser in
 //! history rather than being clobbered. The timestamp path still governs loose
-//! (not-yet-packed) objects and stores with no log (a blind storage node).
+//! (not-yet-packed) objects, which cross only between this device and a
+//! directory in the person's own key domain ([`Outbound`]), and stores with no
+//! log (a blind storage node).
 //!
 //! # Sync moves sealed bytes
 //!
@@ -46,7 +48,7 @@ pub use kotton_wire::remote::SyncResult;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
-/// What a pass may send to the remote.
+/// What a pass may carry, either way.
 ///
 /// Decided by whoever knows who is on the other end — the sync domain reads the
 /// peer's posture (`kotton_sync::engine::sync_mount_with_records`) — and held
@@ -63,6 +65,11 @@ pub enum Outbound {
     /// skipped, until a packing pass puts it in a pack. A write that lands after
     /// the pre-push pack — ordinary file writes take no mount lock — is withheld
     /// here rather than crossing loose.
+    ///
+    /// Nothing else is taken from such a remote either. What is loose, the set
+    /// of pending deletes and every other device-local name are this device's
+    /// own working state, written by its own writes: one that a drive lists is
+    /// counted as skipped and is not asked for.
     PacksOnly,
 }
 
@@ -138,8 +145,8 @@ impl UserStore {
     /// * `remote_name`  – named remote to sync against.
     /// * `direction`    – `None` = bidirectional last-write-wins;
     ///   `Some(Push)` = local → remote only; `Some(Pull)` = remote → local only.
-    /// * `outbound`     – what may be pushed at all ([`Outbound`]); an object
-    ///   it does not admit is skipped, never sent.
+    /// * `outbound`     – what may cross at all ([`Outbound`]); an object it
+    ///   does not admit is skipped, never sent and never asked for.
     pub async fn sync_mount(
         &self,
         local_mount: &str,
@@ -250,9 +257,10 @@ impl UserStore {
                     _ => false,
                 },
             };
+            // Only what the scope admits is taken, as only that is sent.
             // A content pack is kept by what the reconciled index says this
             // device keeps whole, which is the second step's to decide.
-            let pull = pull && !pack_on_both && !(keep.is_some() && crate::packed::is_content_pack(key.as_str()));
+            let pull = pull && outbound.admits(key) && !pack_on_both && !(keep.is_some() && crate::packed::is_content_pack(key.as_str()));
 
             if push {
                 let bytes = transfer_sealed(local.as_ref(), remote.as_ref(), key).await?;
@@ -677,6 +685,182 @@ mod keep_tests {
             assert!(a.read_sealed("local", key).await.is_err(), "read_sealed admitted {key:?}");
         }
         assert!(!home.join("x").exists(), "write_sealed wrote `../x` beside the mount");
+    }
+
+    /// A drive that keeps what each pass asked it for.
+    struct Asked {
+        drive: Arc<dyn SyncableStore>,
+        keys: std::sync::Mutex<BTreeSet<String>>,
+    }
+
+    #[async_trait::async_trait]
+    impl kotton_sys::store::ObjectStorage for Asked {
+        async fn get(&self, key: &Path) -> ObjectStorageResult<bytes::Bytes> {
+            self.keys.lock().unwrap().insert(key.to_string_lossy().into_owned());
+            self.drive.get(key).await
+        }
+        async fn put(&self, key: &Path, data: &[u8]) -> ObjectStorageResult<()> {
+            self.drive.put(key, data).await
+        }
+        async fn delete(&self, key: &Path) -> ObjectStorageResult<()> {
+            self.drive.delete(key).await
+        }
+        async fn list(&self, prefix: &Path) -> ObjectStorageResult<Vec<ObjectMetadata>> {
+            self.drive.list(prefix).await
+        }
+        async fn metadata(&self, key: &Path) -> ObjectStorageResult<ObjectMetadata> {
+            self.drive.metadata(key).await
+        }
+        fn backend_name(&self) -> &str {
+            self.drive.backend_name()
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl kotton_sys::store::SealedObjectAccess for Asked {
+        async fn get_sealed(&self, key: &Path) -> ObjectStorageResult<bytes::Bytes> {
+            self.keys.lock().unwrap().insert(key.to_string_lossy().into_owned());
+            self.drive.get_sealed(key).await
+        }
+        async fn put_sealed(&self, key: &Path, blob: &[u8]) -> ObjectStorageResult<()> {
+            self.drive.put_sealed(key, blob).await
+        }
+        async fn list_sealed(&self, prefix: &Path) -> ObjectStorageResult<Vec<ObjectMetadata>> {
+            self.drive.list_sealed(prefix).await
+        }
+    }
+
+    /// Two devices of alice's, and a drive that can be made to list what A
+    /// alone holds.
+    struct Listing {
+        a: UserStore,
+        b: UserStore,
+        drive: Arc<Asked>,
+        _dirs: [tempfile::TempDir; 3],
+    }
+
+    impl Listing {
+        async fn new() -> Self {
+            let dirs = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
+            let (a, b) = (device(&dirs[0], "did:key:zA"), device(&dirs[1], "did:key:zB"));
+            let drive = Arc::new(Asked { drive: drive(&dirs[2]), keys: Default::default() });
+            let shared: Arc<dyn SyncableStore> = drive.clone();
+            reach(&a, &shared, &dirs[2]);
+            reach(&b, &shared, &dirs[2]);
+            Self { a, b, drive, _dirs: dirs }
+        }
+
+        /// The keys on A's shelf that are neither a pack nor a superblock, put
+        /// on the drive as they rest.
+        async fn lists_what_a_holds(&self) -> BTreeSet<String> {
+            let shelf = self.a.get_remote("local").unwrap();
+            let (held, _) = list_sealed_recursive(shelf.as_ref(), "A").await.unwrap();
+            let mut listed = BTreeSet::new();
+            for key in held.into_keys().filter(|key| !Outbound::PacksOnly.admits(key)) {
+                let blob = shelf.get_sealed(key.as_path()).await.unwrap();
+                self.drive.drive.put_sealed(key.as_path(), &blob).await.unwrap();
+                listed.insert(key.to_string());
+            }
+            listed
+        }
+
+        /// B's passes with the drive, told nothing, told to pull and keeping
+        /// by its pins, each of which takes and asks for nothing of `listed`.
+        async fn takes_none_of(&self, listed: &BTreeSet<String>) {
+            assert!(!listed.is_empty(), "the premise: the drive lists something loose");
+            let shelf = self.b.get_remote("local").unwrap();
+            let own = || async {
+                let (held, _) = list_sealed_recursive(shelf.as_ref(), "B").await.unwrap();
+                let mut own = BTreeMap::new();
+                for key in held.into_keys().filter(|key| !Outbound::PacksOnly.admits(key)) {
+                    own.insert(key.to_string(), shelf.get_sealed(key.as_path()).await.unwrap());
+                }
+                own
+            };
+            let before = own().await;
+            let keep = photos_whole(None);
+            for (direction, keep) in [(None, None), (Some(SyncDirection::Pull), None), (None, Some(&keep))] {
+                self.drive.keys.lock().unwrap().clear();
+                let told = format!("told {direction:?}, keeping by pins: {}", keep.is_some());
+                let (local, _) = list_sealed_recursive(shelf.as_ref(), "B").await.unwrap();
+                let (there, _) = list_sealed_recursive(self.drive.as_ref(), "the drive").await.unwrap();
+                let every: BTreeSet<_> = local.into_keys().chain(there.into_keys()).collect();
+                let (pass, _) =
+                    self.b.sync_mount_keeping("local", "drive", direction, Outbound::PacksOnly, keep).await.unwrap();
+                let asked = self.drive.keys.lock().unwrap().clone();
+                assert!(asked.is_disjoint(listed), "a pass {told} asked for {asked:?}");
+                assert!(pass.transfers.iter().all(|(_, key, _)| !listed.contains(key)), "a pass {told}: {pass:?}");
+                assert_eq!(own().await, before, "a pass {told} changed what is B's own");
+                let crossed = pass.pushed as usize + pass.pulled as usize;
+                assert_eq!(pass.skipped as usize, every.len() - crossed, "a pass {told} did not count it: {pass:?}");
+            }
+        }
+    }
+
+    /// **A pass takes only packs and superblocks from a drive**: of a drive
+    /// that lists a loose object, a set of pending deletes and a reserved name
+    /// this version does not know beside its packs, B's shelf gains the packs
+    /// and superblocks, and B reads what they name.
+    #[tokio::test]
+    async fn a_pass_takes_only_packs_and_superblocks_from_a_drive() {
+        let there = Listing::new().await;
+        for path in ["/packed.md", "/dropped.md"] {
+            there.a.write_file(path, b"packed").await.unwrap();
+        }
+        let shelf = there.a.get_remote("local").unwrap();
+        shelf.pack_loose().await.unwrap();
+        there.a.sync_mount("local", "drive", Some(SyncDirection::Push), Outbound::PacksOnly).await.unwrap();
+        there.a.write_file("/loose.md", b"loose").await.unwrap();
+        shelf.delete(Path::new("files/dropped.md")).await.unwrap();
+        shelf.put_sealed(Path::new("_another"), b"of a later version").await.unwrap();
+        let listed = there.lists_what_a_holds().await;
+        assert!(listed.len() >= 3 && listed.contains(crate::packed::TOMBSTONES_KEY), "{listed:?}");
+
+        there.b.write_file("/own.md", b"b's own").await.unwrap();
+        there.takes_none_of(&listed).await;
+        assert_eq!(there.b.read_file("/packed.md").await.unwrap(), b"packed");
+        assert_eq!(there.b.read_file("/dropped.md").await.unwrap(), b"packed");
+        assert_eq!(there.b.read_file("/own.md").await.unwrap(), b"b's own");
+        assert!(there.b.read_file("/loose.md").await.is_err(), "a loose object crossed");
+        let (held, _) = list_sealed_recursive(there.b.get_remote("local").unwrap().as_ref(), "B").await.unwrap();
+        assert!(held.keys().filter(|key| Outbound::PacksOnly.admits(key)).count() >= 2, "{held:?}");
+    }
+
+    /// **A loose key a drive lists is skipped and never asked for**, where
+    /// this device holds a loose object of its own under it: its own is what
+    /// it reads.
+    #[tokio::test]
+    async fn a_loose_key_a_drive_lists_is_skipped_and_never_asked_for() {
+        let there = Listing::new().await;
+        there.b.write_file("/n.md", b"b's own").await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+        there.a.write_file("/n.md", b"a's").await.unwrap();
+        let listed = there.lists_what_a_holds().await;
+        there.takes_none_of(&listed).await;
+        assert_eq!(there.b.read_file("/n.md").await.unwrap(), b"b's own");
+    }
+
+    /// **A set of pending deletes a drive lists is skipped**: a file another
+    /// device is about to delete is this device's until that delete is in the
+    /// log, and this device's own pending delete still holds.
+    #[tokio::test]
+    async fn a_set_of_pending_deletes_a_drive_lists_is_skipped() {
+        let there = Listing::new().await;
+        for path in ["/kept.md", "/dropped.md"] {
+            there.a.write_file(path, b"packed").await.unwrap();
+        }
+        let (a, b) = (there.a.get_remote("local").unwrap(), there.b.get_remote("local").unwrap());
+        a.pack_loose().await.unwrap();
+        there.a.sync_mount("local", "drive", Some(SyncDirection::Push), Outbound::PacksOnly).await.unwrap();
+        there.b.sync_mount("local", "drive", Some(SyncDirection::Pull), Outbound::PacksOnly).await.unwrap();
+        b.delete(Path::new("files/dropped.md")).await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+        a.delete(Path::new("files/kept.md")).await.unwrap();
+        let listed = there.lists_what_a_holds().await;
+        assert!(listed.contains(crate::packed::TOMBSTONES_KEY), "{listed:?}");
+        there.takes_none_of(&listed).await;
+        assert_eq!(there.b.read_file("/kept.md").await.unwrap(), b"packed");
+        assert!(there.b.read_file("/dropped.md").await.is_err(), "this device's own delete was let go of");
     }
 
     /// **A pass never pushes a pack the remote already lists.** A pushes a
