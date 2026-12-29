@@ -428,9 +428,10 @@ other ask draws nothing.
 `DriveCardWithdraw`), and answered (`DriveCardAnswered`) with a name, as often as the person gives one,
 or that it closed or was not shown. The compositor is told a drive's name and never its id. A name that
 is refused makes nothing, and the card says which of four kinds it was: taken, too long, not usable, or
-failed. The settings card is up before the space the drive takes is measured, and is told the number
-after; no app is told it. A name that comes once the app's window has closed or the person has locked
-makes nothing.
+failed. The settings card is up before the size of the files in the drive is measured, those in its
+Trash included, and is told the number after; no app is told it. It is not what the drive takes on the
+disk, which is padded. A name that comes once the app's window has closed or the person has locked makes
+nothing.
 
 ## Before unlock
 

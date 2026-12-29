@@ -307,7 +307,7 @@ pub enum DriveCard {
     /// A drive this device keeps and nothing else does.
     OneComputer {
         name: SecretText,
-        /// The bytes it takes on this device's disk, or `None` until they are measured.
+        /// The size in bytes of the files in the drive, Trash included, or `None` until it is measured.
         space_used: Option<u64>,
         /// Why the name before did not become this drive's.
         refused: Option<DriveNameRefusal>,
