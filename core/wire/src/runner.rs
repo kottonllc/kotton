@@ -910,6 +910,8 @@ pub const TRANSFER_CHANGED_FRAME_KIND: &str = "kotton:transfer-changed";
 
 /// The whole frame that tells an app to ask `transfer-status` again. It is sent when the pick is
 /// answered, or a transfer between drives starts, and when the transfer is over.
+/// While a folder goes to another drive it is sent too when the files are counted and as the
+/// count falls, at most twice a second.
 ///
 /// A constant, for the reason [`WINDOWS_CHANGED_FRAME`] is one, and for one more: a string on
 /// `on-message` may come from a client on the person's session too, so an app is not to believe what
