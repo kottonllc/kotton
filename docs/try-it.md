@@ -39,8 +39,8 @@ kotton device add
 # Prints twenty-four words and one line, once. Write both on paper.
 kotton id add-recovery alice
 
-# On a new machine: asks for your name, the words, the line and a passphrase
-# for this machine, fetches your identity and your things from the vault, and
+# On a new machine: asks for the words, the line and a passphrase for this
+# machine, fetches your identity and your things from the vault, and
 # this machine is yours again.
 kotton id recover
 ```

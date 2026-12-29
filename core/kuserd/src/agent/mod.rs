@@ -1978,16 +1978,17 @@ async fn serve_peer_request(
 ) -> UserResponse {
     use kotton_crypto::did::DidKeyMethod;
     use kotton_wire::did::Did;
+    // A claim is served by what it claims, so the name its request carries is not read.
+    let peer_did = match from {
+        Peer::Key(did) => did.as_str(),
+        Peer::Claim { .. } => return serve_claim_request(peer, from, request).await,
+    };
     // A handler serves one person's standing: a request that names anyone else is refused
     // here, before any row, chain or store of theirs is read, in the words a key with no row
     // is answered. A request that names no one is refused below, by the parse that finds so.
     if named(&request).is_ok_and(|named| named != peer.person) {
         return UserResponse::Error { message: "peer not authorized for this user".to_string() };
     }
-    let peer_did = match from {
-        Peer::Key(did) => did.as_str(),
-        Peer::Claim { .. } => return serve_claim_request(peer, from, request).await,
-    };
     let peer_pubkey_bytes: Option<[u8; 32]> = Did::parse(peer_did)
         .ok()
         .and_then(|d| DidKeyMethod::to_public_key(&d).ok())
@@ -2012,16 +2013,10 @@ async fn serve_peer_request(
 
 /// A request from a peer admitted on a recovery claim, which the connection
 /// carries and which names no key: the recovery fetch of the identity it
-/// claimed, and nothing else. No line here names the identity or a key.
+/// claimed, where that is the person this door serves, and nothing else. The
+/// name in the request is not read. No line here names the identity or a key.
 async fn serve_claim_request(peer: &PeerContext, from: &Peer, request: PeerRequest) -> UserResponse {
-    // No key, so no posture: the request is the person's path, for the person
-    // it names.
-    let user_id = match peer_ask(&peer.db, None, &request).await {
-        Ok(PeerAsk::Person(user_id)) => user_id,
-        Ok(PeerAsk::Gateway(_)) => return claim_refusal(),
-        Err(message) => return UserResponse::Error { message },
-    };
-    let aid = match peer.standing.of(from, &user_id).await {
+    let aid = match peer.standing.of(from, &peer.person).await {
         Ok(kotton_device::users::admission::PeerStanding::Claim { aid }) => aid,
         Ok(_) => return claim_refusal(),
         Err(e) => {
@@ -2030,14 +2025,14 @@ async fn serve_claim_request(peer: &PeerContext, from: &Peer, request: PeerReque
             }
         }
     };
-    if !claim_reaches(&peer.standing, &aid, &user_id, &request) {
+    if !claim_reaches(&peer.standing, &aid, &peer.person, &request) {
         return claim_refusal();
     }
-    peer.recovery.fetch(&user_id)
+    peer.recovery.fetch(&peer.person)
 }
 
-/// Whether a peer admitted on a claim for `aid` may say `request` to
-/// `user_id`: the recovery fetch, of exactly the identity it claimed.
+/// Whether a peer admitted on a claim for `aid` may say `request` at the door of
+/// `user_id`: the recovery fetch, where `user_id` is exactly the identity it claimed.
 fn claim_reaches(standing: &peer_reach::Standing, aid: &str, user_id: &UserId, request: &PeerRequest) -> bool {
     matches!(request, PeerRequest::RecoveryFetch { .. }) && standing.aid_of(user_id).as_deref() == Some(aid)
 }
@@ -2061,7 +2056,7 @@ fn guest_reaches(request: &PeerRequest) -> Option<(&str, kotton_schemas::Capabil
 /// What a peer admitted on a claim reads for anything but its fetch.
 fn claim_refusal() -> UserResponse {
     UserResponse::Error {
-        message: "a device admitted on a recovery claim may only fetch the identity it claimed".to_string(),
+        message: kotton_wire::ipc::CLAIM_REFUSAL.to_string(),
     }
 }
 

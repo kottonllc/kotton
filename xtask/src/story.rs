@@ -15,7 +15,8 @@
 //!
 //! **What stands in, and says so in the output**: `systemd` is not asked, so the two installed
 //! binaries are started from their settings files; the system's user database is
-//! [`StandInSystem`]; the download is not walked. No daemon of a device is restarted in
+//! [`StandInSystem`]; Kotton's window, which is not in this repository, is [`window`], started
+//! by a copied `kuserd` as the program beside it; the download is not walked. No daemon of a device is restarted in
 //! the story.
 //!
 //! **Each set of words is tried alone**, against the host as it stood at a loss: a recovery
@@ -24,17 +25,24 @@
 //! the set the second device recovered with, and the one it made after, against the host as the
 //! second's loss left it.
 //!
+//! **A second person is made at the window**, whom no screen shows a name for, keeps a folder at
+//! a host of their own, loses the machine, and comes back from the words and the host's line.
+//! No recovery of the story types a name.
+//!
 //! **Nothing is left**, whatever ends this: [`Guard`].
 
 use std::collections::{BTreeMap, HashSet};
-use std::io::Write as _;
+use std::io::{Read as _, Write as _};
+use std::os::unix::fs::PermissionsExt as _;
 use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use kotton_pty_drive::Live;
+use kotton_wire::ipc::SecretText;
 use kotton_wire::line::InstanceLine;
+use kotton_wire::{CompositorEvent, FromCompositor, KuidResponse, PromptAnswer};
 
 use crate::release::{said, SYSTEM_PATH};
 use crate::release_server::{
@@ -43,6 +51,10 @@ use crate::release_server::{
 };
 
 const PERSON: &str = "alice";
+
+/// What the person made at the window types there: their name, and a passphrase above the bar.
+const AT_THE_WINDOW: &str = "Ana";
+const WINDOW_PASSPHRASE: &str = "canyon-orbit-velvet-fish-hospital";
 
 /// The folder kept, and the names in it: none is a word a daemon would write of its own.
 const FOLDER: &str = "Harbour-songs-1974";
@@ -250,6 +262,44 @@ impl Machine {
 
     /// A machine that has held nothing, its daemon up.
     fn new(guard: &mut Guard, programs: &Programs, scratch: &Path, name: &'static str) -> Result<Self, String> {
+        Self::started(guard, programs, scratch, name, Command::new(&programs.kuserd))
+    }
+
+    /// [`Machine::new`], where Kotton's window comes up: `kuserd` copied to a folder of its own,
+    /// with a program beside it under the window's name that runs [`window`], a desk that does
+    /// not start, and a display said to be there. Answers the words the window was shown too.
+    fn with_a_window(guard: &mut Guard, programs: &Programs, scratch: &Path, name: &'static str) -> Result<(Self, String), String> {
+        let programs_dir = scratch.join(format!("{name}-programs"));
+        let shown = programs_dir.join("words");
+        let me = std::env::current_exe().map_err(|e| format!("cannot say where this program is: {e}"))?;
+        let kuid = programs_dir.join("kuid");
+        let desk = programs_dir.join("desk");
+        let laid = std::fs::create_dir_all(&desk)
+            .and_then(|()| std::fs::copy(&programs.kuserd, programs_dir.join("kuserd")).map(drop))
+            .and_then(|()| std::fs::write(&kuid, format!("#!/bin/sh\nexec '{}' story-window '{}'\n", me.display(), shown.display())))
+            .and_then(|()| std::fs::set_permissions(&kuid, std::fs::Permissions::from_mode(0o755)))
+            .and_then(|()| ["app.wasm", "manifest.toml"].iter().try_for_each(|f| std::fs::write(desk.join(f), "stood in for\n")));
+        laid.map_err(|e| format!("cannot lay out {}: {e}", programs_dir.display()))?;
+        let mut command = Command::new(programs_dir.join("kuserd"));
+        command.env("DISPLAY", ":stood-in-for");
+        let machine = Self::started(guard, programs, scratch, name, command)?;
+        let mut words = None;
+        until(|| {
+            words = std::fs::read_to_string(&shown).ok().as_deref().and_then(words_on);
+            words.is_some()
+        });
+        let words = words.ok_or_else(|| format!("the window was shown no words\n{}", machine.log()))?;
+        Ok((machine, words))
+    }
+
+    fn started(
+        guard: &mut Guard,
+        programs: &Programs,
+        scratch: &Path,
+        name: &'static str,
+        mut command: Command,
+    ) -> Result<Self, String> {
+        let shown: Vec<_> = command.get_envs().filter_map(|(k, v)| Some((k.to_owned(), v?.to_owned()))).collect();
         let dir = scratch.join(name);
         let home = dir.join("home");
         std::fs::create_dir_all(&home).map_err(|e| format!("cannot make {}: {e}", home.display()))?;
@@ -260,10 +310,10 @@ impl Machine {
             guard.removes(outside)?;
         }
         let log = std::fs::File::create(dir.join("kuserd.log")).map_err(|e| e.to_string())?;
-        let mut command = Command::new(&programs.kuserd);
         command
             .env_clear()
             .envs(env)
+            .envs(shown)
             .stdin(Stdio::null())
             .stderr(log.try_clone().map_err(|e| e.to_string())?)
             .stdout(log);
@@ -615,6 +665,96 @@ fn key_in(printed: &str, var: &str) -> Result<String, String> {
         .ok_or(format!("`kotton mint host` printed no {var}\n{printed}"))
 }
 
+/// `cargo xtask story-window <file>`: Kotton's window, stood in for. A `kuserd` starts it and
+/// speaks to it over its standard input and output. It answers the welcome with a person, asks
+/// for the recovery words now, writes the words it is shown to `file` as a hand would to paper,
+/// and leaves every other question up.
+pub fn window(args: &[String]) {
+    let [paper] = args else {
+        eprintln!("usage: cargo xtask story-window <file>, which `cargo xtask story` runs");
+        std::process::exit(2);
+    };
+    let (mut from, mut to) = (std::io::stdin().lock(), std::io::stdout().lock());
+    let mut say = |frame: FromCompositor| {
+        let body = serde_json::to_vec(&frame).map_err(std::io::Error::other)?;
+        to.write_all(&(body.len() as u32).to_le_bytes())?;
+        to.write_all(&body)?;
+        to.flush()
+    };
+    let mut len = [0; 4];
+    while from.read_exact(&mut len).is_ok() {
+        let mut body = vec![0; u32::from_le_bytes(len) as usize];
+        // Read as a value and never as the request: `kuid` is the one acceptor of that type.
+        let read = from.read_exact(&mut body).map_err(|e| e.to_string());
+        let frame: Result<serde_json::Value, String> = read.and_then(|()| serde_json::from_slice(&body).map_err(|e| e.to_string()));
+        let Ok(frame) = frame else { break };
+        let raised = &frame["PromptRaise"];
+        let prompt = &raised["prompt"];
+        let answer = if prompt.get("Welcome").is_some() {
+            Some(PromptAnswer::NewIdentity { name: AT_THE_WINDOW.into(), passphrase: SecretText::new(WINDOW_PASSPHRASE) })
+        } else if prompt == "RecoveryOffer" {
+            Some(PromptAnswer::Now)
+        } else {
+            let words = prompt["RecoveryWords"]["words"].as_str();
+            words.filter(|words| std::fs::write(paper, words).is_ok()).map(|_| PromptAnswer::Seen)
+        };
+        let told = say(FromCompositor::Response(KuidResponse::SurfaceOk)).and_then(|()| match (raised["id"].as_u64(), answer) {
+            (Some(id), answer @ Some(_)) => say(FromCompositor::Event(CompositorEvent::PromptAnswered { id, answer })),
+            _ => Ok(()),
+        });
+        if told.is_err() {
+            break;
+        }
+    }
+}
+
+/// The one name `kotton id list` shows.
+fn listed_name(list: &str) -> Option<String> {
+    let mut names = list.lines().filter_map(|l| l.trim().trim_start_matches('*').split_whitespace().next());
+    names.next().filter(|_| names.next().is_none()).map(str::to_string)
+}
+
+/// The window's path: a person made at the window, a folder kept at a host of theirs, the
+/// machine lost, and everything back from the words and the line on one that held nothing.
+fn walk_the_window(
+    guard: &mut Guard,
+    workspace_root: &Path,
+    programs: &Programs,
+    scratch: &Path,
+    begins: &mut impl FnMut(&str),
+) -> Result<(), String> {
+    begins("step 9: a person is made at the window, keeps a folder, and enrols a host of their own");
+    println!("story:   stood in for: Kotton's window, which another repository draws; what stands in types a name and a passphrase, and copies down the words it is shown");
+    let (made, words) = Machine::with_a_window(guard, programs, scratch, "window")?;
+    let list = made.runs(&["id", "list"], &[])?;
+    let id = listed_name(&list).ok_or(format!("`kotton id list` lists no one person\n{list}"))?;
+    made.runs(&["id", "use", &id], &[])?;
+    made.runs(&["id", "unlock", &id], &[WINDOW_PASSPHRASE])?;
+    let files = the_folder();
+    let folder = made.home.join(FOLDER);
+    write_all(&folder, &files)?;
+    made.runs(&["keep", &folder.display().to_string()], &[])?;
+    let printed = made.runs(&["mint", "host"], &[])?;
+    let keys = [key_in(&printed, "KOTTON_OPERATOR_KEY_RELAY")?, key_in(&printed, "KOTTON_OPERATOR_KEY_VAULT")?];
+    let theirs = scratch.join("window-host");
+    std::fs::create_dir(&theirs).map_err(|e| format!("cannot make {}: {e}", theirs.display()))?;
+    let (mut host, line) = Host::installed(workspace_root, programs, &theirs, &keys)?;
+    host.starts(guard)?;
+    let with_host = |host: &Host, e: String| format!("{e}\n{}", host.logs());
+    let enrolled: Vec<&str> = std::iter::once("enrol").chain(line.split_whitespace()).collect();
+    made.runs(&enrolled, &[]).map_err(|e| with_host(&host, e))?;
+    made.runs(&["sync"], &[]).map_err(|e| with_host(&host, e))?;
+
+    begins("step 10: that machine is lost, and the words and the host's line alone bring back every file on one that held nothing");
+    made.lost(guard)?;
+    let vaults = line.split_whitespace().last().unwrap_or_default();
+    let clean = Machine::new(guard, programs, scratch, "seventh")?;
+    clean.runs(&["id", "recover"], &[&words, vaults, ""]).map_err(|e| with_host(&host, e))?;
+    clean.holds(&files).map_err(|e| with_host(&host, e))?;
+    clean.lost(guard)?;
+    host.stops(guard)
+}
+
 fn walk(workspace_root: &Path, programs: &Programs, step: &mut String) -> Result<(), String> {
     let mut guard = Guard::new()?;
     let guard = &mut guard;
@@ -712,7 +852,7 @@ fn walk(workspace_root: &Path, programs: &Programs, step: &mut String) -> Result
     host.starts(guard)?;
     let vaults = line.split_whitespace().last().unwrap_or_default();
     InstanceLine::vault(vaults).map_err(|e| format!("the host's line ends on no vault's: {e}: {vaults}"))?;
-    second.runs(&["id", "recover"], &[PERSON, &sets[0], vaults, ""]).map_err(|e| with_host(&host, e))?;
+    second.runs(&["id", "recover"], &[&sets[0], vaults, ""]).map_err(|e| with_host(&host, e))?;
     second.holds(&files)?;
     let card = second.runs(&["id", "add-recovery", PERSON], &[]).map_err(|e| with_host(&host, e))?;
     sets.push(words_on(&card).ok_or(format!("`kotton id add-recovery` printed no twenty-four words\n{card}"))?);
@@ -748,12 +888,12 @@ fn walk(workspace_root: &Path, programs: &Programs, step: &mut String) -> Result
         copy_whole(at_loss, &host.root)?;
         host.starts(guard)?;
         let clean = Machine::new(guard, programs, &scratch, name)?;
-        clean.runs(&["id", "recover"], &[PERSON, words, vaults, ""]).map_err(|e| with_host(&host, e))?;
+        clean.runs(&["id", "recover"], &[words, vaults, ""]).map_err(|e| with_host(&host, e))?;
         clean.holds(files).map_err(|e| with_host(&host, e))?;
         clean.lost(guard)?;
         host.stops(guard)?;
     }
-    Ok(())
+    walk_the_window(guard, workspace_root, programs, &scratch, &mut begins)
 }
 
 /// Copy `from` to `to`, owners and modes kept.
@@ -814,5 +954,7 @@ mod tests {
         assert_eq!(code_in("  kotton id join alice abc-1\r").as_deref(), Some("abc-1"));
         assert_eq!(digits_in("   123 456\r").as_deref(), Some("123456"));
         assert_eq!(digits_in("1234 56"), None);
+        assert_eq!(listed_name("  * u09b2\r\n").as_deref(), Some("u09b2"));
+        assert_eq!(listed_name("    alice\n    bob\n"), None);
     }
 }
