@@ -20,6 +20,7 @@ use kotton_device::users::drive_verbs::{self, NotNamed};
 use kotton_schemas::{is_the_record_of_what_is_kept, NamedDrive};
 use kotton_diag::service::EventBus;
 use kotton_schemas::FIRST_DRIVE_ID;
+use kotton_store::runtime::failure_in_a_log;
 use kotton_wire::runner::{RootsUnread, RunnerDriveFacts, RunnerKeeperKind, RunnerRoot};
 use kotton_wire::{DriveCard, DriveNameRefusal, GrantEnvelope};
 use std::path::Path;
@@ -177,8 +178,14 @@ impl AppHost for DaemonAppHost<'_> {
     }
 
     async fn drive_space(&self, user_id: &str, drive: &str) -> Option<u64> {
-        let measured = self.users.get(user_id)?.own_drive_space(drive).await;
-        measured.inspect_err(|why| tracing::warn!(%user_id, "the size of a drive's files was not measured: {why:#}")).ok()
+        let store = self.users.get(user_id)?;
+        let measured = store.own_drive_space(drive).await;
+        measured
+            .inspect_err(|why| match failure_in_a_log(why, store.base_dir()) {
+                Some(why) => tracing::warn!(%user_id, "the size of a drive's files was not measured: {why}"),
+                None => tracing::debug!(%user_id, "the size of a drive's files was not measured: the store was written meanwhile"),
+            })
+            .ok()
     }
 
     fn runner(&self) -> &Path {
