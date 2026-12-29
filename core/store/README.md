@@ -57,7 +57,8 @@ and recovers a mount by scanning its packs.
 
 **A pass takes packs and superblocks from a drive, and nothing else.** What is loose, the set of
 pending deletes and every other name of a device's own are written by that device's own writes. A
-key of any other kind that a drive lists is counted as skipped and is not asked for.
+key of any other kind that a drive lists is counted as skipped and is not asked for. A pass between
+this device and a directory in the person's own key domain carries what it did.
 
 ## When a pass is cut off
 
