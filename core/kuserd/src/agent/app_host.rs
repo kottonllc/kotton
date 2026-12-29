@@ -177,10 +177,8 @@ impl AppHost for DaemonAppHost<'_> {
     }
 
     async fn drive_space(&self, user_id: &str, drive: &str) -> Option<u64> {
-        let (store, id) = (self.users.get(user_id)?, drive.to_owned());
-        let measured = tokio::task::spawn_blocking(move || store.own_drive_space(&id)).await;
-        let measured = measured.map_err(anyhow::Error::from).and_then(|bytes| bytes);
-        measured.inspect_err(|why| tracing::warn!(%user_id, "the space a drive takes was not measured: {why:#}")).ok()
+        let measured = self.users.get(user_id)?.own_drive_space(drive).await;
+        measured.inspect_err(|why| tracing::warn!(%user_id, "the size of a drive's files was not measured: {why:#}")).ok()
     }
 
     fn runner(&self) -> &Path {

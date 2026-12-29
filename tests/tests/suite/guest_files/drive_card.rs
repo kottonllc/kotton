@@ -103,15 +103,18 @@ async fn apps_are_told_drives_changed_after_the_card_and_the_asker_no_sooner() {
     is_told(&window, maker, 1).await;
     is_told(&window, settings, 1).await;
 
+    {
+        let store = env.users.get(USER).expect("they are in");
+        let starting = store.own_drives().expect("their drives are open").remove(0);
+        store.own_drive(&starting.id).expect("it is open").write_file("/note", &[7; 46]).await.expect("it is written");
+    }
     strikes(&window, settings, " ").await;
     let raised = window.next("DriveCardRaise").await;
     let id = &raised["id"];
     let card = |name: &str, space: &Value| json!({ "OneComputer": { "name": name, "space_used": space, "refused": null } });
     assert_eq!(raised, json!({ "id": id, "handle": settings, "card": card(STARTING_NAME, &Value::Null) }));
-    let measured = window.next("DriveCardNow").await;
-    let space = &measured["card"]["OneComputer"]["space_used"];
-    assert!(space.as_u64().is_some_and(|bytes| bytes > 0), "{measured}");
-    assert_eq!(measured, json!({ "id": id, "card": card(STARTING_NAME, space) }));
+    let space = &json!(46);
+    assert_eq!(window.next("DriveCardNow").await, json!({ "id": id, "card": card(STARTING_NAME, space) }));
     answers(&window, id, named("Desk")).await;
     assert_eq!(window.next("DriveCardNow").await, json!({ "id": id, "card": card("Desk", space) }));
     assert_eq!(own(&env), ["Desk", "My things"]);

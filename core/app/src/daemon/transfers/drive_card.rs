@@ -7,7 +7,7 @@
 //!
 //! What the person does on the card is what acts ([`Ask::run`]): a name they give makes a drive, or
 //! renames the one that was resolved when the ask was taken, for the person the app was started for.
-//! The compositor is told which drive by its name and its space, and is never told its id. What came
+//! The compositor is told which drive by its name and the size of its files, and is never told its id. What came
 //! of it the app learns as every app that holds the drive does, by its drives having changed.
 //!
 //! A name goes to the drive's own record, and to no line of the log.
