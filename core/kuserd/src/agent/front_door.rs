@@ -181,6 +181,16 @@ impl DeviceDaemon {
         self.surface_proxy.ask(prompt, None).await.map_err(|_| Stopped::CannotAsk)
     }
 
+    /// Welcome a person, for as long as this daemon has nobody loaded.
+    async fn ask_while_nobody_is_here(
+        &self,
+        ctx: &AgentContext,
+        refused: Option<WelcomeRefusal>,
+    ) -> Result<Option<PromptAnswer>, Stopped> {
+        let welcome = PlatformPrompt::Welcome { refused };
+        self.surface_proxy.ask_until(welcome, ctx.users.somebody()).await.map_err(|_| Stopped::CannotAsk)
+    }
+
     /// Ask the person let in, for as long as they are in. What is asked next takes the place
     /// of a question they left up.
     async fn ask_them(
@@ -207,7 +217,9 @@ impl DeviceDaemon {
 
     /// Ask until somebody is in. Who is on the device is read before every question and
     /// again before anyone is made, so an identity made at another door is asked for its
-    /// passphrase and a second is not made beside it.
+    /// passphrase and a second is not made beside it. The welcome is up only while the device
+    /// holds nobody: a person who comes by another door, as a join does, is asked for in its
+    /// place.
     ///
     /// Every question comes after the end of what was started for the person let in `before`,
     /// though a session of theirs opened elsewhere may live on: none is up over a desk.
@@ -226,7 +238,7 @@ impl DeviceDaemon {
             };
             self.end_what_was_started_for_a_person(before.map(|b| b.user_id.as_str())).await;
             let let_in = match who {
-                None => match self.ask(PlatformPrompt::Welcome { refused: unwelcome.take() }).await? {
+                None => match self.ask_while_nobody_is_here(ctx, unwelcome.take()).await? {
                     Some(PromptAnswer::NewIdentity { name, passphrase }) => {
                         match welcome(ctx, &name, passphrase).await {
                             Ok(seat) => Some(seat),
@@ -237,6 +249,7 @@ impl DeviceDaemon {
                             }
                         }
                     }
+                    _ if ctx.users.count() > 0 => continue,
                     _ => None,
                 },
                 Some((user_id, name)) => {
