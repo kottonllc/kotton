@@ -550,9 +550,12 @@ impl<'a> PersonTree<'a> {
     /// `not found`, in those words, where nothing is, and for the root;
     /// `already exists` where a file or a folder has the name, and nothing is
     /// renamed. Refused on a paired device's mount, whose wire has no verb for
-    /// it, and for a `name` that is not one name.
-    pub async fn rename(&self, path: &str, name: &str) -> Result<()> {
-        use kotton_sys::store::ObjectStorageError::{AlreadyExists, NotFound};
+    /// it, for a `name` that is not one name, and, as
+    /// [`PATHS_TOO_LONG`](kotton_wire::runner::PATHS_TOO_LONG), where a path,
+    /// the thing's own or one beneath it, would be over `longest` bytes in the
+    /// tree, its leading `/` among them.
+    pub async fn rename(&self, path: &str, name: &str, longest: usize) -> Result<()> {
+        use kotton_sys::store::ObjectStorageError::{AlreadyExists, NotFound, OverTheLimit};
         let door = self.door(path);
         if door.addressing() == crate::runtime::router::Addressing::Names {
             return Err(anyhow!("'{path}' is on a paired device's mount, which cannot rename a file or a folder yet"));
@@ -576,9 +579,12 @@ impl<'a> PersonTree<'a> {
             return Err(anyhow!("already exists"));
         }
         let to = beside(&from);
-        match local.rename(std::path::Path::new(&from), std::path::Path::new(&to)).await {
+        // The key of a path is the path beneath the tree's root.
+        let longest = longest.saturating_add(PERSON_TREE_ROOT.len());
+        match local.rename(std::path::Path::new(&from), std::path::Path::new(&to), longest).await {
             Err(NotFound(_)) => Err(anyhow!("not found")),
             Err(AlreadyExists(_)) => Err(anyhow!("already exists")),
+            Err(OverTheLimit(_)) => Err(anyhow!(kotton_wire::runner::PATHS_TOO_LONG)),
             renamed => renamed.with_context(|| format!("Failed to rename '{path}'")),
         }
     }
@@ -784,8 +790,8 @@ impl UserStore {
     }
 
     /// [`PersonTree::rename`], of the tree in `data`.
-    pub async fn rename(&self, path: &str, name: &str) -> Result<()> {
-        self.tree_in_data().rename(path, name).await
+    pub async fn rename(&self, path: &str, name: &str, longest: usize) -> Result<()> {
+        self.tree_in_data().rename(path, name, longest).await
     }
 
     /// [`PersonTree::file_conflicts`], of the tree in `data`.
@@ -2031,9 +2037,9 @@ mod tests {
         for path in ["/trip/a.md", "/trip/deep/b.md", "/trip.md"] {
             store.write_file(path, path.as_bytes()).await.unwrap();
         }
-        store.rename("/trip/deep/../a.md", "z.md").await.unwrap();
-        store.rename("/trip", "tour").await.unwrap();
-        store.rename("/trip.md", "about.md").await.unwrap();
+        store.rename("/trip/deep/../a.md", "z.md", 4096).await.unwrap();
+        store.rename("/trip", "tour", 4096).await.unwrap();
+        store.rename("/trip.md", "about.md", 4096).await.unwrap();
         for (path, bytes) in [("/tour/z.md", "/trip/a.md"), ("/tour/deep/b.md", "/trip/deep/b.md"), ("/about.md", "/trip.md")] {
             assert_eq!(store.read_file(path).await.unwrap(), bytes.as_bytes(), "{path}");
         }
@@ -2051,12 +2057,20 @@ mod tests {
             ("/about.md", "tour", "already exists"),
             ("/tour/z.md", "deep", "already exists"),
         ] {
-            assert_eq!(store.rename(path, name).await.unwrap_err().to_string(), why, "{path} {name}");
+            assert_eq!(store.rename(path, name, 4096).await.unwrap_err().to_string(), why, "{path} {name}");
         }
         for name in ["", ".", "..", "a/b", "a\\b"] {
-            store.rename("/about.md", name).await.expect_err(name);
+            store.rename("/about.md", name, 4096).await.expect_err(name);
         }
         assert_eq!(store.read_file("/about.md").await.unwrap(), b"/trip.md");
+
+        // The longest path there would be, and a byte less.
+        let longest = "/voyage/deep/b.md".len();
+        let refused = store.rename("/tour", "voyage", longest - 1).await.unwrap_err().to_string();
+        assert_eq!(refused, kotton_wire::runner::PATHS_TOO_LONG);
+        assert_eq!(store.path_kind("/voyage").await.unwrap(), None);
+        store.rename("/tour", "voyage", longest).await.unwrap();
+        assert_eq!(store.read_file("/voyage/deep/b.md").await.unwrap(), b"/trip/deep/b.md");
     }
 
     /// **On a paired device's mount a rename is refused in words**, as making a
@@ -2079,11 +2093,11 @@ mod tests {
         router.add_mount_addressed("/laptop", std::sync::Arc::new(peer), Addressing::Names);
         *store.mount_router.write().unwrap() = Some(std::sync::Arc::new(router));
 
-        for refused in [store.rename("/laptop/a.md", "b.md").await, store.create_dir("/laptop/trip").await] {
+        for refused in [store.rename("/laptop/a.md", "b.md", 4096).await, store.create_dir("/laptop/trip").await] {
             let why = refused.unwrap_err().to_string();
             assert!(why.contains("is on a paired device's mount"), "{why}");
         }
-        assert_eq!(store.rename("/trip", "laptop").await.unwrap_err().to_string(), "already exists");
+        assert_eq!(store.rename("/trip", "laptop", 4096).await.unwrap_err().to_string(), "already exists");
         assert_eq!(store.read_file("/trip/a.md").await.unwrap(), b"a");
     }
 

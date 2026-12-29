@@ -235,7 +235,7 @@ interface files {
     /// then. `err("permission denied: ...")` for the root of a handle, for a file
     /// that is open in another program or a folder that holds one, and for a
     /// `name` that is not one name: empty, `.`, `..`, with a `/` or a `\` in it, or
-    /// that makes a path longer than one may be.
+    /// that makes a path longer than one may be, the thing's own or one in it.
     rename: func(path: string, name: string) -> result<_, string>;
 
     /// List at most `limit` of the immediate children of `path`, in the order

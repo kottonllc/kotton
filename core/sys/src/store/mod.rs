@@ -987,11 +987,12 @@ pub trait SealedObjectAccess: ObjectStorage {
     ///
     /// `NotFound` where nothing is at `from`, and `AlreadyExists` where a file
     /// or a folder is at `to`, a write not packed yet, or a delete not
-    /// finished. Either way nothing is renamed.
+    /// finished. `OverTheLimit` where a path, `to` or one beneath it, would be
+    /// over `longest` bytes. Each way nothing is renamed.
     ///
     /// The default refuses: such a store has no step that does both.
-    async fn rename(&self, from: &Path, to: &Path) -> ObjectStorageResult<()> {
-        let _ = to;
+    async fn rename(&self, from: &Path, to: &Path, longest: usize) -> ObjectStorageResult<()> {
+        let _ = (to, longest);
         Err(ObjectStorageError::BackendError(format!(
             "{} is in a store that renames nothing",
             from.to_string_lossy()

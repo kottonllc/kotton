@@ -552,7 +552,7 @@ mod tests {
                 let (fs, stop) = (before.copy(), Stop::default());
                 let s = opened(StoppingFs { fs: fs.clone(), stop: stop.clone() });
                 stop.after(steps);
-                let ran = s.rename(Path::new("files/trip"), Path::new("files/tour")).await;
+                let ran = s.rename(Path::new("files/trip"), Path::new("files/tour"), 4096).await;
                 for cut in cuts {
                     let at = format!("cut after {steps} steps, {cut:?}, answered {ran:?}");
                     let disk = fs.after_a_cut(*cut);
@@ -569,7 +569,7 @@ mod tests {
                     left.pack_loose().await.unwrap_or_else(|e| panic!("{at}: the next pass: {e}"));
                     assert_eq!(all(&left).await, found, "{at}, after the next pass");
                     let now = if renamed { "files/tour" } else { "files/trip" };
-                    left.rename(Path::new(now), Path::new("files/again")).await.unwrap_or_else(|e| panic!("{at}: again: {e}"));
+                    left.rename(Path::new(now), Path::new("files/again"), 4096).await.unwrap_or_else(|e| panic!("{at}: again: {e}"));
                     assert_eq!(all(&left).await, under("again"), "{at}, renamed again");
                 }
                 if !stop.is_spent() {

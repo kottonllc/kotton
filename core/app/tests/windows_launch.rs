@@ -137,7 +137,7 @@ impl PersonalTree for Files {
         self.asked(path);
         Err("this tree is only read".to_owned())
     }
-    async fn rename(&self, path: &str, _: &str) -> Result<(), String> {
+    async fn rename(&self, path: &str, _: &str, _: usize) -> Result<(), String> {
         self.asked(path);
         Err("this tree is only read".to_owned())
     }

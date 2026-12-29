@@ -41,7 +41,8 @@
 //! entry names a delete; the rest of this settles every other.
 //!
 //! A file **renamed** is a write at the path it has and a delete at the one it
-//! had, each naming the other's path. Both settle as any write and any delete
+//! had, each naming the other's path, and is read as one only as that pair
+//! ([`Segment::renames_in_pairs`]). Both settle as any write and any delete
 //! do, so a write made at the old path without seeing the rename stands there
 //! beside the file at its new one. Only what follows from a delete differs: a
 //! rename's is never among those a person can undo ([`ReplayState::deleted`]),

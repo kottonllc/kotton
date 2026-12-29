@@ -7,7 +7,7 @@ use kotton_schemas::{is_one_name, to_object_key};
 use kotton_wire::runner::{
     is_opened_outside, LeftOutReason as Why, RunnerDriveCardAsk, RunnerKeeperKind, RunnerOutsideAsk, RunnerOutsideFile, RunnerOutsideState,
     RunnerPathKind, RunnerPutBackAsk, RunnerTransferAsk, RunnerTransferState,
-    TransferDirection as Direction, OPEN_ELSEWHERE, OUTSIDE_OPEN_MAX,
+    TransferDirection as Direction, OPEN_ELSEWHERE, OUTSIDE_OPEN_MAX, PATHS_TOO_LONG,
 };
 use wasmtime::component::Resource;
 
@@ -633,14 +633,17 @@ impl HostDirectory for AppState {
         // Measured beneath the handle, as a path the app passes is.
         let beside = to_object_key(&path);
         let folder = beside.rfind('/').map_or(0, |slash| slash + 1);
-        if !is_one_name(&name) || folder + name.len() > PATH_MAX {
+        if !is_one_name(&name) {
             return Err("permission denied: a file or a folder is called one name in the folder it is in".into());
+        }
+        if folder + name.len() > PATH_MAX {
+            return Err(PATHS_TOO_LONG.into());
         }
         handle
             .port
             .rename(handle.drive, at, name)
             .await
-            .map_err(|e| failed("rename", &path, &["not found", "already exists", OPEN_ELSEWHERE], e))
+            .map_err(|e| failed("rename", &path, &["not found", "already exists", OPEN_ELSEWHERE, PATHS_TOO_LONG], e))
     }
 
     async fn list_entries(

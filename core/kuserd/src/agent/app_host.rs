@@ -593,7 +593,7 @@ impl kotton_app::daemon::apps::PersonalTree for DaemonPersonalTree {
     }
 
     /// And the signal [`Self::write`] gives, where what is renamed is in Inbox after it.
-    async fn rename(&self, path: &str, name: &str) -> Result<(), String> {
+    async fn rename(&self, path: &str, name: &str, longest: usize) -> Result<(), String> {
         if is_the_record_of_what_is_kept(path) {
             return Err("not found".to_string());
         }
@@ -602,7 +602,7 @@ impl kotton_app::daemon::apps::PersonalTree for DaemonPersonalTree {
         if is_the_record_of_what_is_kept(&to) {
             return Err(THE_RECORD_IS_KOTTONS.to_string());
         }
-        self.tree()?.rename(path, name).await.map_err(|e| format!("{e:#}"))?;
+        self.tree()?.rename(path, name, longest).await.map_err(|e| format!("{e:#}"))?;
         // What is beneath it, where it is a folder that is now Inbox itself.
         if self.is_a_hand_over(&format!("{to}/.")) {
             self.hand_overs.landed(&self.user_id);
@@ -1411,13 +1411,13 @@ mod tests {
             assert_eq!(tree.read(path, 0, 9).await, Err("not found".to_string()));
             assert_eq!(tree.delete(path).await, Err("not found".to_string()));
             assert_eq!(tree.delete_dir(path).await, Err("not found".to_string()));
-            assert_eq!(tree.rename(path, "mine").await, Err("not found".to_string()));
+            assert_eq!(tree.rename(path, "mine", 4096).await, Err("not found".to_string()));
             tree.replace(path, b"x").await.expect_err("an app wrote there");
             tree.write(path, b"x").await.expect_err("an app wrote there");
             tree.create_dir(path).await.expect_err("an app made a folder there");
         }
         for path in ["/z", "/folder"] {
-            tree.rename(path, ".kept").await.expect_err("an app put something there");
+            tree.rename(path, ".kept", 4096).await.expect_err("an app put something there");
         }
         assert_eq!(tree.store.read_file(&record).await.unwrap(), b"{}");
 

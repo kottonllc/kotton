@@ -369,9 +369,10 @@ pub trait PersonalTree: Send + Sync {
     /// Make an empty folder; `Err("already exists")` when anything is there.
     async fn create_dir(&self, path: &str) -> Result<(), String>;
     /// Call the file or folder at `path` `name`, one name, in the folder it is in, in one step;
-    /// `Err("not found")` when nothing is there, and `Err("already exists")` when anything has the
-    /// name.
-    async fn rename(&self, path: &str, name: &str) -> Result<(), String>;
+    /// `Err("not found")` when nothing is there, `Err("already exists")` when anything has the name,
+    /// and [`PATHS_TOO_LONG`](kotton_wire::runner::PATHS_TOO_LONG) when a path, its own or one
+    /// beneath it, would be over `longest` bytes.
+    async fn rename(&self, path: &str, name: &str, longest: usize) -> Result<(), String>;
     /// At most `limit` of a directory's immediate children, in the order of the bytes of
     /// their names: those after the name `after`, or from the first.
     async fn list(&self, path: &str, after: Option<&str>, limit: usize) -> Result<Vec<RunnerDirEntry>, String>;
@@ -885,8 +886,12 @@ pub(crate) async fn service_files_call(
     }
     if let RunnerFileVerb::Rename { name, .. } = &verb {
         let folder = path.rfind('/').map_or(0, |slash| slash + 1);
-        if !kotton_schemas::is_one_name(name) || folder + name.len() > reach.longest_path(&drive) {
+        if !kotton_schemas::is_one_name(name) {
             return refused("permission denied: a file or a folder is called one name in the folder it is in".to_string());
+        }
+        // Its own path here, before the tree is asked, and each beneath it by the tree.
+        if folder + name.len() > reach.longest_path(&drive) {
+            return refused(kotton_wire::runner::PATHS_TOO_LONG.to_string());
         }
         // What another program saves comes back to the path it was opened at.
         if files.holds_outside(&drive, &path) {
@@ -916,7 +921,7 @@ pub(crate) async fn service_files_call(
         RunnerFileVerb::Delete { .. } => done(tree.delete(&path).await),
         RunnerFileVerb::DeleteDir { .. } => done(tree.delete_dir(&path).await),
         RunnerFileVerb::CreateDir { .. } => done(tree.create_dir(&path).await),
-        RunnerFileVerb::Rename { name, .. } => done(tree.rename(&path, &name).await),
+        RunnerFileVerb::Rename { name, .. } => done(tree.rename(&path, &name, reach.longest_path(&drive)).await),
         // One more than is asked for, which says whether the page is the last.
         RunnerFileVerb::List { after, limit, .. } => match tree.list(&path, after.as_deref(), limit as usize + 1).await {
             Ok(entries) => {
@@ -6434,7 +6439,7 @@ pub(super) mod desk_tests {
         async fn delete_dir(&self, _: &str) -> Result<(), String> {
             unreachable!("the hand-off only asks what a path names")
         }
-        async fn rename(&self, _: &str, _: &str) -> Result<(), String> {
+        async fn rename(&self, _: &str, _: &str, _: usize) -> Result<(), String> {
             unreachable!("the hand-off only asks what a path names")
         }
         async fn deleted(&self) -> Result<Vec<RunnerDeletedEntry>, String> {
@@ -7376,7 +7381,7 @@ desc    = "The folder this editor reads and saves files in."
         async fn delete_dir(&self, _: &str) -> Result<(), String> {
             unreachable!("it is read")
         }
-        async fn rename(&self, _: &str, _: &str) -> Result<(), String> {
+        async fn rename(&self, _: &str, _: &str, _: usize) -> Result<(), String> {
             unreachable!("it is read")
         }
         async fn deleted(&self) -> Result<Vec<RunnerDeletedEntry>, String> {
@@ -7727,7 +7732,7 @@ desc    = "The folder this editor reads and saves files in."
         async fn delete_dir(&self, _: &str) -> Result<(), String> {
             unreachable!()
         }
-        async fn rename(&self, _: &str, _: &str) -> Result<(), String> {
+        async fn rename(&self, _: &str, _: &str, _: usize) -> Result<(), String> {
             unreachable!()
         }
         async fn deleted(&self) -> Result<Vec<RunnerDeletedEntry>, String> {
@@ -9247,8 +9252,8 @@ mod files_call_tests {
             self.asked.lock().unwrap().push(format!("delete-dir {path}"));
             Ok(())
         }
-        async fn rename(&self, path: &str, name: &str) -> Result<(), String> {
-            self.asked.lock().unwrap().push(format!("rename {path} {name}"));
+        async fn rename(&self, path: &str, name: &str, longest: usize) -> Result<(), String> {
+            self.asked.lock().unwrap().push(format!("rename {path} {name} {longest}"));
             Ok(())
         }
         async fn deleted(&self) -> Result<Vec<RunnerDeletedEntry>, String> {
@@ -9599,7 +9604,7 @@ mod files_call_tests {
         assert_eq!(ask(rename(trip, "tour"), Some(&reach), &spy).await.unwrap(), RunnerHostReply::FileDone);
         let longest = "a".repeat(MAX_FILE_PATH);
         assert_eq!(ask(rename(trip, &longest), Some(&reach), &spy).await.unwrap(), RunnerHostReply::FileDone);
-        let asked = ["rename /documents/trip tour".to_string(), format!("rename /documents/trip {longest}")];
+        let asked = ["tour", &longest].map(|name| format!("rename /documents/trip {name} {}", "/documents/".len() + MAX_FILE_PATH));
         assert_eq!(std::mem::take(&mut *spy.asked.lock().unwrap()), asked);
 
         let over = "a".repeat(MAX_FILE_PATH + 1);

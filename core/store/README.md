@@ -41,13 +41,17 @@ and a vault reads neither seal.
 everything in it, is at its new path over the chunks it had, so nothing is sealed again but a chunk
 of a pack that is being retired. The log has two entries for each version a renamed file holds: a
 write at the new path that says `renamed_from`, and a delete at the old one that says `renamed_to`.
-A device that reads them keeps the file's versions, its switch and the versions a conflict retained,
-and lists nothing at the old path as deleted. A write to the old path that had not seen the rename
-stands there, beside the renamed file. A snapshot keeps both entries while it carries either path's
-history, and otherwise needs neither field: the entry it writes is the file at the path it is at. A
-build that does not read the two fields takes the pair as the write and the delete they are: the file
-is at its new path with its contents, the old path is among its deleted files, and the kept versions
-that build held of it are let go of there.
+The two fields are read as a rename only as a pair in one commit, the write being at the path the
+delete names and of the contents it deletes. A field without its pair is not read: the delete is a
+delete, whose file is kept as deleted for its term, and the write is a write. A device that reads
+them keeps the file's versions, its switch and the versions a conflict retained, and lists nothing
+at the old path as deleted. A write to the old path that had not seen the rename stands there,
+beside the renamed file, and one file renamed apart on two devices is at both names. A snapshot
+keeps both entries while it carries either path's history, and otherwise needs neither field: the
+entry it writes is the file at the path it is at. A build that does not read the two fields takes
+the pair as the write and the delete they are: the file is at its new path with its contents, the
+old path is among its deleted files, and the kept versions that build held of it are let go of
+there.
 
 Segments ride in **index packs**, and every device takes every index pack of a drive at
 each pass, whatever it keeps of the content. So a device that keeps `personal` on demand

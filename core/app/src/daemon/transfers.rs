@@ -1055,7 +1055,7 @@ mod tests {
             let beneath = format!("{path}/");
             self.lets_go(|one| one == path || one.starts_with(&beneath))
         }
-        async fn rename(&self, path: &str, name: &str) -> Result<(), String> {
+        async fn rename(&self, path: &str, name: &str, _: usize) -> Result<(), String> {
             let to = format!("{}/{name}", path.rsplit_once('/').expect("it is absolute").0);
             let beneath = format!("{path}/");
             let mut files = self.files.lock().unwrap();

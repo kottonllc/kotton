@@ -2511,6 +2511,27 @@ impl<S: LooseObjectSource + 'static> PackedObjectStorage<S> {
                 }
             }
         }
+        // A purge takes the write of a rename to the path it purges, and the
+        // delete the file left behind stays: it lets go of the file for good,
+        // so nothing the purge erased is kept as deleted at the earlier name.
+        if exclude.is_some() {
+            let let_go: Vec<_> = carried
+                .iter()
+                .filter_map(|((at, writer, seq, place), entry)| match entry {
+                    HistoryEntry::ObjectDelete { path, parent, renamed_to, .. } if renamed_to.as_deref() == exclude => Some((
+                        (*at, writer.clone(), *seq, *place),
+                        HistoryEntry::ObjectDelete {
+                            path: path.clone(),
+                            parent: Some(delete_id(path, parent.as_deref(), *at)),
+                            at: *at,
+                            renamed_to: None,
+                        },
+                    )),
+                    _ => None,
+                })
+                .collect();
+            carried.extend(let_go);
+        }
         carried.sort_by(|a, b| a.0.cmp(&b.0));
         snapshot.entries.extend(carried.into_iter().map(|(_, entry)| entry));
         let records_captured = match record_rows {
@@ -2541,6 +2562,8 @@ impl<S: LooseObjectSource + 'static> PackedObjectStorage<S> {
                 carried
             }
         };
+
+        let snapshot = snapshot.renames_in_pairs();
 
         let mut writer = PackWriter::new(Arc::clone(&self.inner), self.k_pack);
         let framed = snapshot.to_chunk(&log.k_log)?;
@@ -6342,7 +6365,7 @@ impl<S: LooseObjectSource + 'static> PackedObjectStorage<S> {
     /// where nothing at either path is loose or on its way
     /// ([`OnlyWhere::Settled`]), so nothing is left behind to be read at the
     /// old path and nothing is written over at the new one.
-    pub async fn rename(&self, from: &Path, to: &Path) -> ObjectStorageResult<()> {
+    pub async fn rename(&self, from: &Path, to: &Path, longest: usize) -> ObjectStorageResult<()> {
         let _writing = self.writing().await;
         let (from, to) = (Self::canon(from), Self::canon(to));
         if Path::new(&from).parent() != Path::new(&to).parent() || !kept_when_deleted(&from) || !kept_when_deleted(&to) {
@@ -6370,7 +6393,7 @@ impl<S: LooseObjectSource + 'static> PackedObjectStorage<S> {
             if any_within(&base.files, &to) || any_within(&base.conflicts, &to) || self.loose.moves_within(&to).await? {
                 return Err(ObjectStorageError::AlreadyExists(to));
             }
-            let change = self.renaming(&base, &from, &to, &mut writer).await?;
+            let change = self.renaming(&base, (&from, &to, longest), &mut writer).await?;
             let settled = Some(OnlyWhere::Settled { from: &from, to: &to });
             match self.commit_change_where(&mut writer, (base_gen, &reading, &base), change, intact, settled).await? {
                 Ok(()) => return Ok(()),
@@ -6386,8 +6409,24 @@ impl<S: LooseObjectSource + 'static> PackedObjectStorage<S> {
 
     /// `base` with every file at `from` and beneath it at `to`, each with its
     /// switch, its kept versions and the versions it retained. What was
-    /// deleted from there stays where it was deleted from.
-    async fn renaming(&self, base: &Manifest, from: &str, to: &str, writer: &mut PackWriter<S>) -> ObjectStorageResult<Change> {
+    /// deleted from there stays where it was deleted from. Refused, before
+    /// anything is written, where a path would be over `longest` bytes there.
+    async fn renaming(
+        &self,
+        base: &Manifest,
+        (from, to, longest): (&str, &str, usize),
+        writer: &mut PackWriter<S>,
+    ) -> ObjectStorageResult<Change> {
+        let over = |path: &String| {
+            // A folder's own entry is at a name no path has.
+            let path = path.strip_suffix(&format!("/{}", crate::fs_view::FOLDER_ENTRY)).unwrap_or(path);
+            path.len() - from.len() + to.len() > longest
+        };
+        if within(&base.files, from).any(|(path, _)| over(path)) {
+            return Err(ObjectStorageError::OverTheLimit(format!(
+                "a path in {to} would be longer than {longest} bytes; nothing was renamed"
+            )));
+        }
         let now = now_secs().unwrap_or(0);
         let mut next = base.clone();
         let mut renamed = Vec::new();
@@ -7010,8 +7049,8 @@ impl<S: LooseObjectSource + 'static> SealedObjectAccess for PackedObjectStorage<
         PackedObjectStorage::put_back(self, back).await
     }
 
-    async fn rename(&self, from: &Path, to: &Path) -> ObjectStorageResult<()> {
-        PackedObjectStorage::rename(self, from, to).await
+    async fn rename(&self, from: &Path, to: &Path, longest: usize) -> ObjectStorageResult<()> {
+        PackedObjectStorage::rename(self, from, to, longest).await
     }
 
     async fn delete_for_good(&self, ids: &[String]) -> ObjectStorageResult<()> {
@@ -7322,7 +7361,7 @@ impl<S: LooseObjectSource + 'static> SealedObjectAccess for RetiringTree<S> {
     async fn put_back(&self, _back: &[PutBack]) -> ObjectStorageResult<Vec<String>> {
         Err(Self::refused("a put back", None))
     }
-    async fn rename(&self, from: &Path, _to: &Path) -> ObjectStorageResult<()> {
+    async fn rename(&self, from: &Path, _to: &Path, _longest: usize) -> ObjectStorageResult<()> {
         Err(Self::refused("renaming", Some(from)))
     }
     async fn delete_for_good(&self, _ids: &[String]) -> ObjectStorageResult<()> {
@@ -7698,8 +7737,8 @@ impl<S: LooseObjectSource + 'static> SealedObjectAccess for StandingStore<S> {
     async fn put_back(&self, back: &[PutBack]) -> ObjectStorageResult<Vec<String>> {
         standing_write!(self, "a put back", None, put_back(back))
     }
-    async fn rename(&self, from: &Path, to: &Path) -> ObjectStorageResult<()> {
-        standing_write!(self, "renaming", Some(from), rename(from, to))
+    async fn rename(&self, from: &Path, to: &Path, longest: usize) -> ObjectStorageResult<()> {
+        standing_write!(self, "renaming", Some(from), rename(from, to, longest))
     }
     async fn delete_for_good(&self, ids: &[String]) -> ObjectStorageResult<()> {
         standing_write!(self, "a delete for good", None, delete_for_good(ids))
@@ -12279,9 +12318,11 @@ mod tests {
 
     const PLAN: &str = "files/notes/plan.md";
     const IDEA: &str = "files/notes/idea.md";
+    /// Longer than any path here.
+    const LONGEST: usize = 4096;
 
     async fn rename(s: &TestStore, from: &str, to: &str) -> ObjectStorageResult<()> {
-        s.rename(Path::new(from), Path::new(to)).await
+        s.rename(Path::new(from), Path::new(to), LONGEST).await
     }
 
     fn is_taken_name(answer: &ObjectStorageResult<()>) -> bool {
@@ -12345,7 +12386,7 @@ mod tests {
         open_standing_on(&s, &tree, |_| {}).await;
         let id = s.content_id(Path::new(TRIP)).await.unwrap();
 
-        s.rename(Path::new(TRIP), Path::new(PLAN)).await.unwrap();
+        rename(&s, TRIP, PLAN).await.unwrap();
         assert_eq!(s.content_id(Path::new(PLAN)).await.unwrap(), id);
         let (_, m) = s.manifest().await.unwrap().unwrap();
         assert!(m.files[PLAN].chunks.iter().all(|r| m.reusable(r)));
@@ -12547,7 +12588,7 @@ mod tests {
                 assert!(s.deleted().await.unwrap().is_empty());
             }
         }
-        // So do two renames of one file, and a rename and a delete.
+        // So do a rename and a delete.
         let (a, b, drive) = two_that_hold(TRIP, b"content").await;
         b.set_keep_versions(Path::new(TRIP), true).await.unwrap();
         rename(&a, TRIP, PLAN).await.unwrap();
@@ -12558,6 +12599,174 @@ mod tests {
             assert_eq!(paths(s).await, [PLAN]);
             holds(s, PLAN, Some(b"content"), "renamed and deleted apart").await;
         }
+    }
+
+    /// **Two devices that rename one file apart leave it at both names**, whole
+    /// at each on both, with what each kept of it, and nothing in Trash.
+    #[tokio::test]
+    async fn a_file_renamed_apart_on_two_devices_is_at_both_names() {
+        let (a, b, drive) = two_that_hold(TRIP, b"first").await;
+        for s in [&a, &b] {
+            s.set_keep_versions(Path::new(TRIP), true).await.unwrap();
+        }
+        write_packed(&a, TRIP, b"second").await;
+        through(&drive, &a, &b).await;
+        rename(&a, TRIP, PLAN).await.unwrap();
+        rename(&b, TRIP, IDEA).await.unwrap();
+        for _ in 0..2 {
+            through(&drive, &a, &b).await;
+            through(&drive, &b, &a).await;
+        }
+        for (s, its_own) in [(&a, PLAN), (&b, IDEA)] {
+            assert_eq!(paths(s).await, [IDEA, PLAN]);
+            for path in [PLAN, IDEA] {
+                holds(s, path, Some(b"second"), "renamed apart").await;
+            }
+            let kept = s.versions(Path::new(its_own)).await.unwrap();
+            let first = kept.iter().find(|v| v.content_id == content_id_of(b"first")).expect("the version it kept");
+            assert_eq!(&*s.read_version(Path::new(its_own), &first.content_id).await.unwrap(), b"first");
+            assert!(s.deleted().await.unwrap().is_empty());
+            assert!(s.retained_conflicts().await.unwrap().is_empty());
+        }
+    }
+
+    /// **A folder is not renamed where a path beneath it would be longer than
+    /// one may be**: nothing is written and every file is where it was. A path
+    /// as long as may be is renamed, and a folder's own entry is no longer than
+    /// the folder.
+    #[tokio::test]
+    async fn a_rename_that_makes_a_path_beneath_too_long_renames_nothing() {
+        let s = logging_store();
+        let (deep, empty) = ("files/trip/deep/down/a.md", "files/trip/deep/down/abcd");
+        s.put(Path::new(deep), b"a").await.unwrap();
+        s.put(Path::new(&format!("{empty}/{}", crate::fs_view::FOLDER_ENTRY)), b"").await.unwrap();
+        s.pack_loose().await.unwrap();
+        let (generation, before) = s.manifest().await.unwrap().unwrap();
+        let (from, to) = (Path::new("files/trip"), Path::new("files/journey"));
+        let longest = "files/journey/deep/down/a.md".len();
+        assert_eq!(empty.len(), deep.len());
+
+        let refused = s.rename(from, to, longest - 1).await;
+        assert!(matches!(refused, Err(ObjectStorageError::OverTheLimit(_))), "{refused:?}");
+        let (after, now) = s.manifest().await.unwrap().unwrap();
+        assert_eq!((after, &now.files), (generation, &before.files));
+        s.rename(from, to, longest).await.unwrap();
+        holds(&s, "files/journey/deep/down/a.md", Some(b"a"), "as long as may be").await;
+    }
+
+    /// `entries` as a segment of another device's, read by `s`.
+    async fn reads(s: &TestStore, n: u32, entries: Vec<HistoryEntry>) {
+        let mut segment = Segment::new("did:kel:zC", u64::from(n));
+        segment.entries = entries;
+        plant_index_chunk(s, n, &segment.to_chunk(&K_LOG).unwrap()).await;
+        s.reconcile().await.unwrap().unwrap();
+    }
+
+    fn left_for(to: &str, content: &[u8], at: u64) -> HistoryEntry {
+        HistoryEntry::ObjectDelete { path: TRIP.into(), parent: Some(content_id_of(content)), at, renamed_to: Some(to.into()) }
+    }
+
+    fn arrived_at(path: &str, content: &[u8], at: u64) -> HistoryEntry {
+        HistoryEntry::ObjectWrite {
+            path: path.into(),
+            digest: content_id_of(content),
+            size: content.len() as u64,
+            parent: None,
+            at,
+            written_from: None,
+            renamed_from: Some(TRIP.into()),
+        }
+    }
+
+    /// **A delete is read as a rename's only beside the write that arrived**, in
+    /// its own segment, at the path it names and of the contents it deletes. By
+    /// itself it is a delete: the file is kept as deleted, and its kept
+    /// versions are at no other path. A snapshot reads it the same.
+    #[tokio::test]
+    async fn a_delete_that_names_a_rename_with_no_write_is_a_kept_delete() {
+        let at = now_secs().unwrap() + 5;
+        let beside = [
+            None,
+            Some(arrived_at(PLAN, b"first", at)),
+            Some(arrived_at(IDEA, b"second", at)),
+        ];
+        for (case, write) in beside.into_iter().enumerate() {
+            let s = logging_store();
+            write_packed(&s, TRIP, b"first").await;
+            s.set_keep_versions(Path::new(TRIP), true).await.unwrap();
+            write_packed(&s, TRIP, b"second").await;
+            reads(&s, 900, std::iter::once(left_for(PLAN, b"second", at)).chain(write).collect()).await;
+            // The write it names, in a segment of its own.
+            if case == 0 {
+                reads(&s, 901, vec![arrived_at(PLAN, b"second", at + 1)]).await;
+            }
+            for snapshot in [false, true] {
+                if snapshot {
+                    s.snapshot(0, &[]).await.unwrap().unwrap();
+                    s.reconcile().await.unwrap().unwrap();
+                }
+                let at = format!("case {case}, snapshot {snapshot}");
+                holds(&s, TRIP, None, &at).await;
+                let kept = s.deleted().await.unwrap();
+                assert_eq!(kept.iter().map(|d| d.path.as_str()).collect::<Vec<_>>(), [TRIP], "{at}");
+                let (_, m) = s.manifest().await.unwrap().unwrap();
+                assert!(m.versions.is_empty() && m.files.values().all(|e| !e.keep_versions), "{at}");
+            }
+            s.put_back(&[PutBack { id: deleted_ids(&s).await.remove(0), to: None }]).await.unwrap();
+            holds(&s, TRIP, Some(b"second"), "put back").await;
+        }
+    }
+
+    /// **A write is read as a rename's only beside the delete it left**, and is
+    /// a write otherwise: the file it names is where it was, with what it kept,
+    /// and the contents are a file at the path that was written.
+    #[tokio::test]
+    async fn a_write_that_names_a_rename_with_no_delete_is_a_write() {
+        let at = now_secs().unwrap() + 5;
+        for beside in [None, Some(left_for(IDEA, b"second", at))] {
+            let s = logging_store();
+            write_packed(&s, TRIP, b"first").await;
+            s.set_keep_versions(Path::new(TRIP), true).await.unwrap();
+            write_packed(&s, TRIP, b"second").await;
+            let were = s.versions(Path::new(TRIP)).await.unwrap();
+            let is_deleted = beside.is_some();
+            reads(&s, 900, std::iter::once(arrived_at(PLAN, b"second", at)).chain(beside).collect()).await;
+            holds(&s, PLAN, Some(b"second"), "the write").await;
+            let written = s.versions(Path::new(PLAN)).await.unwrap();
+            assert!(written.iter().all(|v| v.content_id != content_id_of(b"first")), "{written:?}");
+            if is_deleted {
+                assert_eq!(s.deleted().await.unwrap().len(), 1);
+            } else {
+                holds(&s, TRIP, Some(b"second"), "where it was").await;
+                assert_eq!(s.versions(Path::new(TRIP)).await.unwrap(), were);
+                assert!(s.deleted().await.unwrap().is_empty());
+            }
+        }
+    }
+
+    /// A file purged at the name it was renamed to is kept as deleted at the
+    /// name before by no device, while the name before is in the log for a file
+    /// that was deleted from it.
+    #[tokio::test]
+    async fn a_file_purged_after_a_rename_is_not_in_trash_at_the_name_before() {
+        let (a, b, drive) = two_that_hold(TRIP, b"deleted before").await;
+        a.delete_kept(&[Path::new(TRIP)]).await.unwrap();
+        write_packed(&a, TRIP, b"renamed").await;
+        rename(&a, TRIP, PLAN).await.unwrap();
+        through(&drive, &a, &b).await;
+        a.purge(Path::new(PLAN)).await.unwrap().unwrap();
+        let fresh = device("did:kel:zNew");
+        let (_, m) = a.manifest().await.unwrap().unwrap();
+        for pack in content_packs(&a).await {
+            fresh.inner.put_sealed(Path::new(&pack), &a.inner.get_sealed(Path::new(&pack)).await.unwrap()).await.unwrap();
+        }
+        plant_index_chunk(&fresh, 1, &b.manifest().await.unwrap().unwrap().1.to_chunk().unwrap()).await;
+        plant_index_chunk(&fresh, 2, &a.read_framed_chunk(&m.log[0]).await.unwrap()).await;
+        fresh.reconcile().await.unwrap().unwrap();
+        assert_eq!(m.log.len(), 1, "the purge left more than its snapshot");
+        assert!(paths(&fresh).await.is_empty(), "{:?}", paths(&fresh).await);
+        let kept: Vec<String> = fresh.manifest().await.unwrap().unwrap().1.deleted.values().flatten().map(|d| d.entry.content_id()).collect();
+        assert_eq!(kept, [content_id_of(b"deleted before")]);
     }
 
     /// **The newest edit is what goes, packed or not**, and no loose copy is
@@ -12591,7 +12800,7 @@ mod tests {
         let (base_gen, reading, base) = s.base().await.unwrap();
         for lands in [TRIP, PLAN] {
             let mut writer = PackWriter::content(Arc::clone(&s.inner), s.k_pack);
-            let change = s.renaming(&base, TRIP, PLAN, &mut writer).await.unwrap();
+            let change = s.renaming(&base, (TRIP, PLAN, LONGEST), &mut writer).await.unwrap();
             s.put(Path::new(lands), b"landed").await.unwrap();
             let settled = Some(OnlyWhere::Settled { from: TRIP, to: PLAN });
             let on = (base_gen, &reading, &base);

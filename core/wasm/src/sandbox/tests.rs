@@ -454,6 +454,9 @@ impl FilePort for Tree {
         if from.ends_with("/open.md") {
             return Err(kotton_wire::runner::OPEN_ELSEWHERE.into());
         }
+        if name == "long" {
+            return Err(kotton_wire::runner::PATHS_TOO_LONG.into());
+        }
         let mut files = self.files.lock().unwrap();
         let is_at = |file: &str, path: &str| file == path || file.starts_with(&format!("{path}/"));
         for (path, there, why) in [(&from, true, "not found"), (&to, false, "already exists")] {
@@ -1550,6 +1553,7 @@ async fn a_thing_is_renamed_in_its_folder_and_the_root_of_a_handle_is_not() {
     assert_eq!(rename("trip", "tour").await, Err("not found".into()));
     assert_eq!(rename("tour", "open.md").await, Err("already exists".into()));
     assert!(rename("open.md", "shut.md").await.unwrap_err().starts_with("permission denied: "));
+    assert_eq!(rename("tour", "long").await, Err(kotton_wire::runner::PATHS_TOO_LONG.into()));
 }
 
 fn back(id: &str, other_name: Option<&str>) -> PutBackAsk {
