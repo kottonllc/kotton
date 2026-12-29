@@ -140,13 +140,10 @@ async fn recover_here(
     // 1. Recover, with the line, under the words and no session: the vault added, the
     // proof, the drive recorded after it, or the node taken back — all in the daemon,
     // as for the REPL's door.
-    let mut sent = kotton_shell::recover::send(client, a.name.as_deref(), &a.card).await;
-    if sent.as_ref().is_err_and(needs_the_name) {
-        if let Some(name) = asking.line_after(&mut Vec::new(), kotton_shell::recover::NAME_QUESTION)? {
-            sent = kotton_shell::recover::send(client, Some(name.trim()), &a.card).await;
-        }
-    }
-    let recovered = sent.map_err(|e| refused(e.to_string()))?;
+    let sent = sent_with_the_name_where_needed(a.name.as_deref(), asking, async |name: Option<&str>| {
+        kotton_shell::recover::send(client, name, &a.card).await
+    });
+    let recovered = sent.await?.map_err(|e| refused(e.to_string()))?;
     let name = recovered.user_id.as_str();
     first_drive.clone_from(&recovered.first_drive);
     // Said as soon as it is so, whatever the steps after it answer: the words it retired are
@@ -202,6 +199,23 @@ async fn recover_here(
     Ok(Back { things: pulled, held_here: recovered.sealed_copy_removed, name: recovered.user_id })
 }
 
+/// What `send` answers for `name`; where that is the refusal a name answers, the name is asked for
+/// and `send` called once more with it. With nobody to answer, the refusal stands. The outer error
+/// is a question that could not be asked.
+async fn sent_with_the_name_where_needed<T>(
+    name: Option<&str>,
+    asking: &mut Asking,
+    mut send: impl AsyncFnMut(Option<&str>) -> io::Result<T>,
+) -> io::Result<io::Result<T>> {
+    let sent = send(name).await;
+    if sent.as_ref().is_err_and(needs_the_name) {
+        if let Some(name) = asking.line_after(&mut Vec::new(), kotton_shell::recover::NAME_QUESTION)? {
+            return Ok(send(Some(name.trim())).await);
+        }
+    }
+    Ok(sent)
+}
+
 /// Whether `refused` is the one refusal a name answers.
 fn needs_the_name(refused: &io::Error) -> bool {
     refused.to_string() == kotton_wire::ipc::RECOVERY_NEEDS_THE_NAME
@@ -253,6 +267,37 @@ mod tests {
         assert_eq!(left, 0);
         assert!(needs_the_name(&io::Error::other(kotton_wire::ipc::RECOVERY_NEEDS_THE_NAME)));
         assert!(!needs_the_name(&io::Error::other("vault: not reached; nothing was changed")));
+    }
+
+    /// **A host that says no name has the name asked for, and the recovery sent again with it.**
+    /// Once, and only for that refusal: any other stands with nothing asked, and so does that one
+    /// with nobody to answer.
+    #[tokio::test]
+    async fn a_host_that_says_no_name_has_it_asked_for_and_the_recovery_sent_again() {
+        async fn sent(refusal: &str, answers: &[&str]) -> (io::Result<()>, Vec<Option<String>>, usize) {
+            let mut asking = Asking::Given(answers.iter().map(|a| a.to_string()).collect());
+            let mut names = Vec::new();
+            let got = sent_with_the_name_where_needed(None, &mut asking, async |name: Option<&str>| {
+                names.push(name.map(str::to_string));
+                name.map(drop).ok_or_else(|| io::Error::other(refusal))
+            })
+            .await
+            .expect("asking does not fail on given answers");
+            let Asking::Given(left) = asking else { unreachable!("the tests answer in advance") };
+            (got, names, left.len())
+        }
+
+        let needs = kotton_wire::ipc::RECOVERY_NEEDS_THE_NAME;
+        let (got, names, left) = sent(needs, &["sam\n"]).await;
+        got.expect("the recovery that carries the name is the answer");
+        assert_eq!((names, left), (vec![None, Some("sam".to_string())], 0));
+
+        let (got, names, _) = sent(needs, &[]).await;
+        assert_eq!((got.expect_err("nobody answered").to_string().as_str(), names), (needs, vec![None]));
+
+        let other = "vault: not reached; nothing was changed";
+        let (got, names, left) = sent(other, &["sam"]).await;
+        assert_eq!((got.expect_err("another refusal").to_string().as_str(), names, left), (other, vec![None], 1));
     }
 
     /// With nobody at a terminal — a pipe, a script — nothing is asked and nothing sent,

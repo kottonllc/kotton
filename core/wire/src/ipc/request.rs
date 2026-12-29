@@ -131,10 +131,10 @@ pub enum UserRequest {
     /// a request on one that was waiting for the person's lock included, and the
     /// person's own session comes from an unlock under the passphrase just sealed.
     ///
-    /// `user_id` names a person this device already holds. Left out, the person is the one
-    /// whose key log here commits the words, and where there is none, the one the line's
-    /// vault answers for them, filed here under the name it answers; a vault that does not
-    /// say the name is refused with [`crate::ipc::RECOVERY_NEEDS_THE_NAME`].
+    /// `user_id` is a name the person typed, which may be one this device holds or not. Left
+    /// out, the person is the one whose key log here commits the words, and where there is none,
+    /// the one the line's vault answers for them, filed here under the name it answers; a vault
+    /// that does not say the name is refused with [`crate::ipc::RECOVERY_NEEDS_THE_NAME`].
     ///
     /// Answered with `Recovered`.
     Recover {
