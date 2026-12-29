@@ -55,6 +55,8 @@ pub struct UserRegistry {
     packs: Arc<std::sync::OnceLock<Arc<dyn kotton_store::fetch::PackSource>>>,
     /// Who every resident store tells of a removal owed: lent as `packs` is.
     removals: Arc<OnceLock<kotton_store::runtime::user::RemovalOwed>>,
+    /// Marked at each store made resident ([`Self::somebody`]).
+    came: Arc<tokio::sync::watch::Sender<()>>,
 }
 
 impl UserRegistry {
@@ -104,6 +106,16 @@ impl UserRegistry {
             runtime.on_removal_owed(Arc::clone(tell));
         }
         self.runtimes.write().unwrap().insert(user_id, runtime);
+        self.came.send_replace(());
+    }
+
+    /// Wait until anybody is loaded: at once where somebody is.
+    pub(crate) async fn somebody(&self) {
+        let mut came = self.came.subscribe();
+        while self.count() == 0 {
+            // `self` holds the sender, so this is an install and never its end.
+            let _ = came.changed().await;
+        }
     }
 
     /// Lend `source` to every store resident now and every one made resident
