@@ -65,10 +65,11 @@ pub enum IdCommand {
         username: String,
     },
     /// Make this machine yours again, from the words and the line `id add-recovery`
-    /// printed. Asks for your name (unless given), the twenty-four words at a hidden
-    /// prompt, the vault's line, and a passphrase for this machine, before it begins.
-    /// Then it claims the name here, adds the vault the line names, fetches your
-    /// identity and sealed keys from it, proves the words against them, makes this
+    /// printed. Asks for the twenty-four words at a hidden prompt, the vault's line,
+    /// and a passphrase for this machine, before it begins.
+    /// Then it fetches your identity and sealed keys from the host the line names,
+    /// proves the words against them, files you here under the name the host keeps
+    /// you under, makes this
     /// machine's key yours, seals your keys here under the passphrase, records the
     /// vault as one of yours, makes the identity the one this machine acts as, and
     /// syncs your things back. Words that
@@ -76,7 +77,7 @@ pub enum IdCommand {
     /// holds nothing of it after, unless the refusal names lines to run, in order, to
     /// remove what it could not take back; and one that held it keeps it.
     Recover {
-        /// Username / identity ID (asked for if omitted)
+        /// Username / identity ID, which recovery does without: the host says it
         username: Option<String>,
     },
     /// Set your daily unlock passphrase, so you unlock with it — not your recovery phrase
@@ -239,8 +240,7 @@ impl IdCommand {
         // (`kotton_shell::commands::id`, `kotton_shell::secret`). The bridge
         // connects as `<name>`, which is `acts_for`'s answer below.
         //
-        // `kotton id recover` is the terminal's own: it asks before it connects,
-        // then claims the name, which is the session the rest runs on
+        // `kotton id recover` is the terminal's own: it asks before it connects
         // (`super::recover`). It asks for the card and sends `Recover` as the
         // REPL's `id recover` does (`kotton_shell::recover`), which is the piece
         // it runs for an identity a REPL already runs as.

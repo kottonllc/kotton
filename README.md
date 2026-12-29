@@ -44,6 +44,14 @@ identity (`kotton id create`), a folder kept (`kotton keep`), a host (`kotton mi
 `kotton enrol`), a second device (`kotton device add`), sync (`kotton sync`) and recovery
 (`kotton id add-recovery`, `kotton id recover`).
 
+Recovery takes the words and the host's line, and no name. The host serves the person the words
+prove, and says the name it keeps them under. That name is the host's word and nothing the words
+commit covers it, so the device takes it only with a sealed copy the words open, holds it to the
+rule for every name, and refuses one it already has for somebody else. Conceded for now: the
+device files the person under the name the host answers, so each device of theirs and the host
+use one name for them. The protocol asks that it name that drive and nothing more; a name of its
+own on each device is separate work. A host too old to say the name has recovery ask for it.
+
 ## Build and check
 
 ```sh

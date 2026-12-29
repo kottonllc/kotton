@@ -317,6 +317,49 @@ pub struct DeviceRouting {
     pub routes: HashMap<String, String>, // device_fingerprint -> user_id
 }
 
+/// Validate a proposed user ID.
+///
+/// Rules:
+/// - 1–64 characters
+/// - Must start with a lowercase ASCII letter
+/// - Remaining characters: lowercase ASCII letters, digits, `-`, `_`
+/// - Must not be a Windows reserved device name (CON, PRN, AUX, NUL, COMn, LPTn)
+///
+/// Returns `Err` with a descriptive message if the ID is invalid.
+pub fn validate_user_id(user_id: &str) -> std::io::Result<()> {
+    if user_id.is_empty() || user_id.len() > 64 {
+        return Err(std::io::Error::other(
+            "user_id must be between 1 and 64 characters",
+        ));
+    }
+    let mut chars = user_id.chars();
+    let first = chars.next().unwrap();
+    if !first.is_ascii_lowercase() {
+        return Err(std::io::Error::other(
+            "user_id must start with a lowercase ASCII letter",
+        ));
+    }
+    for c in chars {
+        if !matches!(c, 'a'..='z' | '0'..='9' | '-' | '_') {
+            return Err(std::io::Error::other(format!(
+                "user_id contains invalid character '{c}'; \
+                 only lowercase letters, digits, '-' and '_' are allowed"
+            )));
+        }
+    }
+    // Reject Windows reserved device names to prevent path traversal on Windows.
+    const RESERVED: &[&str] = &[
+        "con", "prn", "aux", "nul", "com1", "com2", "com3", "com4", "com5", "com6", "com7", "com8",
+        "com9", "lpt1", "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9",
+    ];
+    if RESERVED.contains(&user_id) {
+        return Err(std::io::Error::other(
+            "user_id is a reserved device name on Windows",
+        ));
+    }
+    Ok(())
+}
+
 /// Load users registry from ~/.Kotton/system/users.json
 pub fn load_users(system_dir: &Path) -> Result<UsersRegistry> {
     let path = system_dir.join("users.json");

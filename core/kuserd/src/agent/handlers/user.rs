@@ -617,7 +617,7 @@ pub(crate) async fn recover(
     stands: &crate::agent::standing::Stands,
     sessions: &sessions::SessionMap,
     holders: &Holders<'_>,
-    user_id: String,
+    named: Option<String>,
     recovery_key: String,
     passphrase: String,
     vault_line: String,
@@ -626,11 +626,13 @@ pub(crate) async fn recover(
     // The fetch: what was asked read, the line's vault pointed at, and the key log
     // and copy fetched where the device holds no such log or copy. Nothing the person's lock orders is
     // written, so no lock is held while it dials.
-    let fetched = recover::fetch(runtime, db, &user_id, &recovery_key, &passphrase, &vault_line).await;
+    let fetched = recover::fetch(runtime, db, named.as_deref(), &recovery_key, &passphrase, &vault_line).await;
     let fetched = match fetched {
         Ok(fetched) => fetched,
-        Err(e) => return Ok(recovery_failed(runtime, &user_id, &e)),
+        Err(e) => return Ok(recovery_failed(runtime, named.as_deref(), &e)),
     };
+    // Whose lock this is: the person named, or the one the fetch found the words to be of.
+    let user_id = fetched.user_id().to_owned();
     // A recovery of a person this device holds is given their lock as every
     // door that acts on a person here is; a recovery onto a device that holds
     // nothing of them is given the lock of the name it brings on, whose entry
@@ -721,17 +723,18 @@ pub(crate) async fn recover(
                 drive_not_recorded: done.drive_not_recorded,
                 not_taken: done.not_taken,
                 first_drive: done.first_drive,
+                user_id: Some(user_id),
             })
         }
         Err(e) => {
             held.arrived(runtime.base_dir());
-            Ok(recovery_failed(runtime, &user_id, &e))
+            Ok(recovery_failed(runtime, Some(&user_id), &e))
         }
     }
 }
 
 /// What a refused recovery answers, with the event it publishes.
-fn recovery_failed(runtime: &DeviceRuntime, user_id: &str, e: &anyhow::Error) -> UserResponse {
+fn recovery_failed(runtime: &DeviceRuntime, user_id: Option<&str>, e: &anyhow::Error) -> UserResponse {
     let _ = runtime.event_bus().publish(Event::with_payload(
         EventCategory::Auth,
         EventLevel::Warn,

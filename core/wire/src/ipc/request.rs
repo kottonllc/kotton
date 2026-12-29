@@ -131,9 +131,15 @@ pub enum UserRequest {
     /// a request on one that was waiting for the person's lock included, and the
     /// person's own session comes from an unlock under the passphrase just sealed.
     ///
+    /// `user_id` names a person this device already holds. Left out, the person is the one
+    /// whose key log here commits the words, and where there is none, the one the line's
+    /// vault answers for them, filed here under the name it answers; a vault that does not
+    /// say the name is refused with [`crate::ipc::RECOVERY_NEEDS_THE_NAME`].
+    ///
     /// Answered with `Recovered`.
     Recover {
-        user_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        user_id: Option<String>,
         recovery_key: crate::ipc::vault_request::SecretText,
         passphrase: crate::ipc::vault_request::SecretText,
         vault_line: String,
@@ -4423,7 +4429,7 @@ mod secret_debug_tests {
         );
         hides(
             &UserRequest::Recover {
-                user_id: user(),
+                user_id: Some(user()),
                 recovery_key: s(PHRASE),
                 passphrase: s(NEW_PASSPHRASE),
                 vault_line: "kotton-instance:vault:00@127.0.0.1:1".into(),
@@ -4727,7 +4733,7 @@ mod target_user_id_tests {
         vec![
             UserRequest::CreateUser { user_id: u(), passphrase: secret() },
             UserRequest::LoginWithRecoveryKey { recovery_key: secret(), device_name: None, user_id: Some(u()) },
-            UserRequest::Recover { user_id: u(), recovery_key: secret(), passphrase: secret(), vault_line: s() },
+            UserRequest::Recover { user_id: Some(u()), recovery_key: secret(), passphrase: secret(), vault_line: s() },
             UserRequest::BrowserFrame { bytes: vec![], user_id: Some(u()), channel: None },
             UserRequest::SetQuota { user_id: u(), quota: 0 },
             UserRequest::DropTenant { user_id: u() },

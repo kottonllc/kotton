@@ -63,7 +63,7 @@ use crate::control::ControlContext;
 use crate::host::VaultHost;
 use crate::meter::Meter;
 use crate::residency::Pools;
-use kotton_device::users::admission::{paired_as_another, peer_standing, PeerStanding, NOT_PAIRED_WITH};
+use kotton_device::users::admission::{paired_as_another, peer_standing, user_for_aid, PeerStanding, NOT_PAIRED_WITH};
 use kotton_peer::door::Peer;
 use kotton_device::users::files::SealedReassembly;
 use kotton_device::users::residency::Residency as _;
@@ -71,7 +71,7 @@ use kotton_device::users::DeviceUsers as _;
 use kotton_device::DeviceRuntime;
 use kotton_store::StorageKey;
 use kotton_sys::store::SyncableStore;
-use kotton_wire::ipc::{NotPairedAsKind, TenantVerb, UserResponse, VaultPeerRequest, VaultVerb};
+use kotton_wire::ipc::{NotPairedAsKind, TenantVerb, UserResponse, VaultPeerRequest, VaultVerb, CLAIM_REFUSAL};
 use sqlx::SqlitePool;
 use std::sync::Arc;
 
@@ -103,9 +103,8 @@ pub struct PeerContext {
 /// Whether a connection of `standing` may say `request`: the table in the
 /// module note, and the only place the vault decides it. It chooses a set,
 /// the tenant's or the landlord's ([`VaultVerb`]), and for a claim one verb of
-/// the tenant's. A claim has a further condition, that the identity fetched is
-/// the one claimed. `handle` checks that, because it needs the vault's own
-/// records.
+/// the tenant's. Whose material a claim is served is the claim's to say, by the
+/// vault's own records (`handle_claim`), and never the request's.
 ///
 /// The landlord's six are the operator's alone: its acts over pools; reading
 /// the six digits that a ceremony started by one of its invites is waiting on
@@ -454,7 +453,8 @@ async fn held_by(
 }
 
 /// The identity `user_id`'s public chain and phrase-sealed copy, verbatim, as
-/// this vault keeps them under `base`; the vault opens neither.
+/// this vault keeps them under `base`, and the name it keeps them under; the
+/// vault opens neither.
 ///
 /// A log this vault cannot read is never answered as an empty one: the answer
 /// is [`UNREAD_LOG`] and no material, and why it did not read is said in this
@@ -470,7 +470,7 @@ fn recovery_material(base: &std::path::Path, user_id: &str) -> UserResponse {
         }
     };
     let bundle = kotton_identity::provisioning::read_recovery_bundle_raw(base, user_id).unwrap_or_default();
-    UserResponse::RecoveryMaterial { kel, bundle }
+    UserResponse::RecoveryMaterial { kel, bundle, user_id: Some(user_id.to_owned()) }
 }
 
 /// What a recovery fetch reads when this vault cannot read the person's log.
@@ -478,18 +478,19 @@ const UNREAD_LOG: &str = "this vault cannot read its copy of the person's log, s
 
 /// A request from a peer admitted on a recovery claim, which names no key: its
 /// standing is the connection's (`peer_standing`), what it reaches is
-/// [`reaches`]' row for a claim, and the identity fetched must be the one
-/// claimed. Every refusal reads the claim's one sentence, and no line here
-/// names the identity or a key.
+/// [`reaches`]' row for a claim, and what it is served is the tenant the claim
+/// names. The name in the request is not read. Every refusal reads the claim's
+/// one sentence, and no line here names the identity or a key.
 async fn handle_claim(ctx: &PeerContext, from: &Peer, request: VaultPeerRequest) -> UserResponse {
     let request = request.split();
-    let pool = match &request {
-        VaultVerb::Tenant(TenantVerb::RecoveryFetch { user_id }) => Some(user_id.clone()),
-        _ => None,
-    };
     // Standing is decided under this, as for every peer (`PeerContext::tenancy`).
     let _steady = ctx.tenancy.read().await;
-    let standing = match peer_standing(&ctx.runtime, &ctx.db, &ctx.runtime.node_set(), from, pool.as_deref()).await {
+    // The tenant whose identity the claim is for, by this vault's own record.
+    let claimed = match from {
+        Peer::Claim { aid } => user_for_aid(ctx.runtime.base_dir(), aid),
+        Peer::Key(_) => None,
+    };
+    let standing = match peer_standing(&ctx.runtime, &ctx.db, &ctx.runtime.node_set(), from, claimed.as_deref()).await {
         Ok(s) => s,
         Err(e) => {
             return UserResponse::Error {
@@ -497,23 +498,13 @@ async fn handle_claim(ctx: &PeerContext, from: &Peer, request: VaultPeerRequest)
             }
         }
     };
-    let refused = || UserResponse::Error {
-        message: CLAIM_REFUSAL.to_string(),
-    };
-    let PeerStanding::Claim { aid } = &standing else {
-        return refused();
-    };
-    let own = pool.as_deref().and_then(|p| ctx.runtime.user_aid(p));
-    match (reaches(&standing, &request), own.as_deref() == Some(aid.as_str()), &request) {
-        (true, true, VaultVerb::Tenant(TenantVerb::RecoveryFetch { user_id })) => {
-            recovery_material(ctx.runtime.base_dir(), user_id)
+    match (&standing, claimed) {
+        (PeerStanding::Claim { .. }, Some(user_id)) if reaches(&standing, &request) => {
+            recovery_material(ctx.runtime.base_dir(), &user_id)
         }
-        _ => refused(),
+        _ => UserResponse::Error { message: CLAIM_REFUSAL.to_string() },
     }
 }
-
-/// What a peer admitted on a recovery claim reads, whatever it was refused.
-const CLAIM_REFUSAL: &str = "a device admitted on a recovery claim may only fetch the identity it claimed";
 
 /// The answer a refused caller reads. `held` is the pool a stranger's key
 /// is paired to at this vault ([`held_by`]), `None` for a key paired nowhere,
@@ -1447,7 +1438,7 @@ mod a_recovery_fetch_answers_the_log_it_reads {
         let base = temp.path();
         let answer = recovery_material(base, "alice");
         assert!(
-            matches!(&answer, UserResponse::RecoveryMaterial { kel, bundle: None } if kel.is_empty()),
+            matches!(&answer, UserResponse::RecoveryMaterial { kel, bundle: None, .. } if kel.is_empty()),
             "a vault holding no log answered {answer:?}"
         );
 
@@ -1455,7 +1446,9 @@ mod a_recovery_fetch_answers_the_log_it_reads {
         let inception = kotton_crypto::kel_verify::build_fresh_inception(&identity);
         kel_store::extend(base, "alice", std::slice::from_ref(&inception)).unwrap();
         match recovery_material(base, "alice") {
-            UserResponse::RecoveryMaterial { kel, .. } => assert_eq!(kel, vec![inception]),
+            UserResponse::RecoveryMaterial { kel, user_id, .. } => {
+                assert_eq!((kel, user_id.as_deref()), (vec![inception], Some("alice")))
+            }
             other => panic!("the log held was not answered: {other:?}"),
         }
 

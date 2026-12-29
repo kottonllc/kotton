@@ -172,6 +172,12 @@ fn main() {
             let rest: Vec<String> = args.collect();
             story::run(workspace_root, &rest);
         }
+        // What the story starts as Kotton's window, for its machine that has one.
+        #[cfg(unix)]
+        Some("story-window") => {
+            let rest: Vec<String> = args.collect();
+            story::window(&rest);
+        }
         #[cfg(not(unix))]
         Some("story") => {
             eprintln!("story: it installs a host with the archive's install.sh, so it runs on unix alone");

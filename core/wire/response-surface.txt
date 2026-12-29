@@ -333,10 +333,14 @@ Recovered
     not_taken: Vec<String>
     #[serde(default, skip_serializing_if = "Option::is_none")]
     first_drive: Option<crate::ipc::FirstDrive>
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    user_id: Option<String>
 RecoveryMaterial
     kel: Vec<crate::kel::KelEvent>
     #[serde(default, skip_serializing_if = "Option::is_none")]
     bundle: Option<String>
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    user_id: Option<String>
 RecoveryPhraseAdded
     recovery_key: crate::ipc::vault_request::SecretText
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

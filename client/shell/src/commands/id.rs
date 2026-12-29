@@ -316,7 +316,7 @@ async fn recover(rest: &[&str], state: &mut ShellState) -> Result<CommandOutput>
         Err(refused) => return Ok(refused),
     };
     let mut said = Vec::new();
-    let card = match crate::recover::ask(&username, &mut state.asking, &mut said)? {
+    let card = match crate::recover::ask(Some(&username), &mut state.asking, &mut said)? {
         Ok(card) => card,
         Err(NotAsked::NobodyToAsk(what)) => return Ok(nobody_to_ask("recover", what, &username)),
         Err(NotAsked::Refused(why)) => return Ok(CommandOutput::error(1, format!("id recover: {why}"))),
@@ -325,7 +325,7 @@ async fn recover(rest: &[&str], state: &mut ShellState) -> Result<CommandOutput>
         |recovered: &kotton::Recovery| recovered.first_drive.iter().map(|first| Out::Hint(super::first_drive_line(first))).collect::<Vec<_>>();
     let recovered = {
         let mut client = state.client.lock().await;
-        let recovered = crate::recover::send(&mut client, &username, &card)
+        let recovered = crate::recover::send(&mut client, Some(&username), &card)
             .await
             .map_err(|e| anyhow::anyhow!("id recover: {e}"))?;
         match client.unlock_with_pin(&username, &card.passphrase).await {
@@ -433,9 +433,7 @@ pub fn recovery_card(
     ));
     out.push(Out::Reveal(phrase.to_string()));
     out.extend(copies.iter().flat_map(|node| line_said(node, "keeps a copy")));
-    out.push(Out::Note(format!(
-        "On any machine, `kotton id recover` asks for your name, '{username}', the words and the line."
-    )));
+    out.push(Out::Note("On any machine, `kotton id recover` asks for the words and the line, and nothing else of yours.".to_string()));
     out
 }
 
@@ -575,7 +573,7 @@ mod tests {
             card.join("\n")
         );
         assert!(card.iter().any(|l| l.contains("Write both on paper")), "{}", card.join("\n"));
-        assert!(card.iter().any(|l| l.contains("`kotton id recover`") && l.contains("'sam'")), "{}", card.join("\n"));
+        assert!(card.iter().any(|l| l.contains("`kotton id recover` asks for the words and the line") && !l.contains("name")), "{}", card.join("\n"));
         // The private one is said, the public one is not.
         assert!(card.iter().any(|l| l.contains("192.168.1.4:7710 is a private address")), "{}", card.join("\n"));
         assert!(!card.iter().any(|l| l.contains("203.0.113.9:7710 is a private")), "{}", card.join("\n"));

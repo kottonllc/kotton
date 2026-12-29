@@ -26,6 +26,10 @@ use crate::out::Out;
 use crate::secret::{choose_new_passphrase, recovery_phrase_question, require_phrase, NewPassphrase};
 use crate::Asking;
 
+/// The question the name is asked with, only where the vault does not say it
+/// ([`kotton_wire::ipc::RECOVERY_NEEDS_THE_NAME`]).
+pub const NAME_QUESTION: &str = "the name recovery was set up for, which the host at that line does not say";
+
 /// The question the line is asked with, by either door.
 pub const LINE_QUESTION: &str = "the line under the words (kotton-instance:vault:…)";
 
@@ -61,9 +65,11 @@ pub enum NotAsked {
 
 /// Ask for the card, in order: the words at the hidden prompt, the vault's line, and
 /// a passphrase for this device. Each is asked once, and each is refused before the
-/// next is asked when it is not what recovery takes. `Ok(Err(_))` is nothing sent.
-pub fn ask(name: &str, asking: &mut Asking, said: &mut Vec<Out>) -> io::Result<Result<Card, NotAsked>> {
-    let Some(entered) = asking.hidden_after(said, &recovery_phrase_question(name))? else {
+/// next is asked when it is not what recovery takes. `Ok(Err(_))` is nothing sent. `name` is
+/// who the questions say, where that is known; it is never asked for.
+pub fn ask(name: Option<&str>, asking: &mut Asking, said: &mut Vec<Out>) -> io::Result<Result<Card, NotAsked>> {
+    let words = name.map_or("recovery phrase (24 words, hidden)".to_string(), recovery_phrase_question);
+    let Some(entered) = asking.hidden_after(said, &words)? else {
         return Ok(Err(NotAsked::NobodyToAsk("your recovery phrase")));
     };
     let phrase = match require_phrase(&entered) {
@@ -90,7 +96,8 @@ pub fn ask(name: &str, asking: &mut Asking, said: &mut Vec<Out>) -> io::Result<R
          this device knew for them."
             .to_string(),
     ));
-    let question = format!("passphrase for '{name}' on this device (hidden, Enter to accept the suggestion)");
+    let whose = name.map(|name| format!(" for '{name}'")).unwrap_or_default();
+    let question = format!("passphrase{whose} on this device (hidden, Enter to accept the suggestion)");
     let passphrase = match choose_new_passphrase(asking, said, &question)? {
         NewPassphrase::Chosen(passphrase) => passphrase,
         NewPassphrase::NobodyToAsk => return Ok(Err(NotAsked::NobodyToAsk("a passphrase for this device"))),
@@ -99,9 +106,9 @@ pub fn ask(name: &str, asking: &mut Asking, said: &mut Vec<Out>) -> io::Result<R
     Ok(Ok(Card { phrase, line, passphrase }))
 }
 
-/// Send the card as one `Recover` for `name`, which needs no session. The one place
-/// either door sends it.
-pub async fn send(client: &mut kotton::KottonClient, name: &str, card: &Card) -> io::Result<kotton::Recovery> {
+/// Send the card as one `Recover`, which needs no session: for `name`, or for whoever the words
+/// are of. The one place either door sends it.
+pub async fn send(client: &mut kotton::KottonClient, name: Option<&str>, card: &Card) -> io::Result<kotton::Recovery> {
     client.recover(name, &card.phrase, &card.passphrase, &card.line).await
 }
 
@@ -169,7 +176,7 @@ mod tests {
     fn asked(answers: &[&str]) -> (Result<Card, NotAsked>, usize) {
         let mut asking = Asking::Given(answers.iter().map(|a| a.to_string()).collect());
         let mut said = Vec::new();
-        let got = ask("sam", &mut asking, &mut said).expect("asking does not fail on given answers");
+        let got = ask(Some("sam"), &mut asking, &mut said).expect("asking does not fail on given answers");
         let left = match asking {
             Asking::Given(left) => left.len(),
             _ => unreachable!("the tests answer in advance"),
@@ -237,6 +244,7 @@ mod tests {
     #[test]
     fn a_node_that_did_not_take_a_recovery_is_said_beside_the_success() {
         let mut recovered = kotton::Recovery {
+            user_id: "sam".to_string(),
             did: String::new(),
             new_key_hex: String::new(),
             sealed_copy_removed: false,

@@ -3,8 +3,7 @@
 //!
 //! What `kotton id add-recovery` printed is the twenty-four words and, under them, the
 //! line of each vault that keeps a copy (`kotton_shell::commands::recovery_card`). This
-//! asks for the name, unless it was given, then the card as the REPL's `id recover`
-//! asks for it (`kotton_shell::recover::ask`): the words at the hidden prompt, one
+//! asks for the card as the REPL's `id recover` does (`kotton_shell::recover::ask`): the words at the hidden prompt, one
 //! line, and a passphrase for this machine, all before it sends anything. Then, on one
 //! connection:
 //!
@@ -48,9 +47,10 @@
 //! of the words says nothing against it. A refusal leaves no drive recorded that was
 //! not recorded before.
 //!
-//! The name is asked for rather than read from the vault: the vault keeps a copy under
-//! the name and serves it only to a dial that names it and proves the phrase, so there
-//! is no answer to ask it for before the name is known.
+//! **No name is asked for.** The words say whose recovery it is, and the vault says the name
+//! it keeps them under, which the daemon answers. A vault too old to say it is the one case
+//! that asks: the refusal for that is answered here by the question, and the request sent
+//! again with the name.
 
 use std::io;
 
@@ -61,16 +61,13 @@ use kotton_shell::Asking;
 use kotton_wire::ipc::FirstDrive;
 use kotton_wire::line::InstanceLine;
 
-/// Everything `kotton id recover` asks for, all of it before anything is sent: the
-/// name, and the card.
+/// What `kotton id recover` was given: the name, where one was typed after it, and the card,
+/// all of it asked for before anything is sent.
 #[derive(Debug)]
 pub(crate) struct Answers {
-    pub(crate) name: String,
+    pub(crate) name: Option<String>,
     pub(crate) card: Card,
 }
-
-/// The question the name is asked with.
-const NAME_QUESTION: &str = "your name — the one recovery was set up for";
 
 /// The refusal when there is nobody to answer: the words are read only at a terminal.
 fn nobody_to_ask() -> String {
@@ -79,21 +76,11 @@ fn nobody_to_ask() -> String {
         .to_string()
 }
 
-/// Ask for everything, in order: the name unless `given`, then the card
-/// ([`kotton_shell::recover::ask`]). Each is asked once. `Ok(Err(why))` is a refusal
-/// before anything was sent, one sentence saying why.
+/// Ask for the card ([`kotton_shell::recover::ask`]), saying the name where it was `given`.
+/// `Ok(Err(why))` is a refusal before anything was sent, one sentence saying why.
 pub(crate) fn ask(given: Option<&str>, asking: &mut Asking, said: &mut Vec<Out>) -> io::Result<Result<Answers, String>> {
-    let name = match given {
-        Some(name) => name.trim().to_string(),
-        None => match asking.line_after(said, NAME_QUESTION)? {
-            Some(typed) => typed.trim().to_string(),
-            None => return Ok(Err(nobody_to_ask())),
-        },
-    };
-    if name.is_empty() {
-        return Ok(Err("a name is required — the one recovery was set up for; nothing was changed".into()));
-    }
-    Ok(match kotton_shell::recover::ask(&name, asking, said)? {
+    let name = given.map(str::trim).filter(|name| !name.is_empty()).map(str::to_string);
+    Ok(match kotton_shell::recover::ask(name.as_deref(), asking, said)? {
         Ok(card) => Ok(Answers { name, card }),
         Err(NotAsked::NobodyToAsk(_)) => Err(nobody_to_ask()),
         Err(NotAsked::Refused(why)) => Err(why),
@@ -110,17 +97,17 @@ pub(crate) async fn run(given: Option<&str>) -> io::Result<()> {
 
     let mut client = KottonClient::connect().await?;
     let mut first_drive = None;
-    let back = recover_here(&mut client, &answers, &mut first_drive).await;
+    let back = recover_here(&mut client, &answers, &mut asking, &mut first_drive).await;
     match &back {
         Err(_) => {}
-        Ok(Back { things: 0, held_here }) => {
-            println!("✓ '{}' is yours on this machine again, and your passphrase unlocks it here.", answers.name);
+        Ok(Back { name, things: 0, held_here }) => {
+            println!("✓ '{}' is yours on this machine again, and your passphrase unlocks it here.", name);
             kotton_shell::out::render(&[kotton_shell::recover::nothing_came_back(*held_here)], None);
         }
-        Ok(Back { things, .. }) => println!(
+        Ok(Back { name, things, .. }) => println!(
             "✓ '{}' is yours on this machine again: {things} thing(s) came back from the vault, and your \
              passphrase unlocks them here.",
-            answers.name
+            name
         ),
     }
     if let Some(first) = &first_drive {
@@ -131,6 +118,8 @@ pub(crate) async fn run(given: Option<&str>) -> io::Result<()> {
 
 /// What a recovery brought back.
 struct Back {
+    /// The name the person is filed under here.
+    name: String,
     /// How many things its sync brought here, apart from what it sent.
     things: u32,
     /// Whether this machine kept a sealed copy of the identity's keys before it.
@@ -139,15 +128,26 @@ struct Back {
 
 /// The pieces, in order, on one connection; what the sync brought back, and in `first_drive` the
 /// drive the recovery made. See the module doc.
-async fn recover_here(client: &mut KottonClient, a: &Answers, first_drive: &mut Option<FirstDrive>) -> io::Result<Back> {
-    let name = a.name.as_str();
+async fn recover_here(
+    client: &mut KottonClient,
+    a: &Answers,
+    asking: &mut Asking,
+    first_drive: &mut Option<FirstDrive>,
+) -> io::Result<Back> {
     let refused = |e: String| io::Error::other(format!("id recover: {e}"));
     InstanceLine::vault(&a.card.line).map_err(|why| refused(format!("{why}; nothing was changed")))?;
 
     // 1. Recover, with the line, under the words and no session: the vault added, the
     // proof, the drive recorded after it, or the node taken back — all in the daemon,
     // as for the REPL's door.
-    let recovered = kotton_shell::recover::send(client, name, &a.card).await.map_err(|e| refused(e.to_string()))?;
+    let mut sent = kotton_shell::recover::send(client, a.name.as_deref(), &a.card).await;
+    if sent.as_ref().is_err_and(needs_the_name) {
+        if let Some(name) = asking.line_after(&mut Vec::new(), kotton_shell::recover::NAME_QUESTION)? {
+            sent = kotton_shell::recover::send(client, Some(name.trim()), &a.card).await;
+        }
+    }
+    let recovered = sent.map_err(|e| refused(e.to_string()))?;
+    let name = recovered.user_id.as_str();
     first_drive.clone_from(&recovered.first_drive);
     // Said as soon as it is so, whatever the steps after it answer: the words it retired are
     // retired from here, and a vault that did not take it lacks it until it is reached.
@@ -199,7 +199,12 @@ async fn recover_here(client: &mut KottonClient, a: &Answers, first_drive: &mut 
             unsynced.join("; ")
         )));
     }
-    Ok(Back { things: pulled, held_here: recovered.sealed_copy_removed })
+    Ok(Back { things: pulled, held_here: recovered.sealed_copy_removed, name: recovered.user_id })
+}
+
+/// Whether `refused` is the one refusal a name answers.
+fn needs_the_name(refused: &io::Error) -> bool {
+    refused.to_string() == kotton_wire::ipc::RECOVERY_NEEDS_THE_NAME
 }
 
 #[cfg(test)]
@@ -232,36 +237,35 @@ mod tests {
         (got, left)
     }
 
-    /// **The name, then the card, each asked once.** Four answers, Enter taking the
-    /// suggested passphrase, make one recovery of the vault the line names; a name
-    /// given on the command line is not asked for.
+    /// **The card is asked for, once each, and no name.** Three answers, Enter taking the
+    /// suggested passphrase, make one recovery of the vault the line names; a name given on
+    /// the command line is kept. The refusal that needs one is known from every other.
     #[test]
-    fn recover_asks_the_name_then_the_card_once_each() {
-        let (got, left) = asked(None, &["sam\n", PHRASE, &format!("{}\n", line()), ""]);
-        let a = got.expect("the four answers are a recovery");
+    fn recover_asks_for_the_card_and_no_name() {
+        let (got, left) = asked(None, &[PHRASE, &format!("{}\n", line()), ""]);
+        let a = got.expect("the three answers are a recovery");
         assert_eq!(left, 0, "an answer was left unasked");
-        assert_eq!((a.name.as_str(), a.card.phrase.as_str(), a.card.line.as_str()), ("sam", PHRASE, line().as_str()));
+        assert_eq!((a.name.as_deref(), a.card.phrase.as_str(), a.card.line.as_str()), (None, PHRASE, line().as_str()));
         assert!(!format!("{a:?}").contains("abandon"), "the words print through Debug");
 
         let (got, left) = asked(Some("sam"), &[PHRASE, &line(), ""]);
-        assert_eq!(got.expect("three answers with the name given").name, "sam");
+        assert_eq!(got.expect("three answers with the name given").name.as_deref(), Some("sam"));
         assert_eq!(left, 0);
+        assert!(needs_the_name(&io::Error::other(kotton_wire::ipc::RECOVERY_NEEDS_THE_NAME)));
+        assert!(!needs_the_name(&io::Error::other("vault: not reached; nothing was changed")));
     }
 
     /// With nobody at a terminal — a pipe, a script — nothing is asked and nothing sent,
     /// at whichever question nobody answers, and the refusal names the terminal form.
-    /// An empty name is refused before the words.
     #[test]
     fn with_nobody_to_answer_recover_refuses_and_sends_nothing() {
         let mut said = Vec::new();
         let why = ask(None, &mut Asking::Nobody, &mut said).unwrap().expect_err("nobody answered");
         assert!(why.contains("at a terminal") && why.contains("nothing was changed"), "{why}");
-        for answers in [&[][..], &["sam"][..], &["sam", PHRASE][..], &["sam", PHRASE, &line()][..]] {
+        for answers in [&[][..], &[PHRASE][..], &[PHRASE, &line()][..]] {
             let (got, _) = asked(None, answers);
             assert!(got.expect_err("an answer was missing").contains("at a terminal"), "{answers:?}");
         }
-        let (got, _) = asked(None, &["  \n"]);
-        assert!(got.expect_err("an empty name").contains("a name is required"));
         let (got, _) = asked(Some("sam"), &["not the words", &line(), ""]);
         assert!(got.expect_err("words that are no phrase").contains("twenty-four words"));
     }

@@ -412,8 +412,8 @@ mod tests {
     /// **The one command the recovery card names parses, and it needs no name.** The
     /// card is the words and each vault's line, and names one command to give them to,
     /// `kotton id recover`, in backticks; it spells none of the pieces that command
-    /// runs. Run through the real tree, the command parses with no name, which it then
-    /// asks for, and with the name the card says.
+    /// runs. Run through the real tree, the command parses with no name, which is all it
+    /// needs, and with one.
     #[test]
     fn the_one_command_the_recovery_card_names_parses_with_or_without_a_name() {
         let node = kotton_wire::peer::PairedNode {

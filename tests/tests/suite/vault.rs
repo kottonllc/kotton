@@ -7043,3 +7043,86 @@ async fn a_strangers_handshake_is_refused_at_a_vault_and_no_claim_is_ever_open()
     revoke_one_at_the_door(&vault, &second).await;
     refused_at_the_handshake("that operator revoked").await;
 }
+
+/// **A person made at the window comes back from the words and the host's line alone.** The
+/// device files them under a name no screen shows. Recovered on a machine that held nothing,
+/// with no name given, they are filed under the name the host keeps them under, unlock under
+/// the passphrase chosen there, and read what they wrote. A name typed that is not the host's
+/// is refused with the host's name said, and leaves nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_person_made_at_the_window_comes_back_from_the_words_and_the_line_alone() {
+    use crate::common::window::Window;
+    use kotton_wire::PromptAnswer;
+    init_crypto();
+    let vault = spawn_vault("vault").await;
+    let (words, ana, identity) = {
+        let device = spawn_device("device W").await;
+        let mut window = Window::open(&device.daemon).await;
+        let (welcome, _) = window.asked().await;
+        let passphrase = kotton_wire::ipc::SecretText::new(crate::common::TEST_PASSPHRASE);
+        window.answer(welcome, PromptAnswer::NewIdentity { name: "Ana".into(), passphrase }).await;
+        let (offer, _) = window.asked().await;
+        window.answer(offer, PromptAnswer::Now).await;
+        let (shown, asked) = window.asked().await;
+        let words = asked["RecoveryWords"]["words"].as_str().expect("the words").to_owned();
+        window.answer(shown, PromptAnswer::Seen).await;
+        let ana = kuserd::device_users::load(device._base.path()).expect("the list").into_keys().next().expect("one person");
+        let mut client = connect_when_ready(&device.ipc, "client W").await;
+        client.unlock_with_pin(&ana, crate::common::TEST_PASSPHRASE).await.expect("unlock at the terminal");
+        let (mut client, identity) = enrol_vault(client, &vault, &ana, "vault").await;
+        client.write_file(&ana, "notes.txt", NOTE).await.expect("write");
+        client.sync_mount(&ana, "local", "vault", Some(SyncDirection::Push)).await.expect("push");
+        (words, ana, identity)
+    };
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    let cold = spawn_device("a machine that held nothing").await;
+    let mut client = connect_when_ready(&cold.ipc, "cold client").await;
+    let why = client.recover("ana", &words, NEW_PASSPHRASE, &identity.line()).await.expect_err("another name").to_string();
+    assert!(why.contains(&ana) && why.contains("nothing of 'ana' is left"), "{why}");
+
+    let recovered = client.recover(None, &words, NEW_PASSPHRASE, &identity.line()).await.expect("the words and the line");
+    assert_eq!(recovered.user_id, ana, "filed under the name the host keeps them under");
+    let listed = kuserd::device_users::load(cold._base.path()).expect("the list");
+    assert_eq!(listed.keys().collect::<Vec<_>>(), [&ana]);
+    assert_eq!(client.unlock_with_pin(&ana, NEW_PASSPHRASE).await.expect("unlock"), kotton::PinUnlock::Unlocked);
+    client.sync_mount(&ana, "local", "vault", Some(SyncDirection::Pull)).await.expect("pull");
+    assert_eq!(client.read_file(&ana, "notes.txt").await.expect("the file"), NOTE);
+}
+
+/// **A host's name for a person never reaches somebody else of that name here.** The host keeps
+/// alice. On a device where another person is alice, and on one where a claim holds the name
+/// with nothing behind it, a recovery with no name is refused, and what the device holds under
+/// the name, its rows and its list are as they were.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_recovery_the_host_names_is_refused_where_the_name_is_taken_here() {
+    use kotton_sys::crypto::MnemonicProvider as _;
+    init_crypto();
+    let (_vault, phrase, identity) = a_person_whose_devices_are_lost().await;
+    for (claimed, says) in [(false, "is someone else's on this device"), (true, "`kotton id recover alice` recovers it")] {
+        let device = spawn_device("a device with an alice").await;
+        let mut client = connect_when_ready(&device.ipc, "client").await;
+        if claimed {
+            let other = kotton_crypto::Bip39MnemonicProvider.generate().expect("a phrase");
+            client.login_with_recovery_key(&other, Some("alice".to_string()), None).await.expect("a claim");
+        } else {
+            a_person_with_things(&mut client, "alice", b"the other alice's").await;
+        }
+        let base = device._base.path().to_owned();
+        let state = || {
+            let log = kotton_identity::kel_store::load_chain(&base, "alice").expect("the log");
+            let list = std::fs::read(base.join("system").join("users.json")).expect("the list");
+            let copy = kotton_identity::provisioning::read_recovery_bundle_raw(&base, "alice").expect("the copy");
+            (log, list, copy)
+        };
+        let before = state();
+        let why = client.recover(None, &phrase, NEW_PASSPHRASE, &identity.line()).await.expect_err("the name is taken").to_string();
+        assert!(why.contains(says) && why.ends_with("nothing was changed"), "claimed {claimed}: {why}");
+        assert!(state() == before, "claimed {claimed}: what is held under the name changed");
+        let rows = kotton_peer::daemon::db::list_paired_nodes(&device.daemon.machine_db(), "alice").await.expect("the rows");
+        assert!(rows.is_empty(), "claimed {claimed}: a row was written: {rows:?}");
+        if !claimed {
+            assert_eq!(client.read_file("alice", "notes.txt").await.expect("their file"), b"the other alice's");
+        }
+    }
+}

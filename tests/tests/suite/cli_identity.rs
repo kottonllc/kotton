@@ -504,11 +504,11 @@ async fn recover_from_the_card(someone_else: Option<&str>, door: Door) {
             if someone_else.is_none() {
                 let refused = new_cli.run_on_a_terminal(
                     &["id", "recover"],
-                    &[&name, NOT_THEIRS, &line, NEW_PASSPHRASE, NEW_PASSPHRASE],
+                    &[NOT_THEIRS, &line, NEW_PASSPHRASE, NEW_PASSPHRASE],
                 );
                 assert!(!refused.ok, "words that prove nothing recovered.\n{refused}");
                 assert!(
-                    refused.transcript.contains(&format!("nothing of '{name}' is left on this device")),
+                    refused.transcript.contains("nothing was changed"),
                     "the refusal does not say the machine was left as it was.\n{refused}"
                 );
                 let out = new_cli.run(&["id", "list"]);
@@ -530,11 +530,11 @@ async fn recover_from_the_card(someone_else: Option<&str>, door: Door) {
                 );
             }
 
-            // The recovery: the name unless given, the words, the line, then a
+            // The recovery: the words, the line, then a
             // passphrase and its confirmation, all asked before anything is sent.
             let (name, phrase, line) = (name.as_str(), phrase.as_str(), line.as_str());
             let (args, answers): (Vec<&str>, Vec<&str>) = match someone_else {
-                None => (vec!["id", "recover"], vec![name, phrase, line, NEW_PASSPHRASE, NEW_PASSPHRASE]),
+                None => (vec!["id", "recover"], vec![phrase, line, NEW_PASSPHRASE, NEW_PASSPHRASE]),
                 Some(_) => (vec!["id", "recover", name], vec![phrase, line, NEW_PASSPHRASE, NEW_PASSPHRASE]),
             };
             let recovered = new_cli.run_on_a_terminal(&args, &answers);
@@ -827,7 +827,7 @@ async fn recover_where_it_is_held(env: &TestEnv, cli: &Cli, name: &str, phrase: 
     assert_eq!(made_after, made_before, "the made drives, after the refusal");
 
     // The words.
-    let recovered = cli.run_on_a_terminal(&["id", "recover"], &[name, phrase, line, NEW_PASSPHRASE, NEW_PASSPHRASE]);
+    let recovered = cli.run_on_a_terminal(&["id", "recover"], &[phrase, line, NEW_PASSPHRASE, NEW_PASSPHRASE]);
     assert!(recovered.ok, "recovery failed on the device that holds the identity.\n{recovered}");
     assert!(
         !recovered.transcript.contains(phrase) && !recovered.transcript.contains(NEW_PASSPHRASE),
@@ -909,7 +909,7 @@ impl Machine {
     fn recovers_with(&self, words: &Words) -> crate::common::cli::Session {
         self.cli.run_on_a_terminal(
             &["id", "recover"],
-            &[USER, &words.phrase, &words.line, NEW_PASSPHRASE, NEW_PASSPHRASE],
+            &[&words.phrase, &words.line, NEW_PASSPHRASE, NEW_PASSPHRASE],
         )
     }
 
