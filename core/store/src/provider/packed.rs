@@ -239,12 +239,17 @@
 //! from the bytes it was handed, it puts through the gate.
 //!
 //! The record is saved for each commit before its superblock is written, at the
-//! one place a superblock is ([`Loose::commit`]). A record that does not open refuses
-//! every read of what is loose, a listing of a folder that holds any, every
-//! put and delete, which would have no count to carry, and every commit, and
-//! deletes nothing. A file the manifest names still reads where nothing is
-//! loose at its path and no delete is pending. Nothing here makes such a
-//! record anew.
+//! one place a superblock is ([`Loose::commit`]). **A record that cannot be
+//! opened reads as none does**: the floor is at nothing, so everything on the
+//! loose side is read, and the store reads, writes, deletes, packs and commits
+//! as any other. The log says so once, and the next commit saves the record
+//! whole. Until a pass has raised the floor again, a pass keeps the version it
+//! displaces, whatever the file's switch says, and turns the switch on. Where
+//! the shelf holds a record and fails to read it, that call is refused (a put,
+//! a delete, a commit, a listing of a folder that holds anything loose, a read
+//! of what is loose) and the next asks the shelf again. A file the manifest
+//! names still reads by its path where nothing is loose there and no pending
+//! delete names it.
 //!
 //! The record is this store's own and crosses in no pass, and neither does the
 //! set of pending deletes. Where a pass carries a loose object, which it does
@@ -820,6 +825,12 @@ struct FloorRecord {
     generation: u64,
     was: Floor,
     will: Floor,
+    /// Whether this record stands in for one that could not be opened, and no
+    /// packing pass has raised the floor since: what is loose may be older than
+    /// what is packed at its path. Kept in the record, so that it outlasts a
+    /// commit and a restart before that pass.
+    #[serde(default)]
+    unopened: bool,
 }
 
 impl FloorRecord {
@@ -1605,7 +1616,7 @@ impl<S: LooseObjectSource + 'static> PackedObjectStorage<S> {
         // registered before the lock goes: a delete either lands before and is
         // read here, or after and finds its path registered.
         let mut packing = PackingPaths::new(Arc::clone(&self.packing));
-        let (tombs, loose, loose_superseded, count) = {
+        let (tombs, loose, loose_superseded, count, unopened) = {
             let _held = self.tombstone_lock.lock().await;
             let _listing = self.loose_lock.write().await;
             let tombs = self.load_tombstones().await?;
@@ -1618,7 +1629,7 @@ impl<S: LooseObjectSource + 'static> PackedObjectStorage<S> {
                 Some(highest) => self.loose.raise_above(highest).await?,
                 None => 0,
             };
-            (tombs, loose, superseded.len(), count)
+            (tombs, loose, superseded.len(), count, self.loose.record().await?.unopened)
         };
         // One superblock load, since the pass needs both halves of the root
         // pointer: the manifest to build on, and the log head to chain to.
@@ -1731,7 +1742,19 @@ impl<S: LooseObjectSource + 'static> PackedObjectStorage<S> {
             // What this pass superseded, kept where the file keeps its versions
             // and released where it does not — including a file this pass
             // deleted.
-            keep_what_was_superseded(&base_manifest, &mut new_manifest);
+            if unopened {
+                // No floor says that what this pass packs is the newer, so what
+                // it displaces is kept as a version, the file's switch on.
+                let mut keeping = base_manifest.clone();
+                for path in &planned {
+                    if let Some(before) = keeping.files.get_mut(path) {
+                        before.keep_versions |= before.content_id() != packed[path].content_id();
+                    }
+                }
+                keep_what_was_superseded(&keeping, &mut new_manifest);
+            } else {
+                keep_what_was_superseded(&base_manifest, &mut new_manifest);
+            }
 
             // The tail — segment, manifest, packs, verification, superblock —
             // is `commit_new_state`, shared with the streaming ingest so the
@@ -3264,19 +3287,37 @@ struct Loose<S: LooseObjectSource + 'static> {
 }
 
 impl<S: LooseObjectSource + 'static> Loose<S> {
-    /// The floor record, from the shelf the first time it is asked for.
+    /// The floor record, from the shelf the first time it is asked for. One
+    /// that does not open is read as none, which the log says once; one the
+    /// shelf fails to read is an error, and is asked for again.
     async fn record(&self) -> ObjectStorageResult<Arc<FloorRecord>> {
         if let Some(record) = &*self.state.floor.lock().unwrap() {
             return Ok(Arc::clone(record));
         }
-        let record: FloorRecord = load_local(&*self.shelf, &self.k_pack, FLOOR_KEY).await.map_err(|e| {
-            ObjectStorageError::BackendError(format!(
-                "this store cannot say which of what is not yet packed is current, so none of it is read, \
-                 nothing is written, and nothing was deleted ({e})"
-            ))
-        })?;
+        let opened = match self.shelf.get_sealed(Path::new(FLOOR_KEY)).await {
+            Ok(blob) => open_local(&self.k_pack, FLOOR_KEY, &blob),
+            Err(ObjectStorageError::NotFound(_)) => Ok(FloorRecord::default()),
+            Err(e) => {
+                return Err(ObjectStorageError::BackendError(format!(
+                    "this store cannot say which of what is not yet packed is current, so none of it is read, \
+                     nothing is written, and nothing was deleted ({e})"
+                )))
+            }
+        };
+        let mut floor = self.state.floor.lock().unwrap();
         // One saved while this was read is the newer.
-        Ok(Arc::clone(self.state.floor.lock().unwrap().get_or_insert(Arc::new(record))))
+        if let Some(record) = &*floor {
+            return Ok(Arc::clone(record));
+        }
+        let record = opened.unwrap_or_else(|e| {
+            tracing::warn!(
+                error = %e,
+                "the record of what this store has packed cannot be opened; everything not yet packed is read, \
+                 nothing was deleted, and the next commit saves the record again"
+            );
+            FloorRecord { unopened: true, ..FloorRecord::default() }
+        });
+        Ok(Arc::clone(floor.insert(Arc::new(record))))
     }
 
     async fn save_record(&self, record: FloorRecord) -> ObjectStorageResult<()> {
@@ -3296,7 +3337,7 @@ impl<S: LooseObjectSource + 'static> Loose<S> {
 
     /// **The one place this store writes a superblock**: point it at
     /// `manifest` as `generation`, the floor record saved for that generation
-    /// first, its floors as they are. A record that does not open or is not
+    /// first, its floors as they are. A record that cannot be read or is not
     /// saved refuses the commit, with nothing committed. The key it wrote.
     ///
     /// Called with the commit lock held. `held` is the tombstone lock, where
@@ -3439,6 +3480,12 @@ impl<S: LooseObjectSource + 'static> Loose<S> {
         Ok(deletes)
     }
 
+    /// Whether a pending delete names `path`. The floor record is asked only
+    /// where the set does.
+    async fn is_pending(&self, path: &str) -> ObjectStorageResult<bool> {
+        Ok(self.set().await?.deleted.contains_key(path) && self.pending().await?.deleted.contains_key(path))
+    }
+
     /// Persist the tombstone set; an empty set is deleted, not written.
     async fn save_set(&self, set: Tombstones) -> ObjectStorageResult<()> {
         if set.deleted.is_empty() {
@@ -3491,18 +3538,20 @@ impl<S: LooseObjectSource + 'static> Loose<S> {
     /// committed: that count, except that a path of `unsettled` keeps the
     /// floor it has, and one a streamed write has raised past it since keeps
     /// that. The generation stays, since the commit saved it, or a later one
-    /// has since.
+    /// has since. With nothing unsettled, the record stands in for no other.
     async fn floor_after_a_pass(
         &self,
         count: u64,
         unsettled: impl Iterator<Item = &String>,
     ) -> ObjectStorageResult<()> {
         let record = self.record().await?;
+        let unsettled: Vec<_> = unsettled.map(|path| (path.clone(), record.was.of(path))).collect();
+        let unopened = record.unopened && !unsettled.is_empty();
         let mut paths: BTreeMap<String, u64> =
             record.was.paths.iter().filter(|(_, own)| **own > count).map(|(path, own)| (path.clone(), *own)).collect();
-        paths.extend(unsettled.map(|path| (path.clone(), record.was.of(path))));
+        paths.extend(unsettled);
         let floor = Floor { all: count, paths };
-        self.save_record(FloorRecord { was: floor.clone(), will: floor, ..(*record).clone() }).await
+        self.save_record(FloorRecord { was: floor.clone(), will: floor, unopened, ..(*record).clone() }).await
     }
 
     /// The floor after a streamed write that committed on `path`: a count above the loose copy and the pending delete it supersedes,
@@ -4641,8 +4690,8 @@ impl<S: LooseObjectSource + 'static> PackStreamSink<S> {
     /// [`commit`](ObjectSink::commit), the path claimed. The content id of what
     /// it wrote.
     ///
-    /// Refused before anything more is written where the floor record does not
-    /// open, as a put is: the floor it leaves at its path is read from it.
+    /// Refused before anything more is written where the floor record cannot be
+    /// read, as a put is: the floor it leaves at its path is read from it.
     async fn commit_claimed(&mut self, claim: StreamClaim) -> ObjectStorageResult<String> {
         self.of.loose.record().await?;
         let mut chunker = std::mem::take(&mut self.chunker);
@@ -6217,7 +6266,7 @@ impl<S: LooseObjectSource + 'static> ObjectStorage for PackedObjectStorage<S> {
         let canon = Self::canon(key);
         let not_found = || ObjectStorageError::NotFound(canon.clone());
 
-        if self.load_tombstones().await?.deleted.contains_key(&canon) {
+        if self.loose.is_pending(&canon).await? {
             return Err(not_found());
         }
         let Some((_, manifest)) = self.manifest().await? else {
@@ -6251,7 +6300,7 @@ impl<S: LooseObjectSource + 'static> ObjectStorage for PackedObjectStorage<S> {
         let canon = Self::canon(key);
         let not_found = || ObjectStorageError::NotFound(canon.clone());
 
-        if self.load_tombstones().await?.deleted.contains_key(&canon) {
+        if self.loose.is_pending(&canon).await? {
             return Err(not_found());
         }
         let Some((_, manifest)) = self.manifest().await? else {
@@ -6429,7 +6478,7 @@ impl<S: LooseObjectSource + 'static> ObjectStorage for PackedObjectStorage<S> {
             return Ok(meta);
         }
         let canon = Self::canon(key);
-        if self.load_tombstones().await?.deleted.contains_key(&canon) {
+        if self.loose.is_pending(&canon).await? {
             return Err(ObjectStorageError::NotFound(canon));
         }
         let Some((_, manifest)) = self.manifest().await? else {
@@ -7881,7 +7930,7 @@ mod tests {
         ]
     }
 
-    async fn reads_as(s: &StoppingStack, owed: &[(&str, Option<&[u8]>)], when: &str) {
+    async fn reads_as(s: &dyn ObjectStorage, owed: &[(&str, Option<&[u8]>)], when: &str) {
         for (key, bytes) in owed {
             let expect = match bytes {
                 Some(b) => (Some(b.to_vec()), Some(b.len() as u64), Some(b.len() as u64)),
@@ -16539,61 +16588,163 @@ mod tests {
         }
     }
 
-    /// **A floor record that does not open is refused, and nothing is
-    /// deleted**: what is loose is not read or listed, nothing is written over
-    /// it, and no pass runs; every byte of the shelf stays as it was, and a
-    /// file the index names, with nothing loose at its path, reads.
+    /// **A floor record that cannot be opened reads as none, and nothing is
+    /// lost**: the store reads, lists, puts, deletes, streams and commits as
+    /// one whose shelf holds no record does, and an edit of a packed file that
+    /// was not yet packed is what it reads. Opening it changes nothing on the
+    /// shelf, the log says so once, and the next commit saves the record whole.
     #[tokio::test]
-    async fn a_floor_record_that_does_not_open_is_refused_and_nothing_is_deleted() {
+    async fn a_floor_record_that_cannot_be_opened_reads_as_none_and_nothing_is_lost() {
+        let (packed, _) = packed_since().await;
+        let s = opened(&packed);
+        for key in [GONE, "notes/deleted.md"] {
+            s.put(Path::new(key), b"first").await.unwrap();
+        }
+        s.pack_loose().await.unwrap();
+        s.put(Path::new(REWRITTEN), b"edited since").await.unwrap();
+        s.put(Path::new("notes/loose.md"), b"loose").await.unwrap();
+        s.delete(Path::new(GONE)).await.unwrap();
+        let set = packed.get(Path::new(TOMBSTONES_KEY)).await.unwrap().to_vec();
+
+        for (what, record) in [
+            ("none", None),
+            ("too short", Some(b"short".to_vec())),
+            ("no seal", Some(b"not a record at all".to_vec())),
+            ("another name's seal", Some(set)),
+        ] {
+            let backing = a_copy_with(&packed, &BTreeMap::new()).await;
+            match &record {
+                Some(record) => backing.put(Path::new(FLOOR_KEY), record).await.unwrap(),
+                None => backing.delete(Path::new(FLOOR_KEY)).await.unwrap(),
+            }
+            let before = at_rest(&backing).await;
+            let warns = WarnCapture::open();
+            let s = opened(&backing);
+            let mut owed: Vec<(&str, Option<&[u8]>)> = vec![
+                (REWRITTEN, Some(b"edited since")),
+                ("notes/loose.md", Some(b"loose")),
+                ("notes/deleted.md", Some(b"first")),
+                (GONE, None),
+            ];
+            reads_as(&s, &owed, &format!("{what}, as it opens")).await;
+            assert!(at_rest(&backing).await == before, "reading changed the shelf, {what}");
+
+            s.put(Path::new("notes/loose.md"), b"written after").await.unwrap();
+            s.delete(Path::new("notes/deleted.md")).await.unwrap();
+            owed[1].1 = Some(b"written after");
+            owed[2].1 = None;
+            reads_as(&s, &owed, &format!("{what}, after a put and a delete")).await;
+            let said = warns.lines().iter().filter(|line| line.contains("cannot be opened")).count();
+            assert_eq!(said, usize::from(record.is_some()), "{what}: {:#?}", warns.lines());
+            reads_as(&opened(&backing), &owed, &format!("{what}, after a start")).await;
+
+            let mut sink = s.begin_stream(Path::new("notes/streamed.md")).await.unwrap().unwrap();
+            sink.push(b"streamed").await.unwrap();
+            sink.commit().await.unwrap();
+            owed.push(("notes/streamed.md", Some(b"streamed")));
+            let whole = |blob: Bytes| open_local::<FloorRecord>(&s.k_pack, FLOOR_KEY, &blob).unwrap();
+            let saved = whole(backing.get(Path::new(FLOOR_KEY)).await.unwrap());
+            assert_eq!(saved.generation, s.manifest().await.unwrap().unwrap().0, "{what}");
+            reads_as(&s, &owed, &format!("{what}, after a commit")).await;
+
+            assert_eq!(s.pack_loose().await.unwrap().unwrap().files_packed, 2, "{what}");
+            for s in [&s, &opened(&backing)] {
+                reads_as(s, &owed, &format!("{what}, after a pass")).await;
+            }
+            assert!(whole(backing.get(Path::new(FLOOR_KEY)).await.unwrap()).was.all > 0, "the pass left no floor, {what}");
+        }
+    }
+
+    /// **A pass without a floor keeps the version it displaces**: where the
+    /// floor record cannot be opened and an older loose object is back on the
+    /// shelf, the pass packs it and the newer version stays a version of the
+    /// file, through a commit and a restart before the pass, and a compaction
+    /// after it. The next pass is an ordinary one, and keeps none.
+    #[tokio::test]
+    async fn a_pass_without_a_floor_keeps_the_version_it_displaces() {
+        for restarted in [false, true] {
+            let backing = MemoryObjectStorage::new();
+            let s = opened(&backing);
+            let (file, other) = (Path::new("notes/file.md"), Path::new("notes/other.md"));
+            s.put(file, b"older").await.unwrap();
+            let back = loose_side(&backing).await;
+            s.put(other, b"first").await.unwrap();
+            s.pack_loose().await.unwrap();
+            let mut sink = s.begin_stream(file).await.unwrap().unwrap();
+            sink.push(b"newer").await.unwrap();
+            sink.commit().await.unwrap();
+
+            put_at_rest(&backing, &back).await;
+            backing.put(Path::new(FLOOR_KEY), b"not a record at all").await.unwrap();
+            let mut s = opened(&backing);
+            if restarted {
+                s.append_record_segment(&[b"a row".to_vec()]).await.unwrap();
+                s = opened(&backing);
+            }
+            assert_eq!(s.pack_loose().await.unwrap().unwrap().files_packed, 1);
+            assert_eq!(s.get(file).await.unwrap().as_ref(), b"older");
+            let newer = content_id_of(b"newer");
+            assert_eq!(s.read_version(file, &newer).await.unwrap().as_ref(), b"newer", "restarted: {restarted}");
+            assert_eq!(s.versions(file).await.unwrap().len(), 1);
+
+            s.put(other, b"second").await.unwrap();
+            s.pack_loose().await.unwrap();
+            assert!(!s.keeps_versions(other).await.unwrap(), "an ordinary pass turned the switch on");
+            assert!(s.versions(other).await.unwrap().is_empty());
+            assert!(!s.loose.record().await.unwrap().unopened);
+            s.compact().await.unwrap();
+            assert_eq!(opened(&backing).read_version(file, &newer).await.unwrap().as_ref(), b"newer");
+        }
+    }
+
+    /// **A packed file no pending delete names reads while the floor record is
+    /// refused**, its shelf failing to read it: in whole, in part and by its
+    /// size, beside a pending delete of another. What does ask the record is
+    /// refused, changes nothing, and is answered once the shelf reads again.
+    #[tokio::test]
+    async fn a_packed_file_no_pending_delete_names_reads_while_the_floor_record_is_refused() {
         let (backing, _) = packed_since().await;
         let s = opened(&backing);
-        s.put(Path::new("notes/loose.md"), b"loose").await.unwrap();
         s.put(Path::new(GONE), b"first").await.unwrap();
         s.pack_loose().await.unwrap();
-        s.put(Path::new("notes/loose.md"), b"loose again").await.unwrap();
+        s.put(Path::new("notes/loose.md"), b"loose").await.unwrap();
         s.delete(Path::new(GONE)).await.unwrap();
-        let set = backing.get(Path::new(TOMBSTONES_KEY)).await.unwrap();
 
-        for (what, record) in [("no seal", b"not a record".to_vec()), ("another name's seal", set.to_vec())] {
-            backing.put(Path::new(FLOOR_KEY), &record).await.unwrap();
-            let before = at_rest(&backing).await;
-            let s = opened(&backing);
-            let loose = Path::new("notes/loose.md");
-            for (verb, done) in [
-                ("get", s.get(loose).await.map(drop)),
-                ("metadata", s.metadata(loose).await.map(drop)),
-                ("list", s.list(Path::new("")).await.map(drop)),
-                ("put", s.put(loose, b"new").await),
-                ("delete", s.delete(loose).await),
-                ("a packing pass", s.pack_loose().await.map(drop)),
-            ] {
-                match done {
-                    Err(ObjectStorageError::BackendError(m)) => {
-                        assert!(m.contains("nothing was deleted"), "{verb}, {what}: {m}")
-                    }
-                    other => panic!("{verb}, {what}: {other:?}"),
-                }
-            }
-            assert!(at_rest(&backing).await == before, "the shelf changed, {what}");
-        }
-        // A streamed write and any other commit are refused before they commit.
-        backing.put(Path::new(FLOOR_KEY), b"not a record").await.unwrap();
-        let s = opened(&backing);
-        let superblocks = |held: BTreeMap<String, Vec<u8>>| -> Vec<String> {
-            held.into_keys().filter(|key| kind(key) == ObjectKind::Superblock).collect()
-        };
-        let before = superblocks(at_rest(&backing).await);
+        let stop = Stop::default();
+        let s = stopping_over(StoppingStore { objects: backing.clone(), stop: stop.clone() }).with_log(WRITER, K_LOG);
+        stop.refuse_reads_of(Some(FLOOR_KEY));
+        let before = at_rest(&backing).await;
+        let packed = Path::new(REWRITTEN);
+        assert_eq!(s.get(packed).await.unwrap().as_ref(), b"second one");
+        assert_eq!(s.get_range(packed, 7, 3).await.unwrap(), (Bytes::from_static(b"one"), 10));
+        assert_eq!(s.metadata(packed).await.unwrap().size, 10);
+
+        let loose = Path::new("notes/loose.md");
         let mut sink = s.begin_stream(Path::new("notes/streamed.md")).await.unwrap().unwrap();
         sink.push(b"streamed").await.unwrap();
         for (verb, done) in [
+            ("get, of a deleted file", s.get(Path::new(GONE)).await.map(drop)),
+            ("get", s.get(loose).await.map(drop)),
+            ("metadata", s.metadata(loose).await.map(drop)),
+            ("list", s.list(Path::new("")).await.map(drop)),
+            ("put", s.put(loose, b"new").await),
+            ("delete", s.delete(loose).await),
+            ("a packing pass", s.pack_loose().await.map(drop)),
             ("a streamed write", sink.commit().await),
+            // Its packs are written, and it is refused before its superblock.
             ("a record segment", s.append_record_segment(&[b"a row".to_vec()]).await.map(drop)),
         ] {
-            assert!(matches!(&done, Err(ObjectStorageError::BackendError(m)) if m.contains("nothing was deleted")), "{verb}: {done:?}");
+            assert!(
+                matches!(&done, Err(ObjectStorageError::BackendError(m)) if m.contains("nothing was deleted")),
+                "{verb}: {done:?}"
+            );
         }
-        assert_eq!(superblocks(at_rest(&backing).await), before, "one committed");
-        // With no delete pending, what the index names is asked of nothing else.
-        backing.delete(Path::new(TOMBSTONES_KEY)).await.unwrap();
-        assert_eq!(opened(&backing).get(Path::new(REWRITTEN)).await.unwrap().as_ref(), b"second one");
+        let mut after = at_rest(&backing).await;
+        after.retain(|key, _| before.contains_key(key) || !is_pack(key));
+        assert!(after == before, "the shelf changed");
+
+        stop.refuse_reads_of(None);
+        assert_eq!(s.get(loose).await.unwrap().as_ref(), b"loose");
+        assert!(matches!(s.get(Path::new(GONE)).await, Err(ObjectStorageError::NotFound(_))));
     }
 }
