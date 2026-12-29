@@ -149,7 +149,7 @@ mod imp {
     //! API, which has been stable since macOS 10.12.
 
     use super::{KEY_TAG, SECRET_LEN};
-    use core_foundation::base::{CFRelease, CFTypeRef, TCFType};
+    use core_foundation::base::{CFRelease, CFType, CFTypeRef, TCFType};
     use core_foundation::data::{CFData, CFDataRef};
     use core_foundation::dictionary::{CFDictionary, CFDictionaryRef};
     use core_foundation::error::CFErrorRef;
@@ -218,7 +218,7 @@ mod imp {
 
     /// The attribute dictionary describing Kotton's enclave key.
     #[allow(unsafe_code)]
-    fn key_attributes() -> CFDictionary {
+    fn key_attributes() -> CFDictionary<CFType, CFType> {
         // SAFETY: the `kSec*` symbols are framework constants, valid for the
         // process lifetime; `CFString::wrap_under_get_rule` borrows without
         // taking ownership, which is correct for them.

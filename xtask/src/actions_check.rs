@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! `actions-check`: GitHub Actions runs a release on a tag, the gate on a pull request and after
-//! each merge to `main`, and nothing else.
+//! each merge to `main`, a macOS build when a person starts one, and nothing else.
 //!
 //! ## Why this exists
 //!
@@ -48,8 +48,9 @@
 //!   `continue-on-error` are not among them either, nor are `name`, `if`, `concurrency`,
 //!   `outputs` and `defaults`: the list is what the release workflow uses. **No job-level
 //!   `uses:`**, since a reusable workflow brings its own runners and triggers from a file this
-//!   does not read, and no `<<` merge key, which would bring keys this never saw. The one
-//!   runner that is not Linux is [`WINDOWS_RUNNER`], in [`WINDOWS`] and in no other file.
+//!   does not read, and no `<<` merge key, which would bring keys this never saw. The
+//!   runners that are not Linux are [`WINDOWS_RUNNER`], in [`WINDOWS`] and in no other file,
+//!   and the two of [`MAC_LEGS`], in [`MAC`] and in no other file.
 //!
 //! [`WINDOWS`] is held to a shape of its own ([`windows_shape`]), because a Windows minute is
 //! the dearer one and the file is the one place it is admitted: **exactly one job**, on
@@ -57,9 +58,15 @@
 //! [`WINDOWS_MAX_MINUTES`], and **every step's `uses:` pinned** to a full commit
 //! (`owner/repo@<40 hex>`), so a moved tag cannot run someone else's code in it.
 //!
-//! [`SUITE`] is held to a shape of its own ([`suite_shape`]), because it is the one file a
-//! matrix is admitted in: `strategy` and a job-level `if` are job keys there and nowhere else,
-//! the matrix is `fail-fast: false` and one literal list `shard: [0, 1, …]` of at most
+//! [`MAC`] is held to a shape of its own ([`mac_trigger`], [`mac_shape`]), because a macOS
+//! minute is billed at ten Linux ones: `on` is an empty `workflow_dispatch` and nothing beside
+//! it, so a person starts it each time; **exactly one job**, over the matrix that is
+//! [`MAC_LEGS`] exactly, `fail-fast: false`, with `runs-on` [`MAC_RUNS_ON`] and a
+//! `timeout-minutes` of at most [`MAC_MAX_MINUTES`]; and the token is `contents: read`.
+//!
+//! [`SUITE`] is held to a shape of its own ([`suite_shape`]), because its matrix is the one
+//! that runs on every pull request: `strategy` is a job key there and in [`MAC`], and a
+//! job-level `if` there and nowhere else, the matrix is `fail-fast: false` and one literal list `shard: [0, 1, …]` of at most
 //! [`SUITE_MAX_SHARDS`] (no `include`, nothing computed), the `if` is [`SUITE_IF`] alone, every
 //! job has a `timeout-minutes` of at most [`SUITE_MAX_MINUTES`], the token is `contents: read`
 //! and no job is granted more, and every checkout is the pull request's own head and keeps no
@@ -68,7 +75,7 @@
 //! **The gate's actions are named, each at its commit** ([`gate_actions`]): in [`LINT`] and
 //! [`WINDOWS`] a step may use the checkout and the cache's restore and save and nothing else,
 //! and [`SUITE`] may also use the artifact upload and download that hand its build to its
-//! shards. A step naming another action, or one of these at another commit, is refused; moving
+//! shards. [`MAC`] is held the same way, to the checkout and the artifact upload. A step naming another action, or one of these at another commit, is refused; moving
 //! one is a change to this list, reviewed with the header that resolves it.
 //!
 //! What the steps do is not this check's business: it holds *when* a workflow runs and *on
@@ -114,14 +121,28 @@ const LINT: &str = "lint.yml";
 const SIGNOFF: &str = "signoff.yml";
 
 /// The third workflow admitted on `pull_request`, by file name: the workspace built and the
-/// daemon-free crate tests run on Windows. The one file a runner that is not Linux is admitted
+/// daemon-free crate tests run on Windows. The one file a Windows runner is admitted
 /// in; its shape is held by [`windows_shape`].
 const WINDOWS: &str = "windows.yml";
 
 /// The fourth workflow admitted on `pull_request`, by file name: the whole integration suite,
-/// built once and run in shards. The one file a matrix is admitted in; its shape is held by
-/// [`suite_shape`].
+/// built once and run in shards. Its shape, its matrix among it, is held by [`suite_shape`].
 const SUITE: &str = "suite.yml";
+
+/// The one workflow admitted on `workflow_dispatch` alone, by file name: the headless binaries
+/// built for macOS when a person asks. The one file a macOS runner is admitted in; its trigger
+/// is held by [`mac_trigger`] and its shape by [`mac_shape`].
+const MAC: &str = "mac-build.yml";
+
+/// [`MAC`]'s matrix, exactly: each architecture and the standard GitHub-hosted runner it is
+/// built on. No larger runner, and no third leg.
+const MAC_LEGS: &[(&str, &str)] = &[("aarch64", "macos-15"), ("x86_64", "macos-15-intel")];
+
+/// The one `runs-on` [`MAC`]'s job may carry: its matrix's own runner, which [`MAC_LEGS`] is.
+const MAC_RUNS_ON: &str = "${{ matrix.runner }}";
+
+/// The ceiling on [`MAC`]'s `timeout-minutes`, as [`WINDOWS_MAX_MINUTES`] is.
+const MAC_MAX_MINUTES: i64 = 120;
 
 /// The gate's files that also run after each merge to `main`, on `push` to it alone
 /// ([`push_is_main_only`]): their caches, saved there, are the ones every pull request's first
@@ -147,13 +168,14 @@ const GATE_CACHE_SAVE: &str = "actions/cache/save@55cc8345863c7cc4c66a329aec7e43
 const GATE_UPLOAD: &str = "actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9";
 const GATE_DOWNLOAD: &str = "actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333";
 
-/// Every action `file` may name in a step, if it is one of the gate's files: [`LINT`] and
+/// Every action `file` may name in a step, if it is one of the gate's files or [`MAC`]: [`LINT`] and
 /// [`WINDOWS`] check out and keep what they compiled; [`SUITE`] also hands its binaries from
-/// the build to the shards. `None` for a file this list does not hold.
+/// the build to the shards; [`MAC`] checks out and uploads what it built. `None` for a file this list does not hold.
 fn gate_actions(file: &str) -> Option<&'static [&'static str]> {
     match file {
         LINT | WINDOWS => Some(&[GATE_CHECKOUT, GATE_CACHE_RESTORE, GATE_CACHE_SAVE]),
         SUITE => Some(&[GATE_CHECKOUT, GATE_CACHE_RESTORE, GATE_CACHE_SAVE, GATE_UPLOAD, GATE_DOWNLOAD]),
+        MAC => Some(&[GATE_CHECKOUT, GATE_UPLOAD]),
         _ => None,
     }
 }
@@ -270,6 +292,7 @@ pub(crate) fn refusals(file: &str, text: &str) -> Vec<String> {
         Some(on) if file == LINT || file == SIGNOFF || file == WINDOWS || file == SUITE => {
             pull_request_trigger(&mut out, file, on)
         }
+        Some(on) if file == MAC => mac_trigger(&mut out, on),
         Some(on) => triggers(&mut out, on),
     }
     match top.get(&Yaml::String("jobs".into())) {
@@ -284,6 +307,9 @@ pub(crate) fn refusals(file: &str, text: &str) -> Vec<String> {
     }
     if file == SUITE {
         suite_shape(&mut out, top);
+    }
+    if file == MAC {
+        mac_shape(&mut out, top);
     }
     if let Some(allowed) = gate_actions(file) {
         gate_uses(&mut out, file, top, allowed);
@@ -317,16 +343,102 @@ fn gate_uses(out: &mut Vec<String>, file: &str, top: &yaml_rust2::yaml::Hash, al
     }
 }
 
+/// A `permissions` mapping that grants `contents: read` and nothing else, or nothing at all.
+fn read_only(permissions: &Yaml) -> bool {
+    match permissions {
+        Yaml::Hash(h) => h.iter().all(|(k, v)| key(k) == "contents" && matches!(v, Yaml::String(s) if s == "read")),
+        _ => false,
+    }
+}
+
+/// [`MAC`]'s trigger: an empty `workflow_dispatch`, and nothing beside it.
+fn mac_trigger(out: &mut Vec<String>, on: &Yaml) {
+    let by_hand = match on {
+        Yaml::Hash(on) => {
+            on.len() == 1
+                && match on.get(&Yaml::String("workflow_dispatch".into())) {
+                    Some(Yaml::Null) => true,
+                    Some(Yaml::Hash(h)) => h.is_empty(),
+                    _ => false,
+                }
+        }
+        _ => false,
+    };
+    if !by_hand {
+        out.push(format!(
+            "`on` in {MAC} is not an empty `workflow_dispatch:` alone — a person starts it, and no push, tag or pull request does"
+        ));
+    }
+}
+
+/// What [`MAC`] may be: one job, over [`MAC_LEGS`] exactly, on the matrix's own runner, bounded
+/// in minutes, its token read-only.
+fn mac_shape(out: &mut Vec<String>, top: &yaml_rust2::yaml::Hash) {
+    match top.get(&Yaml::String("permissions".into())) {
+        Some(p @ Yaml::Hash(h)) if !h.is_empty() && read_only(p) => {}
+        _ => out.push(format!("`permissions` in {MAC} is not `contents: read` — a build reads the tree and writes nothing")),
+    }
+    let Some(Yaml::Hash(jobs)) = top.get(&Yaml::String("jobs".into())) else {
+        return;
+    };
+    if jobs.len() != 1 {
+        out.push(format!("{MAC} has {} jobs — it has one, over its two runners", jobs.len()));
+    }
+    for (name, job) in jobs {
+        let name = key(name);
+        let Yaml::Hash(job) = job else { continue };
+        if !matches!(job.get(&Yaml::String("runs-on".into())), Some(Yaml::String(l)) if l == MAC_RUNS_ON) {
+            out.push(format!("`jobs.{name}.runs-on` in {MAC} is not `{MAC_RUNS_ON}` — it runs on its matrix's two runners"));
+        }
+        if !matches!(job.get(&Yaml::String("timeout-minutes".into())), Some(Yaml::Integer(m)) if (1..=MAC_MAX_MINUTES).contains(m)) {
+            out.push(format!(
+                "`jobs.{name}.timeout-minutes` in {MAC} is not a whole number of minutes from 1 to {MAC_MAX_MINUTES}"
+            ));
+        }
+        if job.get(&Yaml::String("permissions".into())).is_some_and(|p| !read_only(p)) {
+            out.push(format!("`jobs.{name}.permissions` in {MAC} grants more than `contents: read`"));
+        }
+        if !job.get(&Yaml::String("strategy".into())).is_some_and(mac_matrix) {
+            out.push(format!(
+                "`jobs.{name}.strategy` in {MAC} is not `fail-fast: false` over `matrix.include` of {} and nothing else",
+                MAC_LEGS.iter().map(|(a, r)| format!("{a} on `{r}`")).collect::<Vec<_>>().join(", ")
+            ));
+        }
+    }
+}
+
+/// Whether `strategy` is [`MAC`]'s: `{fail-fast: false, matrix: {include: [{arch, runner}, …]}}`,
+/// the entries [`MAC_LEGS`] in order, and no other key at any level.
+fn mac_matrix(strategy: &Yaml) -> bool {
+    let leg = |(arch, runner): &(&str, &str)| {
+        let mut h = yaml_rust2::yaml::Hash::new();
+        h.insert(Yaml::String("arch".into()), Yaml::String((*arch).into()));
+        h.insert(Yaml::String("runner".into()), Yaml::String((*runner).into()));
+        h
+    };
+    let Yaml::Hash(strategy) = strategy else { return false };
+    let Some(Yaml::Hash(matrix)) = strategy.get(&Yaml::String("matrix".into())) else {
+        return false;
+    };
+    let Some(Yaml::Array(include)) = matrix.get(&Yaml::String("include".into())) else {
+        return false;
+    };
+    strategy.len() == 2
+        && matches!(strategy.get(&Yaml::String("fail-fast".into())), Some(Yaml::Boolean(false)))
+        && matrix.len() == 1
+        && include.len() == MAC_LEGS.len()
+        && include.iter().zip(MAC_LEGS).all(|(got, want)| {
+            let want = leg(want);
+            matches!(got, Yaml::Hash(got) if got.len() == want.len() && want.iter().all(|(k, v)| got.get(k) == Some(v)))
+        })
+}
+
 /// What [`SUITE`] may be beyond the gate's actions: every job bounded at
 /// [`SUITE_MAX_MINUTES`]; a matrix only as `strategy: {fail-fast: false, matrix: {shard: [0, 1,
 /// …, n-1]}}` with `n` at most [`SUITE_MAX_SHARDS`]; a job-level `if` only as [`SUITE_IF`]; the
 /// token read-only (`contents: read` at the top, and no job granted more); and every checkout
 /// of the pull request's own head, keeping no credentials.
 fn suite_shape(out: &mut Vec<String>, top: &yaml_rust2::yaml::Hash) {
-    let read_only = |p: &Yaml| match p {
-        Yaml::Hash(h) => h.iter().all(|(k, v)| key(k) == "contents" && matches!(v, Yaml::String(s) if s == "read")),
-        _ => false,
-    };
     match top.get(&Yaml::String("permissions".into())) {
         Some(p @ Yaml::Hash(h)) if !h.is_empty() && read_only(p) => {}
         _ => out.push(format!("`permissions` in {SUITE} is not `contents: read` — the gate's token reads and writes nothing")),
@@ -760,6 +872,8 @@ fn check_jobs(out: &mut Vec<String>, file: &str, jobs: &Yaml) {
                 ));
             } else if file == SUITE && (k == "strategy" || k == "if") {
                 // Held by `suite_shape`.
+            } else if file == MAC && k == "strategy" {
+                // Held by `mac_shape`.
             } else if !JOB_KEYS.contains(&k.as_str()) {
                 out.push(format!(
                     "`jobs.{name}.{k}` is not a job key this admits ({})",
@@ -770,6 +884,8 @@ fn check_jobs(out: &mut Vec<String>, file: &str, jobs: &Yaml) {
         match job.get(&Yaml::String("runs-on".into())) {
             Some(Yaml::String(label)) if is_linux(label) => {}
             Some(Yaml::String(label)) if file == WINDOWS && label == WINDOWS_RUNNER => {}
+            // `mac_shape` holds the matrix it names to `MAC_LEGS`.
+            Some(Yaml::String(label)) if file == MAC && label == MAC_RUNS_ON => {}
             Some(Yaml::String(label)) => out.push(format!(
                 "`jobs.{name}.runs-on` is `{label}` — only a standard GitHub-hosted Linux label ({}) runs here",
                 RUNNERS.join(", ")
@@ -852,7 +968,8 @@ pub fn run(_args: &[String]) {
              ({SIGNOFF} only as a pinned checkout and one shell step), every job on a standard `ubuntu-` runner \
              ({WINDOWS}'s one job on `{WINDOWS_RUNNER}`, bounded, its actions pinned) with only named job keys, so no \
              reusable-workflow job and no merge key; {SUITE} too, its one matrix a literal list of at most {SUITE_MAX_SHARDS} shards, \
-             every job bounded; and the gate's files using only the actions named, each at its commit."
+             every job bounded; {MAC} started by hand alone, one bounded job on its two macOS runners with a read-only token; \
+             and the gate's files and {MAC} using only the actions named, each at its commit."
         );
         return;
     }
@@ -862,7 +979,7 @@ pub fn run(_args: &[String]) {
     }
     println!(
         "\nActions runs the release workflow on a tag and {LINT}, {SIGNOFF}, {WINDOWS} and {SUITE} on a pull request, \n\
-         {LINT}, {WINDOWS} and {SUITE} also after each merge to `main`, and nothing else. This admits a workflow only if every trigger, runner and job form is one it names."
+         {LINT}, {WINDOWS} and {SUITE} also after each merge to `main`, {MAC} when a person starts it, and nothing else. This admits a workflow only if every trigger, runner and job form is one it names."
     );
     std::process::exit(1);
 }
@@ -1449,10 +1566,11 @@ mod tests {
         }
     }
 
-    /// **Planted: a matrix or a job `if` outside `suite.yml`**, in the form `suite.yml` is
-    /// admitted with: each is a job key only there.
+    /// **Planted: a matrix or a job `if` in another of the gate's files**, in the form
+    /// `suite.yml` is admitted with: neither is a job key there (`mac-build.yml`'s one matrix
+    /// is held by its own cases).
     #[test]
-    fn a_matrix_and_a_job_if_are_admitted_in_suite_yml_alone() {
+    fn a_matrix_and_a_job_if_are_admitted_in_suite_yml_alone_of_the_gates_files() {
         let strategy = "    strategy:\n      fail-fast: false\n      matrix:\n        shard: [0, 1]\n";
         let lint = LINT_GOOD.replace("    runs-on: ubuntu-latest\n", &format!("    runs-on: ubuntu-latest\n{strategy}"));
         let windows = WINDOWS_GOOD.replace("    timeout-minutes: 120\n", &format!("    timeout-minutes: 120\n{strategy}"));
@@ -1493,5 +1611,79 @@ mod tests {
         }
         // Whatever else a file holds, the release workflow is not held to the gate's list.
         assert_eq!(gate_actions("release.yml"), None);
+    }
+
+    /// The macOS build this repository carries.
+    const MAC_TEXT: &str = include_str!("../../.github/workflows/mac-build.yml");
+
+    /// **The macOS build is admitted, by its name**, and the same file under any other name is
+    /// refused, on its trigger, its matrix and its runner.
+    #[test]
+    fn the_mac_build_passes_under_its_own_name() {
+        assert_eq!(refusals("mac-build.yml", MAC_TEXT), Vec::<String>::new());
+        for name in ["mac-build.yaml", "Mac-build.yml", "mac.yml", "lint.yml", "windows.yml", "suite.yml", "release.yml"] {
+            let got = refusals(name, MAC_TEXT);
+            for what in ["`on`", ".strategy`", ".runs-on`"] {
+                assert!(got.iter().any(|r| r.contains(what)), "{name} not refused on {what}: {got:?}");
+            }
+        }
+    }
+
+    /// **Planted: `mac-build.yml` doing more than one hand-started, bounded, read-only build on
+    /// its two runners** — each form refused, for a reason that names the key it is about.
+    #[test]
+    fn mac_build_yml_is_started_by_hand_on_its_two_runners() {
+        let legs = "          - arch: aarch64\n            runner: macos-15\n          - arch: x86_64\n            runner: macos-15-intel\n";
+        let on = "on:\n  workflow_dispatch:\n";
+        let top = "\npermissions:\n  contents: read\n\nconcurrency:";
+        let job = "    permissions:\n      contents: read\n    env:";
+        let checkout = "actions/checkout@11d5960a326750d5838078e36cf38b85af677262";
+        for (from, to, why) in [
+            // The trigger.
+            (on, "on:\n  workflow_dispatch:\n  push:\n", "`on`"),
+            (on, "on:\n  workflow_dispatch:\n  push:\n    branches: [main]\n", "`on`"),
+            (on, "on:\n  workflow_dispatch:\n  push:\n    tags: [v*]\n", "`on`"),
+            (on, "on:\n  push:\n    tags: [v*]\n", "`on`"),
+            (on, "on:\n  workflow_dispatch:\n  pull_request:\n", "`on`"),
+            (on, "on:\n  pull_request:\n", "`on`"),
+            (on, "on:\n  workflow_dispatch:\n  schedule:\n    - cron: '0 0 * * *'\n", "`on`"),
+            (on, "on:\n  workflow_dispatch:\n    inputs:\n      ref: {type: string}\n", "`on`"),
+            (on, "on: workflow_dispatch\n", "`on`"),
+            (on, "on: [workflow_dispatch]\n", "`on`"),
+            // The token.
+            (top, "\npermissions:\n  contents: write\n\nconcurrency:", "`permissions`"),
+            (top, "\npermissions:\n  contents: read\n  packages: write\n\nconcurrency:", "`permissions`"),
+            (top, "\npermissions: write-all\n\nconcurrency:", "`permissions`"),
+            (top, "\npermissions: {}\n\nconcurrency:", "`permissions`"),
+            (top, "\nconcurrency:", "`permissions`"),
+            (job, "    permissions:\n      contents: write\n    env:", ".permissions`"),
+            (job, "    permissions:\n      contents: read\n      id-token: write\n    env:", ".permissions`"),
+            // The runners and the matrix.
+            ("runner: macos-15\n", "runner: macos-15-xlarge\n", ".strategy`"),
+            ("runner: macos-15\n", "runner: macos-latest\n", ".strategy`"),
+            ("runner: macos-15-intel", "runner: self-hosted", ".strategy`"),
+            ("runner: macos-15-intel", "runner: ubuntu-latest", ".strategy`"),
+            (legs, "          - arch: aarch64\n            runner: macos-15\n", ".strategy`"),
+            ("            runner: macos-15-intel\n", "            runner: macos-15-intel\n          - arch: x\n            runner: macos-26\n", ".strategy`"),
+            ("        include:\n", "        os: [a, b]\n        include:\n", ".strategy`"),
+            ("            runner: macos-15-intel\n", "            runner: macos-15-intel\n            extra: x\n", ".strategy`"),
+            ("fail-fast: false", "fail-fast: true", ".strategy`"),
+            ("      fail-fast: false\n", "      fail-fast: false\n      max-parallel: 1\n", ".strategy`"),
+            ("runs-on: ${{ matrix.runner }}", "runs-on: macos-15", ".runs-on`"),
+            ("runs-on: ${{ matrix.runner }}", "runs-on: ubuntu-latest", ".runs-on`"),
+            ("runs-on: ${{ matrix.runner }}", "runs-on: [self-hosted, macos]", ".runs-on`"),
+            // The bound, the job and the actions.
+            ("    timeout-minutes: 120\n", "", ".timeout-minutes`"),
+            ("timeout-minutes: 120", "timeout-minutes: 121", ".timeout-minutes`"),
+            ("    timeout-minutes: 120\n", "    timeout-minutes: 120\n    if: always()\n", ".if`"),
+            ("jobs:\n", "jobs:\n  second:\n    runs-on: ubuntu-latest\n    timeout-minutes: 5\n", "has 2 jobs"),
+            (checkout, "actions/checkout@v4", ".uses`"),
+            (checkout, "actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9", ".uses`"),
+        ] {
+            let text = MAC_TEXT.replacen(from, to, 1);
+            assert_ne!(text, MAC_TEXT, "a form was not planted: {to:?}");
+            let got = refusals("mac-build.yml", &text);
+            assert!(got.iter().any(|r| r.contains(why)), "not refused on {why}: {to:?}\n{got:?}");
+        }
     }
 }

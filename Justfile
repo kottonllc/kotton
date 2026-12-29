@@ -367,8 +367,8 @@ lint:
     cargo xtask suite-check
     # GitHub Actions runs the release workflow on a pushed tag, and the lint, sign-off, Windows
     # and suite workflows on a pull request (all but sign-off also after each merge to `main`,
-    # which saves the cache pull requests restore), on Linux but for the Windows one, and
-    # nothing else.
+    # which saves the cache pull requests restore), on Linux but for the Windows one, the macOS
+    # build when a person starts it, and nothing else.
     cargo xtask actions-check
     # The pages a pull request may change and skip `windows` and `suite`: each entry of
     # .github/text-only.txt an exact, tracked, plain .md file under no directory a build or test

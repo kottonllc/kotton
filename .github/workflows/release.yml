@@ -19,7 +19,8 @@
 # runs on a pushed tag (at most an empty `workflow_dispatch` beside it) — or is `lint.yml`,
 # `signoff.yml` or `windows.yml`, each admitted by name on a pull request and nothing else —
 # every job on a plain `ubuntu-…` runner but windows.yml's one bounded job on `windows-latest`,
-# with no reusable-workflow job, so none of that comes back by accident.
+# with no reusable-workflow job, so none of that comes back by accident. `mac-build.yml` is
+# admitted by name too: a macOS build a person starts by hand, and nothing else starts.
 #
 # Two jobs, and only the second can write. `build` runs the repository's code and every
 # dependency's build script — some seven hundred crates — holding a read-only token that is not
