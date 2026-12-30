@@ -1244,7 +1244,7 @@ async fn read_from_compositor(
             }
             FromCompositor::Event(CompositorEvent::DriveCardAnswered { id, answer }) => {
                 let mut waiting = waiting.lock().unwrap();
-                let stays_up = matches!(answer, DriveCardAnswer::Named(_));
+                let stays_up = matches!(answer, DriveCardAnswer::Named(_) | DriveCardAnswer::NamedFor { .. });
                 let was_waited_on = waiting.drive_cards.get(&id).is_some_and(|slot| slot.send(answer).is_ok());
                 if !(was_waited_on && stays_up) {
                     waiting.drive_cards.remove(&id);
@@ -2058,6 +2058,36 @@ mod tests {
         assert!(!logged.contains("/copy/"), "{logged}");
     }
 
+    /// **A name for a keeper leaves the card up**, so what follows it on the same card arrives.
+    #[tokio::test]
+    async fn a_name_for_a_keeper_keeps_the_card_up() {
+        let proxy = SurfaceProxy::new();
+        let (_, window) = handle();
+        let spec = kotton_wire::SurfaceSpec { role: SurfaceRole::Window, edge: None, title: "Files".into(), width: 1, height: 1 };
+        proxy.open(window, "sh.kotton.files", spec).await.unwrap();
+        let (kuid_read, daemon_write) = tokio::io::duplex(64 * 1024);
+        let (daemon_read, kuid_write) = tokio::io::duplex(64 * 1024);
+        let (mut relayed, relay) = tokio::io::duplex(64 * 1024);
+        let mut asked = fake_compositor(kuid_read, relay);
+        let kuid_write = Arc::new(Mutex::new(kuid_write));
+        let answers = Arc::clone(&kuid_write);
+        tokio::spawn(async move {
+            while let kotton_ipc::FrameRead::Frame(reply) = read_frame_within::<FromCompositor, _>(&mut relayed, MAX_KUID_FRAME_LEN).await {
+                write_frame(&mut *answers.lock().await, &reply).await.unwrap();
+            }
+        });
+        proxy.attach(daemon_write, daemon_read).await;
+        asked.recv().await.expect("the open");
+        let card = DriveCard::New { refused: None, keepers: vec![kotton_wire::DriveKeeper::ThisComputer] };
+        let mut up = proxy.raise_drive_card(window, card).await.expect("it is up");
+        let named = DriveCardAnswer::NamedFor { name: SecretText::new("Letters"), keeper: kotton_wire::DriveKeeper::ThisComputer };
+        for answer in [named.clone(), DriveCardAnswer::Closed] {
+            let event = FromCompositor::Event(CompositorEvent::DriveCardAnswered { id: up.id, answer });
+            write_frame(&mut *kuid_write.lock().await, &event).await.unwrap();
+        }
+        assert_eq!((up.answers.recv().await, up.answers.recv().await), (Some(named), Some(DriveCardAnswer::Closed)));
+    }
+
     /// **A card about a drive is raised, said again and taken down by its id**, and each name on it
     /// reaches the one waiting, for as long as it is up. An answer to another id, one after the card is
     /// down and one after it was taken down reach nobody. With no window or no desk, or where the one
@@ -2072,7 +2102,7 @@ mod tests {
         let (_, window) = handle();
         let spec = kotton_wire::SurfaceSpec { role: SurfaceRole::Window, edge: None, title: "Files".into(), width: 1, height: 1 };
         proxy.open(window, "sh.kotton.files", spec).await.unwrap();
-        let new = |refused| DriveCard::New { refused };
+        let new = |refused| DriveCard::New { refused, keepers: Vec::new() };
         assert!(proxy.raise_drive_card(window, new(None)).await.is_none(), "there is no desk");
         proxy.drive_card_now(1, new(None)).await;
         proxy.withdraw_drive_card(1).await;

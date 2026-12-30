@@ -446,6 +446,23 @@ Trash included, and is told the number after; no app is told it. It is not what 
 disk, which is padded. A name that comes once the app's window has closed or the person has locked makes
 nothing.
 
+**A card for a new drive may list who can keep it.** `keepers` of `{"New":…}` is what "Which computer
+keeps it" lists, in order: `ThisComputer`, the host on this computer, which is set up if there is none,
+so that the drive can be added on the person's other computers while its only full copy is on this one;
+or `OnlyThisComputer`, a drive of this device's own.
+
+```json
+{"New":{"refused":null,"keepers":["ThisComputer","OnlyThisComputer"]}}
+{"NamedFor":{"name":"Letters","keeper":"ThisComputer"}}
+```
+
+The second is the answer to such a card, and the card stays up as for `Named`. A card with no keeper
+has no `keepers` in its bytes, `{"New":{"refused":null}}`, and is answered `Named`. A compositor that
+does not read `keepers` draws that card and answers `Named`: a drive of this device's own.
+
+**The daemon offers no keeper yet.** It lists none, and a `NamedFor` makes nothing: the card says it
+failed.
+
 ## Closing
 
 **Where this computer keeps a host, closing Kotton's window asks first**, since the host stops
@@ -603,6 +620,18 @@ installed one. That takes its data and everything it was given under the id (its
 over schemas among them, the schemas it handles and its roles), and the one that ships opens with
 none of it. One record stays under the id through an uninstall: that the app that ships was given
 grants, where it was. Its first opening is then behind it, whatever was installed there since.
+
+**Three prompts are about a host on this computer.** The daemon raises none of them yet.
+
+| Prompt, as it is on the pipe | What it asks or says | Answered |
+| --- | --- | --- |
+| `"HomeNetwork"` | whether the network this computer is on is the person's home network | `"Yes"` or `"No"` |
+| `{"HostReady":{"line":"kotton-instance …"}}` | the host keeps the drive asked for; `line` is the host's line, which confers nothing | `"Seen"` |
+| `{"HostStopped":{"why":"NotHome"}}` | no drive was made | `"Seen"`, or `"Again"` |
+
+`why` is `NotStarted`, `NotHome`, `CannotTellNetwork`, `NotYourHost`, `DigitsDiffer`, `NotReached` or
+`Failed`; `"Again"` is taken for each but `NotYourHost` and `DigitsDiffer`. While the host is set up
+the prompt is `{"Working":{"doing":"SettingUpYourHost"}}`, which takes no answer.
 
 ## Built today
 
