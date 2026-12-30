@@ -365,6 +365,12 @@ impl SyncEngine {
             .copied()
     }
 
+    /// Whether a pass for `user_id` is running, whoever asked for it. A job asked for meanwhile
+    /// ends at once and counts nothing of what that pass brings.
+    pub fn is_syncing(&self, user_id: &str) -> bool {
+        self.running.lock().unwrap().iter().any(|(who, _)| who == user_id)
+    }
+
     /// Record that a pass ran for `user_id`.
     fn mark_synced(&self, user_id: &str) {
         let now = kotton_common::time::now_secs();
@@ -2149,6 +2155,17 @@ mod maintenance_tests {
             AwaitResult::Timeout => panic!("a pass that had ended was not seen to end"),
             AwaitResult::NotFound => panic!("the job was not kept"),
         }
+    }
+
+    /// A pass running for one person is one for them and for nobody else, and none once it ends.
+    #[tokio::test]
+    async fn a_pass_running_for_a_person_is_theirs_alone() {
+        let (_dir, _rt, engine, _resources) = engine().await;
+        let key = ("bob".to_string(), "aa/personal".to_string());
+        engine.running.lock().unwrap().insert(key.clone());
+        assert_eq!(["bob", "carol"].map(|who| engine.is_syncing(who)), [true, false]);
+        engine.running.lock().unwrap().remove(&key);
+        assert!(!engine.is_syncing("bob"));
     }
 
     /// **`SyncDrives` answers before the telling** (kottonllc/kotton#977). bob

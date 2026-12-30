@@ -43,6 +43,7 @@ pub use kdf::{
     derive_history_log_key, derive_migration_seed, derive_own_drive_key, derive_pack_key, derive_session_key,
     master_from_mnemonic,
     mnemonic_to_seed32,
+    first_not_a_recovery_word,
     try_mnemonic_to_seed32,
 };
 pub use recovery::{

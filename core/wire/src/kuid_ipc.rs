@@ -417,7 +417,7 @@ pub enum ComputerPick {
 /// own document, escaped where each fact lands — so nothing that reaches a
 /// prompt can bring markup or a look with it, including a name a guest chose.
 ///
-/// The five the front door raises are [`Self::Welcome`] and what follows it here. No act
+/// Those the front door raises are [`Self::Welcome`] and what follows it here. No act
 /// of the daemon asks [`Self::DropTenant`] or [`Self::RemoveOperator`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PlatformPrompt {
@@ -439,12 +439,14 @@ pub enum PlatformPrompt {
     /// Nobody is on this device. The person gives a name and a passphrase, answered as
     /// [`PromptAnswer::NewIdentity`]. The compositor's form asks for the passphrase
     /// twice and answers once the two agree. `refused` is why the answer before this one
-    /// made nobody.
+    /// made nobody. Somebody who has an identity already answers
+    /// [`PromptAnswer::AnotherWay`], and is asked for their words.
     Welcome { refused: Option<WelcomeRefusal> },
     /// Somebody is on this device and locked. `name` is the name they set, as the device
     /// keeps it to greet them, and empty where they set none. Answered as
     /// [`PromptAnswer::Typed`]. `refused` is why the answer before this one opened
-    /// nothing.
+    /// nothing. Somebody who cannot give it answers [`PromptAnswer::AnotherWay`], and is
+    /// asked for their words.
     Unlock { name: String, refused: Option<UnlockRefusal> },
     /// Asked once an identity is made: see the words that recover it
     /// ([`PromptAnswer::Now`]), or later ([`PromptAnswer::Later`]). No words exist when
@@ -457,6 +459,31 @@ pub enum PlatformPrompt {
     /// A person is unlocked and there is no desk to show them. Answered as
     /// [`PromptAnswer::Seen`], which takes it down.
     NoDesk,
+    /// Getting an identity back: the twenty-four words, answered as [`PromptAnswer::Words`],
+    /// or [`PromptAnswer::Back`] to the question before it. `words` is what was typed before,
+    /// empty at first, so what is right need not be typed again; `refused` is what is wrong
+    /// with it.
+    RecoverWords { words: SecretText, refused: Option<WordsRefusal> },
+    /// The line of the host that keeps their copy, whole, answered as [`PromptAnswer::Line`],
+    /// or [`PromptAnswer::Back`] to the words. `refused` is what is wrong with the line before.
+    HostLine { refused: Option<LineRefusal> },
+    /// A passphrase for this computer, asked for `why_asked` and answered as
+    /// [`PromptAnswer::Typed`], once the compositor's form has it twice and the two agree; or
+    /// [`PromptAnswer::Back`] to the host's line.
+    NewPassphrase { why_asked: WhyPassphrase, refused: Option<PassphraseRefusal> },
+    /// The daemon is doing something that takes a while. It takes no answer, and the daemon
+    /// takes it down.
+    Working { doing: Doing },
+    /// The identity was not got back, and nothing was changed on the host. Answered as
+    /// [`PromptAnswer::Back`], which asks for the host's line, or [`PromptAnswer::Again`],
+    /// which tries once more with what was given; after [`RecoverStop::NothingForTheseWords`],
+    /// where the same would end the same, it asks for the words.
+    RecoverStopped { why: RecoverStop },
+    /// The identity is on this computer again. `name` is the name this device keeps to greet
+    /// them, empty where it keeps none; `things` is how many came back; `words_retired` is how
+    /// many other sets of their words stopped working. Where `still_coming`, the rest is not
+    /// here yet and `things` counts nothing. Answered as [`PromptAnswer::Seen`].
+    Recovered { name: String, things: u32, words_retired: u32, still_coming: bool },
 }
 
 impl PlatformPrompt {
@@ -464,14 +491,74 @@ impl PlatformPrompt {
     /// declined.
     pub fn takes(&self, answer: &PromptAnswer) -> bool {
         match self {
-            Self::DropTenant { .. } | Self::RemoveOperator { .. } | Self::Unlock { .. } => {
-                matches!(answer, PromptAnswer::Typed(_))
-            }
-            Self::Welcome { .. } => matches!(answer, PromptAnswer::NewIdentity { .. }),
+            Self::DropTenant { .. } | Self::RemoveOperator { .. } => matches!(answer, PromptAnswer::Typed(_)),
+            Self::Unlock { .. } => matches!(answer, PromptAnswer::Typed(_) | PromptAnswer::AnotherWay),
+            Self::Welcome { .. } => matches!(answer, PromptAnswer::NewIdentity { .. } | PromptAnswer::AnotherWay),
             Self::RecoveryOffer => matches!(answer, PromptAnswer::Now | PromptAnswer::Later),
-            Self::RecoveryWords { .. } | Self::NoDesk => matches!(answer, PromptAnswer::Seen),
+            Self::RecoveryWords { .. } | Self::NoDesk | Self::Recovered { .. } => matches!(answer, PromptAnswer::Seen),
+            Self::RecoverWords { .. } => matches!(answer, PromptAnswer::Words(_) | PromptAnswer::Back),
+            Self::HostLine { .. } => matches!(answer, PromptAnswer::Line(_) | PromptAnswer::Back),
+            Self::NewPassphrase { .. } => matches!(answer, PromptAnswer::Typed(_) | PromptAnswer::Back),
+            Self::Working { .. } => false,
+            Self::RecoverStopped { .. } => matches!(answer, PromptAnswer::Again | PromptAnswer::Back),
         }
     }
+}
+
+/// What is wrong with the words a [`PlatformPrompt::RecoverWords`] was answered with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum WordsRefusal {
+    /// The first that is no recovery word, counted from 1.
+    NotAWord { number: u32 },
+    /// Each is a recovery word, and they are not one whole set in its order.
+    DoNotFit,
+}
+
+/// What is wrong with the line a [`PlatformPrompt::HostLine`] was answered with. Nothing was
+/// dialled.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LineRefusal {
+    /// It is no line, or one that is damaged or cut short.
+    NotWhole,
+    /// It is whole, and it is something other than a host's line: a relay's, or an invite.
+    AnotherKind,
+    /// It is a host's line, and names nowhere this device can reach the host.
+    NoAddress,
+}
+
+/// What a [`PlatformPrompt::NewPassphrase`] is asked for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum WhyPassphrase {
+    /// To open the identity being got back, in place of any passphrase this computer knew.
+    GetItBack,
+}
+
+/// Why a [`PlatformPrompt::NewPassphrase`] is raised again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PassphraseRefusal {
+    Weak,
+}
+
+/// What the daemon is doing while a [`PlatformPrompt::Working`] is up.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Doing {
+    AskingYourHost,
+    BringingThingsBack,
+}
+
+/// Why an identity was not got back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RecoverStop {
+    /// Nothing answered as the host the line names.
+    NotReached,
+    /// The host answered, and holds nothing for these words; or they are not the words of the
+    /// person the unlock asks for, which this device finds before it dials where it keeps
+    /// their recovery copy, and after the host typed has answered where it keeps none.
+    NothingForTheseWords,
+    /// The host does not say which name it keeps the person under, as an older one does not.
+    HostSaysNoName,
+    /// The daemon could not finish. Its log says why.
+    Failed,
 }
 
 /// Why a [`PlatformPrompt::Welcome`] is raised again. Nothing was made.
@@ -496,8 +583,8 @@ pub enum UnlockRefusal {
 
 /// What the person answered a [`PlatformPrompt`] with.
 ///
-/// Which kind a prompt takes is [`PlatformPrompt::takes`]. What a person typed to unlock
-/// is a [`SecretText`], so a `{:?}` of an answer prints `<redacted>`.
+/// Which kind a prompt takes is [`PlatformPrompt::takes`]. What a person typed to unlock,
+/// and their words, are each a [`SecretText`], so a `{:?}` of either prints `<redacted>`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PromptAnswer {
     Typed(SecretText),
@@ -505,6 +592,14 @@ pub enum PromptAnswer {
     Now,
     Later,
     Seen,
+    /// The way in that is not this question's: with the words.
+    AnotherWay,
+    /// The recovery words, in lowercase, a space between each two.
+    Words(SecretText),
+    /// A host's line, whole.
+    Line(String),
+    Back,
+    Again,
 }
 
 /// Replies from `kuid`.
@@ -1113,21 +1208,42 @@ mod tests {
         vec![
             (PlatformPrompt::DropTenant { vault: "v".into(), pool: "p".into() }, &["typed"]),
             (PlatformPrompt::RemoveOperator { name: "n".into() }, &["typed"]),
-            (PlatformPrompt::Welcome { refused: Some(WelcomeRefusal::WeakPassphrase) }, &["new"]),
+            (PlatformPrompt::Welcome { refused: Some(WelcomeRefusal::WeakPassphrase) }, &["new", "another way"]),
             (
                 PlatformPrompt::Unlock {
                     name: "Ada".into(),
                     refused: Some(UnlockRefusal::Wrong { attempts_remaining: Some(2) }),
                 },
-                &["typed"],
+                &["typed", "another way"],
             ),
             (PlatformPrompt::RecoveryOffer, &["now", "later"]),
             (PlatformPrompt::RecoveryWords { words: SecretText::new(WORDS) }, &["seen"]),
             (PlatformPrompt::NoDesk, &["seen"]),
+            (
+                PlatformPrompt::RecoverWords {
+                    words: SecretText::new(WORDS),
+                    refused: Some(WordsRefusal::NotAWord { number: 3 }),
+                },
+                &["words", "back"],
+            ),
+            (PlatformPrompt::HostLine { refused: Some(LineRefusal::AnotherKind) }, &["line", "back"]),
+            (
+                PlatformPrompt::NewPassphrase {
+                    why_asked: WhyPassphrase::GetItBack,
+                    refused: Some(PassphraseRefusal::Weak),
+                },
+                &["typed", "back"],
+            ),
+            (PlatformPrompt::Working { doing: Doing::AskingYourHost }, &[]),
+            (PlatformPrompt::RecoverStopped { why: RecoverStop::NotReached }, &["again", "back"]),
+            (
+                PlatformPrompt::Recovered { name: "Ada".into(), things: 3, words_retired: 1, still_coming: false },
+                &["seen"],
+            ),
         ]
     }
 
-    fn every_answer() -> [(&'static str, PromptAnswer); 5] {
+    fn every_answer() -> [(&'static str, PromptAnswer); 10] {
         let passphrase = SecretText::new(PASSPHRASE);
         [
             ("typed", PromptAnswer::Typed(passphrase.clone())),
@@ -1135,6 +1251,11 @@ mod tests {
             ("now", PromptAnswer::Now),
             ("later", PromptAnswer::Later),
             ("seen", PromptAnswer::Seen),
+            ("another way", PromptAnswer::AnotherWay),
+            ("words", PromptAnswer::Words(SecretText::new(PASSPHRASE))),
+            ("line", PromptAnswer::Line("a line".into())),
+            ("back", PromptAnswer::Back),
+            ("again", PromptAnswer::Again),
         ]
     }
 
@@ -1159,7 +1280,7 @@ mod tests {
         }
         for (prompt, _) in every_prompt() {
             let framed = KuidRequest::PromptRaise { id: 1, prompt: prompt.clone() };
-            if matches!(prompt, PlatformPrompt::RecoveryWords { .. }) {
+            if matches!(prompt, PlatformPrompt::RecoveryWords { .. } | PlatformPrompt::RecoverWords { .. }) {
                 hides(&prompt, WORDS);
                 hides(&framed, WORDS);
             }
@@ -1169,7 +1290,7 @@ mod tests {
         for (kind, answer) in every_answer() {
             let framed =
                 FromCompositor::Event(CompositorEvent::PromptAnswered { id: 1, answer: Some(answer.clone()) });
-            if matches!(kind, "typed" | "new") {
+            if matches!(kind, "typed" | "new" | "words") {
                 hides(&answer, PASSPHRASE);
                 hides(&framed, PASSPHRASE);
             }

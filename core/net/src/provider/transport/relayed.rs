@@ -1134,24 +1134,21 @@ impl RelayClient {
 
     /// Dial through the relay: open a circuit to `target_did` in the relay's channel, and run the
     /// handshake over it as `own`, to the door whose key is `responder`, offering `offer` if it
-    /// asks.
+    /// asks. A dial that ended short of the circuit is [`DialEnded::Unanswered`]: what the relay
+    /// says is never that door's word.
     pub async fn dial(
         &self,
         target_did: &str,
         own: &SigningKey,
         responder: &[u8; 32],
         offer: &CircuitOffer,
-    ) -> Result<RelayedDial, TransportError> {
-        let held = self.relay.as_ref().map(relay_channel::held_key).transpose()?;
-        let stream = relay_channel::open_door(
-            &self.ws_base,
-            held.as_ref(),
-            &label_of(target_did)?,
-            &self.signing_key,
-            self.admission.as_ref(),
-        )
-        .await?;
-        RelayedConnection::connect(stream, own, responder, offer).await
+    ) -> Result<RelayedDial, DialEnded> {
+        let opened = async {
+            let held = self.relay.as_ref().map(relay_channel::held_key).transpose()?;
+            let label = label_of(target_did)?;
+            relay_channel::open_door(&self.ws_base, held.as_ref(), &label, &self.signing_key, self.admission.as_ref()).await
+        };
+        RelayedConnection::dial(opened.await.map_err(DialEnded::Unanswered)?, own, responder, offer).await
     }
 
     /// Stand at the relay, in its channel. The reservation exists from the moment this

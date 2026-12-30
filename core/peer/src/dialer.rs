@@ -22,7 +22,7 @@ use crate::nat::{direct_dial, DirectDial, NatConfig};
 use kotton_wire::peer::PairedNode;
 use kotton_wire::ipc::SealedVerb;
 use kotton_wire::{UserRequest, UserResponse};
-use kotton_net::transport::{CircuitOffer, MakesClaim, RelayClient, RelayedDial};
+use kotton_net::transport::{CircuitOffer, DialEnded, MakesClaim, RelayClient, RelayedDial};
 use crate::channel::PeerChannel;
 use crate::KottonPeerObjectStorage;
 use std::sync::Arc;
@@ -64,11 +64,18 @@ pub trait KeyLogOf: Send + Sync {
     fn key_log_of(&self, person: &str) -> Vec<kotton_wire::kel::KelEvent>;
 }
 
-/// A dial that ended with nothing having answered as the peer: not at an address held, with no
-/// relay known to reach it through.
+/// A dial that ended with nothing having answered as the peer: not at an address held, and not
+/// through a relay, where one is known to reach it through.
 #[derive(Debug, thiserror::Error)]
 #[error("{0}")]
 pub struct NotReached(String);
+
+/// A dial the peer answered, under the key held for it, and did not admit. A door says no more
+/// than that to a dial that offered it something: a refusal and an end of the connection after
+/// the door had answered read as one.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub struct AnsweredNotAdmitted(String);
 
 /// Open a live [`KottonPeerObjectStorage`] to a paired peer.
 ///
@@ -494,7 +501,7 @@ async fn open_channel(
                 "peer '{}' answered at the address held and did not admit this dial: {e}",
                 node.device_did
             );
-            return Err(anyhow::Error::new(e).context(said));
+            return Err(anyhow::Error::new(e).context(AnsweredNotAdmitted(said)));
         }
         DirectDial::Failed(e) => {
             // No direct path: the relay's circuit. The relay bridges a WebSocket;
@@ -547,7 +554,10 @@ async fn open_channel(
                     );
                     // The circuit's error is kept beneath, so the door's word that this key is
                     // not admitted is read by its type ([`crate::refused_this_key`]).
-                    return Err(relay_err.context(said));
+                    return Err(match relay_err.is::<AnsweredNotAdmitted>() {
+                        true => relay_err.context(AnsweredNotAdmitted(said)),
+                        false => relay_err.context(NotReached(said)),
+                    });
                 }
             }
         }
@@ -679,7 +689,7 @@ async fn relayed_dial(
         let open = match rt.reachability.open_at(peer_relay(node, config)).await {
             Ok(open) => open,
             Err(no_key) => {
-                last_err = Some(anyhow::anyhow!("relay dial: {no_key}"));
+                last_err = last_err.or_else(|| Some(anyhow::anyhow!("relay dial: {no_key}")));
                 continue;
             }
         };
@@ -692,8 +702,16 @@ async fn relayed_dial(
         {
             Ok(conn) => return Ok(conn),
             Err(e) => {
+                let answered = matches!(e, DialEnded::Answered(_));
+                let e = e.into_error();
                 let said = format!("relay dial: {e}");
-                last_err = Some(anyhow::Error::new(e).context(said));
+                // Once the peer has answered an attempt, no attempt after it that nothing
+                // answered takes the place of its answer.
+                if answered {
+                    last_err = Some(anyhow::Error::new(e).context(AnsweredNotAdmitted(said)));
+                } else if !last_err.as_ref().is_some_and(|last| last.is::<AnsweredNotAdmitted>()) {
+                    last_err = Some(anyhow::Error::new(e).context(said));
+                }
             }
         }
     }
@@ -1220,6 +1238,18 @@ mod tests {
     async fn open(rt: &Dialer, node: &PairedNode) -> anyhow::Result<RelayedDial> {
         let config = NatConfig::from(&rt.reachability.nat());
         relayed_dial(rt, &key(1), node, &CircuitOffer::default(), &config, None).await
+    }
+
+    /// **A peer nobody holds a door for at the relay was not reached**, as one with no relay is
+    /// not.
+    #[tokio::test]
+    async fn a_peer_nobody_holds_a_door_for_at_the_relay_was_not_reached() {
+        let (relay, asked) = relay_under(11).await;
+        for node in [naming(&relay), dialled_as_full()] {
+            let ended = device_at(Default::default()).connect(node, "").await.map(drop).expect_err("nobody answers");
+            assert!(ended.is::<NotReached>() && !ended.is::<AnsweredNotAdmitted>(), "{ended:#}");
+        }
+        assert!(asks(&asked) > 0, "the relay was not asked");
     }
 
     fn asks(asked: &AtomicUsize) -> usize {

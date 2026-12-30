@@ -608,6 +608,9 @@ pub(crate) async fn login_with_recovery_key(
 /// naming them is written once it is let go; and the admissions, which dial each
 /// node as dials for the person and write nothing here, run after it is let go.
 /// The lock is the door's, not `core/device`'s, and it is taken once.
+///
+/// A refusal is its sentence, which the terminal's door answers, and its kind, which the
+/// window's door shows.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn recover(
     runtime: &DeviceRuntime,
@@ -618,18 +621,19 @@ pub(crate) async fn recover(
     sessions: &sessions::SessionMap,
     holders: &Holders<'_>,
     named: Option<String>,
-    recovery_key: String,
-    passphrase: String,
+    recovery_key: &kotton_wire::ipc::SecretText,
+    passphrase: &kotton_wire::ipc::SecretText,
     vault_line: String,
-) -> io::Result<UserResponse> {
+) -> Result<UserResponse, NotRecovered> {
     use kotton_device::users::recover;
     // The fetch: what was asked read, the line's vault pointed at, and the key log
     // and copy fetched where the device holds no such log or copy. Nothing the person's lock orders is
     // written, so no lock is held while it dials.
-    let fetched = recover::fetch(runtime, db, named.as_deref(), &recovery_key, &passphrase, &vault_line).await;
+    let (recovery_key, passphrase) = (recovery_key.expose(), passphrase.expose());
+    let fetched = recover::fetch(runtime, db, named.as_deref(), recovery_key, passphrase, &vault_line).await;
     let fetched = match fetched {
         Ok(fetched) => fetched,
-        Err(e) => return Ok(recovery_failed(runtime, named.as_deref(), &e)),
+        Err(e) => return Err(recovery_failed(runtime, named.as_deref(), &e)),
     };
     // Whose lock this is: the person named, or the one the fetch found the words to be of.
     let user_id = fetched.user_id().to_owned();
@@ -652,7 +656,8 @@ pub(crate) async fn recover(
             // is taken back, a row it re-addressed stays at the line's address)
             // and why the lock was not given.
             let changed = recover::withdraw(runtime, db, fetched).await;
-            return Ok(UserResponse::Error { message: format!("{changed}: {}", refused.why(&user_id)) });
+            let said = format!("{changed}: {}", refused.why(&user_id));
+            return Err(NotRecovered { why: kotton_wire::RecoverStop::Failed, said });
         }
     };
     #[cfg(test)]
@@ -685,8 +690,11 @@ pub(crate) async fn recover(
             // made: where they stood under another, that standing is replaced, and one is left.
             stands.arrives(&user_id).await;
             // The device's record of the person beside the identity recovered, under
-            // the same lock, so nothing naming them is written here once it is let go.
-            let _ = device_users::register(runtime.base_dir(), &user_id, installed.did(), None);
+            // the same lock, so nothing naming them is written here once it is let go. A name this
+            // device already calls them by stays: a sync may be long in bringing it back.
+            let had = device_users::load(runtime.base_dir()).ok().and_then(|mut all| all.remove(&user_id));
+            let name = had.filter(|had| had.did == installed.did()).and_then(|had| had.display_name);
+            let _ = device_users::register(runtime.base_dir(), &user_id, installed.did(), name.as_deref());
             held.arrived(runtime.base_dir());
             // The admissions, with the lock let go: each dial reads the person's
             // device key as custody holds it then, and where their unlock has ended
@@ -728,22 +736,27 @@ pub(crate) async fn recover(
         }
         Err(e) => {
             held.arrived(runtime.base_dir());
-            Ok(recovery_failed(runtime, Some(&user_id), &e))
+            Err(recovery_failed(runtime, Some(&user_id), &e))
         }
     }
 }
 
+/// Why [`recover`] refused: the kind, and the sentence for a terminal or the log.
+#[derive(Debug)]
+pub(crate) struct NotRecovered {
+    pub(crate) why: kotton_wire::RecoverStop,
+    pub(crate) said: String,
+}
+
 /// What a refused recovery answers, with the event it publishes.
-fn recovery_failed(runtime: &DeviceRuntime, user_id: Option<&str>, e: &anyhow::Error) -> UserResponse {
+fn recovery_failed(runtime: &DeviceRuntime, user_id: Option<&str>, e: &anyhow::Error) -> NotRecovered {
     let _ = runtime.event_bus().publish(Event::with_payload(
         EventCategory::Auth,
         EventLevel::Warn,
         format!("Recovery failed: {e}"),
         json!({ "user_id": user_id, "error": e.to_string() }),
     ));
-    UserResponse::Error {
-        message: e.to_string(),
-    }
+    NotRecovered { why: kotton_device::users::recover::stopped_by(e), said: e.to_string() }
 }
 
 /// `RotateIdentity`. The call into `core/device` runs under the person's lock,

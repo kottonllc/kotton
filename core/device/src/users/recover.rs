@@ -150,6 +150,7 @@ use kotton_wire::ipc::{SealedVerb, UserResponse, CLAIM_REFUSAL, RECOVERY_NEEDS_T
 use kotton_peer::daemon::nodes::TakenBack;
 use kotton_wire::kel::KelEvent;
 use kotton_wire::peer::PairedNode;
+use kotton_wire::RecoverStop;
 use sqlx::SqlitePool;
 use std::sync::Arc;
 use zeroize::Zeroizing;
@@ -164,6 +165,37 @@ pub use crate::users::recover_local::install;
 /// recoveries they have made (`kel_verify::claimable_authorities`). The rest cover a node
 /// that has collapsed to its tip after that many recoveries.
 const CLAIM_RUNGS: u64 = 4;
+
+/// A refusal with its kind beside its sentence, for a door that says it in words of its own.
+#[derive(Debug)]
+struct Stopped {
+    why: RecoverStop,
+    said: String,
+}
+
+impl std::fmt::Display for Stopped {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.said)
+    }
+}
+
+impl std::error::Error for Stopped {}
+
+/// What kind of refusal `refused` is, of [`fetch`] or [`install`]: [`RecoverStop::Failed`] where
+/// it is none that is told apart.
+pub fn stopped_by(refused: &anyhow::Error) -> RecoverStop {
+    refused.downcast_ref::<Stopped>().map_or(RecoverStop::Failed, |stopped| stopped.why)
+}
+
+/// The refusal `said`, of the kind `why`.
+fn stopped(why: RecoverStop, said: String) -> anyhow::Error {
+    Stopped { why, said }.into()
+}
+
+/// `refused` said as `said`, and of the kind it was.
+fn said_as(refused: &anyhow::Error, said: String) -> anyhow::Error {
+    stopped(stopped_by(refused), said)
+}
 
 /// What a recovery leaves behind, as [`admit`] answers it.
 #[derive(Debug)]
@@ -341,7 +373,7 @@ async fn fetch_by_the_line(
         .await
         .map_err(|e| match e.to_string() {
             needs if needs == RECOVERY_NEEDS_THE_NAME => e,
-            why => anyhow!("the line does not name a vault that answered for these words: {why}; nothing was changed"),
+            why => said_as(&e, format!("the line does not name a vault that answered for these words: {why}; nothing was changed")),
         })?;
     let (user_id, material) = named_by_the_answer(served, &asked.seed32)?;
     let held = kel_store::load_chain(runtime.base_dir(), &user_id)?;
@@ -373,15 +405,20 @@ async fn fetch_by_the_line(
 fn named_by_the_answer(served: Served, seed32: &[u8; 32]) -> Result<(String, Material)> {
     let Served { log, bundle, from, user_id } = served;
     let whose = "the person these words are of";
-    let unchanged = |e: anyhow::Error| anyhow!("{e:#}; nothing was changed");
+    let unchanged = |e: anyhow::Error| said_as(&e, format!("{e:#}; nothing was changed"));
     proved_by_the_log(&log, &log, &from, whose, seed32).map_err(unchanged)?;
     opened_by_the_words(bundle.as_ref(), &from, whose, seed32).map_err(unchanged)?;
-    let user_id = user_id.ok_or_else(|| anyhow!(RECOVERY_NEEDS_THE_NAME))?;
+    let user_id = user_id.ok_or_else(needs_the_name)?;
     crate::registry::validate_user_id(&user_id).map_err(|e| {
         let why = kotton_wire::note::quoted_cut(&e.to_string());
         anyhow!("the host keeps you under a name this device cannot use ({why}); nothing was changed")
     })?;
     Ok((user_id, (log, bundle)))
+}
+
+/// The refusal of a recovery that named nobody, by a host that does not say whom it keeps.
+fn needs_the_name() -> anyhow::Error {
+    stopped(RecoverStop::HostSaysNoName, RECOVERY_NEEDS_THE_NAME.to_string())
 }
 
 /// The key and address of the vault `vault_line` names. The key is put to the Ed25519 rule
@@ -427,7 +464,8 @@ async fn fetch_for(
     let held = kel_store::load_chain(runtime.base_dir(), user_id)?;
     let keeps_a_copy = read_recovery_bundle_raw(runtime.base_dir(), user_id)?.is_some();
     if !held.is_empty() && keeps_a_copy && !phrase_holds_authority(&held, &asked.seed32) {
-        return Err(anyhow!("this recovery phrase is not an authority for '{user_id}'; nothing was changed"));
+        let said = format!("this recovery phrase is not an authority for '{user_id}'; nothing was changed");
+        return Err(stopped(RecoverStop::NothingForTheseWords, said));
     }
     let beside_a_held_log =
         !held.is_empty() && !matches!(read_recovery_bundle(runtime.base_dir(), user_id, &asked.seed32), Ok(Some(_)));
@@ -519,10 +557,10 @@ pub(super) async fn taken_back(
 ) -> anyhow::Error {
     match take_back(runtime, db, user_id, vault).await {
         Ok(Left::Nothing) if holds_nothing_of(runtime, user_id) => {
-            anyhow!("{refused:#}; nothing of '{user_id}' is left on this device")
+            said_as(&refused, format!("{refused:#}; nothing of '{user_id}' is left on this device"))
         }
         Ok(Left::Nothing) => refused,
-        left => anyhow!("{refused:#}{}", said_of(left)),
+        left => said_as(&refused, format!("{refused:#}{}", said_of(left))),
     }
 }
 
@@ -838,7 +876,7 @@ async fn fetch_beside_a_held_log(
         if proved {
             e
         } else {
-            anyhow!("the line does not name a vault that answered for these words; nothing was changed")
+            said_as(&e, "the line does not name a vault that answered for these words; nothing was changed".to_string())
         }
     })
 }
@@ -875,10 +913,11 @@ async fn ask_the_lines_vault(
         Ok::<_, anyhow::Error>((served.log, served.bundle))
     };
     let material = served.await.map_err(|e| {
-        anyhow!(
+        let said = format!(
             "this device holds no recovery copy of '{user_id}' that these words open, and the vault the line \
              names, '{label}' at {addr}, was asked for one: {e:#}; nothing was changed"
-        )
+        );
+        said_as(&e, said)
     })?;
     Ok((device_key, material))
 }
@@ -899,21 +938,22 @@ fn proved_by_the_log(served: &[KelEvent], stands: &[KelEvent], from: &str, whose
     resolve_current_key(served, &LocalArbiter, false)
         .map_err(|e| anyhow!("the chain '{from}' served does not replay: {e}"))?;
     if !phrase_holds_authority(stands, seed32) {
-        return Err(anyhow!(
-            "this recovery phrase is not an authority for the identity '{from}' serves as {whose}"
-        ));
+        let said = format!("this recovery phrase is not an authority for the identity '{from}' serves as {whose}");
+        return Err(stopped(RecoverStop::NothingForTheseWords, said));
     }
     Ok(())
 }
 
-/// That one of the recovery copies `from` served opens under the words.
+/// That one of the recovery copies `from` served opens under the words. A copy that does not
+/// read is no word on whose it is.
 fn opened_by_the_words(bundle: Option<&Zeroizing<String>>, from: &str, whose: &str, seed32: &[u8; 32]) -> Result<()> {
+    let nothing = |said| stopped(RecoverStop::NothingForTheseWords, said);
     let opened = match bundle {
         Some(bundle) => open_recovery_bundle(bundle, seed32)
             .map_err(|e| anyhow!("the recovery copy '{from}' served does not open: {e:#}"))?,
-        None => return Err(anyhow!("'{from}' served the key history of {whose} and keeps no recovery copy")),
+        None => return Err(nothing(format!("'{from}' served the key history of {whose} and keeps no recovery copy"))),
     };
-    opened.map(|_| ()).ok_or_else(|| anyhow!("'{from}' keeps no recovery copy of {whose} that these words open"))
+    opened.map(|_| ()).ok_or_else(|| nothing(format!("'{from}' keeps no recovery copy of {whose} that these words open")))
 }
 
 /// That `served`, whose copy the words have opened, is kept there under `user_id`, the name
@@ -1032,6 +1072,11 @@ struct Served {
 /// Every refusal a node gives is the same string by design (`admit_by_proof`), so
 /// this cannot tell "wrong rung" from "wrong node" — it tries the next and reports
 /// the last. That opacity is the node's, not an inconvenience to route around.
+///
+/// A node that nothing answers as is told from one that answers and refuses
+/// ([`kotton_peer::dialer::NotReached`], [`kotton_peer::dialer::AnsweredNotAdmitted`]), by
+/// this device's own handshake and by no word of the node's. The first is dialled once: which
+/// rung is claimed makes no difference to nobody.
 async fn fetch_material(
     runtime: &DeviceRuntime,
     device_key: &Arc<kotton_device_key::DeviceKey>,
@@ -1056,7 +1101,15 @@ async fn fetch_material(
             let client = match connected {
                 Ok(c) => c,
                 Err(e) => {
-                    last_err = Some(anyhow!("{}: {e}", node.id));
+                    let said = format!("{}: {e}", node.id);
+                    if e.is::<kotton_peer::dialer::NotReached>() {
+                        last_err = Some(stopped(RecoverStop::NotReached, said));
+                        break;
+                    }
+                    last_err = Some(match e.is::<kotton_peer::dialer::AnsweredNotAdmitted>() {
+                        true => stopped(RecoverStop::NothingForTheseWords, said),
+                        false => anyhow!(said),
+                    });
                     continue;
                 }
             };
@@ -1089,11 +1142,14 @@ fn material_in(node_id: &str, named: Option<&str>, answer: UserResponse) -> Resu
         UserResponse::RecoveryMaterial { kel, bundle, user_id } if !kel.is_empty() => {
             Ok(Served { log: kel, bundle: bundle.map(Zeroizing::new), from: node_id.to_owned(), user_id })
         }
-        UserResponse::RecoveryMaterial { .. } => Err(match named {
-            Some(user_id) => anyhow!("{node_id}: holds no key history for '{user_id}'"),
-            None => anyhow!("{node_id}: holds no key history for these words"),
-        }),
-        UserResponse::Error { message } if named.is_none() && message == CLAIM_REFUSAL => Err(anyhow!(RECOVERY_NEEDS_THE_NAME)),
+        UserResponse::RecoveryMaterial { .. } => Err(stopped(
+            RecoverStop::NothingForTheseWords,
+            match named {
+                Some(user_id) => format!("{node_id}: holds no key history for '{user_id}'"),
+                None => format!("{node_id}: holds no key history for these words"),
+            },
+        )),
+        UserResponse::Error { message } if named.is_none() && message == CLAIM_REFUSAL => Err(needs_the_name()),
         UserResponse::Error { message } => Err(anyhow!("{node_id}: the node answered: {}", kotton_wire::note::quoted_cut(&message))),
         other => Err(anyhow!("{node_id}: the node answered {}", kotton_wire::ipc::unasked(&other))),
     }
@@ -1455,6 +1511,41 @@ pub(super) mod tests {
             let named = *rt.device_public_key("alice").unwrap().as_bytes();
             let recorded = Admitted::ByProof { aid: rotation.aid.to_string(), events: vec![rotation.clone()] };
             assert_eq!(admission.admitted(&named), Some(recorded));
+        }
+
+        /// **A host nothing answers as is told at the first dial**, as not reached, and a door that
+        /// answers and holds nobody of these words as holding nothing for them. The sentences are
+        /// the terminal's, and are not what tells them apart.
+        #[tokio::test]
+        async fn a_host_not_reached_is_told_from_one_that_holds_nothing_for_the_words() {
+            let temp = tempfile::tempdir().unwrap();
+            let rt = DeviceRuntime::new_with_secrets(
+                temp.path().to_path_buf(),
+                crate::config::RuntimeConfig::default(),
+                Arc::new(kotton_secret::MemorySecrets::new()),
+            )
+            .await
+            .unwrap();
+            let pool = agent_db().await;
+            let refused = async |line: String| {
+                let before = rt.recovery_dials.came("").len();
+                let e = fetch(&rt, &pool, None, NOT_THEIRS, NEW_PASSPHRASE, &line).await.map(drop).expect_err("nobody is theirs");
+                assert!(e.to_string().ends_with("nothing was changed"), "{e}");
+                (stopped_by(&e), rt.recovery_dials.came("").len() - before)
+            };
+            assert_eq!(refused(line_of(key(9), ADDR)).await, (RecoverStop::NotReached, 1));
+
+            let door = ed25519_dalek::SigningKey::from_bytes(&[8; 32]);
+            let there = kotton_peer::Reachability::new(Default::default());
+            there.stand_node(door).unwrap();
+            there.serve_standing(&key(8), kotton_peer::door::PeerDoor::<(), ()>::serving(|_, ()| async {}, |_| ()));
+            let listener = there.bind_peer_listener(0).await.unwrap();
+            let at = format!("127.0.0.1:{}", listener.local_addr().port());
+            let accepts = tokio::spawn(async move { while listener.accept().await.is_some() {} });
+            assert_eq!(refused(line_of(key(8), &at)).await, (RecoverStop::NothingForTheseWords, CLAIM_RUNGS as usize));
+            // The same door under another host's line is not that host.
+            assert_eq!(refused(line_of(key(9), &at)).await, (RecoverStop::NotReached, 1));
+            accepts.abort();
         }
     }
 
@@ -2045,6 +2136,10 @@ pub(super) mod tests {
             assert!(why.contains("a name this device cannot use") && why.ends_with("nothing was changed"), "{bad:?}: {why}");
         }
         assert_eq!(refused(copy_of(&rt), None), RECOVERY_NEEDS_THE_NAME);
+        let kind = |copy, user_id| stopped_by(&answered(copy, user_id).map(drop).unwrap_err());
+        assert_eq!(kind(copy_of(&other), Some("u09b2")), RecoverStop::NothingForTheseWords);
+        assert_eq!(kind(copy_of(&rt), None), RecoverStop::HostSaysNoName);
+        assert_eq!(kind("not a copy".into(), Some("u09b2")), RecoverStop::Failed, "a copy that does not read");
         let older = |named| material_in("vault", named, UserResponse::Error { message: CLAIM_REFUSAL.into() }).map(drop).unwrap_err().to_string();
         assert_eq!(older(None), RECOVERY_NEEDS_THE_NAME);
         assert_ne!(older(Some("alice")), RECOVERY_NEEDS_THE_NAME);
