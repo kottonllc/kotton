@@ -60,7 +60,9 @@
 //! takes the lock and closes ([`PersonGates::hold_to_close`]). A door that
 //! brings a person on, and the clock's close, are given the lock of the name
 //! they act for, and the entry goes with them where they return with the list
-//! read and not holding the name ([`PersonHeld::arrived`]). The removal alone takes a
+//! read and not holding the name ([`PersonHeld::arrived`]). So is the front door,
+//! which changes nothing under it: it waits there for a removal of the person it
+//! would ask for. The removal, and that wait, alone take a
 //! name the list holds that the rule refuses, so a person on the device under
 //! another kind of name can still be taken off it.
 
@@ -238,7 +240,7 @@ pub(crate) enum Asking {
         sessions: kotton_session::service::tokens::SessionMap,
     },
     /// A door that holds no session: a bootstrap (a create, a login, a recovery,
-    /// an unlock, a join), the unlock state, the clock's close, the desk.
+    /// an unlock, a join), the unlock state, the clock's close, the desk, the front door.
     NoSession,
 }
 
@@ -354,7 +356,8 @@ impl Given<'_> {
 impl PersonGates {
     /// Take `user_id`'s lock, waiting for whoever holds it: for a close, which
     /// acts on a person custody names, and for a door that brings a person onto
-    /// the device, which hands the lock back with [`PersonHeld::arrived`].
+    /// the device, which hands the lock back with [`PersonHeld::arrived`], as the front
+    /// door does, which waits here for a removal of the person it would ask for.
     /// Refused once a shutdown has begun, whether it began before this asked or
     /// while it waited.
     pub(crate) async fn hold(&self, user_id: &str, asking: &Asking) -> Result<PersonHeld, Refused> {
@@ -1254,6 +1257,11 @@ pub(crate) mod holds {
     pub const STAND_SEEDING: &str = "stand-seeding";
     /// A removal, before anything of the person's is stopped or removed.
     pub const REMOVAL_STOPPING: &str = "removal-stopping";
+    /// A removal, after the person is let go and before anything of theirs is deleted.
+    pub const REMOVAL_LET_GO: &str = "removal-let-go";
+    /// A removal, after everything of the person's is deleted and before the device's list of
+    /// what it calls each person stops naming them.
+    pub const REMOVAL_LISTED_STILL: &str = "removal-listed-still";
     /// A join's reload-and-install, holding the person's lock, before its step
     /// and its reload.
     pub const JOIN_RELOAD: &str = "join-reload";

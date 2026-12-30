@@ -547,6 +547,13 @@ impl DeviceDaemon {
         self.home_hosts.door(user_id).await
     }
 
+    /// Say that this computer is on the network `here`, in place of what it reads, for the keeper's
+    /// next look to find: for a case, which has one network and no other to go to.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn is_on_the_network(&self, here: kotton_peer::home_network::HomeNetworkHere) {
+        self.home_hosts.is_on(home_host::Here::Network(here));
+    }
+
     /// The binary this daemon runs apps with.
     pub fn runner(&self) -> &Path {
         &self.runner
@@ -1450,6 +1457,7 @@ impl DeviceDaemon {
         }
         // The hosts kept here, by the record alone: nobody has to be unlocked for theirs to serve.
         this.home_hosts.start_kept().await;
+        tokio::spawn(this.home_hosts.clone().keep_looking(home_host::LOOK_EVERY));
         // ── Spawn kquicd sidecar if quic-gateway.enabled = "true" ─────────────────────
         {
             let gw_enabled =

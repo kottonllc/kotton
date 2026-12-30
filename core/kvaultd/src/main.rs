@@ -61,6 +61,10 @@
 //! KOTTON_PEER_LISTEN_PORT=7710 KVAULTD_QUOTA_BYTES=1099511627776 kvaultd
 //! ```
 //!
+//! `KVAULTD_LISTEN_ADDR` names the one address the peer port is at and the network it answers,
+//! `192.168.4.31/22`: how Kotton keeps a host to a home network. A packet from an address that is
+//! not on that network is dropped unread. Unset, the port is bound where it always was.
+//!
 //! The door is a local socket named by `KVAULTD_IPC_NAME` (default `kvaultd`).
 //! `join`, `invite`, `capacity`, `tenants`, `drop` and `operator` are what a
 //! landlord does at it, so they are in this binary rather than in a device's shell: a vault's
@@ -878,10 +882,11 @@ async fn create(state_dir: &str, operator: &str) -> io::Result<()> {
     let line = match kvaultd::instance::create(&state_dir, operator, kvaultd::instance::hint(public_ip, port)).await {
         Ok(line) => line,
         // Refused either way. The status tells a starter that was stopped after an earlier create
-        // that this state is the one it asked for.
+        // that this state is the one it asked for, and is told that vault's line as a create is.
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
             if kvaultd::instance::is_operated_by(&state_dir, operator).await? {
                 eprintln!("{e}");
+                println!("{}", kvaultd::instance::line_of(&state_dir, kvaultd::instance::hint(public_ip, port))?.to_text());
                 std::process::exit(kotton_wire::ipc::CREATED_ALREADY);
             }
             return Err(e);

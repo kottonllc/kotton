@@ -72,7 +72,7 @@ use crate::relay_keys::{relay_id, RelayId, RelayKeyring, StandsAs};
 use anyhow::Result;
 use ed25519_dalek::SigningKey;
 use kotton_net::transport::relay_channel::NotStood;
-use kotton_net::transport::quic::{Doors, QuicDoorListener};
+use kotton_net::transport::quic::{Doors, OnLink, QuicDoorListener};
 use kotton_net::transport::relayed::MAX_DOOR_KEYS;
 use kotton_net::transport::{
     Admission, Door, DoorStanding, HeldKeys, Openings, Pads, Place, RelayClient, RelayedConnection, RelayedInbound,
@@ -1127,12 +1127,22 @@ impl Reachability {
         let local_only = crate::scope::local_only();
         let bind = SocketAddr::from((crate::scope::bind_ip_for(local_only), port));
 
-        let listener = QuicDoorListener::bind(bind, self.doors()).map_err(|e| {
-            anyhow::anyhow!("failed to bind QUIC peer listener on port {port}: {e}")
-        })?;
+        self.listening(QuicDoorListener::bind(bind, self.doors()), port)
+    }
+
+    /// [`Self::bind_peer_listener`] at the address of `on` and no other, whatever
+    /// [`crate::scope`] says, answering that network alone
+    /// ([`QuicDoorListener::bind_on_link`]).
+    pub async fn bind_peer_listener_on(&self, on: OnLink, port: u16) -> Result<QuicDoorListener> {
+        self.listening(QuicDoorListener::bind_on_link(on, port, self.doors()), port)
+    }
+
+    fn listening(&self, bound: Result<QuicDoorListener, TransportError>, port: u16) -> Result<QuicDoorListener> {
+        let listener =
+            bound.map_err(|e| anyhow::anyhow!("failed to bind QUIC peer listener on port {port}: {e}"))?;
         // Read back off the socket: the only source that is right for a port-0 bind.
         *self.peer_listen_addr.write().unwrap() = Some(listener.local_addr());
-        tracing::info!(%bind, "QUIC peer listener bound");
+        tracing::info!(at = %listener.local_addr(), "QUIC peer listener bound");
         Ok(listener)
     }
 
@@ -2192,6 +2202,19 @@ pub(crate) mod tests {
             std::net::IpAddr::V4(crate::scope::inbound_bind_ip()),
             "the peer listener binds the address this run's scope allows"
         );
+    }
+
+    /// **Told an address, the listener is at that one and at no other**, whatever the run's scope.
+    /// Linux alone, whose every address of `127.0.0.0/8` can be bound.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn the_listener_binds_the_address_it_is_told_and_no_other() {
+        let device = reachability(NatNetworkConfig::default());
+        let listener = device.bind_peer_listener_on("127.0.0.2/32".parse().unwrap(), 0).await.expect("it binds");
+        let addr = listener.local_addr();
+        assert_eq!(addr.ip(), std::net::IpAddr::from([127, 0, 0, 2]));
+        assert_eq!(device.peer_listen_addr(), Some(addr));
+        std::net::UdpSocket::bind(("127.0.0.1", addr.port())).expect("its port is free at every other address");
     }
 
     /// The allowlist the peer listener's door admits from is the one the caller seeds —

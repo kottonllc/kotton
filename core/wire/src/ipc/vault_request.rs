@@ -127,8 +127,23 @@ impl OperatedService {
     }
 }
 
+/// What the network a computer is on is to the host a person keeps there.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum HostNetwork {
+    /// The home network, so the host is up.
+    Home,
+    /// Another than the home network, so the host is down.
+    Elsewhere,
+    /// One the person has not spoken of, with no home network said: the host is down.
+    NotSaid,
+    /// One whose router, or the computer's address there, cannot be read: the host is down.
+    CannotTell,
+    /// None is read: Kotton was started for this computer alone, and the host is up on it alone.
+    SameMachine,
+}
+
 /// The status `kvaultd create` exits with where it made nothing because the state already holds a
-/// host of the very operator it was given: one an earlier create made.
+/// host of the very operator it was given: one an earlier create made. It prints that host's line.
 pub const CREATED_ALREADY: i32 = 3;
 
 /// A key this desktop minted and has not yet completed from its instance's

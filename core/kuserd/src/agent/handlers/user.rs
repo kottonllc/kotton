@@ -272,7 +272,7 @@ pub(crate) async fn remove_person(
     held: &crate::agent::custody_window::PersonHeld,
     keep: Option<&[u8; 32]>,
 ) -> io::Result<UserResponse> {
-    let Holders { runtime, users, record_stores, user_dbs, event_log_tasks, sessions, db, home_hosts, .. } = holders;
+    let Holders { runtime, users, record_stores, user_dbs, event_log_tasks, db, home_hosts, .. } = holders;
     let user_id = held.user_id().to_owned();
     runtime.custody().lock_identity(&user_id);
     runtime.person_leaves(&user_id);
@@ -283,7 +283,9 @@ pub(crate) async fn remove_person(
     users.remove(held);
     crate::db::user_db::evict(user_dbs, &user_id).await;
     home_hosts.let_go(&user_id).await;
-    let mut result = logout_user(runtime, user_id.clone(), sessions).await;
+    #[cfg(test)]
+    holders.gates.at(crate::agent::custody_window::holds::REMOVAL_LET_GO, &user_id).await;
+    let mut result = logout_user(holders, user_id.clone()).await;
     if matches!(result, Ok(UserResponse::UserLoggedOut)) {
         if let Err(e) = kotton_peer::daemon::db::remove_every_row_of(db, &user_id, keep).await {
             result = Ok(UserResponse::Error {
@@ -298,13 +300,12 @@ pub(crate) async fn remove_person(
     result
 }
 
-pub(crate) async fn logout_user(
-    runtime: &DeviceRuntime,
-    user_id: String,
-    sessions: &sessions::SessionMap,
-) -> io::Result<UserResponse> {
+async fn logout_user(holders: &Holders<'_>, user_id: String) -> io::Result<UserResponse> {
+    let Holders { runtime, sessions, .. } = holders;
     match runtime.logout_user(&user_id).await {
         Ok(_) => {
+            #[cfg(test)]
+            holders.gates.at(crate::agent::custody_window::holds::REMOVAL_LISTED_STILL, &user_id).await;
             let _ = device_users::unregister(runtime.base_dir(), &user_id);
             // Revoke all session tokens belonging to this user so that
             // a stale token cannot be replayed after logout.

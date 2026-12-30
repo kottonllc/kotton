@@ -491,8 +491,9 @@ apps started for them end, and then the window asks for their passphrase again. 
 anywhere else, at the terminal, does not open the desk: the window asks. One question is up at a
 time, and the front door's wait as long as the person takes. The welcome is up only while the
 device holds nobody: a person who comes by a join or at the terminal while it is up is asked for
-in its place. A question whose window went is asked of the next one. **Closing the window quits
-Kotton**, before unlock as after.
+in its place. While a person is being taken off the device the window asks nothing, and then it
+asks for whoever is left. A question whose window went is asked of the next one. **Closing the
+window quits Kotton**, before unlock as after.
 
 The reason is reach, not concealment. An app that ran before unlock would have to be handed
 the authority to make and unlock identities. The compositor is already trusted with the

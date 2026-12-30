@@ -230,7 +230,8 @@ impl DeviceDaemon {
     /// again before anyone is made, so an identity made at another door is asked for its
     /// passphrase and a second is not made beside it. The welcome is up only while the device
     /// holds nobody: a person who comes by another door, as a join does, is asked for in its
-    /// place.
+    /// place. A person who is being taken off the device is asked for nothing: the next question
+    /// waits for their removal ([`who_is_staying`]).
     ///
     /// Every question comes after the end of what was started for the person let in `before`,
     /// though a session of theirs opened elsewhere may live on: none is up over a desk.
@@ -238,7 +239,7 @@ impl DeviceDaemon {
         let mut unwelcome = None;
         let mut shut = None;
         loop {
-            let who = match who_is_here(ctx) {
+            let who = match who_is_staying(ctx).await {
                 Ok(who) => who,
                 // Not read as nobody: a welcome here would make a second person on a
                 // device that holds one.
@@ -392,6 +393,33 @@ pub(super) fn who_is_here(ctx: &AgentContext) -> std::io::Result<Option<(String,
         (Some((id, record)), _) => Some((id, record.display_name.unwrap_or_default())),
         (None, unlisted) => unlisted.map(|id| (id, String::new())),
     })
+}
+
+/// [`who_is_here`], read once no removal of the person it names is under way.
+///
+/// A removal holds the person's lock from before anything of theirs is let go until the device's
+/// list names them no longer, so their lock is taken and let go here and who is here is read
+/// again, until the person read is one whose lock was had. The lock is taken for whoever is named
+/// ([`PersonGates::hold`](super::custody_window::PersonGates::hold)): a removal takes the person
+/// off the list that [`hold_here`](super::custody_window::PersonGates::hold_here) reads first,
+/// and that would wait for none of what follows. A lock not given changes nothing: what is read
+/// again says who is asked for.
+///
+/// No call that holds a person's lock waits on a question or on the front door.
+async fn who_is_staying(ctx: &AgentContext) -> std::io::Result<Option<(String, String)>> {
+    let mut waited_for = None;
+    loop {
+        let who = who_is_here(ctx)?;
+        match &who {
+            Some((user_id, _)) if waited_for.as_ref() != Some(user_id) => {
+                if let Ok(held) = ctx.gates.hold(user_id, &Asking::NoSession).await {
+                    held.arrived(&ctx.base);
+                }
+                waited_for = Some(user_id.clone());
+            }
+            _ => return Ok(who),
+        }
+    }
 }
 
 /// Make the identity a person asked for at the window, and let them in.

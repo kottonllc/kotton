@@ -33,6 +33,7 @@ pub mod tenancy;
 
 use kotton_device::users::DeviceUsers as _;
 use kotton_device::{DeviceRuntime, RuntimeConfig};
+use kotton_net::transport::quic::OnLink;
 use kotton_sys::ipc::IpcEndpoint;
 #[cfg(any(test, feature = "test-support"))]
 use kotton_sys::secret::SecretsStore;
@@ -127,6 +128,7 @@ impl Vault {
         // checked and never made: one that is not there was never created, and
         // one that is not this user's and closed is refused unchanged
         // (`instance::check_state_dir`). Nothing under it is checked.
+        let peer_listen_on = listen_on(std::env::var_os("KVAULTD_LISTEN_ADDR").as_deref())?;
         instance::check_state_dir(&base)?;
         let held = instance::StateLock::take(&base)?;
         instance::refuse_unless_operated(&base).await?;
@@ -163,6 +165,7 @@ impl Vault {
         let config = RuntimeConfig {
             nat,
             peer_listen_port,
+            peer_listen_on,
             public_ip,
             principal: None,
             ..RuntimeConfig::default()
@@ -409,9 +412,37 @@ async fn ended(input: Option<impl tokio::io::AsyncRead + Unpin>) {
     while matches!(input.read(&mut passed_over).await, Ok(1..)) {}
 }
 
+/// The address a host is told to listen at and the network it answers, as `KVAULTD_LISTEN_ADDR`
+/// says them (`192.168.4.31/22`). Unset, the listener is where it always was; set to anything
+/// that does not read, an empty value too, it is a start that ends.
+fn listen_on(said: Option<&std::ffi::OsStr>) -> io::Result<Option<OnLink>> {
+    let Some(said) = said else { return Ok(None) };
+    said.to_str().and_then(|said| said.parse().ok()).map(Some).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "KVAULTD_LISTEN_ADDR is '{}', which is no IPv4 address with its network, such as 192.168.4.31/22, \
+                 so the host does not start",
+                said.display()
+            ),
+        )
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_listen_address_that_does_not_parse_ends_the_start() {
+        assert_eq!(listen_on(None).unwrap(), None);
+        let read = listen_on(Some("192.168.4.31/22".as_ref())).unwrap().unwrap();
+        assert_eq!(read.to_string(), "192.168.4.31/22");
+        for said in ["", " ", "192.168.4.31", "192.168.4.31/0", "0.0.0.0/0", "::/0", "home"] {
+            let why = listen_on(Some(said.as_ref())).unwrap_err().to_string();
+            assert!(why.starts_with(&format!("KVAULTD_LISTEN_ADDR is '{said}'")), "{why}");
+        }
+    }
     use std::time::Duration;
     use tokio::io::AsyncWriteExt as _;
 

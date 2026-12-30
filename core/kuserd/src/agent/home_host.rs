@@ -7,7 +7,14 @@
 //! minted here as `mint` mints one ([`operator::mint`]), which stays sealed in the person's store:
 //! what the host is handed is its public half, in the arguments of its `create`.
 //!
-//! **It listens on this computer alone**, whatever this daemon was started with ([`command`]).
+//! **It is up on the person's home network and on no other.** Which network that is they say, once
+//! for each host ([`Keeper::home`]), and what is kept of it is the mark of its router, here and
+//! nowhere else: the host is told the address to listen at and the network to answer
+//! ([`command`]), never the mark. Every five seconds the network is read again ([`Keeper::look`]).
+//! On another, or on none that can be told, the host's process is ended, so nothing of it listens;
+//! back on the home network it is started again, and at a new address it is moved there
+//! ([`stands`] is the whole rule). A Kotton started for this computer alone reads no network, and
+//! its host listens on this computer alone.
 //!
 //! **It ends with its starter.** It serves until its standard input ends, and [`Keeper::stop`] and
 //! the end of this process both end that: so no host outlives the daemon that started it.
@@ -23,8 +30,11 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use kotton_device::config::db as device_config_db;
+use kotton_net::transport::quic::OnLink;
+use kotton_peer::home_network::{home_network_here, HomeNetworkHere};
+use kotton_peer::local_door::RouterKey;
 use kotton_sync::engine::HOME_HOST_DIR;
-use kotton_wire::ipc::{OperatedService, UserResponse, CREATED_ALREADY};
+use kotton_wire::ipc::{HostNetwork, OperatedService, UserResponse, CREATED_ALREADY};
 use kotton_wire::line::InstanceLine;
 use kotton_wire::ClosingWhy;
 use serde::{Deserialize, Serialize};
@@ -53,6 +63,9 @@ const WITHIN: Duration = Duration::from_secs(30);
 /// How long a host has to close what it holds once its input has ended.
 const TO_CLOSE: Duration = Duration::from_secs(5);
 
+/// How often the network is read again.
+pub(super) const LOOK_EVERY: Duration = Duration::from_secs(5);
+
 /// One host kept on this computer.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct Kept {
@@ -60,10 +73,42 @@ struct Kept {
     user_id: String,
     /// The name of its door, drawn at random: on some computers every program sees the name.
     door: String,
-    /// The port it listens on, on this computer alone.
+    /// The port it listens on.
     port: u16,
-    /// Its line, or none where the setup that wrote this did not finish.
+    /// Its line as it last said it, or none where the setup that wrote this did not finish.
     line: Option<String>,
+    /// The mark of its person's home network ([`RouterKey`], in hex), or none where they have said
+    /// of no network that it is home. It is kept here and goes nowhere.
+    #[serde(default)]
+    home: Option<String>,
+}
+
+/// What this computer is on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Here {
+    /// Not read: this daemon was started for this computer alone.
+    SameMachine,
+    Network(HomeNetworkHere),
+}
+
+/// Where a host listens.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Listens {
+    OnThisComputer,
+    At(OnLink),
+}
+
+/// What `here` is to a host whose home is marked `home`, and where the host listens there, or none
+/// where it is down. **It is up on the home network, at the address held there, and nowhere else.**
+fn stands(home: Option<&str>, here: Here) -> (HostNetwork, Option<Listens>) {
+    let Here::Network(here) = here else { return (HostNetwork::SameMachine, Some(Listens::OnThisComputer)) };
+    match (home, here.router.map(RouterKey::to_hex), here.on) {
+        (_, None, _) => (HostNetwork::CannotTell, None),
+        (None, Some(_), _) => (HostNetwork::NotSaid, None),
+        (Some(home), Some(router), _) if home != router => (HostNetwork::Elsewhere, None),
+        (_, _, None) => (HostNetwork::CannotTell, None),
+        (_, _, Some(on)) => (HostNetwork::Home, Some(Listens::At(on))),
+    }
 }
 
 impl Kept {
@@ -74,7 +119,7 @@ impl Kept {
             !ours && std::net::UdpSocket::bind((std::net::Ipv4Addr::LOCALHOST, *port)).is_ok()
         };
         let door = format!("khost-{}", hex::encode(rand::random::<[u8; 8]>()));
-        Some(Self { user_id: user_id.to_owned(), door, port: PORTS.clone().find(free)?, line: None })
+        Some(Self { user_id: user_id.to_owned(), door, port: PORTS.clone().find(free)?, line: None, home: None })
     }
 
     /// Its state directory, under this daemon's `base`.
@@ -96,23 +141,31 @@ async fn keep(device_db: &SqlitePool, all: &[Kept]) -> std::io::Result<()> {
     device_config_db::set_key(device_db, HOME_HOSTS_KEY, row.as_deref()).await
 }
 
-/// The host's program at `program`, over the state in `dir`, from an environment of the variables
-/// `named`. Of Kotton's own it is given these four and no other: the daemon's say where the
-/// daemon's state and door are, and what the daemon listens on.
-fn command(program: &Path, dir: &Path, kept: &Kept, named: impl Iterator<Item = OsString>) -> Command {
+fn unkept(e: std::io::Error) -> String {
+    format!("The record of the hosts kept here could not be read or written: {e}")
+}
+
+/// The host's program at `program`, over the state in `dir`, listening as `listens` says, from an
+/// environment of the variables `named`. Of Kotton's own it is given these and no other: the
+/// daemon's say where the daemon's state and door are, and what the daemon listens on.
+fn command(program: &Path, dir: &Path, kept: &Kept, listens: Listens, named: impl Iterator<Item = OsString>) -> Command {
     let mut command = Command::new(program);
     super::leave_out_kottons(&mut command, named, &["KUID_"]);
     command
         .env("KOTTON_BASE_DIR", dir)
         .env("KVAULTD_IPC_NAME", &kept.door)
-        .env("KOTTON_PEER_LISTEN_PORT", kept.port.to_string())
-        .env("KOTTON_PAIR_LOCAL_ONLY", "1");
+        .env("KOTTON_PEER_LISTEN_PORT", kept.port.to_string());
+    match listens {
+        Listens::OnThisComputer => command.env("KOTTON_PAIR_LOCAL_ONLY", "1"),
+        // The second is the address its line names.
+        Listens::At(on) => command.env("KVAULTD_LISTEN_ADDR", on.to_string()).env("KOTTON_PUBLIC_ADDR", on.ip().to_string()),
+    };
     command
 }
 
 /// [`command`], to create the host for the operator whose public half is `operator`.
 fn create_command(program: &Path, dir: &Path, kept: &Kept, operator: &str, named: impl Iterator<Item = OsString>) -> Command {
-    let mut command = command(program, dir, kept, named);
+    let mut command = command(program, dir, kept, Listens::OnThisComputer, named);
     command.arg("create").arg("--state-dir").arg(dir).args(["--operator", operator]);
     command
 }
@@ -132,6 +185,9 @@ struct Inner {
     device_db: Arc<SqlitePool>,
     states: SidecarStates,
     window: Arc<SurfaceProxy>,
+    /// What this computer is on, where a test says it instead of the network, and how often that
+    /// was read.
+    told: std::sync::Mutex<Option<(Here, usize)>>,
     /// Set once, when the daemon stops: a setup under way ends, and none begins.
     stopping: watch::Sender<bool>,
     /// Those that run, by person. Held for the whole of a setup, a start and a stop, so there is
@@ -143,6 +199,9 @@ struct Inner {
 struct Running {
     /// Its row in `kotton sidecars`.
     row: String,
+    listens: Listens,
+    /// Its line at each start, closed where it was given up on.
+    line: watch::Receiver<Option<String>>,
     stop: watch::Sender<bool>,
     supervised: JoinHandle<()>,
 }
@@ -168,6 +227,7 @@ impl Keeper {
             device_db,
             states,
             window,
+            told: Default::default(),
             stopping: watch::Sender::new(false),
             running: Default::default(),
         }))
@@ -178,24 +238,166 @@ impl Keeper {
         *self.0.program.lock().unwrap() = program;
     }
 
-    /// Start every host whose setup finished.
-    pub(super) async fn start_kept(&self) {
-        let mut running = self.0.running.lock().await;
-        if *self.0.stopping.borrow() {
-            return;
-        }
-        match kept(&self.0.device_db).await {
-            Ok(all) => {
-                for host in all.iter().filter(|host| host.line.is_some()) {
-                    self.start(&mut running, host);
-                }
-            }
-            Err(e) => tracing::error!("the record of the hosts kept here does not read, so none is started: {e}"),
+    /// Say what this computer is on, from now, in place of the network's own answer.
+    #[cfg(any(test, feature = "test-support"))]
+    pub(super) fn is_on(&self, here: Here) {
+        let mut told = self.0.told.lock().unwrap();
+        *told = Some((here, told.map_or(0, |(_, reads)| reads)));
+    }
+
+    /// Whether this daemon was started for this computer alone. Reads no network.
+    fn same_machine(&self) -> bool {
+        match &*self.0.told.lock().unwrap() {
+            Some((here, _)) => *here == Here::SameMachine,
+            None => kotton_peer::local_only(),
         }
     }
 
-    /// Set up a host for `user_id` and run it, or answer the line of the one they have. A setup
-    /// that stopped part of the way is finished by the next.
+    /// What this computer is on now. Its address is read only on a router of one of `marks`, or on
+    /// any with none given. On a thread of its own: the read can wait for the network to answer.
+    async fn here(&self, marks: Option<Vec<String>>) -> Here {
+        if self.same_machine() {
+            return Here::SameMachine;
+        }
+        if let Some((here, reads)) = &mut *self.0.told.lock().unwrap() {
+            *reads += 1;
+            return *here;
+        }
+        let is_home = move |router: RouterKey| marks.is_none_or(|marks| marks.contains(&router.to_hex()));
+        let read = tokio::task::spawn_blocking(|| home_network_here(is_home)).await;
+        Here::Network(read.unwrap_or_default())
+    }
+
+    /// Start every host whose setup finished and that is up where this computer is.
+    pub(super) async fn start_kept(&self) {
+        if let Err(e) = self.look().await {
+            tracing::error!("the record of the hosts kept here does not read, so none is started: {e}");
+        }
+    }
+
+    /// Look each time `every` has passed, until the daemon stops. A daemon started for this
+    /// computer alone has nothing to look at.
+    pub(super) async fn keep_looking(self, every: Duration) {
+        let mut stopping = self.0.stopping.subscribe();
+        loop {
+            tokio::select! {
+                () = tokio::time::sleep(every) => {}
+                _ = stopping.wait_for(|stopping| *stopping) => return,
+            }
+            if !self.same_machine() {
+                // Said where a host was up; with none it changes nothing, and is not said each time.
+                let _ = self.look().await;
+            }
+        }
+    }
+
+    /// Read what this computer is on, and bring every host level with it. Where the record does not
+    /// read, no host has a home that can be told, so none is up.
+    pub(super) async fn look(&self) -> std::io::Result<()> {
+        let mut running = self.0.running.lock().await;
+        if *self.0.stopping.borrow() {
+            return Ok(());
+        }
+        let all = match kept(&self.0.device_db).await {
+            Ok(all) => all,
+            Err(e) => {
+                for user_id in running.keys().cloned().collect::<Vec<_>>() {
+                    tracing::error!("a host is ended, since the record of the hosts kept here does not read: {e}");
+                    self.end(&mut running, &user_id).await;
+                }
+                return Err(e);
+            }
+        };
+        if all.is_empty() {
+            return Ok(());
+        }
+        let here = self.here(Some(all.iter().filter_map(|host| host.home.clone()).collect())).await;
+        self.level(&mut running, &all, here).await;
+        Ok(())
+    }
+
+    /// Bring the hosts of `these` whose setup finished level with `here`. One that is up where it
+    /// should not be has ended before any is started.
+    async fn level(&self, running: &mut HashMap<String, Running>, these: &[Kept], here: Here) {
+        let mut to_start = Vec::new();
+        for host in these.iter().filter(|host| host.line.is_some()) {
+            let (network, listens) = stands(host.home.as_deref(), here);
+            let is_at = running.get(&host.user_id).map(|host| host.listens);
+            if is_at == listens {
+                continue;
+            }
+            if is_at.is_some() {
+                tracing::info!("a host is ended where it was: {network:?}");
+                self.end(running, &host.user_id).await;
+            }
+            to_start.extend(listens.map(|listens| (host, listens)));
+        }
+        for (host, listens) in to_start {
+            self.start(running, host, listens);
+        }
+    }
+
+    /// Say whether the network this computer is on is home to `user_id`'s host, or with none only
+    /// how that stands, and bring the host level with it.
+    pub(super) async fn home(&self, user_id: &str, home: Option<bool>) -> UserResponse {
+        match self.home_among(&mut *self.0.running.lock().await, user_id, home).await {
+            Ok((line, network)) => UserResponse::HostHome { line, network },
+            Err(message) => UserResponse::Error { message },
+        }
+    }
+
+    async fn home_among(
+        &self,
+        running: &mut HashMap<String, Running>,
+        user_id: &str,
+        home: Option<bool>,
+    ) -> Result<(String, HostNetwork), String> {
+        if *self.0.stopping.borrow() {
+            return Err("Kotton is closing, so nothing of the host was changed.".into());
+        }
+        let mut all = kept(&self.0.device_db).await.map_err(unkept)?;
+        let at = all.iter().position(|host| host.user_id == user_id && host.line.is_some());
+        let at = at.ok_or("You keep no host on this computer. `host here` sets one up.")?;
+        let here = self.here(None).await;
+        if let (Some(is_home), Here::Network(HomeNetworkHere { router: Some(router), .. })) = (home, here) {
+            // A no is said of this network alone: the mark of another stays.
+            let this = Some(router.to_hex());
+            if is_home != (all[at].home == this) {
+                all[at].home = this.filter(|_| is_home);
+                keep(&self.0.device_db, &all).await.map_err(unkept)?;
+            }
+        }
+        // One that was given up on is tried again when the person says it is home.
+        if home == Some(true) && running.get(user_id).is_some_and(|host| host.supervised.is_finished()) {
+            self.end(running, user_id).await;
+        }
+        self.level(running, &all[at..=at], here).await;
+        let line = self.line(running, &mut all, at).await?;
+        Ok((line, stands(all[at].home.as_deref(), here).0))
+    }
+
+    /// The line of the host `all[at]`: what it says where it runs, kept where that is new, and what
+    /// it last said where it does not.
+    async fn line(&self, running: &HashMap<String, Running>, all: &mut [Kept], at: usize) -> Result<String, String> {
+        if let Some(host) = running.get(&all[at].user_id) {
+            let mut says = host.line.clone();
+            let mut stopping = self.0.stopping.subscribe();
+            let said = tokio::select! {
+                biased;
+                _ = stopping.wait_for(|stopping| *stopping) => return Err("Kotton is closing.".into()),
+                said = tokio::time::timeout(WITHIN, says.wait_for(Option::is_some)) => said,
+            };
+            let line = said.ok().and_then(Result::ok).and_then(|line| line.clone());
+            let line = line.ok_or("The host did not start. Kotton's log says why.")?;
+            if all[at].line.replace(line.clone()).as_ref() != Some(&line) {
+                keep(&self.0.device_db, all).await.map_err(unkept)?;
+            }
+        }
+        all[at].line.clone().ok_or_else(|| "The host was not started.".to_owned())
+    }
+
+    /// Set up a host for `user_id`, and run it where it is up here, or answer the line of the one
+    /// they have. A setup that stopped part of the way is finished by the next.
     pub(super) async fn set_up(&self, users: &UserRegistry, user_id: &str) -> UserResponse {
         if cfg!(target_os = "macos") {
             return UserResponse::Error { message: "A Mac keeps no host yet, so none was made.".into() };
@@ -225,11 +427,10 @@ impl Keeper {
         users: &UserRegistry,
         user_id: &str,
     ) -> Result<(String, bool), String> {
-        let unkept = |e: std::io::Error| format!("The record of the hosts kept here could not be read or written: {e}");
         let mut all = kept(&self.0.device_db).await.map_err(unkept)?;
         let at = all.iter().position(|host| host.user_id == user_id);
-        if let Some(line) = at.and_then(|at| all[at].line.clone()) {
-            return Ok((line, false));
+        if let Some((at, line)) = at.and_then(|at| Some((at, all[at].line.clone()?))) {
+            return Ok((self.line(running, &mut all, at).await.unwrap_or(line), false));
         }
         let operator = operator_key(users, user_id)?;
         // On disk before the host is made, so that a setup stopped here is finished with the same
@@ -243,40 +444,43 @@ impl Keeper {
                 all.len() - 1
             }
         };
-        self.create(&all[at], &operator).await.map_err(|e| {
+        let made = self.create(&all[at], &operator).await.map_err(|e| {
             tracing::error!("a host was not made: {e}");
             "The host was not made. Kotton's log says why.".to_owned()
         })?;
-        let mut says = self.start(running, &all[at]);
-        let said = tokio::time::timeout(WITHIN, says.wait_for(Option::is_some)).await;
-        let line = said.ok().and_then(Result::ok).and_then(|line| line.clone());
-        all[at].line = line.clone();
-        let kept = match line {
-            Some(line) => keep(&self.0.device_db, &all).await.map_err(unkept).map(|()| (line, true)),
-            None => Err("The host was made and did not start. Kotton's log says why.".to_owned()),
-        };
-        if kept.is_err() {
-            self.end(running, user_id).await;
+        if let (_, Some(listens)) = stands(all[at].home.as_deref(), self.here(None).await) {
+            self.start(running, &all[at], listens);
+            let line = self.line(running, &mut all, at).await;
+            if line.is_err() {
+                self.end(running, user_id).await;
+            }
+            return line.map(|line| (line, true)).map_err(|e| {
+                tracing::error!("a host was made and is not kept: {e}");
+                "The host was made and did not start. Kotton's log says why.".to_owned()
+            });
         }
-        kept
+        let line = made.ok_or("The host was made and did not say its line, so it is not kept.")?;
+        all[at].line = Some(line.clone());
+        keep(&self.0.device_db, &all).await.map_err(unkept)?;
+        Ok((line, true))
     }
 
     /// Have the host's program make `kept`'s state for `operator`, where an earlier setup did not.
-    async fn create(&self, kept: &Kept, operator: &str) -> std::io::Result<()> {
+    /// What is returned is the line it printed last, which names no address.
+    async fn create(&self, kept: &Kept, operator: &str) -> std::io::Result<Option<String>> {
         let program = self.0.program.lock().unwrap().clone();
         let mut create = create_command(&program, &kept.dir(&self.0.base), kept, operator, environment());
-        create.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped()).kill_on_drop(true);
+        create.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
         let making = kotton_proc::spawn_serialised(&mut create)?.wait_with_output();
         let made = tokio::time::timeout(WITHIN, making).await.map_err(|_| std::io::Error::other("it took too long"))??;
         if made.status.success() || made.status.code() == Some(CREATED_ALREADY) {
-            return Ok(());
+            return Ok(String::from_utf8_lossy(&made.stdout).lines().last().and_then(|line| a_hosts_line(line).ok()));
         }
         Err(std::io::Error::other(format!("{}: {}", ending(&Ok(made.status)), String::from_utf8_lossy(&made.stderr).trim())))
     }
 
-    /// Run `kept`'s host. What is returned is told its line at each start, and closes where it is
-    /// given up on.
-    fn start(&self, running: &mut HashMap<String, Running>, kept: &Kept) -> watch::Receiver<Option<String>> {
+    /// Run `kept`'s host, listening as `listens` says.
+    fn start(&self, running: &mut HashMap<String, Running>, kept: &Kept, listens: Listens) {
         let named = |n: usize| if n == 1 { "host".to_owned() } else { format!("host {n}") };
         let mut rows = (1..).map(named);
         let row = rows.find(|row| !running.values().any(|other| other.row == *row)).expect("the names have no end");
@@ -285,15 +489,14 @@ impl Keeper {
         let start = {
             let (kept, dir) = (kept.clone(), kept.dir(&self.0.base));
             move || {
-                let mut command = command(&program, &dir, &kept, environment());
+                let mut command = command(&program, &dir, &kept, listens, environment());
                 command.arg("--until-input-ends").stdin(Stdio::piped());
                 command.stdout(Stdio::piped()).stderr(Stdio::piped());
                 command
             }
         };
         let supervised = tokio::spawn(supervise(row.clone(), start, Arc::clone(&self.0.states), says, stopped));
-        running.insert(kept.user_id.clone(), Running { row, stop, supervised });
-        line
+        running.insert(kept.user_id.clone(), Running { row, listens, line, stop, supervised });
     }
 
     /// End `user_id`'s host, and its row with it.
@@ -536,11 +739,13 @@ mod tests {
             users.install_for_a_case(id.to_string(), Arc::new(store));
         }
         let (program, window) = (base.join("no-such-host"), Arc::new(SurfaceProxy::new()));
-        (Keeper::new(program, base.to_owned(), Arc::new(db), Default::default(), window), users)
+        let keeper = Keeper::new(program, base.to_owned(), Arc::new(db), Default::default(), window);
+        keeper.is_on(Here::SameMachine);
+        (keeper, users)
     }
 
     fn a_host_of(user_id: &str) -> Kept {
-        Kept { user_id: user_id.into(), door: "khost-0011223344556677".into(), port: 7710, line: None }
+        Kept { user_id: user_id.into(), door: "khost-0011223344556677".into(), port: 7710, line: None, home: None }
     }
 
     fn waiting(users: &UserRegistry, user_id: &str) -> Vec<String> {
@@ -560,7 +765,7 @@ mod tests {
     fn the_host_is_started_same_machine_only_whatever_the_daemon_was_started_with() {
         let kottons = ["KOTTON_PAIR_LOCAL_ONLY", "KOTTON_SECRETS", "KOTTON_BASE_DIR", "KUSERD_IPC_NAME", "KVAULTD_QUOTA_BYTES", "KUID_X"];
         let named = kottons.iter().chain(&["SystemRoot", "PATH", "XDG_RUNTIME_DIR"]).map(OsString::from);
-        let command = command(Path::new("host"), Path::new("state"), &a_host_of("lee"), named);
+        let command = command(Path::new("host"), Path::new("state"), &a_host_of("lee"), Listens::OnThisComputer, named);
         let mut expected: std::collections::BTreeMap<_, _> = kottons.map(|name| (name.to_owned(), None)).into();
         for (name, value) in [
             ("KOTTON_BASE_DIR", "state"),
@@ -664,7 +869,7 @@ mod tests {
         let (keeper, _) = a_keeper(base.path(), &[]).await;
         let db = &keeper.0.device_db;
         assert_eq!(kept(db).await.unwrap(), []);
-        let all = [a_host_of("ana"), Kept { line: Some("a line".into()), ..a_host_of("ben") }];
+        let all = [a_host_of("ana"), Kept { line: Some("a line".into()), home: Some("a mark".into()), ..a_host_of("ben") }];
         keep(db, &all).await.unwrap();
         assert_eq!(kept(db).await.unwrap(), all);
         keep(db, &[]).await.unwrap();
@@ -775,6 +980,277 @@ mod tests {
         assert!(matches!(keeper.set_up(&users, "lee").await, UserResponse::Error { .. }));
         assert!(keeper.0.running.lock().await.is_empty());
         assert_eq!(kept(&keeper.0.device_db).await.unwrap()[0].line, None);
+    }
+
+    fn router(last: u8) -> RouterKey {
+        RouterKey::of_gateway_mac([0x3c, 0x22, 0xfb, 1, 2, last])
+    }
+
+    /// The network of the router `last` names, this computer holding `on` there.
+    fn network(last: u8, on: Option<&str>) -> Here {
+        Here::Network(HomeNetworkHere { router: Some(router(last)), on: on.map(|on| on.parse().unwrap()) })
+    }
+
+    /// **A host is up on its home network, at the address held there, and nowhere else**: not on
+    /// another router's, nor where the router or the address cannot be read, nor where no network
+    /// was said to be home. Kept to this computer, it is up there whatever is marked.
+    #[test]
+    fn the_host_is_wanted_up_only_on_the_home_router_with_an_address() {
+        let home = router(1).to_hex();
+        let at = |on: &str| Some(Listens::At(on.parse().unwrap()));
+        let nowhere = Here::Network(HomeNetworkHere::default());
+        for (marked, here, expected) in [
+            (Some(&*home), network(1, Some("192.168.4.31/22")), (HostNetwork::Home, at("192.168.4.31/22"))),
+            (Some(&*home), network(1, None), (HostNetwork::CannotTell, None)),
+            (Some(&*home), network(2, Some("192.168.4.31/22")), (HostNetwork::Elsewhere, None)),
+            (Some(&*home), nowhere, (HostNetwork::CannotTell, None)),
+            (None, network(1, Some("192.168.4.31/22")), (HostNetwork::NotSaid, None)),
+            (None, nowhere, (HostNetwork::CannotTell, None)),
+            (Some("no mark"), network(1, Some("192.168.4.31/22")), (HostNetwork::Elsewhere, None)),
+            (Some(&*home), Here::SameMachine, (HostNetwork::SameMachine, Some(Listens::OnThisComputer))),
+            (None, Here::SameMachine, (HostNetwork::SameMachine, Some(Listens::OnThisComputer))),
+        ] {
+            assert_eq!(stands(marked, here), expected, "{marked:?} {here:?}");
+        }
+    }
+
+    /// **The host is told an address and its network, and never the mark of either router**, and
+    /// is told no longer that it is for this computer alone.
+    #[test]
+    fn the_host_is_told_an_address_and_never_the_mark() {
+        let kept = Kept { home: Some(router(1).to_hex()), ..a_host_of("lee") };
+        let listens = Listens::At("192.168.4.31/22".parse().unwrap());
+        let named = ["KOTTON_PAIR_LOCAL_ONLY", "PATH"].map(OsString::from);
+        let command = command(Path::new("host"), Path::new("state"), &kept, listens, named.into_iter());
+        let told = environment_of(&command);
+        let expected = [
+            ("KOTTON_BASE_DIR", Some("state")),
+            ("KOTTON_PAIR_LOCAL_ONLY", None),
+            ("KOTTON_PEER_LISTEN_PORT", Some("7710")),
+            ("KOTTON_PUBLIC_ADDR", Some("192.168.4.31")),
+            ("KVAULTD_IPC_NAME", Some("khost-0011223344556677")),
+            ("KVAULTD_LISTEN_ADDR", Some("192.168.4.31/22")),
+        ];
+        assert_eq!(told, expected.map(|(name, value)| (name.to_owned(), value.map(str::to_owned))).into());
+        assert!(!format!("{command:?} {told:?}").contains(&router(1).to_hex()));
+    }
+
+    /// A keeper of lee's host at `base`, whose program writes to `ran` where it was told to listen
+    /// as it starts, and `end` as it ends: `slow` seconds after it is told to.
+    #[cfg(all(unix, not(target_os = "macos")))]
+    async fn a_keeper_whose_host_writes_down(base: &Path, slow: u8) -> (Keeper, impl Fn() -> Vec<String>) {
+        use std::os::unix::fs::PermissionsExt as _;
+        let (keeper, _) = a_keeper(base, &[]).await;
+        let (program, ran) = (base.join("a-host"), base.join("ran"));
+        let line = InstanceLine::new(OperatedService::Vault, "", [9u8; 32]).unwrap().to_text();
+        let ran_at = ran.display();
+        let script = format!(
+            "#!/bin/sh\necho \"${{KVAULTD_LISTEN_ADDR-this computer}}\" >> '{ran_at}'\necho '{line}'\n\
+             cat > /dev/null\nsleep {slow}\necho end >> '{ran_at}'\n"
+        );
+        std::fs::write(&program, script).unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
+        keeper.run_with(program);
+        let lees = Kept { line: Some(line), home: Some(router(1).to_hex()), ..a_host_of("lee") };
+        keep(&keeper.0.device_db, &[lees]).await.unwrap();
+        (keeper, move || std::fs::read_to_string(&ran).unwrap_or_default().lines().map(str::to_owned).collect())
+    }
+
+    /// Look on `here`, then wait for the host to say its line where one is up.
+    #[cfg(all(unix, not(target_os = "macos")))]
+    async fn look_on(keeper: &Keeper, here: Here) {
+        keeper.is_on(here);
+        keeper.look().await.unwrap();
+        let line = keeper.0.running.lock().await.get("lee").map(|host| host.line.clone());
+        if let Some(mut line) = line {
+            line.wait_for(Option::is_some).await.expect("it starts");
+        }
+    }
+
+    /// **On the home router the host is up at that network's address, on a second it is down, and on
+    /// the first again it is up**, with nothing of it running between; and no more is started by a
+    /// look that finds it where it should be.
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[tokio::test]
+    async fn down_on_a_second_router_and_up_again_on_the_first() {
+        let base = tempfile::tempdir().unwrap();
+        let (keeper, ran) = a_keeper_whose_host_writes_down(base.path(), 0).await;
+        let home = network(1, Some("192.168.4.31/22"));
+        look_on(&keeper, home).await;
+        look_on(&keeper, home).await;
+        assert_eq!(ran(), ["192.168.4.31/22"]);
+        look_on(&keeper, network(2, Some("192.168.4.31/22"))).await;
+        assert!(keeper.0.running.lock().await.is_empty() && keeper.0.states.read().unwrap().is_empty());
+        assert_eq!(ran(), ["192.168.4.31/22", "end"]);
+        look_on(&keeper, home).await;
+        assert_eq!(ran(), ["192.168.4.31/22", "end", "192.168.4.31/22"]);
+        keeper.stop().await;
+    }
+
+    /// **The timer alone takes the host down on a second router and up again on the first**: nothing
+    /// here asks for a look. What starts it in a daemon is held by the suite's case.
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[tokio::test]
+    async fn the_timer_alone_takes_the_host_down_and_up_again() {
+        let base = tempfile::tempdir().unwrap();
+        let (keeper, ran) = a_keeper_whose_host_writes_down(base.path(), 0).await;
+        let comes_to = async |expected: &[&str]| {
+            let came = tokio::time::timeout(WITHIN, async {
+                while ran() != expected {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            });
+            came.await.unwrap_or_else(|_| panic!("{:?} is not {expected:?}", ran()));
+        };
+        let home = network(1, Some("192.168.4.31/22"));
+        keeper.is_on(home);
+        let looking = tokio::spawn(keeper.clone().keep_looking(Duration::from_millis(5)));
+        comes_to(&["192.168.4.31/22"]).await;
+        keeper.is_on(network(2, Some("192.168.4.31/22")));
+        comes_to(&["192.168.4.31/22", "end"]).await;
+        keeper.is_on(home);
+        comes_to(&["192.168.4.31/22", "end", "192.168.4.31/22"]).await;
+        keeper.stop().await;
+        looking.await.expect("it ends with the daemon");
+    }
+
+    /// **Where no host is kept no look reads the network, and a daemon started for this computer
+    /// alone never does**, a host kept or not. One look with a host kept is one read.
+    #[tokio::test]
+    async fn the_network_is_not_read_with_no_host_kept_or_on_this_computer_alone() {
+        let base = tempfile::tempdir().unwrap();
+        let (keeper, _) = a_keeper(base.path(), &[]).await;
+        let reads = || keeper.0.told.lock().unwrap().unwrap().1;
+        let elsewhere = network(2, Some("192.168.4.31/22"));
+        let looks = async || {
+            let looking = tokio::spawn(keeper.clone().keep_looking(Duration::from_millis(1)));
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            looking.abort();
+            let _ = looking.await;
+        };
+        keeper.is_on(elsewhere);
+        looks().await;
+        for _ in 0..3 {
+            keeper.look().await.unwrap();
+        }
+        assert_eq!(reads(), 0, "no host is kept");
+
+        let lees = Kept { line: Some("a line".into()), home: Some(router(1).to_hex()), ..a_host_of("lee") };
+        keep(&keeper.0.device_db, &[lees]).await.unwrap();
+        keeper.is_on(Here::SameMachine);
+        looks().await;
+        assert!(keeper.0.running.lock().await.is_empty(), "the timer looked on this computer alone");
+        assert_eq!(keeper.here(None).await, Here::SameMachine);
+        assert_eq!(reads(), 0, "this computer alone");
+
+        keeper.is_on(elsewhere);
+        keeper.look().await.unwrap();
+        assert_eq!(reads(), 1);
+        looks().await;
+        assert!(reads() > 1, "the timer looks where a host is kept");
+    }
+
+    /// **A network whose router cannot be read ends the host, and starts none.**
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[tokio::test]
+    async fn a_network_that_cannot_be_read_keeps_the_host_down() {
+        let base = tempfile::tempdir().unwrap();
+        let (keeper, ran) = a_keeper_whose_host_writes_down(base.path(), 0).await;
+        let nowhere = Here::Network(HomeNetworkHere::default());
+        look_on(&keeper, nowhere).await;
+        assert_eq!(ran(), Vec::<String>::new());
+        look_on(&keeper, network(1, Some("192.168.4.31/22"))).await;
+        look_on(&keeper, nowhere).await;
+        assert!(keeper.0.running.lock().await.is_empty());
+        assert_eq!(ran(), ["192.168.4.31/22", "end"]);
+    }
+
+    /// **An address that changes on the home network moves the host to it**, and none is started
+    /// until the one before has ended, however long that takes.
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[tokio::test]
+    async fn a_new_address_moves_the_host_once_the_one_before_has_ended() {
+        let base = tempfile::tempdir().unwrap();
+        let (keeper, ran) = a_keeper_whose_host_writes_down(base.path(), 1).await;
+        look_on(&keeper, network(1, Some("192.168.4.31/22"))).await;
+        look_on(&keeper, network(1, Some("192.168.4.77/22"))).await;
+        assert_eq!(ran(), ["192.168.4.31/22", "end", "192.168.4.77/22"]);
+        keeper.stop().await;
+    }
+
+    /// Where the record stops reading, no host has a home that can be told, so the one that runs
+    /// is ended.
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[tokio::test]
+    async fn a_record_that_stops_reading_ends_the_host() {
+        let base = tempfile::tempdir().unwrap();
+        let (keeper, _) = a_keeper_whose_host_writes_down(base.path(), 0).await;
+        look_on(&keeper, network(1, Some("192.168.4.31/22"))).await;
+        device_config_db::set_key(&keeper.0.device_db, HOME_HOSTS_KEY, Some("not a record")).await.unwrap();
+        assert!(keeper.look().await.is_err());
+        assert!(keeper.0.running.lock().await.is_empty());
+    }
+
+    /// **A yes marks the network this computer is on in place of any before, and a no lets go of
+    /// the mark of this one alone**; the host is up or down as it is said. Where the router cannot
+    /// be read, or none is read, nothing is marked.
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[tokio::test]
+    async fn saying_home_again_replaces_the_mark() {
+        let base = tempfile::tempdir().unwrap();
+        let (keeper, _) = a_keeper_whose_host_writes_down(base.path(), 0).await;
+        let on = Some("192.168.4.31/22");
+        let nowhere = Here::Network(HomeNetworkHere::default());
+        for (here, said, network, marked) in [
+            (network(1, on), None, HostNetwork::Home, Some(1)),
+            (network(2, on), None, HostNetwork::Elsewhere, Some(1)),
+            (network(2, on), Some(false), HostNetwork::Elsewhere, Some(1)),
+            (nowhere, Some(true), HostNetwork::CannotTell, Some(1)),
+            (Here::SameMachine, Some(true), HostNetwork::SameMachine, Some(1)),
+            (network(2, on), Some(true), HostNetwork::Home, Some(2)),
+            (network(1, on), None, HostNetwork::Elsewhere, Some(2)),
+            (network(2, on), Some(false), HostNetwork::NotSaid, None),
+        ] {
+            keeper.is_on(here);
+            let UserResponse::HostHome { network: is, .. } = keeper.home("lee", said).await else { panic!("{here:?}") };
+            assert_eq!(is, network, "{here:?} {said:?}");
+            assert_eq!(kept(&keeper.0.device_db).await.unwrap()[0].home, marked.map(|last| router(last).to_hex()));
+            let up = matches!(is, HostNetwork::Home | HostNetwork::SameMachine);
+            assert_eq!(keeper.0.running.lock().await.contains_key("lee"), up, "{here:?} {said:?}");
+        }
+        assert!(matches!(keeper.home("ana", Some(true)).await, UserResponse::Error { .. }), "she keeps no host");
+    }
+
+    /// **A host set up where no network was said to be home is made and is not up**: its line is the
+    /// one it was made with, and nothing of it runs.
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[tokio::test]
+    async fn a_host_set_up_with_no_home_said_is_made_and_stays_down() {
+        let base = tempfile::tempdir().unwrap();
+        let (keeper, users) = a_keeper(base.path(), &["lee"]).await;
+        let (program, asked, line) = a_program_in(base.path(), 0);
+        let says_its_line = std::fs::read_to_string(&program).unwrap().replace("exit 0", &format!("echo '{line}'; exit 0"));
+        std::fs::write(&program, says_its_line).unwrap();
+        keeper.run_with(program);
+        keeper.is_on(network(1, Some("192.168.4.31/22")));
+        let UserResponse::HostKept { line: said, made: true } = keeper.set_up(&users, "lee").await else { panic!("not made") };
+        assert_eq!(said, line);
+        assert!(asked.exists() && keeper.0.running.lock().await.is_empty());
+        let UserResponse::HostHome { network, .. } = keeper.home("lee", Some(false)).await else { panic!("not asked") };
+        assert_eq!(network, HostNetwork::NotSaid);
+        assert_eq!(kept(&keeper.0.device_db).await.unwrap()[0].home, None);
+        assert!(keeper.0.running.lock().await.is_empty());
+    }
+
+    /// The real read of this computer's network comes back, and an address it gives is a private
+    /// one, with its router. A read that answers nothing passes: what network a test's machine is
+    /// on is not this test's to say.
+    #[test]
+    fn the_read_of_the_network_comes_back() {
+        let here = home_network_here(|_| true);
+        assert!(here.on.is_none_or(|on| on.ip().is_private() || on.ip().is_link_local()), "{here:?}");
+        assert_eq!(here.on.is_some(), here.router.is_some(), "{here:?}");
+        assert_eq!(home_network_here(|_| false).on, None);
     }
 
     /// A person who leaves this computer takes their host with them, and nobody else's.

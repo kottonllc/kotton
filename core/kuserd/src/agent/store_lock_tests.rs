@@ -53,7 +53,7 @@ async fn send(ctx: &AgentContext, conn: &Conn, request: UserRequest) -> UserResp
     dispatch::handle_request(ctx, request, kotton_ipc::Caller::anonymous(), conn.clone()).await.unwrap()
 }
 
-fn spawn_send(ctx: &AgentContext, conn: &Conn, request: UserRequest) -> JoinHandle<UserResponse> {
+pub(super) fn spawn_send(ctx: &AgentContext, conn: &Conn, request: UserRequest) -> JoinHandle<UserResponse> {
     let (ctx, conn) = (ctx.clone(), conn.clone());
     tokio::spawn(async move { send(&ctx, &conn, request).await })
 }
@@ -72,7 +72,7 @@ async fn unlocked(ctx: &AgentContext, user_id: &str) -> Conn {
 }
 
 /// A connection holding a session for `user_id`, as one a create or a join opened.
-fn a_session_for(ctx: &AgentContext, user_id: &str) -> Conn {
+pub(super) fn a_session_for(ctx: &AgentContext, user_id: &str) -> Conn {
     let token = uuid::Uuid::new_v4().to_string();
     sessions::insert(&ctx.sessions, token.clone(), user_id.to_string());
     Arc::new(std::sync::Mutex::new(Some(ConnSessionData {
@@ -85,7 +85,7 @@ fn a_session_for(ctx: &AgentContext, user_id: &str) -> Conn {
     })))
 }
 
-fn removal(user_id: &str) -> UserRequest {
+pub(super) fn removal(user_id: &str) -> UserRequest {
     UserRequest::LogoutUser { user_id: user_id.into() }
 }
 

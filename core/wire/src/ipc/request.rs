@@ -418,6 +418,11 @@ pub enum UserRequest {
     /// It is made for a key minted as `OperatorMint` mints one, whose secret stays in the person's
     /// store. Said again, it makes nothing. Answered `HostKept`.
     HostSetUp { user_id: String },
+    /// Say whether the network this computer is on now is this person's home network, where their
+    /// host here is up and nowhere else. `Some(true)` keeps a mark of it in place of any before,
+    /// on this computer alone; `Some(false)` lets the mark go where it is of this very network;
+    /// `None` says nothing and asks how it stands. Answered `HostHome`.
+    HostHome { user_id: String, home: Option<bool> },
     /// The names of the instances of `service` this person operates — the
     /// credentials kept for that kind, in the order kept. Read once by an
     /// operating verb typed with no name (`vault people`, `relay rule
@@ -2760,6 +2765,7 @@ impl UserRequest {
             Self::OperatorEnrolLines { user_id, .. } => Some(user_id),
             Self::OperatorMints { user_id } => Some(user_id),
             Self::HostSetUp { user_id } => Some(user_id),
+            Self::HostHome { user_id, .. } => Some(user_id),
             Self::OperatorHeld { user_id, .. } => Some(user_id),
             Self::OperatorForget { user_id, .. } => Some(user_id),
             Self::AsOperator { user_id, .. } => Some(user_id),
@@ -3025,6 +3031,7 @@ impl UserRequest {
             Self::OperatorEnrolLines { .. } => "OperatorEnrolLines",
             Self::OperatorMints { .. } => "OperatorMints",
             Self::HostSetUp { .. } => "HostSetUp",
+            Self::HostHome { .. } => "HostHome",
             Self::OperatorHeld { .. } => "OperatorHeld",
             Self::OperatorForget { .. } => "OperatorForget",
             Self::AsOperator { .. } => "AsOperator",
@@ -3442,6 +3449,8 @@ impl UserRequest {
             | Self::OperatorMints { .. }
             // It starts a process that listens, and mints such a key for it.
             | Self::HostSetUp { .. }
+            // It says where that process listens.
+            | Self::HostHome { .. }
             | Self::OperatorHeld { .. }
             | Self::OperatorForget { .. }
             | Self::AsOperator { .. } => Local,
@@ -4071,14 +4080,17 @@ mod trust_origin_tests {
         );
     }
 
-    /// A host is set up at the machine, by a session: no browser, gateway or peer sets one up.
+    /// A host is set up, and told its home network, at the machine, by a session: no browser,
+    /// gateway or peer does either.
     #[test]
     fn host_set_up_is_said_at_the_machine_alone() {
-        let host = UserRequest::HostSetUp { user_id: "avery".into() };
-        assert_eq!(host.required_trust(), ConnTrustOrigin::Local);
-        assert!(host.requires_session());
-        assert_eq!(host.target_user_id(), Some("avery"));
-        assert!(!REMOTE_ELIGIBLE.contains(&host.variant_name()));
+        let user_id = || "avery".to_owned();
+        for host in [UserRequest::HostSetUp { user_id: user_id() }, UserRequest::HostHome { user_id: user_id(), home: Some(true) }] {
+            assert_eq!(host.required_trust(), ConnTrustOrigin::Local);
+            assert!(host.requires_session());
+            assert_eq!(host.target_user_id(), Some("avery"));
+            assert!(!REMOTE_ELIGIBLE.contains(&host.variant_name()));
+        }
     }
 
     /// Pins the exact set of `Remote`-eligible requests.
@@ -4635,6 +4647,7 @@ mod target_user_id_tests {
             UserRequest::OperatorMint { user_id: u(), service: crate::ipc::OperatedService::Vault, name: None, rule: None },
             UserRequest::OperatorMints { user_id: u() },
             UserRequest::HostSetUp { user_id: u() },
+            UserRequest::HostHome { user_id: u(), home: None },
             UserRequest::OperatorHeld { user_id: u(), service: crate::ipc::OperatedService::Vault },
             UserRequest::OperatorForget { user_id: u(), service: crate::ipc::OperatedService::Vault, name: s() },
             UserRequest::OperatorEnrol { user_id: u(), credential: secret() },

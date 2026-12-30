@@ -21,13 +21,17 @@ impl DeviceRuntime {
     /// served by the handler of the standing that answered it
     /// ([`stand_node`](Self::stand_node) gives the node's).
     ///
-    /// `port` is the UDP port to bind on. The address comes from [`kotton_peer::scope`]: all
-    /// interfaces normally, loopback when the run declared itself same-machine.
+    /// `port` is the UDP port to bind on. The address is the configuration's `peer_listen_on`
+    /// where it names one, and otherwise comes from [`kotton_peer::scope`]: all interfaces
+    /// normally, loopback when the run declared itself same-machine.
     ///
     /// Who is admitted comes from [`node_set`](Self::node_set), which the
     /// daemon seeds and keeps current, and [`node_admission`](Self::node_admission).
     pub async fn start_peer_listener(self: &Arc<Self>, port: u16) -> Result<()> {
-        let listener = self.reachability.bind_peer_listener(port).await?;
+        let listener = match self.config.peer_listen_on {
+            Some(on) => self.reachability.bind_peer_listener_on(on, port).await?,
+            None => self.reachability.bind_peer_listener(port).await?,
+        };
 
         let handle = self.spawn_door_accept_loop(Arc::new(listener), Serving::ByStanding);
         self.accept_tasks.lock().await.push(handle);

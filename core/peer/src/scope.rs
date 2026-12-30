@@ -28,7 +28,8 @@
 //! - the pairing bootstrap QUIC listener ([`crate::pairing::open_pair_listener`]),
 //!   down to the per-family socket bind beneath it
 //! - the mDNS pairing advertise and browse (`kuserd`'s pairing handlers)
-//! - the QUIC peer listener ([`Reachability::bind_peer_listener`])
+//! - the QUIC peer listener ([`Reachability::bind_peer_listener`]), but for a host told the one
+//!   address it is at ([`crate::reachability::Reachability::bind_peer_listener_on`])
 //! - the local-network door ([`crate::local_door`]): the contacts' front, bound on
 //!   [`inbound_bind_ip`], and its beacon, which [`crate::local_network::Mdns`] does not
 //!   put on the network

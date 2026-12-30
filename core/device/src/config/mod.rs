@@ -25,6 +25,12 @@ pub struct RuntimeConfig {
     #[serde(default)]
     pub peer_listen_port: Option<u16>,
 
+    /// The one address the peer listener is at, and the network it answers: what a host kept on
+    /// a home network is told at each start. `None` leaves the address to
+    /// [`kotton_peer::scope`]. Never persisted: it is the address of now.
+    #[serde(skip)]
+    pub peer_listen_on: Option<kotton_net::transport::quic::OnLink>,
+
     /// How this device reaches the nodes paired with it, as persisted: the relay it
     /// stands at (and the one it left, for the forwarding window), and the keep-alive.
     /// A dial goes to the address held for a node, else through its relay's circuit,

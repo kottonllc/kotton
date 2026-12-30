@@ -5,7 +5,7 @@
 //! handshake on one stream; what holds of that path is said below, beside them.
 
 use kotton_sys::net::TransportError;
-use quinn::{AsyncUdpSocket, Endpoint, EndpointConfig, TokioRuntime};
+use quinn::{AsyncUdpSocket, Endpoint, EndpointConfig, Runtime as _, TokioRuntime};
 use crate::transport::admits::Peer;
 use crate::transport::relayed::{CircuitOffer, DialEnded, Door, Openings, Place, RelayedConnection, ADMIT_WAIT};
 use kotton_handshake::FIRST_FRAME_WAIT;
@@ -316,6 +316,20 @@ impl QuicDoorListener {
     /// [`Self::bind`] under `config`.
     pub fn bind_with(config: quinn::ServerConfig, addr: SocketAddr, doors: Doors) -> Result<Self, TransportError> {
         let endpoint = Endpoint::server(config, addr).map_err(|e| TransportError::ConnectionFailed(e.to_string()))?;
+        Self::start(endpoint, doors, Openings::for_listener(), None)
+    }
+
+    /// [`Self::bind`] at the address of `on` and no other, hearing its network alone: a packet
+    /// from an address that is not on it is dropped before QUIC reads it ([`super::OnLink`]).
+    pub fn bind_on_link(on: super::OnLink, port: u16, doors: Doors) -> Result<Self, TransportError> {
+        let endpoint = std::net::UdpSocket::bind((on.ip(), port))
+            .and_then(|socket| TokioRuntime.wrap_udp_socket(socket))
+            .and_then(|inner| {
+                let socket = Arc::new(super::on_link::OnLinkSocket { inner, on });
+                let config = super::beneath::listener_config().map_err(std::io::Error::other)?;
+                Endpoint::new_with_abstract_socket(EndpointConfig::default(), Some(config), socket, Arc::new(TokioRuntime))
+            })
+            .map_err(|e| TransportError::ConnectionFailed(e.to_string()))?;
         Self::start(endpoint, doors, Openings::for_listener(), None)
     }
 

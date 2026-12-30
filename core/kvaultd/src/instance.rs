@@ -301,6 +301,14 @@ pub fn line(hint: String, key: [u8; 32]) -> InstanceLine {
         .unwrap_or(InstanceLine { kind: OperatedService::Vault, addresses: None, key, relay: None })
 }
 
+/// The [`line`] of the vault already at `state_dir`. Reads its key, and makes none.
+pub fn line_of(state_dir: &Path, hint: String) -> io::Result<InstanceLine> {
+    let store = kotton_secret::the_vaults_own_key(state_dir).map_err(|e| store_refused(state_dir, e, Act::Create))?;
+    let key = kotton_device::runtime::stored_machine_key(&store).map_err(|e| unreadable_key(state_dir, e))?;
+    let key = key.ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "its device's store holds no key for it"))?;
+    Ok(line(hint, key.verifying_key().to_bytes()))
+}
+
 /// The vault's [`line`], naming the relay it stands at by its key and its list of addresses
 /// (kotton-protocol: "a vault's line where it names the relay the vault stands at").
 pub fn line_standing_at(hint: String, key: [u8; 32], relay: Option<([u8; 32], kotton_wire::address::AddressList)>) -> InstanceLine {
