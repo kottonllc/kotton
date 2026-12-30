@@ -89,7 +89,7 @@ unfinished for two minutes gives its bytes back, and a file that arrives in one 
 refused for this. A host needs up to twice that much memory while files land, beside what it uses to
 run and to answer requests: a server with 1 GB of memory sets `KVAULTD_INFLIGHT_BYTES=268435456` in
 place of the 512 MiB a host starts with. At that setting one file of the largest size arriving is
-the whole number, and other devices' large files wait for it. Below 256 MiB, a file larger than the
+the whole number, and large files from the rest wait for it. Below 256 MiB, a file larger than the
 number is taken only in one request.
 
 Keep it smaller than `KVAULTD_FREE_FLOOR_BYTES`. The floor is asked when a file starts to arrive, so
