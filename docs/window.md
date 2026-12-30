@@ -630,7 +630,7 @@ grants, where it was. Its first opening is then behind it, whatever was installe
 | `{"HostStopped":{"why":"NotHome"}}` | no drive was made | `"Seen"`, or `"Again"` |
 
 `why` is `NotStarted`, `NotHome`, `CannotTellNetwork`, `NotYourHost`, `DigitsDiffer`, `NotReached` or
-`Failed`; `"Again"` is taken for each but `NotYourHost` and `DigitsDiffer`. While the host is set up
+`Failed`; `"Again"` is taken for each but `NotHome` and `NotYourHost`. While the host is set up
 the prompt is `{"Working":{"doing":"SettingUpYourHost"}}`, which takes no answer.
 
 ## Built today

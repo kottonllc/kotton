@@ -617,12 +617,12 @@ pub enum HostStop {
 }
 
 impl HostStop {
-    /// Whether the card offers to try once more. It does not where another host answered or the
-    /// digits differed.
+    /// Whether the card offers to try once more: where a second try can end otherwise. It does
+    /// not where the network is not the person's home or another host answered.
     pub fn again(self) -> bool {
         match self {
-            Self::NotStarted | Self::NotHome | Self::CannotTellNetwork | Self::NotReached | Self::Failed => true,
-            Self::NotYourHost | Self::DigitsDiffer => false,
+            Self::NotStarted | Self::CannotTellNetwork | Self::DigitsDiffer | Self::NotReached | Self::Failed => true,
+            Self::NotHome | Self::NotYourHost => false,
         }
     }
 }
@@ -1400,10 +1400,10 @@ mod tests {
             (PlatformPrompt::HomeNetwork, &["yes", "no"]),
             (PlatformPrompt::HostReady { line: "a line".into() }, &["seen"]),
             (PlatformPrompt::HostStopped { why: HostStop::NotStarted }, &["seen", "again"]),
-            (PlatformPrompt::HostStopped { why: HostStop::NotHome }, &["seen", "again"]),
+            (PlatformPrompt::HostStopped { why: HostStop::NotHome }, &["seen"]),
             (PlatformPrompt::HostStopped { why: HostStop::CannotTellNetwork }, &["seen", "again"]),
             (PlatformPrompt::HostStopped { why: HostStop::NotYourHost }, &["seen"]),
-            (PlatformPrompt::HostStopped { why: HostStop::DigitsDiffer }, &["seen"]),
+            (PlatformPrompt::HostStopped { why: HostStop::DigitsDiffer }, &["seen", "again"]),
             (PlatformPrompt::HostStopped { why: HostStop::NotReached }, &["seen", "again"]),
             (PlatformPrompt::HostStopped { why: HostStop::Failed }, &["seen", "again"]),
             (PlatformPrompt::Working { doing: Doing::SettingUpYourHost }, &[]),
