@@ -178,7 +178,6 @@ pub(super) mod tests {
     use super::*;
     use kotton_schemas::{CapabilityGrant, GrantDrive, NamedDrive, FIRST_DRIVE_ID};
     use kotton_wire::runner::RunnerDriveFacts;
-    use kotton_wire::DriveNameRefusal;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::Duration;
 

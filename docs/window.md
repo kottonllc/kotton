@@ -621,6 +621,8 @@ over schemas among them, the schemas it handles and its roles), and the one that
 none of it. One record stays under the id through an uninstall: that the app that ships was given
 grants, where it was. Its first opening is then behind it, whatever was installed there since.
 
+## The cards about a host on this computer
+
 **Three prompts are about a host on this computer.** The daemon raises none of them yet.
 
 | Prompt, as it is on the pipe | What it asks or says | Answered |
@@ -630,8 +632,9 @@ grants, where it was. Its first opening is then behind it, whatever was installe
 | `{"HostStopped":{"why":"NotHome"}}` | no drive was made | `"Seen"`, or `"Again"` |
 
 `why` is `NotStarted`, `NotHome`, `CannotTellNetwork`, `NotYourHost`, `DigitsDiffer`, `NotReached` or
-`Failed`; `"Again"` is taken for each but `NotHome` and `NotYourHost`. While the host is set up
-the prompt is `{"Working":{"doing":"SettingUpYourHost"}}`, which takes no answer.
+`Failed`; `"Again"` is taken for each but `NotHome` and `NotYourHost`. The prompt for the time a
+host is being set up is `{"Working":{"doing":"SettingUpYourHost"}}`, which takes no answer; the
+daemon does not raise it yet either.
 
 ## Built today
 
