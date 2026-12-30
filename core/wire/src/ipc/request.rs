@@ -669,7 +669,9 @@ pub enum UserRequest {
     ///
     /// Peer-only, from a paired device of the person's. A vault verb.
     ///
-    /// Answered with `FrameCarried`.
+    /// Answered with `FrameCarried`. A vault with no room for what is new says
+    /// `VaultFull`, the person's two numbers, and changes nothing it carries; a
+    /// request that only drops always fits.
     CarryFrame {
         user_id: String,
         messages: Vec<crate::ipc::CarriedMessage>,

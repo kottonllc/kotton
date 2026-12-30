@@ -17,7 +17,7 @@
 //! told which contact a door is for; it learns what the relay learns — a handle
 //! got some bytes at some time.
 
-use crate::meter::{NotTaken, Room};
+use crate::meter::Room;
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use ed25519_dalek::SigningKey;
 use kotton_crypto::did::DidKeyMethod;
@@ -387,8 +387,9 @@ async fn keep(room: &Room, user_id: &str, handle_did: &str, sealed: SealedDm) ->
 /// device signed.
 ///
 /// It is kept only where it fits in the person's room and leaves the disk its
-/// floor ([`Room::takes`]); refused, nothing is kept and it stays with whoever
-/// handed it here.
+/// floor ([`Room::takes`]). Where it is not, nothing is kept, it stays with
+/// whoever handed it here, and they are answered in the words a full vault uses;
+/// this vault's journal says why.
 pub(crate) async fn keep_at(
     room: &Room,
     user_id: &str,
@@ -430,10 +431,9 @@ pub(crate) async fn keep_at(
     let Ok(text) = serde_json::to_string(&sealed) else {
         return refused("that message could not be kept as it came".to_string());
     };
-    match room.takes(user_id, 0, text.len() as u64).await {
-        Ok(()) => {}
-        Err(NotTaken::Full(_)) => return full(),
-        Err(NotTaken::Said(why)) => return refused(why),
+    if let Err(why) = room.takes(user_id, 0, text.len() as u64).await {
+        tracing::info!(?why, "a delivery was not taken");
+        return full();
     }
     // Kept only for a person this vault still holds a door for, in the same
     // statement as the insert: a delivery racing the landlord's drop of this

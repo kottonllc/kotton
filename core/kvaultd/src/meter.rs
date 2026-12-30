@@ -55,7 +55,7 @@ use crate::residency::Pools;
 use kotton_device::users::residency::Residency as _;
 use kotton_store::StorageKey;
 use kotton_sys::store::{ObjectStorageError, SyncableStore};
-use kotton_wire::ipc::UserResponse;
+use kotton_wire::ipc::{UserResponse, TAKES_NOTHING_NEW};
 use sqlx::{Row as _, SqlitePool};
 use std::collections::HashMap;
 use std::io;
@@ -238,12 +238,12 @@ impl Meter {
             return Ok(());
         }
         let free = crate::disk::free_space(&self.state)
-            .map_err(|e| format!("this host takes nothing new: it could not read how much space is free on its disk: {e}"))?;
+            .map_err(|e| format!("{TAKES_NOTHING_NEW}: it could not read how much space is free on its disk: {e}"))?;
         if free.checked_sub(incoming).is_some_and(|left| left >= floor) {
             return Ok(());
         }
         tracing::warn!(free, floor, incoming, "the disk is at its floor; nothing new is taken");
-        Err("this host is low on disk space and takes nothing new; what it holds can still be read".to_string())
+        Err(format!("{TAKES_NOTHING_NEW}: it is low on disk space; what it holds can still be read"))
     }
 
     /// Read back every pool's own number from `pool_quotas`. Called once when

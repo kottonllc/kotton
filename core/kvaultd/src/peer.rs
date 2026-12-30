@@ -1374,8 +1374,8 @@ mod tests {
 
     /// **Below the floor nothing new is taken, from anyone, and what is held is
     /// still answered.** Alice has no number of her own. With less free than
-    /// the floor, a write, a delivery and a carry are each refused with the
-    /// sentence that says so and nothing kept changes; a read, a pickup, a carry
+    /// the floor, a write and a carry are refused with the sentence that says so
+    /// and a delivery in the words a full vault uses, and nothing kept changes; a read, a pickup, a carry
     /// that only drops, and recovery are answered as before.
     #[tokio::test]
     async fn below_the_floor_nothing_new_is_taken_and_what_is_held_is_still_answered() {
@@ -1393,7 +1393,7 @@ mod tests {
             messages: ids.iter().map(|id| CarriedMessage { sealed: sealed(id), doors: vec![door()] }).collect(),
             drop: drop.iter().map(|id| id.to_string()).collect(),
         };
-        let low = |answer: &UserResponse| matches!(answer, UserResponse::Error { message } if message.contains("low on disk space"));
+        let low = |answer: &UserResponse| matches!(answer, UserResponse::Error { message } if message.starts_with(kotton_wire::ipc::TAKES_NOTHING_NEW));
 
         assert!(matches!(send_at_once(&vault, &from, "_pack/i-1", b"one sealed pack.").await, UserResponse::Ok));
         assert!(matches!(ask(VaultPeerRequest::HoldDoors { user_id: "alice".into(), doors: vec![door()] }).await, UserResponse::DoorsHeld { held: 1, .. }));
@@ -1410,7 +1410,7 @@ mod tests {
         let written = send_at_once(&vault, &from, "_pack/i-2", b"new").await;
         assert!(low(&written), "a write: {written:?}");
         match crate::doors::keep_at(&ctx.room(), "alice", "did:key:door", sealed("new"), 2).await {
-            ContactResponse::Refused { reason } => assert!(reason.contains("low on disk space"), "{reason}"),
+            ContactResponse::Refused { reason } => assert_eq!(reason, "this vault is holding as much as it will for them"),
             other => panic!("a delivery was kept: {other:?}"),
         }
         let carried = ask(carry(&["c2"], &["c1"])).await;

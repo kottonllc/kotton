@@ -35,7 +35,7 @@ the files beside it.
 | `KOTTON_BASE_DIR` | `/var/lib/kotton-vault` | everything it keeps |
 | `KOTTON_PEER_LISTEN_PORT` | `7710` | UDP, where devices reach it — the [port table](../README.md)'s |
 | `KVAULTD_QUOTA_BYTES` | `0` | the number a person starts with when their invite set none; `0` or unset is none. A person with their own number is not moved by a change here |
-| `KVAULTD_FREE_FLOOR_BYTES` | `1073741824` (1 GiB) | the free space left on the disk `KOTTON_BASE_DIR` is on, whichever shelf the pools rest on; unset is the same 1 GiB, `0` is no floor. A file, a delivery or a message to carry that would leave less is refused, for everyone, with a sentence that says so. Reads, pickups and recovery are answered all the same |
+| `KVAULTD_FREE_FLOOR_BYTES` | `1073741824` (1 GiB) | the free space left on the disk `KOTTON_BASE_DIR` is on, whichever shelf the pools rest on; unset is the same 1 GiB, `0` is no floor. A file, a delivery or a message to carry that would leave less is refused, for everyone: a file and a message to carry with a sentence that says so, a delivery in the words a full host uses. Reads, pickups and recovery are answered all the same |
 | `KVAULTD_SHELF` | `local` | where pools rest: `local` (`KOTTON_BASE_DIR`) or `s3` |
 | `KVAULTD_S3_ENDPOINT`, `_BUCKET`, `_REGION`, `_PREFIX` | empty; region `us-east-1` | an S3-compatible bucket — MinIO, Garage, Ceph, AWS. Path-style requests; the bucket must exist; pools live under `<prefix>/<person>/local/` |
 | `KVAULTD_S3_ACCESS_KEY`, `_SECRET_KEY` | empty | a secret, which is why the file is 0640 and no one's but root's and the vault's user's. `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` are read when these are absent |
