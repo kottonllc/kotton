@@ -84,6 +84,7 @@ use kvaultd::settings::env_file_pairs;
 use kvaultd::Vault;
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
+use tracing_subscriber::fmt::writer::BoxMakeWriter;
 use tracing_subscriber::{fmt, EnvFilter};
 
 fn endpoint() -> io::Result<IpcEndpoint> {
@@ -300,17 +301,25 @@ fn first_missing_above(file: &Path) -> Option<PathBuf> {
 }
 
 fn main() -> io::Result<()> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let command = parse(&args);
+    // Started by Kotton, the host writes its log to standard error; standard output carries its
+    // line and nothing else.
+    let log = match command {
+        Ok(Command::Serve { until_input_ends: true }) => BoxMakeWriter::new(io::stderr),
+        _ => BoxMakeWriter::new(io::stdout),
+    };
     // The caller's log level, taken before the installed settings: the file's
     // RUST_LOG is the journal's.
     fmt()
         .with_env_filter(EnvFilter::from_default_env())
         .with_target(false)
+        .with_writer(log)
         .init();
     tracing_log::LogTracer::init().ok();
 
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    let args: Vec<&str> = args.iter().map(String::as_str).collect();
-    let command = match parse(&args) {
+    let command = match command {
         Ok(command) => command,
         Err(why) => {
             if !why.is_empty() {

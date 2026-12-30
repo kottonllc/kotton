@@ -4071,8 +4071,6 @@ mod trust_origin_tests {
         );
     }
 
-    /// Pins the exact set of `Remote`-eligible requests.
-    ///
     /// A host is set up at the machine, by a session: no browser, gateway or peer sets one up.
     #[test]
     fn host_set_up_is_said_at_the_machine_alone() {
@@ -4083,6 +4081,8 @@ mod trust_origin_tests {
         assert!(!REMOTE_ELIGIBLE.contains(&host.variant_name()));
     }
 
+    /// Pins the exact set of `Remote`-eligible requests.
+    ///
     /// The exhaustive match in [`UserRequest::required_trust`] forces a *decision*
     /// for every new variant, but not a correct one — `Remote` is still typeable
     /// for something sensitive, and one word in a 139-arm match is easy to wave

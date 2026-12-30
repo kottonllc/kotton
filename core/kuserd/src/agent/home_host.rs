@@ -286,7 +286,8 @@ impl Keeper {
             let (kept, dir) = (kept.clone(), kept.dir(&self.0.base));
             move || {
                 let mut command = command(&program, &dir, &kept, environment());
-                command.arg("--until-input-ends").stdin(Stdio::piped()).stdout(Stdio::piped());
+                command.arg("--until-input-ends").stdin(Stdio::piped());
+                command.stdout(Stdio::piped()).stderr(Stdio::piped());
                 command
             }
         };
@@ -381,9 +382,20 @@ fn operator_key(users: &UserRegistry, user_id: &str) -> Result<String, String> {
         }
         refused => return Err(kotton_wire::ipc::own_daemon_said(&refused)),
     }
+    if let UserResponse::OperatorHeld { names } = operator::held_of(users, user_id, OperatedService::Vault) {
+        if names.iter().any(|name| name == NAME) {
+            return Err(format!(
+                "You already keep the key of a host called {NAME}, so none was set up here. Forget that key, then \
+                 say `host here` again."
+            ));
+        }
+    }
     match operator::mint(users, user_id, OperatedService::Vault, Some(NAME), None) {
         UserResponse::OperatorMinted { key, .. } => Ok(key),
-        refused => Err(kotton_wire::ipc::own_daemon_said(&refused)),
+        refused => {
+            tracing::error!("no key was made for a host: {}", kotton_wire::ipc::own_daemon_said(&refused));
+            Err("No key could be made for the host, so none was set up. Kotton's log says why.".to_owned())
+        }
     }
 }
 
@@ -434,6 +446,9 @@ async fn supervise(
         if let Some(output) = started.as_mut().ok().and_then(|child| child.stdout.take()) {
             tokio::spawn(read_from_the_host(output, row.clone(), says.clone()));
         }
+        if let Some(log) = started.as_mut().ok().and_then(|child| child.stderr.take()) {
+            tokio::spawn(log_of_the_host(log, row.clone()));
+        }
         let ended = match started {
             Ok(mut child) => {
                 let ended = tokio::select! {
@@ -472,18 +487,35 @@ async fn supervise(
     }
 }
 
-/// Read what a host prints to its end: its line, which `says` is told, and its log, which goes in
-/// this daemon's.
+/// Tell `says` the host's line, which is the first line of its standard output. Started by Kotton,
+/// the host writes its log to standard error; standard output carries its line and nothing else.
+/// What else comes is read to its end and dropped, so that the host never waits on a full pipe.
 async fn read_from_the_host(output: impl AsyncRead + Unpin, row: String, says: watch::Sender<Option<String>>) {
-    let mut lines = BufReader::new(output).split(b'\n');
-    while let Ok(Some(line)) = lines.next_segment().await {
-        let line = String::from_utf8_lossy(&line);
-        let line = line.trim();
-        if InstanceLine::parse(line).is_ok() {
-            says.send_replace(Some(line.to_owned()));
-        } else {
-            tracing::info!("{row}: {line}");
+    let mut output = BufReader::new(output);
+    let mut line = Vec::new();
+    if matches!(output.read_until(b'\n', &mut line).await, Ok(read) if read > 0) {
+        match a_hosts_line(&String::from_utf8_lossy(&line)) {
+            Ok(line) => drop(says.send_replace(Some(line))),
+            Err(why) => tracing::error!("{row}: {why}"),
         }
+    }
+    let _ = tokio::io::copy(&mut output, &mut tokio::io::sink()).await;
+}
+
+/// `text` as the line of a host, and of nothing else that prints one.
+fn a_hosts_line(text: &str) -> Result<String, &'static str> {
+    match InstanceLine::parse(text.trim()) {
+        Ok(line) if line.kind == OperatedService::Vault => Ok(text.trim().to_owned()),
+        _ => Err("what it printed first is not a host's line, so it was not taken."),
+    }
+}
+
+/// Put a host's log in this daemon's, line by line to its end, so that the host never waits on a
+/// full pipe.
+async fn log_of_the_host(log: impl AsyncRead + Unpin, row: String) {
+    let mut lines = BufReader::new(log).split(b'\n');
+    while let Ok(Some(line)) = lines.next_segment().await {
+        tracing::info!("{row}: {}", String::from_utf8_lossy(&line).trim());
     }
 }
 
@@ -570,6 +602,50 @@ mod tests {
         assert_eq!(waiting(&users, "lee"), [key]);
     }
 
+    /// A key kept already under the name a host here takes is answered in words of this verb's own,
+    /// and nothing is minted, kept or started.
+    #[cfg(not(target_os = "macos"))]
+    #[tokio::test]
+    async fn a_key_kept_under_the_hosts_name_is_answered_with_what_to_do() {
+        use kotton_peer::operator::{Operates, OperatorCredential};
+        let base = tempfile::tempdir().unwrap();
+        let (keeper, users) = a_keeper(base.path(), &["lee"]).await;
+        let kept_already = OperatorCredential {
+            name: NAME.into(),
+            key: ed25519_dalek::SigningKey::from_bytes(&[7u8; 32]),
+            operates: Operates::Vault { vault: [2u8; 32], addr: Some("192.0.2.1:7710".parse().unwrap()) },
+        };
+        operator::keep_credentials(&users.get("lee").unwrap(), &[kept_already]).unwrap();
+        let UserResponse::Error { message } = keeper.set_up(&users, "lee").await else { panic!("it was set up") };
+        assert_eq!(
+            message,
+            "You already keep the key of a host called this-computer, so none was set up here. Forget that key, then \
+             say `host here` again."
+        );
+        assert_eq!(waiting(&users, "lee"), Vec::<String>::new());
+        assert_eq!(kept(&keeper.0.device_db).await.unwrap(), []);
+        assert!(keeper.0.running.lock().await.is_empty());
+    }
+
+    /// **The first line of a host's output is its line or nothing is**: the line of another kind is
+    /// refused, and so is anything that is no line, whatever comes after.
+    #[tokio::test]
+    async fn a_first_line_of_another_kind_is_refused() {
+        let of = |kind| InstanceLine::new(kind, "", [9u8; 32]).unwrap().to_text();
+        let (host, relay) = (of(OperatedService::Vault), of(OperatedService::Relay));
+        for (printed, taken) in [
+            (format!("{host}\n"), Some(host.clone())),
+            (format!("{host}\n{relay}\n"), Some(host.clone())),
+            (format!("{relay}\n{host}\n"), None),
+            (format!("a word\n{host}\n"), None),
+            (String::new(), None),
+        ] {
+            let (says, line) = watch::channel(None);
+            read_from_the_host(printed.as_bytes(), "host".into(), says).await;
+            assert_eq!(*line.borrow(), taken, "{printed:?}");
+        }
+    }
+
     #[test]
     fn two_people_get_two_doors_two_ports_and_two_directories() {
         let ana = Kept::draw("ana", &[]).expect("a port is free");
@@ -641,15 +717,18 @@ mod tests {
     }
 
     /// A program at `dir` that writes down each `create` it is asked, answers it with `status`, and
-    /// serves as a host does: it says a line, then reads its input to the end.
+    /// serves as a host does: it says a line, then reads its input to the end. Every start writes
+    /// down what it was given as input, in `input`.
     #[cfg(all(unix, not(target_os = "macos")))]
     fn a_program_in(dir: &Path, status: i32) -> (PathBuf, PathBuf, String) {
         use std::os::unix::fs::PermissionsExt as _;
         let (program, asked) = (dir.join("a-host"), dir.join("asked"));
         let line = InstanceLine::new(OperatedService::Vault, "", [9u8; 32]).unwrap().to_text();
         let script = format!(
-            "#!/bin/sh\nif [ \"$1\" = create ]; then echo \"$5\" >> '{}'; exit {status}; fi\necho a word of its log\necho '{line}'\nexec cat > /dev/null\n",
-            asked.display()
+            "#!/bin/sh\nif [ \"$1\" = create ]; then echo \"$5\" >> '{}'; cat >> '{input}'; exit {status}; fi\n\
+             echo a word of its log >&2\necho '{line}'\nexec cat >> '{input}'\n",
+            asked.display(),
+            input = dir.join("input").display(),
         );
         std::fs::write(&program, script).unwrap();
         std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -658,7 +737,7 @@ mod tests {
 
     /// **A setup that stopped after the host was made is finished by the next**, with the key that
     /// waits, the door and the port of the first. The program refuses to make a host again, and
-    /// says that the one there is this key's.
+    /// says that the one there is this key's. Neither start is given a word on its input.
     #[cfg(all(unix, not(target_os = "macos")))]
     #[tokio::test]
     async fn a_setup_that_stopped_after_create_finishes_with_the_key_that_waits() {
@@ -682,6 +761,7 @@ mod tests {
         assert_eq!(running(&keeper.0.states), Some(true));
         keeper.stop().await;
         assert_eq!(running(&keeper.0.states), Some(false));
+        assert_eq!(std::fs::read_to_string(base.path().join("input")).unwrap(), "", "the host was given input");
     }
 
     /// A state that holds a host of another key is no host of this person's: it is not started, and

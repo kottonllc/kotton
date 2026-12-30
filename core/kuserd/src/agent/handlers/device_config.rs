@@ -310,7 +310,7 @@ pub(crate) async fn daemon_sidecars(
         // the row is how a person finds out it is off: a sidecar absent from the
         // readout and absent from the machine look identical.
         ("kinferd", "inference runtime"),
-        ("host", "your host on this computer"),
+        ("host", "a host kept on this computer"),
     ];
 
     let guard = sidecar_states.read().unwrap();

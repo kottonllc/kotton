@@ -242,6 +242,23 @@ fn create_refuses_while_an_instance_runs_on_the_state() {
     assert!(String::from_utf8_lossy(&out.stderr).contains("held by another kvaultd"), "{}", said(&out));
 }
 
+/// **Started by Kotton, the host writes its log to standard error; standard
+/// output carries its line and nothing else.**
+#[test]
+fn started_until_its_input_ends_its_output_is_its_line_alone() {
+    let host = Host::new("apart");
+    assert!(host.create(OPERATOR).status.success());
+    let log = host.dir.join("vault.log");
+    let mut start = host.kvaultd();
+    start.arg("--until-input-ends").env("RUST_LOG", "info").stdin(Stdio::piped()).stdout(Stdio::piped());
+    let mut child = start.stderr(std::fs::File::create(&log).unwrap()).spawn().unwrap();
+    serving(&mut child, &log);
+    let out = child.wait_with_output().unwrap();
+    let printed = String::from_utf8(out.stdout).unwrap();
+    let line = printed.strip_suffix('\n').expect("a whole line");
+    assert!(InstanceLine::parse(line).is_ok_and(|line| line.kind == OperatedService::Vault), "{printed}");
+}
+
 /// **A vault's key is in the device's store on every host, a temporary
 /// directory's too**: created under the system's temporary directory, the
 /// vault's key is in `system/device-store` there, nothing records how it is
