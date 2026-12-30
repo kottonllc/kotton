@@ -161,6 +161,10 @@ const CHANNELS: &[(&str, &str, &[Acceptor])] = &[
     // peer transport are `VaultPeerRequest`'s, the next row, where standing
     // decides (`control::landlord` answers six).
     ("VaultRequest", "UserResponse", &[("kvaultd", Ipc)]),
+    // What Kotton tells the host it keeps on a person's computer, over the input it starts it
+    // with: join, and whether the digits matched. A type of its own, so that no other verb of the
+    // door can be said there.
+    ("HostStarterRequest", "UserResponse", &[("kvaultd", Ipc)]),
     // The vault's peer wire: a tenant's verbs and the landlord's, and none of
     // a device's. A device's verb is an unknown variant there.
     ("VaultPeerRequest", "UserResponse", &[("kvaultd", Peer)]),
@@ -898,6 +902,10 @@ mod tests {
                         &format!("kotton_peer::{HANDLER}"),
                         "kotton_wire::ipc::VaultPeerRequest",
                     ),
+            ),
+            (
+                "core/kvaultd/src/starter.rs",
+                format!("{}::<HostStarterRequest, _>(&mut r)\n", concat!("read_", "frame")),
             ),
             (
                 "core/peer/src/contact_door.rs",

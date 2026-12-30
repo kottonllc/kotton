@@ -540,13 +540,6 @@ impl DeviceDaemon {
         self
     }
 
-    /// Where the host `user_id` keeps here answers this computer's callers, for a case that asks
-    /// it. None where they keep none.
-    #[cfg(any(test, feature = "test-support"))]
-    pub async fn home_host_door(&self, user_id: &str) -> Option<IpcEndpoint> {
-        self.home_hosts.door(user_id).await
-    }
-
     /// Say that this computer is on the network `here`, in place of what it reads, for the keeper's
     /// next look to find: for a case, which has one network and no other to go to.
     #[cfg(any(test, feature = "test-support"))]

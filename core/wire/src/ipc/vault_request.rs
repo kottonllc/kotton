@@ -514,6 +514,27 @@ impl OperatorVerb {
     }
 }
 
+/// What Kotton tells a host it started, on the standard input it started it with, and all that can
+/// be said there. The answers are [`crate::ipc::UserResponse`]s on the host's standard output,
+/// after its line.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum HostStarterRequest {
+    /// Join, blind, the ceremony this computer is running for `user_id`. `code` names where it
+    /// listens, which is on this computer. Answered with the join's frames, one after another, to
+    /// the one that ends it: `PairingComplete`, `PairFailed` or `Error`. There is one join at a
+    /// time. `Error` is also what a refused frame gets, a second `Join` while one runs among them,
+    /// so the starter sends no second until the first has ended.
+    Join { user_id: String, code: SecretText },
+    /// Whether the six digits matched, for the ceremony whose `PairShowCode` named `token`.
+    /// Answered `PairConfirmAck`.
+    Digits { token: SecretText, matches: bool },
+}
+
+impl HostStarterRequest {
+    /// The most bytes one is, framed: far more than a name and a code are.
+    pub const MOST: usize = 64 * 1024;
+}
+
 /// Text that carries a secret on a request or an answer that otherwise derives
 /// `Debug`: an operator credential's file, whose `operator=` line is the key the
 /// desktop speaks under; the daily credential, passphrase or PIN; a recovery
@@ -644,6 +665,15 @@ mod tests {
             &VaultRequest::Authenticate { token: SecretText::new("BEARER-AT-THE-DOOR"), scope: None },
             "BEARER-AT-THE-DOOR",
         );
+    }
+
+    /// The code and the token Kotton hands a host it started never print either.
+    #[test]
+    fn nothing_kotton_tells_its_host_prints_a_secret() {
+        let join = HostStarterRequest::Join { user_id: "lee".into(), code: SecretText::new("THE-CODE") };
+        let digits = HostStarterRequest::Digits { token: SecretText::new("THE-TOKEN"), matches: true };
+        let printed = format!("{join:?} {digits:?}");
+        assert!(!printed.contains("THE-") && printed.matches("<redacted>").count() == 2, "{printed}");
     }
 
     /// The door's variants are `UserRequest`'s, byte for byte: what a device's

@@ -266,10 +266,12 @@ fn create_refuses_while_an_instance_runs_on_the_state() {
     assert!(String::from_utf8_lossy(&out.stderr).contains("held by another kvaultd"), "{}", said(&out));
 }
 
-/// **Started by Kotton, the host writes its log to standard error; standard
-/// output carries its line and nothing else.**
+/// **Started by Kotton, the host writes its log to standard error; standard output carries its
+/// line, then what it answers what it is told, and nothing else.** It makes no door, whatever name
+/// it is given for one, and it ends well once its input does.
 #[test]
-fn started_until_its_input_ends_its_output_is_its_line_alone() {
+fn started_until_its_input_ends_its_output_is_its_line_then_its_answers() {
+    use std::io::Write as _;
     let host = Host::new("apart");
     assert!(host.create(OPERATOR).status.success());
     let log = host.dir.join("vault.log");
@@ -277,10 +279,17 @@ fn started_until_its_input_ends_its_output_is_its_line_alone() {
     start.arg("--until-input-ends").env("RUST_LOG", "info").stdin(Stdio::piped()).stdout(Stdio::piped());
     let mut child = start.stderr(std::fs::File::create(&log).unwrap()).spawn().unwrap();
     serving(&mut child, &log);
+    assert_eq!(std::fs::read_dir(host.dir.join("run")).unwrap().count(), 0, "it made a door");
+    let framed = |json: &str| [&u32::try_from(json.len()).unwrap().to_le_bytes(), json.as_bytes()].concat();
+    let digits = kotton_wire::ipc::HostStarterRequest::Digits { token: kotton_wire::ipc::SecretText::new("of none"), matches: true };
+    child.stdin.as_mut().unwrap().write_all(&framed(&serde_json::to_string(&digits).unwrap())).unwrap();
+    // Its input is closed as its output is read.
     let out = child.wait_with_output().unwrap();
-    let printed = String::from_utf8(out.stdout).unwrap();
-    let line = printed.strip_suffix('\n').expect("a whole line");
-    assert!(InstanceLine::parse(line).is_ok_and(|line| line.kind == OperatedService::Vault), "{printed}");
+    assert!(out.status.success(), "{}", out.status);
+    let end = out.stdout.iter().position(|byte| *byte == b'\n').expect("a whole line");
+    let line = std::str::from_utf8(&out.stdout[..end]).unwrap();
+    assert!(InstanceLine::parse(line).is_ok_and(|line| line.kind == OperatedService::Vault), "{line}");
+    assert_eq!(out.stdout[end + 1..], framed("\"PairConfirmAck\""));
 }
 
 /// **A vault's key is in the device's store on every host, a temporary

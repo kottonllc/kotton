@@ -29,6 +29,7 @@ pub mod reach;
 pub mod residency;
 pub mod settings;
 pub mod shelf;
+mod starter;
 pub mod tenancy;
 
 use kotton_device::users::DeviceUsers as _;
@@ -45,11 +46,13 @@ use std::collections::HashMap;
 use std::io;
 use std::path::PathBuf;
 use std::sync::Arc;
+use tokio::io::{AsyncRead, AsyncWrite};
 
 pub struct Vault {
     peer: Arc<PeerContext>,
     control: Arc<control::ControlContext>,
-    endpoint: IpcEndpoint,
+    /// Where its door is, or none where its starter alone tells it what to do.
+    endpoint: Option<IpcEndpoint>,
     device_db: Arc<SqlitePool>,
     /// The state directory's exclusive lock, held from before the machine db
     /// is opened until [`Self::shutdown`], so `kvaultd create` cannot write
@@ -62,8 +65,8 @@ impl Vault {
     /// the environment names (`KVAULTD_SHELF`): its own key in the device's
     /// store of that directory, its other entries in `system/secrets.json`
     /// beside it, on every host (`instance`). `KOTTON_SECRETS` is not read; a
-    /// value other than `file` is refused by name.
-    pub async fn new(endpoint: IpcEndpoint) -> io::Result<Self> {
+    /// value other than `file` is refused by name. One that serves no door is given none.
+    pub async fn new(endpoint: Option<IpcEndpoint>) -> io::Result<Self> {
         instance::refuse_unless_the_environments_secrets_is_file(instance::Act::Start)?;
         let base = kotton_common::base_dir().map_err(|e| io::Error::other(e.to_string()))?;
         // The state directory checked before anything in it is opened: the
@@ -104,7 +107,7 @@ impl Vault {
     ) -> io::Result<Self> {
         let devices = kotton_secret::DeviceStore::for_base_dir(&base);
         let custody = kotton_secret::custody_for_a_case(devices, Some(secrets));
-        Self::open(base, endpoint, custody, shelves).await
+        Self::open(base, Some(endpoint), custody, shelves).await
     }
 
     /// The vault: its own key read from the device's store of `base`, which
@@ -115,7 +118,7 @@ impl Vault {
     /// vault's own.
     async fn open(
         base: PathBuf,
-        endpoint: IpcEndpoint,
+        endpoint: Option<IpcEndpoint>,
         custody: kotton_device::runtime::Custody,
         shelves: Arc<dyn kotton_sys::store::Shelves>,
     ) -> io::Result<Self> {
@@ -351,20 +354,31 @@ impl Vault {
 
     /// Start, serve the door until it fails, then close what is held.
     pub async fn run(self: Arc<Self>) -> io::Result<()> {
-        self.run_until(None::<tokio::io::Empty>).await
-    }
-
-    /// [`Self::run`], ending too when `input` does, where there is one.
-    pub async fn run_until(self: Arc<Self>, input: Option<impl tokio::io::AsyncRead + Unpin>) -> io::Result<()> {
-        let outcome = tokio::select! {
-            served = Arc::clone(&self).serve() => served,
-            () = ended(input) => Ok(()),
+        let served = async {
+            let endpoint = self.endpoint.clone().ok_or_else(|| io::Error::other("this host was given no door to serve"))?;
+            self.start().await?;
+            control::serve(endpoint, Arc::clone(&self.control)).await
         };
+        let outcome = served.await;
         self.shutdown().await;
         outcome
     }
 
-    async fn serve(self: Arc<Self>) -> io::Result<()> {
+    /// Start, serve what `input` asks to `output` until `input` ends, then close what is held. The
+    /// channel this host was started with is all that is served on this computer: no door is made
+    /// ([`starter`]).
+    pub async fn run_for_its_starter(self: Arc<Self>, input: impl AsyncRead + Unpin, output: impl AsyncWrite + Unpin) -> io::Result<()> {
+        let served = async {
+            self.start().await?;
+            starter::serve(&self.control, input, output).await
+        };
+        let outcome = served.await;
+        self.shutdown().await;
+        outcome
+    }
+
+    /// Begin serving the network: the relay, the peer port, and what is carried.
+    async fn start(&self) -> io::Result<()> {
         self.peer.runtime.start().await.map_err(io::Error::other)?;
         // Reserve at the relay: one handle per paired device, and every door
         // held for a person (`DEC-0056`). This is what makes a vault reachable
@@ -385,7 +399,7 @@ impl Vault {
             default_quota = ?self.peer.meter.default_quota(),
             "vault serving"
         );
-        control::serve(self.endpoint.clone(), Arc::clone(&self.control)).await
+        Ok(())
     }
 
     pub async fn shutdown(&self) {
@@ -401,15 +415,6 @@ impl Vault {
         self.held.lock().unwrap().take();
         tracing::info!("vault shutdown complete");
     }
-}
-
-/// Resolves once `input` has reached its end, and never where there is none to read. What it
-/// holds is passed over.
-async fn ended(input: Option<impl tokio::io::AsyncRead + Unpin>) {
-    use tokio::io::AsyncReadExt as _;
-    let Some(mut input) = input else { return std::future::pending().await };
-    let mut passed_over = [0u8; 64];
-    while matches!(input.read(&mut passed_over).await, Ok(1..)) {}
 }
 
 /// The address a host is told to listen at and the network it answers, as `KVAULTD_LISTEN_ADDR`
@@ -442,41 +447,5 @@ mod tests {
             let why = listen_on(Some(said.as_ref())).unwrap_err().to_string();
             assert!(why.starts_with(&format!("KVAULTD_LISTEN_ADDR is '{said}'")), "{why}");
         }
-    }
-    use std::time::Duration;
-    use tokio::io::AsyncWriteExt as _;
-
-    /// A host told to end with its starter's input serves while that is open, whatever comes down
-    /// it, ends when it is closed, and lets its state go: the next host starts on it.
-    #[tokio::test]
-    async fn serving_ends_when_its_starters_input_ends() {
-        let state = instance::tests::a_state_dir();
-        instance::tests::created(state.path()).await;
-        for _ in 0..2 {
-            let (_dir, endpoint) = control::tests::a_door();
-            let secrets = Arc::new(kotton_secret::MemorySecrets::new());
-            let host = Vault::new_with_base_and_secrets(state.path().to_owned(), endpoint.clone(), secrets).await;
-            let (mut starter, input) = tokio::io::duplex(64);
-            let serving = tokio::spawn(Arc::new(host.expect("it starts")).run_until(Some(input)));
-            starter.write_all(b"not a word of this is read").await.unwrap();
-            tokio::time::timeout(Duration::from_secs(30), async {
-                while control::connect_to_door(&endpoint).await.is_err() {
-                    tokio::time::sleep(Duration::from_millis(20)).await;
-                }
-            })
-            .await
-            .expect("it serves while its starter's input is open");
-            drop(starter);
-            let ended = tokio::time::timeout(Duration::from_secs(30), serving).await;
-            ended.expect("it went on past its starter").unwrap().expect("that is no failure");
-        }
-    }
-
-    /// A host started with no argument is a unit's, whose input is at its end already.
-    #[tokio::test]
-    async fn with_no_argument_input_is_never_read() {
-        let never = ended(None::<tokio::io::Empty>);
-        assert!(tokio::time::timeout(Duration::from_millis(200), never).await.is_err());
-        ended(Some(tokio::io::empty())).await;
     }
 }
