@@ -129,6 +129,7 @@ mod tests {
         output: DuplexStream,
         serving: JoinHandle<io::Result<()>>,
         sessions: SessionMap,
+        db: Arc<sqlx::SqlitePool>,
     }
 
     impl Started {
@@ -137,9 +138,9 @@ mod tests {
             let secrets = Arc::new(kotton_secret::MemorySecrets::new());
             let host = Vault::new_with_base_and_secrets(state.to_owned(), door, secrets).await.expect("it starts");
             let ((input, its_input), (output, its_output)) = (tokio::io::duplex(1024), tokio::io::duplex(1024));
-            let sessions = Arc::clone(&host.control.sessions);
+            let (sessions, db) = (Arc::clone(&host.control.sessions), Arc::clone(&host.control.peer.db));
             let serving = tokio::spawn(Arc::new(host).run_for_its_starter(its_input, its_output));
-            Self { input, output, serving, sessions }
+            Self { input, output, serving, sessions, db }
         }
 
         async fn tell(&mut self, request: &HostStarterRequest) {
@@ -247,6 +248,25 @@ mod tests {
             host.digits(token, true).await;
             assert!(host.ends().await, "the join did not complete");
             within("the ceremony ends", runs).await.unwrap().expect("it admits the host");
+        }
+        host.let_go().await;
+    }
+
+    /// **A host that kept a device which did not record it keeps it again when it is asked to**: the
+    /// second admission completes as the first did, and the host holds one row for the device.
+    #[tokio::test]
+    async fn a_second_admission_after_the_host_kept_and_the_device_did_not() {
+        let (_state, _dir, mut host) = a_host().await;
+        for admission in ["the first", "the second"] {
+            // What the ceremony came to is dropped here, as by a device that stopped before it wrote.
+            let (code, _digits, runs) = a_ceremony().await;
+            host.join(&code).await;
+            let (token, _) = host.shows().await;
+            host.digits(token, true).await;
+            assert!(host.ends().await, "{admission} did not complete");
+            within("the ceremony ends", runs).await.unwrap().expect("the host says it kept");
+            let rows = kotton_peer::daemon::db::list_paired_nodes(&host.db, "lee").await.unwrap();
+            assert_eq!(rows.len(), 1, "{admission}: {rows:?}");
         }
         host.let_go().await;
     }

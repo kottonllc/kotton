@@ -8,14 +8,16 @@ use kotton_net::transport::{CircuitOffer, DialEnded};
 use kotton_peer::home_network::HomeNetworkHere;
 use kotton_peer::local_door::RouterKey;
 use kotton_sys::net::TransportError;
-use kotton_wire::ipc::{HostNetwork, SidecarInfo};
+use kotton_wire::ipc::{HostNetwork, SecretText, SidecarInfo};
 use kotton_wire::line::InstanceLine;
-use kotton_wire::CompositorEvent;
-use serde_json::json;
+use kotton_wire::{CompositorEvent, DriveCardAnswer, DriveKeeper, PairedNode, PromptAnswer, SurfaceHandle};
+use serde_json::{json, Value};
 use serial_test::serial;
 
+use crate::common::bins::{self, Bin};
 use crate::common::window::Window;
 use crate::common::{TestEnv, TEST_PASSPHRASE};
+use crate::guest_files::drive_card::{answers as answers_the_card, installed, opened, strikes};
 
 const USER: &str = "alice";
 
@@ -361,4 +363,314 @@ async fn a_person_who_leaves_takes_their_host_with_them() {
     assert!(!is_a_process(pid));
     assert!(!env.base_dir.join("users").join(USER).exists());
     assert_eq!(window.next("ClosingAsks").await, json!({ "why": null }));
+}
+
+/// Alice at her window, with an app open that asks for the New drive card when a key is struck.
+struct AtHerWindow {
+    env: TestEnv,
+    window: Window,
+    app: SurfaceHandle,
+    /// Every question she has been asked, in order.
+    asked: Vec<Value>,
+}
+
+/// The one keeper that is this computer's host, and the one that is this device alone.
+const EITHER: [&str; 2] = ["ThisComputer", "OnlyThisComputer"];
+
+impl AtHerWindow {
+    async fn sits_down() -> Self {
+        let mut env = TestEnv::spawn_with_real_runner().await;
+        env.client.create_user(USER, TEST_PASSPHRASE).await.expect("she is made");
+        let mut window = Window::open(&env.daemon).await;
+        let app = installed(&mut env, "sh.kotton.test-maker", true).await;
+        let (app, _) = opened(&mut env, &mut window, &app, &[("new-drive", "")]).await;
+        Self { env, window, app, asked: Vec::new() }
+    }
+
+    /// Ask for the New drive card: its id, and who it lists.
+    async fn new_drive(&mut self) -> (Value, Value) {
+        strikes(&self.window, self.app, "Enter").await;
+        let mut raised = self.window.next("DriveCardRaise").await;
+        (raised["id"].take(), raised["card"]["New"]["keepers"].take())
+    }
+
+    /// Choose this computer for a new drive called `name`; the card is taken down.
+    async fn presses(&mut self, name: &str) {
+        let (id, keepers) = self.new_drive().await;
+        assert_eq!(keepers, json!(EITHER));
+        let named = DriveCardAnswer::NamedFor { name: SecretText::new(name), keeper: DriveKeeper::ThisComputer };
+        answers_the_card(&self.window, &id, named).await;
+        assert_eq!(self.window.next("DriveCardWithdraw").await["id"], id);
+    }
+
+    /// The next question she is asked that is not only word of what is being done.
+    async fn is_asked(&mut self) -> (u64, Value) {
+        loop {
+            let (id, asked) = self.window.asked().await;
+            self.asked.push(asked.clone());
+            if asked.get("Working").is_none() {
+                return (id, asked);
+            }
+        }
+    }
+
+    /// She is asked `question`, and says `answer`.
+    async fn says(&mut self, question: Value, answer: PromptAnswer) {
+        let (id, asked) = self.is_asked().await;
+        assert_eq!(asked, question);
+        self.window.answer(id, answer).await;
+    }
+
+    /// Her host is ready: what its line is, once she has seen it.
+    async fn is_ready(&mut self) -> String {
+        let (id, asked) = self.is_asked().await;
+        let line = asked["HostReady"]["line"].as_str().unwrap_or_else(|| panic!("her host is not ready: {asked}")).to_owned();
+        self.window.answer(id, PromptAnswer::Seen).await;
+        line
+    }
+
+    async fn nodes(&mut self) -> Vec<PairedNode> {
+        self.env.client.list_nodes(USER).await.expect("her nodes").rows
+    }
+
+    /// Her drives at a host, by its name.
+    async fn drives_at_a_host(&mut self) -> Vec<String> {
+        let drives = self.env.client.drive_list_beside(USER).await.expect("her drives").rows;
+        let at_a_host = drives.into_iter().filter(|drive| !matches!(drive.kept_by, kotton_wire::ipc::DriveKeeper::ThisDevice));
+        at_a_host.map(|drive| drive.name).collect()
+    }
+
+    async fn has_nothing_of_a_host(&mut self) {
+        assert!(self.nodes().await.is_empty());
+        assert_eq!(self.drives_at_a_host().await, Vec::<String>::new());
+    }
+
+    /// A storage of hers that answers nobody: no first drive is made while it is on the record.
+    async fn a_storage_that_does_not_answer(&self) {
+        use kotton_peer::daemon::{db, drives};
+        let key = kotton_crypto::ed25519::verifying_key(&ed25519_dalek::SigningKey::from_bytes(&[41; 32]));
+        let machine = self.env.daemon.machine_db();
+        db::insert_paired_node(&machine, "attic", USER, &key, "[]", 0, Some("blind-storage")).await.expect("a storage");
+        drives::record(&machine, USER, key.as_bytes()).await.expect("it keeps drives");
+    }
+
+    /// The device's own rows.
+    async fn device_db(&self) -> sqlx::SqlitePool {
+        kotton_record::open_sqlite(&self.env.base_dir.join("system").join("device.db")).await.expect("the device's rows")
+    }
+}
+
+fn stopped(why: &str) -> Value {
+    json!({ "HostStopped": { "why": why } })
+}
+
+fn at_home(last: u8) -> HomeNetworkHere {
+    HomeNetworkHere { router: Some(RouterKey::of_gateway_mac([2, 0, 0, 0, 0, last])), on: Some("127.0.0.1/8".parse().unwrap()) }
+}
+
+/// **A person at a window makes a drive that their host on this computer keeps**: with this computer
+/// chosen and a name typed the host runs, it is their one node, under the key of its line and with
+/// no relay, and it keeps the drive. An app is told the drive by that name, as kept by this computer,
+/// one copy. No relay is among what the daemon runs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn a_person_at_a_window_makes_a_shared_drive_and_the_host_keeps_it() {
+    let mut alice = AtHerWindow::sits_down().await;
+    alice.presses("  Family   things ").await;
+    let line = alice.is_ready().await;
+    answers(&alice.env, &line).await;
+    assert_eq!(alice.env.client.host_set_up(USER).await.expect("it is kept"), (line.clone(), false));
+
+    let nodes = alice.nodes().await;
+    let [node] = nodes.as_slice() else { panic!("not one node: {nodes:?}") };
+    assert_eq!((node.public_key, node.relay_url.as_deref()), (InstanceLine::parse(&line).unwrap().key, None));
+    assert_eq!(alice.drives_at_a_host().await, ["personal"]);
+
+    let looker = installed(&mut alice.env, "sh.kotton.test-looker", true).await;
+    let (_, report) = opened(&mut alice.env, &mut alice.window, &looker, &[]).await;
+    let here = kotton_device::config::ops::resolve_device_name(&alice.device_db().await).await;
+    let told = report["drives"].as_array().expect("its drives").iter().find(|drive| drive["name"] == "Family things");
+    assert_eq!(told, Some(&json!({ "name": "Family things", "kept-by": "own-computer", "keeper": here, "copies": 1 })), "{report}");
+
+    let rows = alice.env.client.daemon_sidecars().await.expect("the readout");
+    assert!(rows.iter().any(|row| row.name == "host" && row.running));
+    assert!(!rows.iter().any(|row| row.name.contains("relay")), "{rows:?}");
+}
+
+/// **No code is typed and no digits are shown**: all the window is asked in the whole of it is that
+/// the host is being set up, and then that it is ready. The app is gone meanwhile, and the setup goes
+/// on: it is the person's and not the app's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn no_code_is_typed_and_no_digits_are_shown() {
+    let mut alice = AtHerWindow::sits_down().await;
+    alice.presses("Family").await;
+    alice.window.say(CompositorEvent::SurfaceClosed { handle: alice.app }).await;
+    let line = alice.is_ready().await;
+    let working = json!({ "Working": { "doing": "SettingUpYourHost" } });
+    let ready = json!({ "HostReady": { "line": line } });
+    assert_eq!(alice.asked, [working, ready]);
+    assert_eq!(alice.nodes().await.len(), 1);
+    assert!(alice.window.asks_nothing(A_WHILE).await);
+}
+
+/// **A host under another key than the one set up is refused**: it is ended, and no node, no drive
+/// and no change to the record follow. It is a real host, made for the same person's key.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn a_host_under_another_key_is_refused_and_nothing_is_recorded() {
+    let mut alice = AtHerWindow::sits_down().await;
+    let line = set_up(&mut alice.env).await;
+    let operator = alice.env.client.operator_mints(USER).await.expect("the keys that wait").remove(0).key;
+    alice.env.daemon.shutdown().await;
+    let state = alice.env.base_dir.join("users").join(USER).join("host");
+    std::fs::remove_dir_all(&state).expect("its state goes");
+    let made = std::process::Command::new(bins::require(Bin::Kvaultd))
+        .env("KOTTON_BASE_DIR", &state)
+        .env("KOTTON_PAIR_LOCAL_ONLY", "1")
+        .args(["create", "--state-dir", state.to_str().unwrap(), "--operator", &operator])
+        .output()
+        .expect("another is made");
+    assert!(made.status.success(), "{}", String::from_utf8_lossy(&made.stderr));
+
+    alice.env.restarts().await;
+    alice.env.client.unlock_with_pin(USER, TEST_PASSPHRASE).await.expect("she unlocks");
+    alice.window = Window::open(&alice.env.daemon).await;
+    let (app, _) = opened(&mut alice.env, &mut alice.window, "sh.kotton.test-maker", &[("new-drive", "")]).await;
+    alice.app = app;
+    alice.presses("Family").await;
+    alice.says(stopped("NotYourHost"), PromptAnswer::Seen).await;
+    alice.has_nothing_of_a_host().await;
+    let gone = tokio::time::timeout(WITHIN, async {
+        while process(&alice.env).is_some() {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    });
+    gone.await.expect("it is ended");
+    let kept = kotton_device::config::db::get_key(&alice.device_db().await, "home-hosts").await.unwrap().expect("the record");
+    assert_eq!(serde_json::from_str::<Value>(&kept).unwrap()[0]["line"], json!(line));
+}
+
+/// **The network is asked about where it was not said, and not again after a yes.** A no makes no
+/// drive and admits nothing, and is asked again at the next press.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn the_network_is_asked_about_once_and_a_no_makes_no_drive() {
+    let mut alice = AtHerWindow::sits_down().await;
+    alice.env.daemon.is_on_the_network(at_home(1));
+    alice.presses("Family").await;
+    alice.says(json!("HomeNetwork"), PromptAnswer::No).await;
+    alice.says(stopped("NotHome"), PromptAnswer::Seen).await;
+    alice.has_nothing_of_a_host().await;
+    assert_eq!(process(&alice.env), None);
+
+    // The drive is not made this time, so that there is another press after the yes.
+    alice.a_storage_that_does_not_answer().await;
+    alice.presses("Family").await;
+    alice.says(json!("HomeNetwork"), PromptAnswer::Yes).await;
+    alice.says(stopped("NotReached"), PromptAnswer::Seen).await;
+    alice.env.client.node_revoke(USER, "attic").await.expect("it goes");
+    alice.presses("Family").await;
+    let line = alice.is_ready().await;
+    answers(&alice.env, &line).await;
+    assert_eq!(alice.asked.iter().filter(|asked| **asked == json!("HomeNetwork")).count(), 2);
+}
+
+/// **Away from home the host is down and nothing is admitted, and the same press at home finishes.**
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn away_from_home_nothing_is_admitted_and_the_same_press_at_home_finishes() {
+    let mut alice = AtHerWindow::sits_down().await;
+    alice.env.daemon.is_on_the_network(at_home(1));
+    set_up(&mut alice.env).await;
+    alice.env.client.host_home(USER, Some(true)).await.expect("this is home");
+    alice.env.daemon.is_on_the_network(at_home(2));
+    alice.presses("Family").await;
+    alice.says(stopped("NotHome"), PromptAnswer::Seen).await;
+    alice.has_nothing_of_a_host().await;
+    assert_eq!(process(&alice.env), None);
+
+    alice.env.daemon.is_on_the_network(at_home(1));
+    alice.presses("Family").await;
+    let line = alice.is_ready().await;
+    answers(&alice.env, &line).await;
+    assert_eq!(alice.drives_at_a_host().await, ["personal"]);
+}
+
+/// **A setup that stopped after the host was admitted is finished by the next press**, with no second
+/// ceremony: the node is the row it was.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn a_setup_stopped_after_the_host_was_admitted_is_finished_by_the_next_press() {
+    let mut alice = AtHerWindow::sits_down().await;
+    alice.a_storage_that_does_not_answer().await;
+    alice.presses("Family").await;
+    let (id, asked) = alice.is_asked().await;
+    assert_eq!(asked, stopped("NotReached"));
+    assert_eq!(alice.drives_at_a_host().await, Vec::<String>::new());
+    alice.env.client.node_revoke(USER, "attic").await.expect("it goes");
+    let nodes = alice.nodes().await;
+    assert_eq!(nodes.len(), 1, "the host was admitted: {nodes:?}");
+    // A row a second ceremony wrote would say another second.
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+
+    alice.window.answer(id, PromptAnswer::Again).await;
+    alice.is_ready().await;
+    assert_eq!(format!("{:?}", alice.nodes().await), format!("{nodes:?}"));
+    assert_eq!(alice.drives_at_a_host().await, ["personal"]);
+}
+
+/// **The sync helper starts when the host is admitted**, with no restart of Kotton: none is there
+/// before the press, and its real program runs after.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn the_sync_helper_starts_when_the_host_is_admitted() {
+    let mut alice = AtHerWindow::sits_down().await;
+    alice.env.daemon.keep_level_with(bins::require(Bin::Ksyncd).to_path_buf());
+    let helper = |rows: Vec<SidecarInfo>| rows.into_iter().find(|row| row.name == "ksyncd");
+    assert!(helper(alice.env.client.daemon_sidecars().await.expect("the readout")).is_none());
+    alice.presses("Family").await;
+    alice.is_ready().await;
+    let pid = tokio::time::timeout(WITHIN, async {
+        loop {
+            let row = helper(alice.env.client.daemon_sidecars().await.expect("the readout"));
+            if let Some(pid) = row.filter(|row| row.running).and_then(|row| row.pid) {
+                return pid;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    });
+    let pid = pid.await.expect("it runs");
+    tokio::time::sleep(A_WHILE).await;
+    let row = helper(alice.env.client.daemon_sidecars().await.expect("the readout")).expect("its row");
+    assert_eq!((row.pid, row.running, row.restart_count), (Some(pid), true, 0), "it did not stay up: {:?}", row.failed);
+    assert!(is_a_process(pid));
+}
+
+/// **Once the host keeps its drive this computer is not listed**: it keeps one for now.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn once_the_host_keeps_its_drive_this_computer_is_not_listed() {
+    let mut alice = AtHerWindow::sits_down().await;
+    alice.presses("Family").await;
+    alice.is_ready().await;
+    let (id, keepers) = alice.new_drive().await;
+    assert_eq!(keepers, json!(["OnlyThisComputer"]));
+    answers_the_card(&alice.window, &id, DriveCardAnswer::Closed).await;
+}
+
+/// **A window that knows no keepers makes a drive on this computer as before**: it answers with a
+/// name alone, and no host is set up.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn a_window_that_knows_no_keepers_makes_a_drive_on_this_computer_as_before() {
+    let mut alice = AtHerWindow::sits_down().await;
+    let (id, _) = alice.new_drive().await;
+    answers_the_card(&alice.window, &id, DriveCardAnswer::Named(SecretText::new("Family"))).await;
+    assert_eq!(alice.window.next("DriveCardWithdraw").await["id"], id);
+    let own = alice.env.users.get(USER).expect("she is in").own_drives().expect("her drives are open");
+    assert!(own.iter().any(|drive| drive.name == "Family"));
+    assert_eq!(process(&alice.env), None);
+    alice.has_nothing_of_a_host().await;
+    assert!(alice.window.asks_nothing(A_WHILE).await);
 }

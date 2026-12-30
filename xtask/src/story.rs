@@ -837,8 +837,9 @@ fn walk(workspace_root: &Path, programs: &Programs, step: &mut String) -> Result
     host.starts(guard)?;
     let with_host = |host: &Host, e: String| format!("{e}\n{}", host.logs());
     let enrolled: Vec<&str> = std::iter::once("enrol").chain(line.split_whitespace()).collect();
-    first.runs(&enrolled, &[]).map_err(|e| with_host(&host, e))?;
+    // Before it is enrolled: the sync helper starts then, and may send the folder ahead of `sync`.
     let before = host.holds_nothing_readable(&files)?;
+    first.runs(&enrolled, &[]).map_err(|e| with_host(&host, e))?;
     first.runs(&["sync"], &[]).map_err(|e| with_host(&host, e))?;
 
     begins("step 4: the host's state, read whole, holds no content and no name of the person's");
@@ -846,9 +847,9 @@ fn walk(workspace_root: &Path, programs: &Programs, step: &mut String) -> Result
     // A host that was sent nothing would hold nothing readable too.
     let sent: usize = files.values().map(Vec::len).sum();
     if read < before + sent {
-        return Err(format!("the host's state was {before} bytes before the sync and is {read} after it, and the folder is {sent}: it was not sent"));
+        return Err(format!("the host's state was {before} bytes before it was enrolled and is {read} after the sync, and the folder is {sent}: it was not sent"));
     }
-    println!("story:   {read} bytes read, {before} of them there before the sync");
+    println!("story:   {read} bytes read, {before} of them there before it was enrolled");
 
     begins("step 5: a second device joins, and a change made on each reaches the other");
     let second = Machine::new(guard, programs, &scratch, "second")?;

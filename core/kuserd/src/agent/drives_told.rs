@@ -76,14 +76,16 @@ pub(super) fn pass_begun_by(answered: &std::io::Result<UserResponse>) -> Option<
 }
 
 /// What a ceremony that `person` asks for holds until it has ended, when what it changed of their
-/// drives is told: it is answered as a stream, and may go on after the stream is left.
+/// drives is told and their sync helper is started if it now has a node to reach: it is answered as
+/// a stream, and may go on after the stream is left.
 pub(super) async fn at_the_end_of_a_ceremony(ctx: &AgentContext, person: &str) -> CeremonyEnded {
     let before = Before(vec![(person.to_owned(), drives_now(&ctx.app_host(), person).await)]);
     let (held, ended) = tokio::sync::oneshot::channel();
-    let ctx = ctx.clone();
+    let (ctx, person) = (ctx.clone(), person.to_owned());
     tokio::spawn(async move {
         // Nothing is sent: it ends by being let go of.
         let _ = ended.await;
+        super::ensure_ksyncd(&ctx, &person).await;
         before.tell(ctx, None);
     });
     held

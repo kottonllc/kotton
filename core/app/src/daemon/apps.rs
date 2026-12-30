@@ -29,7 +29,7 @@ use kotton_wire::runner::{
 };
 use kotton_wire::{GrantEnvelope, GrantLifetime};
 use kotton_wire::{RunnerInput, RunnerMessage, RunnerOp, RunnerOutput};
-use kotton_wire::{ComputerPick, CopiesAsked, DriveCard, DriveNameRefusal, OutsideAnswer, SurfaceHandle, SurfaceRole, MAX_SURFACES_PER_INSTANCE};
+use kotton_wire::{ComputerPick, CopiesAsked, DriveCard, DriveKeeper, DriveNameRefusal, OutsideAnswer, SurfaceHandle, SurfaceRole, MAX_SURFACES_PER_INSTANCE};
 use sqlx::SqlitePool;
 use std::future::Future;
 use std::io;
@@ -205,6 +205,27 @@ pub trait AppHost: Send + Sync {
     async fn make_drive(&self, user_id: &str, name: &str) -> Result<(), DriveNameRefusal> {
         let _ = (user_id, name);
         Err(DriveNameRefusal::Failed)
+    }
+
+    /// Who can keep a new drive of this person's, as Kotton's card lists them. Empty from a host that
+    /// offers no choice, whose card is answered with a name alone.
+    async fn keepers(&self, user_id: &str) -> Vec<DriveKeeper> {
+        let _ = user_id;
+        Vec::new()
+    }
+
+    /// What this person typed as the name of a drive for the host on this computer to keep, as it
+    /// is called, or why it cannot be. Nothing is made.
+    async fn check_drive_name(&self, user_id: &str, name: &str) -> Result<String, DriveNameRefusal> {
+        let _ = (user_id, name);
+        Err(DriveNameRefusal::Failed)
+    }
+
+    /// Have the host on this computer keep a new drive of this person's, called `name`
+    /// ([`Self::check_drive_name`]). It is begun and not waited for: Kotton's own cards say how it
+    /// goes.
+    async fn keep_at_this_computer(&self, user_id: &str, name: &str) {
+        let _ = (user_id, name);
     }
 
     /// Call this person's `drive`, the id of one of this device's own, what they typed, as

@@ -22,7 +22,7 @@ use kotton_diag::service::EventBus;
 use kotton_schemas::FIRST_DRIVE_ID;
 use kotton_store::runtime::failure_in_a_log;
 use kotton_wire::runner::{RootsUnread, RunnerDriveFacts, RunnerKeeperKind, RunnerRoot};
-use kotton_wire::{DriveCard, DriveNameRefusal, GrantEnvelope};
+use kotton_wire::{DriveCard, DriveKeeper, DriveNameRefusal, GrantEnvelope};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -61,16 +61,23 @@ pub struct DaemonAppHost<'a> {
     ///
     /// [`HandOverSignal`]: kotton_sync::engine::HandOverSignal
     pub hand_overs: kotton_sync::engine::HandOverSignal,
+    /// The hosts kept on this computer, one of which may keep a person's first drive.
+    pub(super) home_hosts: &'a super::home_host::Keeper,
 }
 
 /// The drives a grant can name for `user_id`, whose open store is `store`: the tree in `data` where
-/// this device records that a storage keeps it, then this device's own in the order they were made.
+/// this device records that a storage keeps it, by what its person called it if they did, then this
+/// device's own in the order they were made.
 /// Empty where no storage does and there are none of the device's own, no store is open, or neither
 /// could be read.
 async fn drives_of(db: &Arc<sqlx::SqlitePool>, user_id: &str, store: Option<&kotton_store::runtime::user::UserStore>) -> Vec<NamedDrive> {
     let mut drives = match kotton_peer::daemon::drives::firsts(db, user_id).await {
         Ok(kept) if kept.is_empty() => Vec::new(),
-        Ok(_) => vec![first_drive()],
+        Ok(kept) => {
+            let first = first_drive();
+            let name = kept.into_iter().find_map(|kept| kept.called).unwrap_or(first.name);
+            vec![NamedDrive { name, ..first }]
+        }
         Err(why) => {
             tracing::warn!("whether a storage keeps a person's shared drive could not be read, so it is not among those an app can be given: {why}");
             Vec::new()
@@ -169,6 +176,23 @@ impl AppHost for DaemonAppHost<'_> {
         let store = self.users.get(user_id).ok_or(DriveNameRefusal::Failed)?;
         let made = drive_verbs::make_named(self.runtime, &store, self.db, user_id, name).await;
         made.map(drop).map_err(|why| said_on_a_card(user_id, why))
+    }
+
+    async fn keepers(&self, user_id: &str) -> Vec<DriveKeeper> {
+        // A host keeps one drive for now, and it is the person's first: kept anywhere, there is
+        // none to make here. A Mac keeps no host.
+        let kept = kotton_peer::daemon::drives::firsts(self.db, user_id).await;
+        let is_free = !cfg!(target_os = "macos") && !self.home_hosts.is_sharing(user_id) && kept.is_ok_and(|kept| kept.is_empty());
+        is_free.then_some(DriveKeeper::ThisComputer).into_iter().chain([DriveKeeper::OnlyThisComputer]).collect()
+    }
+
+    async fn check_drive_name(&self, user_id: &str, name: &str) -> Result<String, DriveNameRefusal> {
+        let store = self.users.get(user_id).ok_or(DriveNameRefusal::Failed)?;
+        drive_verbs::free_for_the_first(&store, self.db, user_id, name).await.map_err(|why| said_on_a_card(user_id, why))
+    }
+
+    async fn keep_at_this_computer(&self, user_id: &str, name: &str) {
+        self.home_hosts.share(user_id, name);
     }
 
     async fn rename_drive(&self, user_id: &str, drive: &str, name: &str) -> Result<String, DriveNameRefusal> {
@@ -302,7 +326,8 @@ impl AppHost for DaemonAppHost<'_> {
 
 impl DaemonAppHost<'_> {
     /// The storage that keeps this person's first drive, whose it is and what it is called, and how
-    /// many places hold all of the drive: it, and each device that keeps the drive whole. `None`
+    /// many places hold all of the drive: it, and each device that keeps the drive whole. The
+    /// host on this computer is this computer, and what the two hold is one place. `None`
     /// where no storage does. All of it out of this device's own records.
     async fn first_drive_is_kept(
         &self,
@@ -319,8 +344,14 @@ impl DaemonAppHost<'_> {
         let (_, records) = super::dispatch::resident_with_records(self.runtime, self.users, self.record_stores, user_id)?;
         let me = self.runtime.device_public_key(user_id);
         let read = kotton_device::users::pins::Read::now(&self.runtime.schema_registry, &records, store, self.db, user_id, me.as_ref());
-        let whole = read.await.map_err(|e| e.to_string())?.whole_on(at.id.as_deref()).len();
-        let copies = u32::try_from(whole).unwrap_or(u32::MAX).saturating_add(1);
+        let mut whole = read.await.map_err(|e| e.to_string())?.whole_on(at.id.as_deref());
+        let is_here = self.home_hosts.keeps_for(user_id).await == Some(at.vault_key);
+        whole.retain(|device| !is_here || device != kotton_device::users::pins::THIS_DEVICE);
+        let copies = u32::try_from(whole.len()).unwrap_or(u32::MAX).saturating_add(1);
+        if is_here {
+            let name = kotton_device::config::ops::resolve_device_name(self.device_db).await;
+            return Ok(Some((RunnerKeeperKind::OwnComputer, Some(name), copies)));
+        }
         let theirs = super::operator::held(store).map_err(|e| format!("{e:#}"))?.into_iter().find_map(|kept| match kept.operates {
             kotton_peer::operator::Operates::Vault { vault, .. } if vault == at.vault_key => Some(kept.name),
             _ => None,
@@ -1757,6 +1788,7 @@ mod tests {
         device_db: std::sync::Arc<sqlx::SqlitePool>,
         surface: std::sync::Arc<crate::surface_proxy::SurfaceProxy>,
         engine: std::sync::Arc<kotton_sync::engine::SyncEngine>,
+        home_hosts: super::super::home_host::Keeper,
     }
 
     /// The key of the storage in these cases.
@@ -1782,7 +1814,14 @@ mod tests {
                 crate::residency::DaemonUserResources::new(users.clone(), record_stores.clone(), dbs, Arc::clone(&runtime), None);
             let engine = kotton_sync::engine::SyncEngine::new(Arc::clone(&db), Arc::clone(&runtime), resources);
             let surface = Arc::new(crate::surface_proxy::SurfaceProxy::new());
-            Self { dir, runtime, store, users, record_stores, db, device_db, surface, engine }
+            let home_hosts = super::super::home_host::Keeper::new(
+                dir.path().join("no-host"),
+                dir.path().to_owned(),
+                Arc::clone(&device_db),
+                Default::default(),
+                Arc::clone(&surface),
+            );
+            Self { dir, runtime, store, users, record_stores, db, device_db, surface, engine, home_hosts }
         }
 
         fn host(&self) -> super::DaemonAppHost<'_> {
@@ -1797,6 +1836,7 @@ mod tests {
                 db: &self.db,
                 device_db: &self.device_db,
                 hand_overs: self.engine.hand_over_signal(),
+                home_hosts: &self.home_hosts,
             }
         }
 
@@ -1831,6 +1871,7 @@ mod tests {
                 tree: kotton_wire::ipc::MadeDrive([1; 16]).tree(),
                 name: "personal".into(),
                 id: kotton_schemas::FIRST_DRIVE_ID.into(),
+                called: None,
             };
             drives::reconcile(&self.db, "alice", &key, &[listed]).await.unwrap();
         }
@@ -1928,6 +1969,51 @@ mod tests {
         crate::agent::operator::keep_credentials(&alice.store, &[credential]).unwrap();
         assert_eq!(said(alice.of(first).await), Some(("personal".to_owned(), OwnComputer, Some("shed".to_owned()), 1)));
         assert_eq!(said(alice.of(&desk).await), own);
+    }
+
+    /// **A drive that this computer's host keeps is kept by this computer, and is one copy**, though
+    /// this device keeps all of it too: the two are one computer. It goes by the name its person
+    /// typed.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_drive_this_computers_host_keeps_is_one_copy_kept_by_this_computer() {
+        use kotton_peer::daemon::drives;
+        let alice = Facts::of_alice().await;
+        alice.a_storage_keeps_the_first("attic").await;
+        let key = ed25519_dalek::SigningKey::from_bytes(&[STORAGE; 32]).verifying_key().to_bytes();
+        let listed = drives::Listed {
+            tree: kotton_wire::ipc::MadeDrive([1; 16]).tree(),
+            name: "personal".into(),
+            id: kotton_schemas::FIRST_DRIVE_ID.into(),
+            called: Some("Family".into()),
+        };
+        drives::reconcile(&alice.db, "alice", &key, &[listed]).await.unwrap();
+        let here = kotton_crypto::DidKeyMethod::from_public_key(&alice.runtime.device_public_key("alice").unwrap()).to_string();
+        let records = alice.record_stores.get_or_open(alice.runtime.base_dir(), "alice", alice.runtime.secrets()).unwrap();
+        kotton_device::users::pins::claim(&alice.runtime.schema_registry, &records, &[], &here).await.unwrap();
+        let said = || async {
+            let facts = alice.of(kotton_schemas::FIRST_DRIVE_ID).await.expect("it is a drive");
+            (facts.name, facts.kept_by, facts.keeper, facts.copies)
+        };
+        use kotton_wire::runner::RunnerKeeperKind::{Host, OwnComputer};
+        let elsewhere = said().await;
+        assert_eq!((elsewhere.0.as_str(), elsewhere.1, elsewhere.2.as_deref()), ("Family", Host, Some("attic")));
+
+        alice.home_hosts.keeps_a_host_for_a_case("alice", &key).await;
+        let name = kotton_device::config::ops::resolve_device_name(&alice.device_db).await;
+        assert_eq!(said().await, ("Family".into(), OwnComputer, Some(name), 1));
+    }
+
+    /// **This computer can keep a drive only while no host keeps the person's first**, and never on a
+    /// Mac. Only this computer always can.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn on_a_mac_this_computer_is_not_listed() {
+        use super::AppHost as _;
+        use kotton_wire::DriveKeeper::{OnlyThisComputer, ThisComputer};
+        let alice = Facts::of_alice().await;
+        let either = if cfg!(target_os = "macos") { vec![OnlyThisComputer] } else { vec![ThisComputer, OnlyThisComputer] };
+        assert_eq!(alice.host().keepers("alice").await, either);
+        alice.a_storage_keeps_the_first("attic").await;
+        assert_eq!(alice.host().keepers("alice").await, [OnlyThisComputer]);
     }
 
     /// **The copies are the keeper and each device that keeps the drive whole**, once each.

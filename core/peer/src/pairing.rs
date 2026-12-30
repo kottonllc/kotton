@@ -444,6 +444,23 @@ impl PairListener {
     }
 }
 
+/// Pairing's socket on 127.0.0.1 and nowhere else, and where it is.
+fn on_loopback(config: quinn::ServerConfig, port: u16) -> Result<(quinn::Endpoint, SocketAddr)> {
+    let endpoint = quinn::Endpoint::server(config, (Ipv4Addr::LOCALHOST, port).into())
+        .map_err(|e| anyhow!("bootstrap QUIC bind failed: {e}"))?;
+    let at = endpoint.local_addr().map_err(|e| anyhow!("could not get local address: {e}"))?;
+    Ok((endpoint, at))
+}
+
+/// Open the socket of a ceremony between two programs of this computer: **on 127.0.0.1, whatever
+/// this process was started with**, at a port the system picks. What is returned beside it is where
+/// it listens, for the code; no other address is ever named for it.
+pub async fn open_pair_listener_here(ceremony: Ceremony) -> Result<(SocketAddr, PairListener)> {
+    let config = beneath::ceremony_listener_config(ceremony).map_err(|e| anyhow!("pairing's socket: {e}"))?;
+    let (endpoint, at) = on_loopback(config, 0)?;
+    Ok((at, PairListener { endpoints: vec![endpoint], advertised: at }))
+}
+
 /// Open pairing's socket for one ceremony: `ceremony` says which side listens, and so which
 /// side may open the ceremony's one stream (the joiner, whichever side dialled).
 ///
@@ -470,12 +487,8 @@ pub async fn open_pair_listener(
     let (endpoints, bind_addr) = if crate::scope::local_only() {
         // Same-machine dev/CI: IPv4 loopback only — no LAN, no firewall prompt.
         // The joiner dials 127.0.0.1, so a single-family bind is enough.
-        let ep = quinn::Endpoint::server(sc, (Ipv4Addr::LOCALHOST, port).into())
-            .map_err(|e| anyhow!("bootstrap QUIC bind failed: {e}"))?;
-        let addr = ep
-            .local_addr()
-            .map_err(|e| anyhow!("could not get local address: {e}"))?;
-        (vec![ep], addr)
+        let (endpoint, addr) = on_loopback(sc, port)?;
+        (vec![endpoint], addr)
     } else {
         // LAN: one socket per family. mDNS `enable_addr_auto` advertises *every*
         // interface address — IPv4 and the IPv6 ULA — and the issuer must answer
@@ -2221,6 +2234,20 @@ mod tests {
         for (family, sock) in &socks {
             let addr = sock.local_addr().expect("bound socket has an address");
             assert_ne!(addr.port(), 0, "{family:?} resolved to a real port");
+        }
+    }
+
+    /// **The socket of a ceremony between two programs of this computer is on 127.0.0.1 and nowhere
+    /// else, whatever this run was started with**: nothing said to it could name another address, and
+    /// what it is said to listen at is where it is bound.
+    #[tokio::test]
+    async fn the_listener_for_this_machine_is_on_loopback_whatever_the_run_says() {
+        for ceremony in [Ceremony::IssuerListens, Ceremony::JoinerListens] {
+            let (at, listener) = open_pair_listener_here(ceremony).await.expect("it binds");
+            assert_eq!(at.ip(), IpAddr::V4(Ipv4Addr::LOCALHOST));
+            assert_ne!(at.port(), 0);
+            let bound: Vec<_> = listener.endpoints.iter().map(|socket| socket.local_addr().unwrap()).collect();
+            assert_eq!((bound, listener.advertised), (vec![at], at));
         }
     }
 

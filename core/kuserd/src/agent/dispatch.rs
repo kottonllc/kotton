@@ -1206,6 +1206,7 @@ async fn answer_request(
         runner: _,
         shipped_apps: _,
         home_hosts,
+        sync_helper: _,
         pending_confirms,
         browser_desks: _,
         browser_channels: _,

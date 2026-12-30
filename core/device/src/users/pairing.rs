@@ -120,7 +120,7 @@ use kotton_peer::daemon::nodes::{
     resolve_data_keys,
     wire_own_device_allowlist,
 };
-use kotton_wire::ipc::UserResponse;
+use kotton_wire::ipc::{HostStarterRequest, SecretText, UserResponse};
 use kotton_peer::daemon::db as network_db;
 use hex;
 use kotton_peer::pairing::{
@@ -135,9 +135,10 @@ use kotton_schemas::membership::Posture;
 use sqlx::SqlitePool;
 use std::collections::HashSet;
 use std::io;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 use kotton_crypto::ed25519::VerifyingKey;
-use tokio::sync::mpsc;
+use tokio::sync::{broadcast, mpsc};
 use uuid::Uuid;
 use kotton_common::time::now_secs;
 
@@ -1292,6 +1293,182 @@ pub async fn handle_device_join(
 }
 
 
+/// What an admit hands a blind node: the person's log, and their phrase-sealed recovery copy where
+/// they have one. A log that cannot be read fails the admit, and so does none: a blind device is
+/// handed the person's log, and every identity has an inception.
+fn handed_to_a_blind_node(runtime: &DeviceRuntime, user_id: &str) -> io::Result<(Vec<kotton_wire::kel::KelEvent>, Option<String>)> {
+    let log = kotton_identity::kel_store::load_chain(runtime.base_dir(), user_id)
+        .map_err(|e| io::Error::other(format!("read this person's log to hand: {e:#}")))?;
+    if log.is_empty() {
+        return Err(io::Error::other(no_log_for_a_blind_device("admit")));
+    }
+    let recovery = kotton_identity::provisioning::read_recovery_bundle_raw(runtime.base_dir(), user_id);
+    Ok((log, recovery.unwrap_or_default()))
+}
+
+/// How long a ceremony between this device and a host on this computer has, from its first word to
+/// its last.
+const HERE_WITHIN: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// How long the other end of such a ceremony is waited for once one has said how it ended.
+const BOTH_END_WITHIN: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// A host this device started itself, spoken to over the channel it was started with.
+#[async_trait::async_trait]
+pub trait HostAtStart: Send + Sync {
+    /// Tell it `request`, and hear what it says from then on. An error where it does not run. What
+    /// ends a join is its last frame ([`HostStarterRequest::Join`]), and a refused request gets an
+    /// `Error` too, so no second join is told until the first has ended. A host that ends says
+    /// nothing.
+    async fn tell(&self, request: &HostStarterRequest) -> io::Result<broadcast::Receiver<UserResponse>>;
+}
+
+/// Why a host on this computer was not admitted. Nothing is recorded of it here.
+#[derive(Debug, PartialEq, Eq)]
+pub enum NotAdmitted {
+    /// It proved a key other than the one held, and was handed nothing.
+    AnotherKey,
+    /// The digits the two ends derived are not the same, and it was handed nothing.
+    DigitsDiffer,
+    Failed(String),
+}
+
+impl From<io::Error> for NotAdmitted {
+    fn from(e: io::Error) -> Self {
+        Self::Failed(e.to_string())
+    }
+}
+
+/// The one key a joiner may prove, then the person's own rows.
+struct OnlyThisKey<'a> {
+    key: [u8; 32],
+    then: PersonsRows<'a>,
+    refused: AtomicBool,
+}
+
+#[async_trait::async_trait]
+impl kotton_peer::pairing::JoinerRow for OnlyThisKey<'_> {
+    async fn refused_for(&self, key: &VerifyingKey) -> io::Result<Option<String>> {
+        if *key.as_bytes() != self.key {
+            self.refused.store(true, Ordering::SeqCst);
+            return Ok(Some("what answered proved another key than the host's".to_owned()));
+        }
+        self.then.refused_for(key).await
+    }
+}
+
+/// The six digits, compared by this device with those the host derived, which it says over the
+/// channel it was started with. The host is told the verdict there, and nobody is shown a digit.
+struct BothDigits<'a> {
+    host: &'a dyn HostAtStart,
+    /// The digits the host derived, and the token its verdict is told by.
+    theirs: tokio::sync::Mutex<tokio::sync::oneshot::Receiver<(SecretText, u32)>>,
+    differ: AtomicBool,
+}
+
+#[async_trait::async_trait]
+impl kotton_peer::pair_channel::SasConfirmer for BothDigits<'_> {
+    async fn confirm(&self, sas: u32, _peer_label: Option<&str>) -> bool {
+        let Ok((token, theirs)) = (&mut *self.theirs.lock().await).await else { return false };
+        let matches = sas == theirs;
+        self.differ.store(!matches, Ordering::SeqCst);
+        self.host.tell(&HostStarterRequest::Digits { token, matches }).await.is_ok() && matches
+    }
+}
+
+/// Hear the host's join to its end, and hand its digits on. How it ended, as the host says it.
+async fn hear_the_join(
+    mut hears: broadcast::Receiver<UserResponse>,
+    digits: tokio::sync::oneshot::Sender<(SecretText, u32)>,
+) -> String {
+    let mut digits = Some(digits);
+    loop {
+        match hears.recv().await {
+            Ok(UserResponse::PairShowCode { token, sas, .. }) => {
+                if let Some(digits) = digits.take() {
+                    let _ = digits.send((token, sas));
+                }
+            }
+            Ok(UserResponse::PairingComplete { .. }) => return "it joined".into(),
+            Ok(UserResponse::PairFailed { reason: said } | UserResponse::Error { message: said }) => return said,
+            Err(broadcast::error::RecvError::Closed) => return "it says nothing more".into(),
+            Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {}
+        }
+    }
+}
+
+/// **Admit the host this device started on this computer, with no code carried and no digits
+/// shown**. `key` is the host's, kept since it was set up; who calls this has the person's yes,
+/// which is the act that asked for the host.
+///
+/// The ceremony is the one every device takes, on 127.0.0.1 alone: its offer is announced nowhere,
+/// and its code is handed to the host over the channel it was started with. The host is refused
+/// before anything is handed unless it proves `key`, and all six digits each end derived are
+/// compared. It is handed what any blind node is.
+///
+/// Where this answers an error the host's join may still be under way, and its caller ends the host.
+#[allow(clippy::too_many_arguments)]
+pub async fn admit_host_here(
+    runtime: &DeviceRuntime,
+    store: &kotton_store::runtime::user::UserStore,
+    db: &Arc<SqlitePool>,
+    device_db: &SqlitePool,
+    paired_keys: &Arc<RwLock<HashSet<VerifyingKey>>>,
+    user_id: &str,
+    key: [u8; 32],
+    host: &dyn HostAtStart,
+) -> Result<(), NotAdmitted> {
+    let self_name = crate::config::ops::resolve_device_name(device_db).await;
+    let identity_key = load_signing_key(user_id, runtime.secrets())?;
+    let (op_key, ends) = issuing_key(runtime, user_id)?;
+    let (log, recovery) = handed_to_a_blind_node(runtime, user_id)?;
+    let sid: [u8; 16] = rand::random();
+    let opened = kotton_peer::pairing::open_pair_listener_here(kotton_peer::pairing::Ceremony::IssuerListens).await;
+    let (at, listener) = opened.map_err(|e| NotAdmitted::Failed(format!("{e:#}")))?;
+
+    let code = SecretText::new(encode_connection_code(&sid, at));
+    let hears = host.tell(&HostStarterRequest::Join { user_id: user_id.to_owned(), code }).await?;
+    let (says, theirs) = tokio::sync::oneshot::channel();
+    let digits = BothDigits { host, theirs: theirs.into(), differ: AtomicBool::new(false) };
+    let rows = OnlyThisKey { key, then: PersonsRows { db, user_id }, refused: AtomicBool::new(false) };
+    let ceremony = async {
+        let mut ours = std::pin::pin!(run_enroll_issuer_committed(
+            &identity_key,
+            op_key.signing_key(),
+            sid,
+            None,
+            Posture::BlindStorage,
+            &self_name,
+            runtime.peer_listen_addr(),
+            listener,
+            HERE_WITHIN.as_secs(),
+            log,
+            recovery,
+            Vec::new(),
+            &digits,
+            &rows,
+        ));
+        tokio::select! {
+            ended = &mut ours => ended,
+            said = hear_the_join(hears, says) => match tokio::time::timeout(BOTH_END_WITHIN, ours).await {
+                Ok(ended) => ended,
+                Err(_) => Err(anyhow::anyhow!("the host ended the ceremony: {said}")),
+            },
+        }
+    };
+    let ended = tokio::select! {
+        ended = tokio::time::timeout(HERE_WITHIN, ceremony) => ended.unwrap_or_else(|_| Err(anyhow::anyhow!("the host did not answer in time"))),
+        () = ends.comes() => Err(anyhow::anyhow!(ENDED_WHEN_YOU_LEFT)),
+    };
+    let enrolled = ended.map_err(|e| match (digits.differ.load(Ordering::SeqCst), rows.refused.load(Ordering::SeqCst)) {
+        (true, _) => NotAdmitted::DigitsDiffer,
+        (_, true) => NotAdmitted::AnotherKey,
+        _ => NotAdmitted::Failed(format!("{e:#}")),
+    })?;
+    let recorded = finalize_enrolled_node(store, db, paired_keys, user_id, Posture::BlindStorage, enrolled).await;
+    recorded.map(drop).map_err(|e| NotAdmitted::Failed(format!("the host kept what it was handed, and was not recorded here: {e}")))
+}
+
 /// The vault an admit is held to, and why: the vault whose operator credential
 /// this person keeps pins its vault's key (`OperatorCredential.vault`).
 #[derive(Debug, Clone)]
@@ -1530,16 +1707,7 @@ pub async fn handle_device_admit(
     let self_name = crate::config::ops::resolve_device_name(&device_db).await;
     let identity_key = load_signing_key(&user_id, secrets)?;
     let (op_key, ends) = issuing_key(&runtime, &user_id)?;
-    // A log that cannot be read fails the admit, and so does none: a blind
-    // device is handed the person's log, and every identity has an inception.
-    let issuer_kel = kotton_identity::kel_store::load_chain(runtime.base_dir(), &user_id)
-        .map_err(|e| io::Error::other(format!("read this person's log to hand: {e:#}")))?;
-    if issuer_kel.is_empty() {
-        return Err(io::Error::other(no_log_for_a_blind_device("admit")));
-    }
-    let issuer_recovery_bundle =
-        kotton_identity::provisioning::read_recovery_bundle_raw(runtime.base_dir(), &user_id)
-            .unwrap_or_default();
+    let (issuer_kel, issuer_recovery_bundle) = handed_to_a_blind_node(&runtime, &user_id)?;
     // Admitting an invite never sets this device's relay: a device that has
     // none is offered the relay the vault was met at, by its key, in the
     // ceremony's last frame, and stands there only on the person's yes. A
@@ -1687,7 +1855,7 @@ pub async fn handle_device_admit(
 /// not found (`crate::users::pins`).
 async fn first_drive_at(runtime: &DeviceRuntime, store: &kotton_store::runtime::user::UserStore, db: &Arc<SqlitePool>, user_id: &str, node: &kotton_wire::peer::PairedNode) {
     use crate::users::drive_verbs::{make_first, MadeFirst};
-    match make_first(runtime, store, db, user_id, &node.public_key).await {
+    match make_first(runtime, store, db, user_id, &node.public_key, None).await {
         Ok(MadeFirst::Made) => tracing::info!(user_id, vault = %node.id, "personal is made at the first vault"),
         Ok(MadeFirst::Kept) => tracing::info!(user_id, vault = %node.id, "personal lives on another vault; this one is a place for drives"),
         Ok(MadeFirst::Unanswered(vaults)) => tracing::warn!(
@@ -4565,7 +4733,7 @@ mod refused_before_handing_tests {
     use kotton_common::crypto::kdf_labels;
     use kotton_peer::daemon::db as network_db;
     use kotton_schemas::membership::Posture;
-    use kotton_wire::ipc::UserResponse;
+    use kotton_wire::ipc::{HostStarterRequest, UserResponse};
     use sqlx::SqlitePool;
     use std::sync::Arc;
     use std::time::Duration;
@@ -4965,6 +5133,165 @@ mod refused_before_handing_tests {
             "cannot admit a blind device: this device holds no log for this person, and a \
              device that keeps their things blind is handed their log"
         );
+    }
+
+    /// A host this device started, whose door is this case: it joins with the code it is told, as the
+    /// host's program does, and says the digits it derived plus `off`.
+    struct AHost<'a> {
+        side: &'a Side,
+        off: u32,
+        says: tokio::sync::broadcast::Sender<UserResponse>,
+        /// The code it was told, and each verdict.
+        told: std::sync::Mutex<(Vec<String>, Vec<bool>)>,
+    }
+
+    impl<'a> AHost<'a> {
+        fn on(side: &'a Side, off: u32) -> Self {
+            Self { side, off, says: tokio::sync::broadcast::channel(16).0, told: Default::default() }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl super::HostAtStart for AHost<'_> {
+        async fn tell(&self, request: &HostStarterRequest) -> std::io::Result<tokio::sync::broadcast::Receiver<UserResponse>> {
+            let hears = self.says.subscribe();
+            match request {
+                HostStarterRequest::Join { user_id, code } => {
+                    self.told.lock().unwrap().0.push(code.expose().to_owned());
+                    let mut join = handle_device_join(
+                        Arc::clone(&self.side.runtime),
+                        Arc::new(NobodyResident),
+                        Arc::clone(&self.side.db),
+                        Arc::clone(&self.side.db),
+                        Default::default(),
+                        Arc::clone(&self.side.pending),
+                        user_id.clone(),
+                        code.expose().to_owned(),
+                        None,
+                        JoinPolicy::BlindOnly,
+                        kotton_peer::relay_keys::StandsAs::Node,
+                        None,
+                    )
+                    .await?;
+                    let (says, off) = (self.says.clone(), self.off);
+                    tokio::spawn(async move {
+                        while let Some(mut frame) = join.recv().await {
+                            if let UserResponse::PairShowCode { sas, .. } = &mut frame {
+                                *sas += off;
+                            }
+                            let _ = says.send(frame);
+                        }
+                    });
+                }
+                HostStarterRequest::Digits { token, matches } => {
+                    self.told.lock().unwrap().1.push(*matches);
+                    kotton_peer::daemon::nodes::confirm_code(&self.side.pending, token.expose().to_owned(), *matches).await?;
+                }
+            }
+            Ok(hears)
+        }
+    }
+
+    /// The key `side` proves as the node it is.
+    fn node_key(side: &Side) -> [u8; 32] {
+        let (key, _) = side.runtime.key_a_join_announces(&kotton_peer::relay_keys::StandsAs::Node).unwrap();
+        key.signing_key().verifying_key().to_bytes()
+    }
+
+    /// Alice's device admits `host`, holding `key` as the host's.
+    async fn admits(issuer: &Side, key: [u8; 32], host: &AHost<'_>) -> Result<(), super::NotAdmitted> {
+        let (dir, shelves) = (tempfile::tempdir().unwrap(), kotton_store::LocalShelves(kotton_fs::OsFilesystem));
+        let keys = kotton_store::runtime::UserKeys::new(Some([7; 32]));
+        let store = kotton_store::runtime::user::UserStore::create("alice", "did:key:z6MkAliceDesk", dir.path().join("alice"), keys, &shelves).unwrap();
+        let (mut hears, allowed) = (host.says.subscribe(), issuer.runtime.node_set());
+        let admitted = super::admit_host_here(
+            &issuer.runtime,
+            &store,
+            &issuer.db,
+            &issuer.db,
+            &allowed,
+            "alice",
+            key,
+            host,
+        );
+        let admitted = tokio::time::timeout(Duration::from_secs(60), admitted).await.expect("the ceremony stalled");
+        // The host's own end too, before a case reads what it kept.
+        loop {
+            let frame = tokio::time::timeout(Duration::from_secs(60), hears.recv()).await.expect("the host stalled").unwrap();
+            match (&frame, &admitted) {
+                (UserResponse::PairingComplete { .. }, Ok(())) | (UserResponse::PairFailed { .. }, Err(_)) => return admitted,
+                (UserResponse::PairingComplete { .. } | UserResponse::PairFailed { .. }, _) => panic!("the ends differ: {frame:?} {admitted:?}"),
+                _ => {}
+            }
+        }
+    }
+
+    /// Neither end kept a thing of the other: no row, and no key allowed.
+    async fn neither_kept_the_other(issuer: &Side, host: &Side) {
+        for side in [issuer, host] {
+            assert_eq!(rows(side).await, "[]");
+            assert!(side.runtime.node_set().read().unwrap().is_empty());
+        }
+    }
+
+    /// **A host this device started is admitted with nobody answering**: the two ends keep each
+    /// other, the host blind and with no relay, and the host is told once that the digits match.
+    #[tokio::test]
+    async fn a_host_on_this_machine_is_admitted_with_no_person_answering() {
+        let (issuer, joiner) = (a_side(5, Some(4)).await, a_side(8, None).await);
+        let host = AHost::on(&joiner, 0);
+        assert_eq!(admits(&issuer, node_key(&joiner), &host).await, Ok(()));
+        let nodes = network_db::list_paired_nodes(&issuer.db, "alice").await.unwrap();
+        let [node] = nodes.as_slice() else { panic!("not one node: {nodes:?}") };
+        assert_eq!((node.public_key, node.relay_url.as_deref()), (node_key(&joiner), None));
+        let theirs = network_db::list_paired_nodes(&joiner.db, "alice").await.unwrap();
+        assert_eq!(theirs.iter().map(|node| node.public_key).collect::<Vec<_>>(), [*op_key(5).as_bytes()]);
+        assert_eq!(host.told.lock().unwrap().1, [true]);
+        assert!(issuer.pending.lock().await.is_empty(), "a person here was asked");
+    }
+
+    /// **A joiner that proves another key is refused before anything is handed**: neither end keeps
+    /// the other, and no digits are compared.
+    #[tokio::test]
+    async fn a_joiner_under_another_key_is_refused_before_anything_is_handed() {
+        let (issuer, joiner) = (a_side(5, Some(4)).await, a_side(8, None).await);
+        let files = files_under(joiner.base.path());
+        let host = AHost::on(&joiner, 0);
+        assert_eq!(admits(&issuer, [9; 32], &host).await, Err(super::NotAdmitted::AnotherKey));
+        neither_kept_the_other(&issuer, &joiner).await;
+        assert_eq!(files_under(joiner.base.path()), files, "the joiner wrote a file");
+    }
+
+    /// **Digits that differ end it**: the host is told they do not match, nothing is handed, and
+    /// neither end keeps the other.
+    #[tokio::test]
+    async fn digits_that_differ_end_it_and_nothing_is_recorded() {
+        let (issuer, joiner) = (a_side(5, Some(4)).await, a_side(8, None).await);
+        let files = files_under(joiner.base.path());
+        let host = AHost::on(&joiner, 1);
+        assert_eq!(admits(&issuer, node_key(&joiner), &host).await, Err(super::NotAdmitted::DigitsDiffer));
+        assert_eq!(host.told.lock().unwrap().1, [false]);
+        neither_kept_the_other(&issuer, &joiner).await;
+        assert_eq!(files_under(joiner.base.path()), files, "the joiner wrote a file");
+    }
+
+    /// **The offer of a ceremony on this computer is announced nowhere**: the code names 127.0.0.1,
+    /// and nothing in what admits the host makes an offer. The second is read from the source, since
+    /// a run on one machine announces nothing whoever asks.
+    #[tokio::test]
+    async fn the_offer_for_this_machine_is_never_announced() {
+        let (issuer, joiner) = (a_side(5, Some(4)).await, a_side(8, None).await);
+        let host = AHost::on(&joiner, 0);
+        assert_eq!(admits(&issuer, node_key(&joiner), &host).await, Ok(()));
+        let codes = host.told.lock().unwrap().0.clone();
+        let [code] = codes.as_slice() else { panic!("not one code") };
+        let (_, at) = kotton_peer::pairing::parse_connection_code(code).unwrap();
+        assert_eq!(at.ip(), std::net::IpAddr::from(std::net::Ipv4Addr::LOCALHOST));
+
+        let source = include_str!("pairing.rs");
+        let body = |of: &str| source.split_once(of).unwrap().1.split_once("\n}").unwrap().0;
+        assert!(body("pub async fn handle_device_add(").contains("advertise_pairing_offer("), "it is no longer named so");
+        assert!(!body("pub async fn admit_host_here(").contains("advertise_pairing_offer("));
     }
 
     /// A `device join` by alice on `side`, to `code`.

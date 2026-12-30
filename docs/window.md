@@ -460,8 +460,28 @@ The second is the answer to such a card, and the card stays up as for `Named`. A
 has no `keepers` in its bytes, `{"New":{"refused":null}}`, and is answered `Named`. A compositor that
 does not read `keepers` draws that card and answers `Named`: a drive of this device's own.
 
-**The daemon offers no keeper yet.** It lists none, and a `NamedFor` makes nothing: the card says it
-failed.
+**This computer is listed while no host keeps the person's first drive**, here or elsewhere: a host
+keeps one drive for now, and it is that one. A Mac lists only `OnlyThisComputer`. A `NamedFor` whose
+keeper can no longer keep it makes nothing, and the card says it failed.
+
+**Choosing this computer makes the drive on the person's host here**, and the press is their yes to
+all it takes. The name is judged first, and one that is refused stays on the card. Then the card is
+taken down and the setup goes on by itself, with what "The cards about a host on this computer" says
+of it shown in its place. It is the person's and not the app's: the app may close meanwhile.
+
+- The host is set up if there is none. Where the person has not said that the network they are on is
+  their home network they are asked, once; a no, or the card closed, is a no for that press, and the
+  next one asks again. Away from the home network the host is down and nothing is admitted.
+- The host is admitted with no code typed and no digits shown. Kotton started it, and holds its key
+  since it was set up. The ceremony is on 127.0.0.1 alone and announced on no network, its code is
+  handed to the host over the channel it was started with, a host that proves another key is handed
+  nothing, and the six digits both ends derived are compared. A host Kotton did not start is never
+  admitted this way.
+- The drive is made there and kept whole on this computer, and the sync helper starts. The person's
+  name for it is sealed beside `personal`, which is what the terminal and the settings of a device
+  call it still.
+
+A setup that stopped part way is finished by the next press: what is done already is not done again.
 
 ## Closing
 
@@ -584,9 +604,12 @@ no pin.
 **An app is handed one directory for each drive it reaches and path it was given there.** Every call is of
 the drive of the directory it is made on, and no call names a drive: what was deleted, a transfer and an
 open outside are of that drive alone, but for a copy or a move to another, which is handed a directory of each. A file the app was opened on comes first, and then the
-drives, `personal` where a storage keeps it and each of this device's own in the order they were made.
+drives, `personal` where a storage keeps it, by the name its person typed for it if any, and each
+of this device's own in the order they were made.
 A directory on the whole of a drive answers `drive`: its name, who keeps it (this device, a storage on a computer of the person's, or
-one a host runs), the keeper's name, and how many places hold all of it. A directory on less answers nothing. When a
+one a host runs), the keeper's name, and how many places hold all of it. A drive
+the host on this computer keeps is kept by a computer of the person's, by this computer's name, and
+what the host and this device hold of it is one place. A directory on less answers nothing. When a
 drive an app reaches is made or removed on this device, or one it holds the whole of is renamed or its
 facts change here, by something the person asked of this device, the app is sent
 `{"kind":"kotton:drives-changed","body":null}`, always those bytes, and asks for its directories again. It is
@@ -623,7 +646,8 @@ grants, where it was. Its first opening is then behind it, whatever was installe
 
 ## The cards about a host on this computer
 
-**Three prompts are about a host on this computer.** The daemon raises none of them yet.
+**Three prompts are about a host on this computer.** The daemon raises them once this computer was
+chosen to keep a new drive.
 
 | Prompt, as it is on the pipe | What it asks or says | Answered |
 | --- | --- | --- |
@@ -633,8 +657,8 @@ grants, where it was. Its first opening is then behind it, whatever was installe
 
 `why` is `NotStarted`, `NotHome`, `CannotTellNetwork`, `NotYourHost`, `DigitsDiffer`, `NotReached` or
 `Failed`; `"Again"` is taken for each but `NotHome` and `NotYourHost`. The prompt for the time a
-host is being set up is `{"Working":{"doing":"SettingUpYourHost"}}`, which takes no answer; the
-daemon does not raise it yet either.
+host is being set up is `{"Working":{"doing":"SettingUpYourHost"}}`, which takes no answer. A press
+that ends once the person has locked says nothing and asks nothing.
 
 ## Built today
 
@@ -756,6 +780,11 @@ daemon does not raise it yet either.
 - A drive is made and renamed on a card an app asks for, through a real daemon and the real runner, with
   a test playing the compositor. The two cards are not drawn yet: `kotton-compositor` has to follow
   `DriveCardRaise`, `DriveCardNow` and `DriveCardWithdraw`. No card is there for a drive a host keeps.
+- A drive is made on the host on this computer from the New drive card, through a real daemon, the
+  real runner and the host's real program, with a test playing the compositor: a network said to be
+  home and one said not to be, a host under another key, a setup that stopped part way, and a sync
+  helper that runs after. That digits that differ end the ceremony is held with its two ends in one
+  process. None of it has been run on Windows or with the real compositor.
 - A window that attaches where a host is kept is told that closing asks, one where none is kept is
   told nothing, and one that cannot read the request still closes Kotton, with a test playing the
   compositor. The question is not drawn yet: `kotton-compositor` has to follow `ClosingAsks`.
