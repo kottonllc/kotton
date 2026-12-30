@@ -305,6 +305,150 @@ async fn a_recovered_device_sees_its_vault_as_a_drive_and_introduces_the_next_de
     assert!(admitted(&capacity_as(&b, &drive).await), "the recovered device did not introduce B to its drive");
 }
 
+/// The `did:key` of `device`'s device key for the person: what names it to their other devices.
+fn did_of(device: &RunningDevice) -> String {
+    device.daemon.runtime().device_did_of(USER).expect("the person's device key reads")
+}
+
+/// The person's devices `device list` shows on `client`'s device, the vault aside, by DID, each
+/// with its name.
+async fn devices_listed(client: &mut kotton::KottonClient) -> std::collections::BTreeMap<String, String> {
+    let rows = client.list_nodes(USER).await.expect("device list").rows;
+    let devices = rows.into_iter().filter(|n| n.posture.as_deref() != Some(Posture::BlindStorage.as_str()));
+    devices.map(|n| (n.device_did.to_string(), n.id)).collect()
+}
+
+/// The devices of the person's in `device`'s membership set, the vault aside, by DID, one item
+/// for each entry.
+async fn devices_in_the_set_on(device: &RunningDevice) -> Vec<String> {
+    use kotton_peer::membership::Membership as _;
+    let members = device.daemon.users().get(USER).expect("the person's store").list_members().await.expect("the set");
+    let devices = members.into_iter().filter(|m| m.is_own_device() && m.posture == Some(Posture::Full));
+    let mut dids: Vec<String> = devices.map(|m| m.did).collect();
+    dids.sort();
+    dids
+}
+
+/// **A recovered computer lists the device the identity was made on.** A person with one device
+/// and a drive recovers on a second computer with the words and the drive's line. After its sync
+/// `device list` there names the first device, by the name it gives itself, and not the computer
+/// it runs on; and `device revoke` takes the first device's name.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_recovered_computer_lists_a_persons_only_other_device_and_revokes_it() {
+    init_crypto();
+    let vault = spawn_vault("vault").await;
+    let (a, phrase, drive) = a_person_who_can_recover(&vault).await;
+    let named = connect_when_ready(&a.ipc, "client A").await.device_name(None).await.expect("A's name");
+
+    let (c, mut client_c) = recover_from(&phrase, USER, &drive).await;
+    synced(&mut client_c, "C").await;
+    assert_eq!(devices_listed(&mut client_c).await, [(did_of(&a), named.clone())].into());
+    let mut both = vec![did_of(&a), did_of(&c)];
+    both.sort();
+    assert_eq!(devices_in_the_set_on(&c).await, both, "the set names each device once");
+
+    client_c.revoke_node(USER, &named).await.expect("revoke the first device by its name");
+    assert!(devices_listed(&mut client_c).await.is_empty(), "the first device is still listed");
+    synced(&mut client_c, "C").await;
+    assert!(devices_listed(&mut client_c).await.is_empty(), "a sync listed the first device again");
+}
+
+/// **It lists both of two, whichever of them has synced since the second joined.** One of the two
+/// wrote what the drive holds of the other, or the other wrote it itself.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_recovered_computer_lists_both_of_a_persons_other_devices() {
+    init_crypto();
+    for first_syncs in [true, false] {
+        let vault = spawn_vault("vault").await;
+        let (a, phrase, drive) = a_person_who_can_recover(&vault).await;
+        let mut client_a = connect_when_ready(&a.ipc, "client A").await;
+        client_a.unlock_with_pin(USER, crate::common::TEST_PASSPHRASE).await.expect("unlock A");
+        let b = spawn_device("device B").await;
+        let client_b = connect_when_ready(&b.ipc, "client B").await;
+        let (mut client_a, mut client_b, _node_b) =
+            enroll_streamed_as(client_a, client_b, USER, "device-a", "device-b", Posture::Full).await;
+        if first_syncs {
+            synced(&mut client_a, "A").await;
+        } else {
+            synced(&mut client_b, "B").await;
+        }
+
+        let (_c, mut client_c) = recover_from(&phrase, USER, &drive).await;
+        synced(&mut client_c, "C").await;
+        let listed: Vec<String> = devices_listed(&mut client_c).await.into_keys().collect();
+        let mut both = vec![did_of(&a), did_of(&b)];
+        both.sort();
+        assert_eq!(listed, both, "the first device synced: {first_syncs}");
+    }
+}
+
+/// **A device is in the set once and never among its own others.** Two devices each wrote the
+/// second's entry, under the name it announced; once both have synced, each lists the other and
+/// not itself, and the set holds one entry for each.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_device_never_lists_itself_and_is_in_the_set_once() {
+    use kotton_peer::membership::Membership as _;
+    init_crypto();
+    let vault = spawn_vault("vault").await;
+    let (a, mut client_a, b, mut client_b, _drive) = two_devices_and_a_drive(&vault).await;
+    let mut both = vec![did_of(&a), did_of(&b)];
+    both.sort();
+    assert_eq!(devices_in_the_set_on(&a).await, both, "A wrote its own entry and B's");
+    assert_eq!(devices_in_the_set_on(&b).await, both, "B wrote its own entry and A's");
+    for _ in 0..2 {
+        synced(&mut client_a, "A").await;
+        synced(&mut client_b, "B").await;
+    }
+    for (device, client, other) in [(&a, &mut client_a, &b), (&b, &mut client_b, &a)] {
+        assert_eq!(devices_in_the_set_on(device).await, both);
+        let store = device.daemon.users().get(USER).expect("the person's store");
+        let second = store.read_member(&did_of(&b)).await.expect("the set").expect("B's entry");
+        assert_eq!(second.label.as_deref(), Some("device-b"));
+        assert_eq!(devices_listed(client).await.into_keys().collect::<Vec<_>>(), [did_of(other)]);
+    }
+}
+
+/// **An unlock writes the device's entry where the set holds none**, as on a device whose
+/// identity was made before devices wrote their own, and leaves the one it finds.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_unlock_writes_the_devices_own_entry_where_it_is_missing() {
+    use kotton_peer::membership::Membership as _;
+    init_crypto();
+    let a = spawn_device("device A").await;
+    let mut client = connect_when_ready(&a.ipc, "client A").await;
+    client.create_user(USER, crate::common::TEST_PASSPHRASE).await.expect("create_user on A");
+    let store = a.daemon.users().get(USER).expect("the person's store");
+    let mut found = store.list_found().await.expect("the set");
+    assert_eq!(found.len(), 1, "{found:?}");
+    let made = found.remove(0);
+    assert_eq!(made.member.did, did_of(&a));
+
+    client.unlock_with_pin(USER, crate::common::TEST_PASSPHRASE).await.expect("unlock");
+    assert_eq!(store.list_members().await.expect("the set"), std::slice::from_ref(&made.member), "an entry that was there changed");
+
+    store.remove_found(&made).await.expect("remove the entry");
+    client.unlock_with_pin(USER, crate::common::TEST_PASSPHRASE).await.expect("unlock");
+    assert_eq!(devices_in_the_set_on(&a).await, [did_of(&a)]);
+    assert!(devices_listed(&mut client).await.is_empty());
+}
+
+/// **A recovery on a device that holds the person leaves it named once.** The recovery gives the
+/// device another key; it is in the set under that one alone, and does not list itself.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_device_recovered_in_place_is_in_the_set_once() {
+    init_crypto();
+    let vault = spawn_vault("vault").await;
+    let (a, phrase, drive) = a_person_who_can_recover(&vault).await;
+    let before = did_of(&a);
+    assert_eq!(devices_in_the_set_on(&a).await, std::slice::from_ref(&before));
+    let mut client = connect_when_ready(&a.ipc, "client A").await;
+    client.recover(USER, &phrase, crate::common::TEST_PASSPHRASE, &drive.line()).await.expect("recover on A");
+    client.unlock_with_pin(USER, crate::common::TEST_PASSPHRASE).await.expect("unlock A");
+    assert_ne!(did_of(&a), before, "the recovery gave the device another key");
+    assert_eq!(devices_in_the_set_on(&a).await, [did_of(&a)]);
+    assert!(devices_listed(&mut client).await.is_empty());
+}
+
 /// **Enrolment and recovery record the same drive.** The record the device
 /// that enrolled the vault keeps, and the record the device that recovered
 /// from it keeps, are one: the vault's key, the person's tenancy, reached

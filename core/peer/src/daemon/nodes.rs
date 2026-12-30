@@ -1100,9 +1100,13 @@ pub async fn record_own_device_member(
 /// would wrongly drop legitimately-paired keys (the "revoke-wins /
 /// completeness" hazard).
 ///
-/// The one thing it does remove is a `paired_nodes` row for a member who is not an
-/// own device — a repair, not a revocation, and safe against an incomplete set
-/// because it acts only on members the store actually returned. Best-effort: reading the CEK-encrypted
+/// **It passes over the device it runs on** ([`crate::membership::MemberStore::this_device`]):
+/// the set names every device of the person's, and rows and the allowlist are of the others.
+///
+/// What it does remove is a `paired_nodes` row for a member who is not an own device, and
+/// one for the device it runs on — a repair, not a revocation, and safe against an incomplete
+/// set because it acts only on members the store actually returned, or on this device's own
+/// key. Best-effort: reading the CEK-encrypted
 /// set needs the user's operational CEK, so a locked/CEK-less user is a no-op and
 /// the `paired_nodes`-seeded allowlist still stands. Returns the count of keys
 /// newly added to the live allowlist.
@@ -1129,6 +1133,19 @@ pub async fn project_membership_into_allowlist(
     // the name it wrote it under, and no row of the person's own that happens
     // to hold the same bytes.
     let existing_dids: HashSet<String> = existing.iter().map(|n| n.device_did.to_string()).collect();
+    let this_device = member_store.this_device();
+    let is_this_device = |key: &[u8; 32]| {
+        this_device.is_some()
+            && kotton_crypto::DidKeyMethod::from_public_key_bytes(key).ok().map(|did| did.to_string()) == this_device
+    };
+    // A row an earlier build wrote for this device goes, and its key with it.
+    for row in existing.iter().filter(|n| is_this_device(&n.public_key)) {
+        match network_db::delete_paired_node(db, user_id, &row.device_did.to_string()).await {
+            Ok(_) if !still_paired(db, &row.public_key).await.unwrap_or(true) => unadmit(paired_keys, &row.public_key),
+            Ok(_) => {}
+            Err(e) => tracing::warn!(user_id, error = %e, "could not remove this device's own row"),
+        }
+    }
     let now = chrono::Utc::now().timestamp();
     let mut added = 0usize;
     // Every member, not only the ones the allowlist admits.
@@ -1138,7 +1155,7 @@ pub async fn project_membership_into_allowlist(
     // the peer handshake — so filtering the loop by it would keep contacts out of
     // the repair below. The filter belongs on the allowlist insert, which is the
     // one thing it is about.
-    for m in members {
+    for m in members.into_iter().filter(|m| !is_this_device(&m.public_key)) {
         // A member is recorded here as a key or not at all: for bytes the Ed25519
         // rule refuses, nothing is written below — no allowlist entry, no
         // `paired_nodes` row, no drive.

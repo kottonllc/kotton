@@ -83,6 +83,11 @@ pub(super) async fn stands(ctx: &Arc<AgentContext>, user_id: &str) -> bool {
             return false;
         }
     }
+    // Every way a person comes to stand here (a create, a recovery, a join, an unlock) ends
+    // with this device named in their set.
+    if let Some(store) = ctx.users.get(user_id) {
+        kotton_device::users::own_entry::write_where_missing(runtime, &store, &ctx.device_db, user_id, None).await;
+    }
     #[cfg(test)]
     ctx.gates.at(super::custody_window::holds::STAND_SEEDING, user_id).await;
     seed(ctx, user_id).await;

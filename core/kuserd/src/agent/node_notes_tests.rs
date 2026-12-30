@@ -77,6 +77,14 @@ async fn a_member_with_no_row_is_noted_and_revoked_at_the_machine_only() {
     let ctx = daemon.agent_context();
     sessions::insert(&ctx.sessions, ALICE_SESSION.to_string(), "alice".to_string());
     let set = daemon.users().get("alice").expect("alice is loaded");
+    // The entry alice's device wrote of itself is in the set throughout; what is read is the rest.
+    let own = set.list_members().await.unwrap();
+    assert_eq!(own.len(), 1, "{own:?}");
+    let beside_its_own = || async {
+        let (own_left, rest): (Vec<_>, Vec<_>) = set.list_members().await.unwrap().into_iter().partition(|m| own.contains(m));
+        assert_eq!(own_left, own, "the device's own entry went");
+        rest
+    };
 
     let ask = |principal: Principal, request: UserRequest| {
         let ctx = &ctx;
@@ -118,7 +126,7 @@ async fn a_member_with_no_row_is_noted_and_revoked_at_the_machine_only() {
                 matches!(&said, UserResponse::Error { message } if message.contains("not found")),
                 "{name}: {principal:?} was answered {said:?}"
             );
-            assert_eq!(set.list_members().await.unwrap(), vec![member.clone()], "{name}: a remote asker removed it");
+            assert_eq!(beside_its_own().await, vec![member.clone()], "{name}: a remote asker removed it");
         }
 
         let said = ask(
@@ -127,7 +135,7 @@ async fn a_member_with_no_row_is_noted_and_revoked_at_the_machine_only() {
         )
         .await;
         assert!(matches!(said, UserResponse::NodeRevoked), "{name}: {said:?}");
-        assert!(set.list_members().await.unwrap().is_empty(), "{name}: the member is still in the set");
+        assert!(beside_its_own().await.is_empty(), "{name}: the member is still in the set");
         let after = notes_of(ask(Principal::LocalOperator, UserRequest::NodeList { user_id: "alice".into() }).await);
         assert!(after.is_empty(), "{name}: {after:?}");
     }

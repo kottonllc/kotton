@@ -77,6 +77,13 @@ pub trait MemberStore: Send + Sync {
         let dir = path.rsplit_once('/').map_or("", |(dir, _)| dir);
         Ok(self.member_list(&format!("{dir}/")).await?.iter().any(|k| k == path))
     }
+
+    /// The `did:key` of the device this store is on, which the person's set may name as it
+    /// names their other devices, and which is never one of the others here. `None` from a
+    /// store that is on no device of theirs, or whose device key does not read now.
+    fn this_device(&self) -> Option<String> {
+        None
+    }
 }
 
 /// The membership verbs and the views projected from them.
@@ -366,6 +373,11 @@ impl MemberStore for kotton_store::runtime::user::UserStore {
     async fn member_exists(&self, path: &str) -> Result<bool> {
         self.daemon_object_exists(path).await
     }
+
+    /// The device whose key the store's history is written under.
+    fn this_device(&self) -> Option<String> {
+        self.history_writer().map(str::to_owned)
+    }
 }
 
 #[cfg(test)]
@@ -423,6 +435,64 @@ mod tests {
             &kotton_store::LocalShelves(kotton_fs::OsFilesystem),
         )
         .unwrap()
+    }
+
+    /// `store`, on a device whose history is written as `writer`, that reaches the drive at `at`.
+    fn on_a_drive(temp: &TempDir, writer: &str, at: &TempDir) -> UserStore {
+        use kotton_wire::remote::KeyFormat;
+        let store = UserStore::create(
+            "alice",
+            "did:key:zAlice",
+            temp.path().to_path_buf(),
+            UserKeys::new(Some(derive_cek(&[7u8; 32]))).with_log(writer, &[7u8; 32]),
+            &kotton_store::LocalShelves(kotton_fs::OsFilesystem),
+        )
+        .unwrap();
+        let path = at.path().to_path_buf();
+        let drive = kotton_store::stack::build_local_store(path.clone(), kotton_fs::OsFilesystem, None, None, None, KeyFormat::Blinded);
+        let config = kotton_wire::remote::RemoteConfig {
+            backend: kotton_wire::remote::RemoteBackend::Local { path },
+            cache_dir: None,
+            key_format: KeyFormat::Blinded,
+        };
+        store.add_remote("drive".into(), drive, config).unwrap();
+        store
+    }
+
+    /// Two passes of each device with the drive, in turn.
+    async fn both_pass(a: &UserStore, b: &UserStore) {
+        for store in [a, b, a, b] {
+            store.get_remote("local").unwrap().pack_loose().await.unwrap();
+            store.sync_mount("local", "drive", None, kotton_store::runtime::user::sync::Outbound::PacksOnly).await.unwrap();
+        }
+    }
+
+    /// **An entry a device and a sibling both wrote is one entry**, the same on both whichever
+    /// wrote it first, and removing it removes it on both.
+    #[tokio::test]
+    async fn an_entry_written_by_the_device_and_a_sibling_is_one_entry() {
+        for device_first in [true, false] {
+            let (dir_a, dir_b, at) = (TempDir::new().unwrap(), TempDir::new().unwrap(), TempDir::new().unwrap());
+            let (a, b) = (on_a_drive(&dir_a, "did:key:zA", &at), on_a_drive(&dir_b, "did:key:zB", &at));
+            let by_b = Member { added_at: "2026-06-27T00:00:00Z".into(), ..own(8, Posture::Full) };
+            let by_a = own(8, Posture::Full);
+            let writes = if device_first { [(&b, &by_b), (&a, &by_a)] } else { [(&a, &by_a), (&b, &by_b)] };
+            for (store, entry) in writes {
+                store.write_member(entry).await.unwrap();
+                store.get_remote("local").unwrap().pack_loose().await.unwrap();
+            }
+            both_pass(&a, &b).await;
+            let on_a = a.list_members().await.unwrap();
+            assert_eq!(on_a, b.list_members().await.unwrap(), "device first: {device_first}");
+            assert!(on_a == [by_a.clone()] || on_a == [by_b.clone()], "device first: {device_first}: {on_a:?}");
+
+            remove(&a, &by_a.did).await;
+            assert!(a.list_members().await.unwrap().is_empty(), "device first: {device_first}: still on A");
+            both_pass(&a, &b).await;
+            for (store, on) in [(&a, "A"), (&b, "B")] {
+                assert!(store.list_members().await.unwrap().is_empty(), "device first: {device_first}: back on {on}");
+            }
+        }
     }
 
     /// A person's own note round-trips, is absent before the first, and is
