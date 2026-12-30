@@ -149,14 +149,6 @@ async fn a_revoke_from_elsewhere_does_not_reach_a_member_with_no_row() {
         .map(|n| n.device_did.to_string())
         .collect();
     let set = daemon.users().get("alice").expect("alice is loaded");
-    // The entry alice's device wrote of itself is in the set throughout; what is read is the rest.
-    let own = set.list_members().await.unwrap();
-    assert_eq!(own.len(), 1, "{own:?}");
-    let beside_its_own = || async {
-        let (own_left, rest): (Vec<_>, Vec<_>) = set.list_members().await.unwrap().into_iter().partition(|m| own.contains(m));
-        assert_eq!(own_left, own, "the device's own entry went");
-        rest
-    };
 
     for (name, bytes) in kotton_crypto::ed25519::refused_keys() {
         let did = kotton_crypto::DidKeyMethod::spelled_over(&bytes).to_string();
@@ -175,7 +167,7 @@ async fn a_revoke_from_elsewhere_does_not_reach_a_member_with_no_row() {
 
         let refused = revoke(&ctx, &did).await.expect_err("a member with no row was revoked");
         assert!(refused.contains("not found"), "{name}: {refused}");
-        assert_eq!(beside_its_own().await, vec![member.clone()], "{name}: the member was removed");
+        assert_eq!(set.list_members().await.unwrap(), vec![member.clone()], "{name}: the member was removed");
         let listed: Vec<String> = host.list_devices("alice").await.unwrap().into_iter().map(|d| d.did).collect();
         assert_eq!(listed, rows, "{name}: the occupant's roster is not the rows");
 
