@@ -284,7 +284,8 @@ mod tests {
     use super::*;
 
     /// **The descriptor names this account and no other**, read from the descriptor
-    /// itself: its owner is the account, and its list is protected and has one entry.
+    /// itself: its owner is the account, it is a valid descriptor, and no child inherits its
+    /// handle.
     #[test]
     #[allow(unsafe_code)]
     fn the_descriptor_names_this_account_and_no_other() {

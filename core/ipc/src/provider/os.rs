@@ -619,12 +619,16 @@ impl OsConnection {
         let IpcEndpoint::NamedPipe(name) = endpoint;
         let pipe_path = kotton_common::paths::pipe_path(name);
 
+        /// Win32's SECURITY_IDENTIFICATION: a door this client goes on to refuse may identify
+        /// it and no more.
+        const IDENTIFY_ONLY: u32 = 0x0001_0000;
+
         // Retry with exponential backoff when pipe is busy
         let mut retry_delay_ms = 10;
         let max_retries = 5;
 
         for attempt in 0..=max_retries {
-            match ClientOptions::new().open(&pipe_path) {
+            match ClientOptions::new().security_qos_flags(IDENTIFY_ONLY).open(&pipe_path) {
                 Ok(stream) => {
                     return Ok(Self {
                         stream: WindowsPipe::Client(stream),

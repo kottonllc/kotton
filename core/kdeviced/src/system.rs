@@ -4,8 +4,8 @@
 //! Listens on the `kdeviced` IPC socket and manages per-user `kuserd`
 //! child processes.  All device-level operations except `Ping`, `Challenge`,
 //! and `Authenticate` require the caller to first prove DID ownership via the
-//! challenge-response protocol defined in [`kotton_wire::sys_ipc`], and on Unix
-//! only a connection from kdeviced's own uid is answered at all.
+//! challenge-response protocol defined in [`kotton_wire::sys_ipc`], and only a
+//! connection from kdeviced's own user is answered at all.
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
