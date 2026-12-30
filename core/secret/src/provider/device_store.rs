@@ -920,84 +920,18 @@ pub(crate) mod owner_only {
     use std::fs::File;
     use std::io;
     use std::os::windows::ffi::OsStrExt as _;
-    use std::os::windows::io::{AsRawHandle as _, FromRawHandle as _};
+    use std::os::windows::io::FromRawHandle as _;
     use std::path::Path;
-    use std::ptr::{null, null_mut};
+    use std::ptr::null_mut;
 
+    use kotton_common::own_account::{owned_by_this_account, Kind, OwnerOnly};
     use windows_sys::Win32::Foundation::{
-        CloseHandle, LocalFree, ERROR_FILE_EXISTS, ERROR_SUCCESS, GENERIC_READ, GENERIC_WRITE, HANDLE, HLOCAL,
-        INVALID_HANDLE_VALUE,
-    };
-    use windows_sys::Win32::Security::Authorization::{
-        GetSecurityInfo, SetEntriesInAclW, EXPLICIT_ACCESS_W, NO_MULTIPLE_TRUSTEE, SET_ACCESS, SE_FILE_OBJECT,
-        TRUSTEE_IS_SID, TRUSTEE_IS_USER, TRUSTEE_W,
-    };
-    use windows_sys::Win32::Security::{
-        EqualSid, GetTokenInformation, InitializeSecurityDescriptor, SetSecurityDescriptorControl,
-        SetSecurityDescriptorDacl, SetSecurityDescriptorOwner, TokenUser, ACL, NO_INHERITANCE,
-        OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES, SECURITY_DESCRIPTOR,
-        SE_DACL_PROTECTED, TOKEN_QUERY, TOKEN_USER,
+        ERROR_FILE_EXISTS, GENERIC_READ, GENERIC_WRITE, INVALID_HANDLE_VALUE,
     };
     use windows_sys::Win32::Storage::FileSystem::{
-        CreateFileW, CREATE_NEW, FILE_ALL_ACCESS, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_DELETE, FILE_SHARE_MODE,
-        FILE_SHARE_READ, FILE_SHARE_WRITE,
+        CreateFileW, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_DELETE, FILE_SHARE_MODE, FILE_SHARE_READ,
+        FILE_SHARE_WRITE,
     };
-    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
-
-    /// The revision `InitializeSecurityDescriptor` takes: its one value.
-    const SECURITY_DESCRIPTOR_REVISION: u32 = 1;
-
-    /// Memory the security calls allocate, freed with `LocalFree`.
-    struct Local(*mut core::ffi::c_void);
-
-    impl Drop for Local {
-        #[allow(unsafe_code)]
-        fn drop(&mut self) {
-            if !self.0.is_null() {
-                // SAFETY: allocated by the call that returned it, freed once.
-                unsafe { LocalFree(self.0 as HLOCAL) };
-            }
-        }
-    }
-
-    struct Token(HANDLE);
-
-    impl Drop for Token {
-        #[allow(unsafe_code)]
-        fn drop(&mut self) {
-            // SAFETY: a handle `OpenProcessToken` returned, closed once.
-            unsafe { CloseHandle(self.0) };
-        }
-    }
-
-    /// The account this process runs as, as its token's user: a buffer that
-    /// holds a `TOKEN_USER` and the SID it points into.
-    #[allow(unsafe_code)]
-    pub(crate) fn this_account() -> io::Result<Vec<u64>> {
-        let mut token: HANDLE = null_mut();
-        // SAFETY: the pseudo-handle of this process; `token` is an out-pointer.
-        if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
-            return Err(io::Error::last_os_error());
-        }
-        let token = Token(token);
-        let mut length = 0u32;
-        // SAFETY: asks the length only; the call is expected to fail with it set.
-        unsafe { GetTokenInformation(token.0, TokenUser, null_mut(), 0, &mut length) };
-        // Of u64, so the `TOKEN_USER` at its front is aligned.
-        let mut buffer = vec![0u64; (length as usize).div_ceil(8).max(1)];
-        // SAFETY: `buffer` holds at least `length` bytes.
-        if unsafe { GetTokenInformation(token.0, TokenUser, buffer.as_mut_ptr().cast(), length, &mut length) } == 0 {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(buffer)
-    }
-
-    /// The SID in a buffer [`this_account`] filled.
-    #[allow(unsafe_code)]
-    fn sid_of(account: &[u64]) -> PSID {
-        // SAFETY: `this_account` filled the buffer with a `TOKEN_USER` at its front.
-        unsafe { &*(account.as_ptr() as *const TOKEN_USER) }.User.Sid
-    }
 
     /// Make a file at `path` with this account as its owner and an access
     /// list of this account alone, protected, given in the call that makes it,
@@ -1005,52 +939,11 @@ pub(crate) mod owner_only {
     /// any file is at `path`.
     #[allow(unsafe_code)]
     fn made(path: &Path, share: FILE_SHARE_MODE) -> io::Result<File> {
-        let account = this_account()?;
-        let me = sid_of(&account);
-        let entry = EXPLICIT_ACCESS_W {
-            grfAccessPermissions: FILE_ALL_ACCESS,
-            grfAccessMode: SET_ACCESS,
-            grfInheritance: NO_INHERITANCE,
-            Trustee: TRUSTEE_W {
-                pMultipleTrustee: null_mut(),
-                MultipleTrusteeOperation: NO_MULTIPLE_TRUSTEE,
-                TrusteeForm: TRUSTEE_IS_SID,
-                TrusteeType: TRUSTEE_IS_USER,
-                ptstrName: me.cast(),
-            },
-        };
-        let mut acl: *mut ACL = null_mut();
-        // SAFETY: one entry, read from `entry`; no list to add to; `acl` is an
-        // out-pointer freed when `_acl` drops.
-        let rc = unsafe { SetEntriesInAclW(1, &entry, null(), &mut acl) };
-        if rc != ERROR_SUCCESS {
-            return Err(io::Error::from_raw_os_error(rc as i32));
-        }
-        let _acl = Local(acl.cast());
-        // SAFETY: a plain struct of integers and pointers, all zero before
-        // `InitializeSecurityDescriptor` sets it.
-        let mut descriptor: SECURITY_DESCRIPTOR = unsafe { core::mem::zeroed() };
-        let sd: PSECURITY_DESCRIPTOR = (&mut descriptor as *mut SECURITY_DESCRIPTOR).cast();
-        // SAFETY: `sd` is the descriptor above, which outlives each call; the
-        // owner and the list it points to (`account`, `acl`) outlive the
-        // `CreateFileW` below.
-        let ok = unsafe {
-            InitializeSecurityDescriptor(sd, SECURITY_DESCRIPTOR_REVISION) != 0
-                && SetSecurityDescriptorOwner(sd, me, 0) != 0
-                && SetSecurityDescriptorDacl(sd, 1, acl, 0) != 0
-                && SetSecurityDescriptorControl(sd, SE_DACL_PROTECTED, SE_DACL_PROTECTED) != 0
-        };
-        if !ok {
-            return Err(io::Error::last_os_error());
-        }
-        let attributes = SECURITY_ATTRIBUTES {
-            nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
-            lpSecurityDescriptor: sd,
-            bInheritHandle: 0,
-        };
+        let owner_only = OwnerOnly::new()?;
+        let attributes = owner_only.attributes();
         let name: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
-        // SAFETY: `name` ends in NUL; `attributes` and what it points to are
-        // live for the call; no template.
+        // SAFETY: `name` ends in NUL; `attributes` and what it points to, in
+        // `owner_only`, are live for the call; no template.
         let handle = unsafe {
             CreateFileW(
                 name.as_ptr(),
@@ -1085,7 +978,7 @@ pub(crate) mod owner_only {
             other => return other,
         }
         let lock = std::fs::OpenOptions::new().read(true).write(true).open(path)?;
-        if !owned_by_this_account(&lock)? {
+        if !owned_by_this_account(&lock, Kind::File)? {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 "it is not owned by the account Kotton runs as, so it was not used; the lock holds nothing, and \
@@ -1093,122 +986,6 @@ pub(crate) mod owner_only {
             ));
         }
         Ok(lock)
-    }
-
-    /// Whether the account this process runs as owns the open `file`.
-    #[allow(unsafe_code)]
-    fn owned_by_this_account(file: &File) -> io::Result<bool> {
-        let account = this_account()?;
-        let mut owner: PSID = null_mut();
-        let mut descriptor: PSECURITY_DESCRIPTOR = null_mut();
-        // SAFETY: a live handle opened for reading, which reads its owner; the
-        // out-pointers are live; the descriptor is freed when `_descriptor`
-        // drops, and `owner` points into it.
-        let rc = unsafe {
-            GetSecurityInfo(
-                file.as_raw_handle() as HANDLE,
-                SE_FILE_OBJECT,
-                OWNER_SECURITY_INFORMATION,
-                &mut owner,
-                null_mut(),
-                null_mut(),
-                null_mut(),
-                &mut descriptor,
-            )
-        };
-        if rc != ERROR_SUCCESS {
-            return Err(io::Error::from_raw_os_error(rc as i32));
-        }
-        let _descriptor = Local(descriptor);
-        // SAFETY: two SIDs, each live.
-        Ok(unsafe { EqualSid(owner, sid_of(&account)) } != 0)
-    }
-
-    /// What a file's access list is, read back for this crate's tests.
-    #[cfg(test)]
-    pub(crate) struct ReadBack {
-        /// Whether the list takes nothing the directory passes down.
-        pub protected: bool,
-        /// How many entries it has.
-        pub entries: u32,
-        /// Whether its first entry is for the account this process runs as.
-        pub first_is_this_account: bool,
-        /// Whether its owner is the account this process runs as.
-        pub owner_is_this_account: bool,
-    }
-
-    /// `path`'s access list, read back.
-    #[cfg(test)]
-    #[allow(unsafe_code)]
-    pub(crate) fn read_back(path: &Path) -> io::Result<ReadBack> {
-        use windows_sys::Win32::Security::Authorization::GetNamedSecurityInfoW;
-        use windows_sys::Win32::Security::{
-            AclSizeInformation, GetAce, GetAclInformation, GetSecurityDescriptorControl, ACCESS_ALLOWED_ACE,
-            ACL_SIZE_INFORMATION, DACL_SECURITY_INFORMATION,
-        };
-        let account = this_account()?;
-        let me = sid_of(&account);
-        let name: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
-        let mut owner: PSID = null_mut();
-        let mut dacl: *mut ACL = null_mut();
-        let mut descriptor: PSECURITY_DESCRIPTOR = null_mut();
-        // SAFETY: `name` ends in NUL; the out-pointers are live; the descriptor
-        // is freed when `_descriptor` drops.
-        let rc = unsafe {
-            GetNamedSecurityInfoW(
-                name.as_ptr(),
-                SE_FILE_OBJECT,
-                DACL_SECURITY_INFORMATION | OWNER_SECURITY_INFORMATION,
-                &mut owner,
-                null_mut(),
-                &mut dacl,
-                null_mut(),
-                &mut descriptor,
-            )
-        };
-        if rc != ERROR_SUCCESS {
-            return Err(io::Error::from_raw_os_error(rc as i32));
-        }
-        let _descriptor = Local(descriptor);
-        let (mut control, mut revision) = (0u16, 0u32);
-        // SAFETY: the descriptor just read.
-        if unsafe { GetSecurityDescriptorControl(descriptor, &mut control, &mut revision) } == 0 {
-            return Err(io::Error::last_os_error());
-        }
-        let mut size = ACL_SIZE_INFORMATION { AceCount: 0, AclBytesInUse: 0, AclBytesFree: 0 };
-        // SAFETY: `dacl` points into the descriptor; `size` is the class's struct.
-        let ok = unsafe {
-            GetAclInformation(
-                dacl,
-                (&mut size as *mut ACL_SIZE_INFORMATION).cast(),
-                std::mem::size_of::<ACL_SIZE_INFORMATION>() as u32,
-                AclSizeInformation,
-            )
-        };
-        if ok == 0 {
-            return Err(io::Error::last_os_error());
-        }
-        let mut first_is_this_account = false;
-        if size.AceCount > 0 {
-            let mut ace: *mut core::ffi::c_void = null_mut();
-            // SAFETY: entry 0 of a list that has one.
-            if unsafe { GetAce(dacl, 0, &mut ace) } == 0 {
-                return Err(io::Error::last_os_error());
-            }
-            // SAFETY: the entries `SetEntriesInAclW` makes for `SET_ACCESS` are
-            // allow entries, whose SID starts at `SidStart`.
-            let sid = unsafe { std::ptr::addr_of!((*(ace as *const ACCESS_ALLOWED_ACE)).SidStart) };
-            // SAFETY: two SIDs.
-            first_is_this_account = unsafe { EqualSid(sid as PSID, me) } != 0;
-        }
-        // SAFETY: two SIDs; `owner` points into the descriptor still held.
-        let owner_is_this_account = unsafe { EqualSid(owner, me) } != 0;
-        Ok(ReadBack {
-            protected: control & SE_DACL_PROTECTED != 0,
-            entries: size.AceCount,
-            first_is_this_account,
-            owner_is_this_account,
-        })
     }
 }
 
@@ -2214,16 +1991,14 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn the_store_and_its_lock_are_the_accounts_alone_on_windows() {
+        use kotton_common::own_account::{read_back, Kind, ReadBack};
         let dir = tempfile::tempdir().unwrap();
         let store = store_in(dir.path());
         store.make().unwrap();
         store.set_secret(MACHINE, "m").unwrap();
         for path in [store.path().to_path_buf(), store.lock_path()] {
-            let list = super::owner_only::read_back(&path).unwrap();
-            assert!(list.protected, "{}: the list takes what the directory passes down", path.display());
-            assert_eq!(list.entries, 1, "{}: the list has other entries", path.display());
-            assert!(list.first_is_this_account, "{}: the entry is not this account's", path.display());
-            assert!(list.owner_is_this_account, "{}: the owner is not this account", path.display());
+            let made = read_back(&std::fs::File::open(&path).unwrap(), Kind::File).unwrap();
+            assert_eq!(made, ReadBack::OWNER_ONLY, "{}", path.display());
         }
     }
 

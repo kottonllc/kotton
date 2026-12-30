@@ -3,7 +3,8 @@
 **Layer 0 — Constants**
 
 Compile-time constants and path-construction functions for Kotton. Nothing in
-this crate changes at runtime — no I/O, no state, no external dependencies.
+this crate changes at runtime — no state, and no external dependency but `anyhow` and, on
+Windows, `windows-sys`.
 
 **Modules:**
 
@@ -16,7 +17,8 @@ this crate changes at runtime — no I/O, no state, no external dependencies.
   algorithm identifier tags used throughout the cryptographic layer for domain
   separation. Every call to `HKDF` that uses these labels produces a key in a
   distinct, non-overlapping key space.
-
-**Does not:** contain any implementations, I/O, or runtime behaviour of any kind.
+- `own_account` (Windows) — the security descriptor of a file or pipe that is this
+  account's alone, and whether this account owns an open one. The device's store and
+  each daemon's door use it.
 
 **Depends on:** nothing internal.

@@ -455,7 +455,8 @@ impl SystemDaemon {
 /// peer the kernel names as any other uid, or does not name, is closed as it is
 /// accepted, before a frame is read and with no reply (`kotton_ipc::ChannelAcceptor`,
 /// `kotton_wire::sys_ipc`). The check is [`PeerUsers::OwnUser`], the one every client
-/// holds kdeviced to as well. On Windows the pipe's caller is not checked here.
+/// holds kdeviced to as well. On Windows the pipe is made for that user and
+/// opened to no other (`kotton_ipc::OsListener::bind`).
 const ADMITS: PeerUsers = PeerUsers::OwnUser;
 
 // ── Supervised-child requests ─────────────────────────────────────────────────

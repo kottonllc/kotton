@@ -121,8 +121,9 @@ impl Shown {
 /// shell as root or as that user; on Unix a connection whose peer the kernel names
 /// as any other uid, or does not name, is closed as it is accepted, before a frame is
 /// read and with no reply (`kotton_ipc::ChannelAcceptor`). Within those two, who may
-/// hand a code to the door is the landlord's policy. On Windows the pipe's caller is
-/// not checked here.
+/// hand a code to the door is the landlord's policy. On Windows
+/// the door is a pipe made for the user who runs the vault, and answers that user and no
+/// other: there is no root there, and an administrator is another user.
 pub const ADMITS: PeerUsers = PeerUsers::OwnUserOrRoot;
 
 /// Open the vault's door at `endpoint` as one of its clients, for a
@@ -134,7 +135,8 @@ pub const ADMITS: PeerUsers = PeerUsers::OwnUserOrRoot;
 /// root, goes no further unless the door is served by root, or by the uid that owns
 /// the door's directory once that directory and every ancestor up to `/` hold one
 /// predicate (`OsConnection::connect_holding_root_or_door_owner`). Either writes
-/// nothing to a door it refuses. On Windows the pipe's server is not identified here.
+/// nothing to a door it refuses. On Windows a client goes no
+/// further unless its own user owns the door's pipe, and writes nothing to one it refuses.
 pub async fn connect_to_door(endpoint: &IpcEndpoint) -> io::Result<OsConnection> {
     #[cfg(unix)]
     if kotton_ipc::own_uid() == 0 {
