@@ -2,13 +2,14 @@
 //! What a host is told by what started it, over the channel it was started with.
 //!
 //! The host a person keeps on their own computer is started by Kotton, which holds its input and
-//! its output. The channel has no name on the computer, so there is no caller here to ask about:
-//! holding it is the authority (`kotton_ipc::serve_inherited`). Two things can be said on it, and
+//! its output: on Unix, one end of a connected socket pair is both. The host makes no door: holding
+//! the channel is the authority (`kotton_ipc::serve_inherited`). Two things can be said on it, and
 //! their type has no others ([`HostStarterRequest`]). The frames of a join go out as they come, so
 //! what is read and what is written are not one for one, and this is a loop of its own.
 
 use crate::control::{self, ControlContext};
-use kotton_ipc::{read_frame, write_frame, FrameRead, Refusal};
+use kotton_ipc::{read_frame_within, write_frame, FrameRead, Refusal};
+use kotton_session::service::tokens::SessionMap;
 use kotton_wire::ipc::{HostStarterRequest, UserResponse};
 use std::io;
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -28,7 +29,7 @@ pub(crate) async fn serve(
         let answer = tokio::select! {
             // A join that has said how it ended is over before the next is read.
             biased;
-            frame = frame_of(&mut joining) => frame,
+            frame = frame_of(&mut joining, &ctx.sessions) => frame,
             (input, asked) = &mut asking => {
                 asking.set(next(input));
                 match asked {
@@ -68,17 +69,23 @@ pub(crate) async fn serve(
 /// The next frame of `input`, with `input` to read the one after from. A read that was begun is
 /// never dropped part of the way.
 async fn next<R: AsyncRead + Unpin>(mut input: R) -> (R, FrameRead<HostStarterRequest>) {
-    let asked = read_frame::<HostStarterRequest, _>(&mut input).await;
+    let asked = read_frame_within::<HostStarterRequest, _>(&mut input, HostStarterRequest::MOST).await;
     (input, asked)
 }
 
 /// The next frame of the join under way, which is over once it has said how it ended; never, where
-/// there is none.
-async fn frame_of(joining: &mut Option<mpsc::Receiver<UserResponse>>) -> UserResponse {
+/// there is none. The session a completed join makes is ended here and its token not said: nothing
+/// on this channel takes one.
+async fn frame_of(joining: &mut Option<mpsc::Receiver<UserResponse>>, sessions: &SessionMap) -> UserResponse {
     let Some(frames) = joining else { return std::future::pending().await };
-    let frame = frames.recv().await.unwrap_or_else(|| UserResponse::PairFailed {
+    let mut frame = frames.recv().await.unwrap_or_else(|| UserResponse::PairFailed {
         reason: "the join ended and did not say how".into(),
     });
+    if let UserResponse::PairingComplete { session_token, .. } = &mut frame {
+        if let Some(token) = session_token.take() {
+            sessions.write().unwrap().remove(token.expose());
+        }
+    }
     if matches!(frame, UserResponse::PairingComplete { .. } | UserResponse::PairFailed { .. } | UserResponse::Error { .. }) {
         *joining = None;
     }
@@ -101,6 +108,7 @@ mod tests {
     use super::*;
     use crate::{instance, Vault};
     use kotton_peer::pairing::{encode_connection_code, open_pair_listener, run_enroll_issuer_committed, Ceremony, EnrolledNode};
+    use kotton_ipc::read_frame;
     use kotton_wire::ipc::{SecretText, VaultRequest};
     use std::sync::Arc;
     use std::time::Duration;
@@ -120,6 +128,7 @@ mod tests {
         input: DuplexStream,
         output: DuplexStream,
         serving: JoinHandle<io::Result<()>>,
+        sessions: SessionMap,
     }
 
     impl Started {
@@ -128,8 +137,9 @@ mod tests {
             let secrets = Arc::new(kotton_secret::MemorySecrets::new());
             let host = Vault::new_with_base_and_secrets(state.to_owned(), door, secrets).await.expect("it starts");
             let ((input, its_input), (output, its_output)) = (tokio::io::duplex(1024), tokio::io::duplex(1024));
+            let sessions = Arc::clone(&host.control.sessions);
             let serving = tokio::spawn(Arc::new(host).run_for_its_starter(its_input, its_output));
-            Self { input, output, serving }
+            Self { input, output, serving, sessions }
         }
 
         async fn tell(&mut self, request: &HostStarterRequest) {
@@ -241,6 +251,27 @@ mod tests {
         host.let_go().await;
     }
 
+    /// **A join told over its input leaves no session and says no token.**
+    #[tokio::test]
+    async fn a_join_told_over_its_input_leaves_no_session() {
+        let (_state, _dir, mut host) = a_host().await;
+        let (code, _digits, runs) = a_ceremony().await;
+        host.join(&code).await;
+        let (token, _) = host.shows().await;
+        host.digits(token, true).await;
+        let said = loop {
+            match host.says().await {
+                UserResponse::PairingComplete { session_token, .. } => break session_token,
+                UserResponse::PairFailed { reason } => panic!("{reason}"),
+                _ => {}
+            }
+        };
+        assert_eq!(said, None);
+        assert!(host.sessions.read().unwrap().is_empty(), "a session was left");
+        within("the ceremony ends", runs).await.unwrap().expect("it admits the host");
+        host.let_go().await;
+    }
+
     /// **A verdict told over its input is the ceremony's**: a no ends it, and nothing is joined.
     #[tokio::test]
     async fn a_verdict_over_its_input_reaches_the_ceremony_that_waits() {
@@ -339,13 +370,17 @@ mod tests {
         }
     }
 
-    /// A frame that ends nowhere to be found is the end of the channel, and an error.
+    /// A frame longer than any request is the end of the channel, and an error; so are words that
+    /// are no frame.
     #[tokio::test]
-    async fn words_that_are_no_frame_end_the_host() {
+    async fn a_frame_over_the_most_ends_the_host() {
         use tokio::io::AsyncWriteExt as _;
-        let (_state, _dir, mut host) = a_host().await;
-        host.input.write_all(b"not a frame of this channel").await.unwrap();
-        let ended = within("it ends", host.serving).await.unwrap();
-        assert_eq!(ended.unwrap_err().kind(), io::ErrorKind::InvalidData);
+        let over = u32::try_from(HostStarterRequest::MOST + 1).unwrap().to_le_bytes();
+        for sent in [&over[..], b"not a frame of this channel"] {
+            let (_state, _dir, mut host) = a_host().await;
+            host.input.write_all(sent).await.unwrap();
+            let ended = within("it ends", host.serving).await.unwrap();
+            assert_eq!(ended.unwrap_err().kind(), io::ErrorKind::InvalidData);
+        }
     }
 }

@@ -522,11 +522,17 @@ pub enum HostStarterRequest {
     /// Join, blind, the ceremony this computer is running for `user_id`. `code` names where it
     /// listens, which is on this computer. Answered with the join's frames, one after another, to
     /// the one that ends it: `PairingComplete`, `PairFailed` or `Error`. There is one join at a
-    /// time.
+    /// time. `Error` is also what a refused frame gets, a second `Join` while one runs among them,
+    /// so the starter sends no second until the first has ended.
     Join { user_id: String, code: SecretText },
     /// Whether the six digits matched, for the ceremony whose `PairShowCode` named `token`.
     /// Answered `PairConfirmAck`.
     Digits { token: SecretText, matches: bool },
+}
+
+impl HostStarterRequest {
+    /// The most bytes one is, framed: far more than a name and a code are.
+    pub const MOST: usize = 64 * 1024;
 }
 
 /// Text that carries a secret on a request or an answer that otherwise derives

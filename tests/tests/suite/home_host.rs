@@ -168,6 +168,26 @@ async fn no_door_of_the_host_is_on_this_computer() {
     assert_ne!(doors(std::process::id()), Vec::<String>::new(), "the daemon's own door was not seen");
 }
 
+/// **The host's channel cannot be opened by a path**: its standard input and output are one end of
+/// a socket pair, and the path a process has for each of its descriptors opens neither.
+#[tokio::test]
+#[serial]
+async fn the_hosts_channel_cannot_be_opened_by_path() {
+    let mut env = alice().await;
+    let line = set_up(&mut env).await;
+    let pid = answers(&env, &line).await;
+    for descriptor in [0, 1] {
+        let path = format!("/proc/{pid}/fd/{descriptor}");
+        let is = std::fs::read_link(&path).expect("it has the descriptor");
+        assert!(is.to_string_lossy().starts_with("socket:["), "{path} is {}", is.display());
+        for (reads, writes) in [(true, false), (false, true), (true, true)] {
+            let opened = std::fs::OpenOptions::new().read(reads).write(writes).open(&path);
+            // No such device or address: what the kernel says of a socket.
+            assert_eq!(opened.err().and_then(|e| e.raw_os_error()), Some(6), "{path} read {reads} write {writes}");
+        }
+    }
+}
+
 /// **On another network the host's process is gone and its port is free, and back on the home
 /// network it answers again under the same key**, at that network's address and no other. The
 /// network is handed in, and its address is one that every machine has. Nothing here asks for a

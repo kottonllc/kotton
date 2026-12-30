@@ -81,7 +81,8 @@ Each verb reads `/etc/kotton/vault.env` itself — the file beside the binary `i
 placed — so it looks for the door where the file told the vault to make it. With no vault
 running it says so in one sentence. `KVAULTD_IPC_NAME` in the environment names another
 door, and then the file is not read. A host that Kotton keeps on a person's own computer
-(`kvaultd --until-input-ends`) makes no door, and none of these reaches it.
+(`kvaultd --until-input-ends`) makes no door, and none of these reaches it: Kotton tells it what to
+do on the channel it started it with. On Unix the channel is a connected socket pair.
 
 | Verb | Does |
 | --- | --- |

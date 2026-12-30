@@ -17,7 +17,8 @@
 //! its host listens on this computer alone.
 //!
 //! **It is told what to do on its standard input and nowhere else on this computer**
-//! ([`Running::tell`]): it has no door here, so no other program can ask it anything.
+//! ([`Running::tell`]): it makes no door here. On Unix the channel is a connected socket pair
+//! ([`on_a_channel`]).
 //!
 //! **It ends with its starter.** It serves until its standard input ends, and [`Keeper::stop`] and
 //! the end of this process both end that: so no host outlives the daemon that started it.
@@ -44,7 +45,7 @@ use kotton_wire::ClosingWhy;
 use serde::{Deserialize, Serialize};
 use sqlx::SqlitePool;
 use tokio::io::{AsyncBufReadExt as _, AsyncRead, BufReader};
-use tokio::process::{ChildStdin, Command};
+use tokio::process::{Child, Command};
 use tokio::sync::{broadcast, watch};
 use tokio::task::JoinHandle;
 
@@ -207,23 +208,55 @@ struct Running {
     supervised: JoinHandle<()>,
 }
 
-/// The channel a host was started with: the input of the one that runs, which is closed to end it,
-/// and what each start writes on its output after its line, for whoever listens then.
+/// What a host is told on, as this end of its channel holds it.
+#[cfg(unix)]
+type Tells = tokio::net::unix::OwnedWriteHalf;
+#[cfg(not(unix))]
+type Tells = tokio::process::ChildStdin;
+
+/// Start the host of `command` on a channel of its own, whose one end is its standard input and its
+/// standard output and whose other is returned: what it is told on, and what it answers on. **On
+/// Unix the channel is a connected socket pair**: neither end has a name, and neither can be opened
+/// again by a path. On Windows it is two unnamed pipes.
+#[cfg(unix)]
+fn on_a_channel(mut command: Command) -> std::io::Result<(Child, Tells, impl AsyncRead + Unpin + Send + 'static)> {
+    let (ours, its) = std::os::unix::net::UnixStream::pair()?;
+    ours.set_nonblocking(true)?;
+    let (hears, tells) = tokio::net::UnixStream::from_std(ours)?.into_split();
+    command.stdin(std::os::fd::OwnedFd::from(its.try_clone()?)).stdout(std::os::fd::OwnedFd::from(its));
+    // `command` holds the host's end too, and is dropped here: this end then hears the host go.
+    Ok((kotton_proc::spawn_serialised(&mut command)?, tells, hears))
+}
+
+#[cfg(not(unix))]
+fn on_a_channel(mut command: Command) -> std::io::Result<(Child, Tells, impl AsyncRead + Unpin + Send + 'static)> {
+    command.stdin(Stdio::piped()).stdout(Stdio::piped());
+    let mut child = kotton_proc::spawn_serialised(&mut command)?;
+    let ends = child.stdin.take().zip(child.stdout.take());
+    let (tells, hears) = ends.ok_or_else(|| std::io::Error::other("it was given no channel"))?;
+    Ok((child, tells, hears))
+}
+
+/// The channel to a host under supervision: what the one that runs is told on, which is closed to
+/// end it and is none where none runs, and what each start answers after its line, for whoever
+/// listens then.
 #[derive(Clone)]
 struct Channel {
-    input: Arc<tokio::sync::Mutex<Option<ChildStdin>>>,
+    input: Arc<tokio::sync::Mutex<Option<Tells>>>,
     said: broadcast::Sender<UserResponse>,
 }
 
 impl Running {
     /// Tell the host `request`, and hear what it says from then on. An error where none runs. What
-    /// ends a join is its last frame ([`HostStarterRequest::Join`]); a host that ends says nothing.
-    #[cfg_attr(not(test), expect(dead_code, reason = "the New drive card's *This computer* is its caller, and is not here yet"))]
+    /// ends a join is its last frame ([`HostStarterRequest::Join`]), and a refused request
+    /// gets an `Error` too, so no second join is told until the first has ended. A host that ends
+    /// says nothing.
+    #[cfg_attr(not(all(test, unix, not(target_os = "macos"))), expect(dead_code, reason = "the New drive card's *This computer* is its caller, and is not here yet"))]
     async fn tell(&self, request: &HostStarterRequest) -> std::io::Result<broadcast::Receiver<UserResponse>> {
         let mut input = self.channel.input.lock().await;
         let input = input.as_mut().ok_or(std::io::ErrorKind::NotConnected)?;
         let hears = self.channel.said.subscribe();
-        kotton_ipc::write_frame(input, request).await?;
+        kotton_ipc::write_frame_within(input, request, HostStarterRequest::MOST).await?;
         Ok(hears)
     }
 
@@ -511,8 +544,7 @@ impl Keeper {
             let (kept, dir) = (kept.clone(), kept.dir(&self.0.base));
             move || {
                 let mut command = command(&program, &dir, &kept, listens, environment());
-                command.arg("--until-input-ends").stdin(Stdio::piped());
-                command.stdout(Stdio::piped()).stderr(Stdio::piped());
+                command.arg("--until-input-ends").stderr(Stdio::piped());
                 command
             }
         };
@@ -635,7 +667,10 @@ async fn supervise(
     let mut liveness = liveness::Liveness::default();
     loop {
         let began = Instant::now();
-        let mut started = kotton_proc::spawn_serialised(&mut start());
+        let (mut started, tells, hears) = match on_a_channel(start()) {
+            Ok((child, tells, hears)) => (Ok(child), Some(tells), Some(hears)),
+            Err(e) => (Err(e), None, None),
+        };
         {
             let mut states = states.write().unwrap();
             let last = states.get(&row).and_then(|before| before.failed.clone());
@@ -652,8 +687,8 @@ async fn supervise(
             states.insert(row.clone(), state);
         }
         // Held to the child's end: it serves for as long as this is open.
-        *channel.input.lock().await = started.as_mut().ok().and_then(|child| child.stdin.take());
-        if let Some(output) = started.as_mut().ok().and_then(|child| child.stdout.take()) {
+        *channel.input.lock().await = tells;
+        if let Some(output) = hears {
             tokio::spawn(read_from_the_host(output, row.clone(), says.clone(), channel.said.clone()));
         }
         if let Some(log) = started.as_mut().ok().and_then(|child| child.stderr.take()) {
@@ -675,6 +710,8 @@ async fn supervise(
                         let _ = child.kill().await;
                     }
                 }
+                // One that has ended is told nothing while the next is waited for.
+                channel.input.lock().await.take();
                 ended
             }
             Err(e) => Some(Err(e)),
@@ -954,6 +991,30 @@ mod tests {
         lees.stop().await;
         let ended = Running { row: "host".into(), listens: Listens::OnThisComputer, line: watch::channel(None).1, channel, stop: never, supervised: tokio::spawn(async {}) };
         assert_eq!(ended.tell(&request).await.unwrap_err().kind(), std::io::ErrorKind::NotConnected);
+    }
+
+    /// **A host that ended by itself is told nothing while the next start is waited for.**
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[tokio::test]
+    async fn a_host_that_has_ended_is_told_nothing_until_it_is_started_again() {
+        let base = tempfile::tempdir().unwrap();
+        let (keeper, _) = a_keeper(base.path(), &["lee"]).await;
+        let (program, _, line) = a_program_in(base.path(), 0);
+        std::fs::write(&program, std::fs::read_to_string(&program).unwrap().replace("exec cat", "exit 0; cat")).unwrap();
+        keeper.run_with(program);
+        keep(&keeper.0.device_db, &[Kept { line: Some(line), ..a_host_of("lee") }]).await.unwrap();
+        keeper.start_kept().await;
+        let ended = || keeper.0.states.read().unwrap().get("host").is_some_and(|host| host.failed.is_some() && !host.running);
+        let waits = async {
+            while !ended() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        tokio::time::timeout(WITHIN, waits).await.expect("it ends");
+        let request = HostStarterRequest::Digits { token: kotton_wire::ipc::SecretText::new("a token"), matches: true };
+        let told = keeper.0.running.lock().await["lee"].tell(&request).await;
+        assert_eq!(told.unwrap_err().kind(), std::io::ErrorKind::NotConnected);
+        keeper.stop().await;
     }
 
     /// A record that does not read starts no host, and no setup writes over it.
