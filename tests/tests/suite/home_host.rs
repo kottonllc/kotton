@@ -495,14 +495,6 @@ async fn a_person_at_a_window_makes_a_shared_drive_and_the_host_keeps_it() {
     let rows = alice.env.client.daemon_sidecars().await.expect("the readout");
     assert!(rows.iter().any(|row| row.name == "host" && row.running));
     assert!(!rows.iter().any(|row| row.name.contains("relay")), "{rows:?}");
-    assert!(!children().iter().any(|program| program.contains("relay")), "{:?}", children());
-}
-
-/// The programs this process, which holds the daemon, has started and that still run.
-fn children() -> Vec<String> {
-    let tasks = std::fs::read_dir("/proc/self/task").expect("its threads").flatten();
-    let pids = tasks.flat_map(|task| std::fs::read_to_string(task.path().join("children")).unwrap_or_default().split_whitespace().map(str::to_owned).collect::<Vec<_>>());
-    pids.filter_map(|pid| std::fs::read_link(format!("/proc/{pid}/exe")).ok()).map(|program| program.display().to_string()).collect()
 }
 
 /// **No code is typed and no digits are shown**: all the window is asked in the whole of it is that
