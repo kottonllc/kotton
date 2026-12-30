@@ -219,6 +219,16 @@ impl KottonClient {
         }
     }
 
+    /// Set up a host on this computer, or read the one kept here: its line, and whether it is new.
+    pub async fn host_set_up(&mut self, user_id: &str) -> io::Result<(String, bool)> {
+        let request = UserRequest::HostSetUp { user_id: user_id.to_string() };
+        match self.client.send(&request).await? {
+            UserResponse::HostKept { line, made } => Ok((line, made)),
+            UserResponse::Error { message } => Err(io::Error::other(message)),
+            got => Err(crate::protocol::unexpected(got)),
+        }
+    }
+
     /// The names of the instances of `service` this person operates, in the
     /// order kept: what an operating verb typed with no name reads, once, to
     /// say itself to the one there is.

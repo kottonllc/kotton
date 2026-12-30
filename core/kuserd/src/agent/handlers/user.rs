@@ -240,6 +240,7 @@ pub(crate) struct Holders<'a> {
     pub(crate) db: &'a std::sync::Arc<sqlx::SqlitePool>,
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) gates: &'a crate::agent::custody_window::PersonGates,
+    pub(crate) home_hosts: &'a crate::agent::home_host::Keeper,
 }
 
 /// **The removal of a person from this device**, under their lock (`held`), which the caller
@@ -253,6 +254,9 @@ pub(crate) struct Holders<'a> {
 ///      runtime nor the pool cache — the holder that no eviction path could reach;
 ///   2. the runtime, so background services stop enumerating them;
 ///   3. the pool cache, which closes the pool itself.
+///
+/// The host they keep on this computer goes with them: its state is in that directory too, so its
+/// process ends, and is forgotten, before the directory is deleted.
 ///
 /// Then the removal does its disk work against a directory nobody holds.
 ///
@@ -268,7 +272,7 @@ pub(crate) async fn remove_person(
     held: &crate::agent::custody_window::PersonHeld,
     keep: Option<&[u8; 32]>,
 ) -> io::Result<UserResponse> {
-    let Holders { runtime, users, record_stores, user_dbs, event_log_tasks, sessions, db, .. } = holders;
+    let Holders { runtime, users, record_stores, user_dbs, event_log_tasks, sessions, db, home_hosts, .. } = holders;
     let user_id = held.user_id().to_owned();
     runtime.custody().lock_identity(&user_id);
     runtime.person_leaves(&user_id);
@@ -278,6 +282,7 @@ pub(crate) async fn remove_person(
     record_stores.remove(&user_id);
     users.remove(held);
     crate::db::user_db::evict(user_dbs, &user_id).await;
+    home_hosts.let_go(&user_id).await;
     let mut result = logout_user(runtime, user_id.clone(), sessions).await;
     if matches!(result, Ok(UserResponse::UserLoggedOut)) {
         if let Err(e) = kotton_peer::daemon::db::remove_every_row_of(db, &user_id, keep).await {

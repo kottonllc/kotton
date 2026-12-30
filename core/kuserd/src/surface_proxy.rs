@@ -93,7 +93,7 @@ use kotton_ipc::{frame_within, read_frame_within};
 use kotton_wire::ipc::SecretText;
 use kotton_wire::kuid_ipc::{shown_name, MAX_KUID_FRAME_LEN};
 use kotton_app::daemon::transfers::{drive_card, NotShown, Picked};
-use kotton_wire::{CompositorEvent, ComputerPick, CopiesAsked, DriveCard, DriveCardAnswer, FromCompositor, KuidRequest, KuidResponse, OutsideAnswer, OutsideHow, PromptAnswer};
+use kotton_wire::{ClosingWhy, CompositorEvent, ComputerPick, CopiesAsked, DriveCard, DriveCardAnswer, FromCompositor, KuidRequest, KuidResponse, OutsideAnswer, OutsideHow, PromptAnswer};
 use kotton_wire::SurfaceHandle;
 use std::collections::{HashMap, VecDeque};
 use std::io;
@@ -160,6 +160,7 @@ fn handle_of(req: &KuidRequest) -> Option<SurfaceHandle> {
         KuidRequest::PromptRaise { .. } | KuidRequest::PromptWithdraw { .. } | KuidRequest::PickRaise { .. } => None,
         KuidRequest::OutsideRaise { .. } | KuidRequest::OutsideStart { .. } => None,
         KuidRequest::DriveCardRaise { .. } | KuidRequest::DriveCardNow { .. } | KuidRequest::DriveCardWithdraw { .. } => None,
+        KuidRequest::ClosingAsks { .. } => None,
     }
 }
 
@@ -918,6 +919,13 @@ impl SurfaceProxy {
         let _ = self.send(KuidRequest::DriveCardWithdraw { id }).await;
     }
 
+    /// Tell the window that closing it asks first, and why, or that it no longer does. A compositor
+    /// that does not know the request says so and goes on. With none attached it is not kept: what
+    /// attaches is told then (`home_host`).
+    pub async fn closing_asks(&self, why: Option<ClosingWhy>) {
+        let _ = self.send(KuidRequest::ClosingAsks { why }).await;
+    }
+
     /// Send one request, or hold it until a compositor attaches.
     ///
     /// Always returns `Ok`. A compositor that is not running, or a channel that
@@ -1015,7 +1023,8 @@ impl Channel {
             }
             KuidRequest::PromptRaise { .. } | KuidRequest::PromptWithdraw { .. } | KuidRequest::PickRaise { .. }
             | KuidRequest::OutsideRaise { .. } | KuidRequest::OutsideStart { .. }
-            | KuidRequest::DriveCardRaise { .. } | KuidRequest::DriveCardNow { .. } | KuidRequest::DriveCardWithdraw { .. } => {
+            | KuidRequest::DriveCardRaise { .. } | KuidRequest::DriveCardNow { .. } | KuidRequest::DriveCardWithdraw { .. }
+            | KuidRequest::ClosingAsks { .. } => {
                 unreachable!("a prompt has no handle and returned above")
             }
             KuidRequest::SurfaceCommit { .. } => {

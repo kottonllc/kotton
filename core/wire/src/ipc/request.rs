@@ -414,6 +414,10 @@ pub enum UserRequest {
     /// its name, its service and its public half — what a bare `mint` lists.
     /// Answered `OperatorMints`; never a secret.
     OperatorMints { user_id: String },
+    /// Set up a host of this person's on this computer, and keep it for as long as Kotton is open.
+    /// It is made for a key minted as `OperatorMint` mints one, whose secret stays in the person's
+    /// store. Said again, it makes nothing. Answered `HostKept`.
+    HostSetUp { user_id: String },
     /// The names of the instances of `service` this person operates — the
     /// credentials kept for that kind, in the order kept. Read once by an
     /// operating verb typed with no name (`vault people`, `relay rule
@@ -2755,6 +2759,7 @@ impl UserRequest {
             Self::OperatorEnrol { user_id, .. } => Some(user_id),
             Self::OperatorEnrolLines { user_id, .. } => Some(user_id),
             Self::OperatorMints { user_id } => Some(user_id),
+            Self::HostSetUp { user_id } => Some(user_id),
             Self::OperatorHeld { user_id, .. } => Some(user_id),
             Self::OperatorForget { user_id, .. } => Some(user_id),
             Self::AsOperator { user_id, .. } => Some(user_id),
@@ -3019,6 +3024,7 @@ impl UserRequest {
             Self::OperatorEnrol { .. } => "OperatorEnrol",
             Self::OperatorEnrolLines { .. } => "OperatorEnrolLines",
             Self::OperatorMints { .. } => "OperatorMints",
+            Self::HostSetUp { .. } => "HostSetUp",
             Self::OperatorHeld { .. } => "OperatorHeld",
             Self::OperatorForget { .. } => "OperatorForget",
             Self::AsOperator { .. } => "AsOperator",
@@ -3434,6 +3440,8 @@ impl UserRequest {
             | Self::OperatorEnrol { .. }
             | Self::OperatorEnrolLines { .. }
             | Self::OperatorMints { .. }
+            // It starts a process that listens, and mints such a key for it.
+            | Self::HostSetUp { .. }
             | Self::OperatorHeld { .. }
             | Self::OperatorForget { .. }
             | Self::AsOperator { .. } => Local,
@@ -4065,6 +4073,16 @@ mod trust_origin_tests {
 
     /// Pins the exact set of `Remote`-eligible requests.
     ///
+    /// A host is set up at the machine, by a session: no browser, gateway or peer sets one up.
+    #[test]
+    fn host_set_up_is_said_at_the_machine_alone() {
+        let host = UserRequest::HostSetUp { user_id: "avery".into() };
+        assert_eq!(host.required_trust(), ConnTrustOrigin::Local);
+        assert!(host.requires_session());
+        assert_eq!(host.target_user_id(), Some("avery"));
+        assert!(!REMOTE_ELIGIBLE.contains(&host.variant_name()));
+    }
+
     /// The exhaustive match in [`UserRequest::required_trust`] forces a *decision*
     /// for every new variant, but not a correct one — `Remote` is still typeable
     /// for something sensitive, and one word in a 139-arm match is easy to wave
@@ -4616,6 +4634,7 @@ mod target_user_id_tests {
             UserRequest::DeviceInvite { user_id: u(), ttl_seconds: 0, as_name: None, passphrase: None },
             UserRequest::OperatorMint { user_id: u(), service: crate::ipc::OperatedService::Vault, name: None, rule: None },
             UserRequest::OperatorMints { user_id: u() },
+            UserRequest::HostSetUp { user_id: u() },
             UserRequest::OperatorHeld { user_id: u(), service: crate::ipc::OperatedService::Vault },
             UserRequest::OperatorForget { user_id: u(), service: crate::ipc::OperatedService::Vault, name: s() },
             UserRequest::OperatorEnrol { user_id: u(), credential: secret() },

@@ -74,13 +74,13 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 /// Every binary the installed tree carries, each a process of its own: the system's four
-/// daemons, and the CLI the install's lines need until the distribution composes its archive
-/// beside this one (the module header). Each is a `[[bin]]` of this workspace, built with its
+/// daemons, the host a person can keep here, and the CLI the install's lines need until the
+/// distribution composes its archive beside this one (the module header). Each is a `[[bin]]` of this workspace, built with its
 /// package's default features and nothing else.
 ///
 /// `the_pack_carries_every_sidecar_the_daemon_starts_by_name` holds this list against the
 /// daemon's source, and `cargo xtask ship-check` holds what each of them links.
-pub const BINS: &[&str] = &["kuserd", "kdeviced", "kquicd", "ksyncd", "kotton"];
+pub const BINS: &[&str] = &["kuserd", "kdeviced", "kquicd", "ksyncd", "kvaultd", "kotton"];
 
 /// Binaries `kuserd` still starts by name from beside itself that the archive does not carry,
 /// each with the switch that starts it and, for one this repository does not build, the
@@ -949,7 +949,7 @@ mod tests {
             .collect();
         assert_eq!(bins, BINS, "{args:?}");
         assert!(!args.iter().any(|a| a.starts_with("--features") || a == "--all-features"), "{args:?}");
-        assert_eq!(BINS, ["kuserd", "kdeviced", "kquicd", "ksyncd", "kotton"]);
+        assert_eq!(BINS, ["kuserd", "kdeviced", "kquicd", "ksyncd", "kvaultd", "kotton"]);
         for e in expected_entries() {
             assert!(!e.starts_with("share/"), "the archive carries no guest app: {e}");
         }

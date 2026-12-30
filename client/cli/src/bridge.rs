@@ -271,7 +271,7 @@ mod tests {
                 );
             }
         }
-        for verb in ["app", "peer", "device", "sync", "drive", "pin", "issuer", "cp", "cat", "keep", "mint", "enrol", "relay", "vault", "logs"] {
+        for verb in ["app", "peer", "device", "sync", "drive", "pin", "host", "issuer", "cp", "cat", "keep", "mint", "enrol", "relay", "vault", "logs"] {
             assert!(
                 walked.iter().any(|w| w == verb),
                 "the walk did not reach `kotton {verb}`: {walked:?}"

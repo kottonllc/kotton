@@ -39,6 +39,7 @@ mod drives_told;
 mod file_host;
 mod front_door;
 mod get_it_back;
+mod home_host;
 #[cfg(test)]
 mod front_door_tests;
 mod peer_reach;
@@ -178,6 +179,9 @@ pub struct SidecarState {
     pub acts_for: Option<String>,
 }
 
+/// Every sidecar's live state, by the name of its row in the readout.
+type SidecarStates = Arc<RwLock<HashMap<String, SidecarState>>>;
+
 /// Per-connection session record for `IpcSessions` introspection.
 pub(crate) struct IpcSessionRecord {
     pub user_id: String,
@@ -268,6 +272,8 @@ pub(super) struct AgentContext {
     pub(super) runner: PathBuf,
     /// The apps that ship with Kotton. See [`DeviceDaemon::shipped_apps`].
     pub(super) shipped_apps: PathBuf,
+    /// The hosts kept on this computer. See [`DeviceDaemon::home_hosts`].
+    pub(super) home_hosts: home_host::Keeper,
 }
 
 impl AgentContext {
@@ -437,6 +443,8 @@ pub struct DeviceDaemon {
     ///
     /// Pre-populated at startup with a `"kuserd"` entry (self).
     sidecar_states: Arc<RwLock<HashMap<String, SidecarState>>>,
+    /// The hosts people keep on this computer, which run for as long as this daemon does.
+    home_hosts: home_host::Keeper,
     /// Live IPC session records, keyed by session token.
     ///
     /// Inserted on successful `Authenticate`; removed on `LockSession` or connection drop.
@@ -478,6 +486,21 @@ pub struct DeviceDaemon {
     window: WindowParts,
 }
 
+/// The readout as a daemon starts it: a row for itself.
+fn states_of_this_process() -> SidecarStates {
+    let itself = SidecarState {
+        enabled: true,
+        running: true,
+        pid: Some(std::process::id()),
+        port: None,
+        restart_count: 0,
+        started_at: Some(chrono::Utc::now().timestamp()),
+        failed: None,
+        acts_for: None,
+    };
+    Arc::new(RwLock::new(HashMap::from([("kuserd".to_string(), itself)])))
+}
+
 impl DeviceDaemon {
     /// Run apps with this binary instead of the one beside the daemon.
     ///
@@ -507,6 +530,21 @@ impl DeviceDaemon {
     fn with_window(mut self, parts: WindowParts) -> Self {
         self.window = parts;
         self
+    }
+
+    /// Keep hosts with this program instead of the one beside the daemon. For the reason, and with
+    /// the reach, of [`Self::with_runner`].
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn with_host_program(self, program: PathBuf) -> Self {
+        self.home_hosts.run_with(program);
+        self
+    }
+
+    /// Where the host `user_id` keeps here answers this computer's callers, for a case that asks
+    /// it. None where they keep none.
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn home_host_door(&self, user_id: &str) -> Option<IpcEndpoint> {
+        self.home_hosts.door(user_id).await
     }
 
     /// The binary this daemon runs apps with.
@@ -760,6 +798,15 @@ impl DeviceDaemon {
         // How a person comes to stand: one handle for this daemon, bound to its
         // context once the daemon is built (`Self::bind_stands`).
         let stands = standing::Stands::default();
+        let sidecar_states = states_of_this_process();
+        let surface_proxy = Arc::new(SurfaceProxy::new());
+        let home_hosts = home_host::Keeper::new(
+            beside_the_daemon("kvaultd")?,
+            base.clone(),
+            Arc::clone(&device_db),
+            Arc::clone(&sidecar_states),
+            Arc::clone(&surface_proxy),
+        );
         let daemon = Self {
             web_shell_setting: WebShellSetting::default(),
             users: users.clone(),
@@ -789,31 +836,11 @@ impl DeviceDaemon {
             live_instances,
             closes_ended: Default::default(),
             revoked_sessions,
-            sidecar_states: {
-                use std::time::{SystemTime, UNIX_EPOCH};
-                let now = SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_secs() as i64;
-                let mut map = HashMap::new();
-                map.insert(
-                    "kuserd".to_string(),
-                    SidecarState {
-                        enabled: true,
-                        running: true,
-                        pid: Some(std::process::id()),
-                        port: None,
-                        restart_count: 0,
-                        started_at: Some(now),
-                        failed: None,
-                        acts_for: None,
-                    },
-                );
-                Arc::new(RwLock::new(map))
-            },
+            sidecar_states,
+            home_hosts,
             ipc_sessions: Arc::new(RwLock::new(HashMap::new())),
             connected_peers,
-            surface_proxy: Arc::new(SurfaceProxy::new()),
+            surface_proxy,
             infer_proxy: Arc::new(InferProxy::new()),
             window_registry: kotton_surface::InMemoryWindowRegistry::new(),
             runner,
@@ -1037,6 +1064,15 @@ impl DeviceDaemon {
         // How a person comes to stand: one handle for this daemon, bound to its
         // context once the daemon is built (`Self::bind_stands`).
         let stands = standing::Stands::default();
+        let sidecar_states = states_of_this_process();
+        let surface_proxy = Arc::new(SurfaceProxy::new());
+        let home_hosts = home_host::Keeper::new(
+            beside_the_daemon("kvaultd")?,
+            base.clone(),
+            Arc::clone(&device_db),
+            Arc::clone(&sidecar_states),
+            Arc::clone(&surface_proxy),
+        );
         let daemon = Self {
             web_shell_setting: WebShellSetting::default(),
             users: users.clone(),
@@ -1066,31 +1102,11 @@ impl DeviceDaemon {
             live_instances,
             closes_ended: Default::default(),
             revoked_sessions,
-            sidecar_states: {
-                use std::time::{SystemTime, UNIX_EPOCH};
-                let now = SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_secs() as i64;
-                let mut map = HashMap::new();
-                map.insert(
-                    "kuserd".to_string(),
-                    SidecarState {
-                        enabled: true,
-                        running: true,
-                        pid: Some(std::process::id()),
-                        port: None,
-                        restart_count: 0,
-                        started_at: Some(now),
-                        failed: None,
-                        acts_for: None,
-                    },
-                );
-                Arc::new(RwLock::new(map))
-            },
+            sidecar_states,
+            home_hosts,
             ipc_sessions: Arc::new(RwLock::new(HashMap::new())),
             connected_peers,
-            surface_proxy: Arc::new(SurfaceProxy::new()),
+            surface_proxy,
             infer_proxy: Arc::new(InferProxy::new()),
             window_registry: kotton_surface::InMemoryWindowRegistry::new(),
             runner,
@@ -1236,6 +1252,8 @@ impl DeviceDaemon {
             self.runtime.person_leaves(person);
             drop(held);
         }
+        // The hosts kept here, each to the end of its process.
+        self.home_hosts.stop().await;
         // Producers next: background accept tasks would otherwise keep handing
         // work to stores being closed underneath them.
         if let Err(e) = self.runtime.shutdown().await {
@@ -1284,6 +1302,7 @@ impl DeviceDaemon {
         this.start_compositor_events();
         // Waits for a compositor, at boot or whenever the display server is switched on.
         this.start_front_door();
+        tokio::spawn(this.home_hosts.clone().tell_each_window());
         this.start_ending_what_was_started_for_a_person();
         let live_instances = Arc::clone(&this.live_instances);
         tokio::spawn(async move { live_instances.keep_removing_copies_left_outside().await });
@@ -1429,6 +1448,8 @@ impl DeviceDaemon {
                 ));
             }
         }
+        // The hosts kept here, by the record alone: nobody has to be unlocked for theirs to serve.
+        this.home_hosts.start_kept().await;
         // ── Spawn kquicd sidecar if quic-gateway.enabled = "true" ─────────────────────
         {
             let gw_enabled =
@@ -1723,6 +1744,7 @@ impl DeviceDaemon {
             file_reassembly: Arc::clone(&this.file_reassembly),
             runner: this.runner.clone(),
             shipped_apps: this.shipped_apps.clone(),
+            home_hosts: this.home_hosts.clone(),
             pending_confirms: Arc::clone(&this.pending_confirms),
             browser_desks: Arc::clone(&this.browser_desks),
             browser_channels: Arc::clone(&this.browser_channels),
@@ -3826,14 +3848,20 @@ const NOT_KUIDS: [&str; 7] = ["KOTTON_", "KUSERD_", "KHTTPD_", "KDEVICED_", "KQU
 /// not tell the case of a name.
 fn kuid_command(kuid: &Path, named: impl Iterator<Item = std::ffi::OsString>) -> tokio::process::Command {
     let mut command = tokio::process::Command::new(kuid);
-    let is_not_kuids = |name: &std::ffi::OsString| {
+    leave_out_kottons(&mut command, named, &[]);
+    command
+}
+
+/// Leave out of `command`'s environment every variable of those `named` that starts as one of
+/// [`NOT_KUIDS`] or of `too` does.
+fn leave_out_kottons(command: &mut tokio::process::Command, named: impl Iterator<Item = std::ffi::OsString>, too: &[&str]) {
+    let is_kottons = |name: &std::ffi::OsString| {
         let name = name.as_encoded_bytes().to_ascii_uppercase();
-        NOT_KUIDS.iter().any(|start| name.starts_with(start.as_bytes()))
+        NOT_KUIDS.iter().chain(too).any(|start| name.starts_with(start.as_bytes()))
     };
-    for name in named.filter(is_not_kuids) {
+    for name in named.filter(is_kottons) {
         command.env_remove(name);
     }
-    command
 }
 
 /// Run `kuid` ([`ensure_kuid_running`]) and see to its end, as `kotton_wire::kuid_ipc` states it

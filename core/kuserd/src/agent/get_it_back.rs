@@ -250,6 +250,7 @@ async fn recover(
         sessions: &ctx.sessions,
         db: &ctx.db,
         gates: &ctx.gates,
+        home_hosts: &ctx.home_hosts,
     };
     let recovered = handlers::user::recover(
         &ctx.runtime,

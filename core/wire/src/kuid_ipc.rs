@@ -93,6 +93,10 @@
 //! - **Any other exit is the compositor failing.** The daemon starts it again after a wait,
 //!   and raises the front door again on the one that attaches.
 //!
+//! **By the time the daemon hears of a close, the window is gone**, so it is the window that asks
+//! before one. [`KuidRequest::ClosingAsks`] tells it beforehand that closing is to ask, and why:
+//! *Keep open* sends nothing, and *Close anyway* is the close it always was.
+//!
 //! So a `kuid` that ends for any reason but the person closing the window, the end of this
 //! channel among them, exits with a status that is not 0.
 
@@ -297,6 +301,17 @@ pub enum KuidRequest {
     /// Take the card `id` down: what it asked for is done, or what asked has ended. For one no longer
     /// up it is nothing.
     DriveCardWithdraw { id: u64 },
+    /// From now, closing Kotton's window asks the person first, or with no `why` no longer does:
+    /// see *How the compositor ends*, above. Said to each compositor that attaches where there is a
+    /// reason to ask, and again when that changes. It is a fact and has no answer of its own.
+    ClosingAsks { why: Option<ClosingWhy> },
+}
+
+/// What ends with Kotton that the person may want to go on ([`KuidRequest::ClosingAsks`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ClosingWhy {
+    /// Kotton keeps a host on this computer, which stops while Kotton is closed.
+    KeepsAHost,
 }
 
 /// What a card about a drive says ([`KuidRequest::DriveCardRaise`]).
@@ -790,6 +805,7 @@ impl KuidRequest {
             Self::DriveCardRaise { .. } => "DriveCardRaise",
             Self::DriveCardNow { .. } => "DriveCardNow",
             Self::DriveCardWithdraw { .. } => "DriveCardWithdraw",
+            Self::ClosingAsks { .. } => "ClosingAsks",
         }
     }
 }
@@ -1197,6 +1213,21 @@ mod tests {
                 panic!("the answer did not arrive as itself")
             };
             assert_eq!(back, answer);
+        }
+    }
+
+    /// That closing asks, and that it no longer does, as they are on the wire.
+    #[test]
+    fn closing_asks_is_the_bytes_the_window_reads() {
+        for (why, wire) in [
+            (Some(ClosingWhy::KeepsAHost), serde_json::json!({ "ClosingAsks": { "why": "KeepsAHost" } })),
+            (None, serde_json::json!({ "ClosingAsks": { "why": null } })),
+        ] {
+            assert_eq!(serde_json::to_value(KuidRequest::ClosingAsks { why }).unwrap(), wire);
+            let KuidRequest::ClosingAsks { why: back } = serde_json::from_value(wire).unwrap() else {
+                panic!("it did not arrive as itself")
+            };
+            assert_eq!(back, why);
         }
     }
 
