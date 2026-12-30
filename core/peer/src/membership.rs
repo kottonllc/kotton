@@ -84,6 +84,12 @@ pub trait MemberStore: Send + Sync {
     fn this_device(&self) -> Option<String> {
         None
     }
+
+    /// Whether `key` is the key of the device this store is on ([`Self::this_device`]).
+    fn is_this_device(&self, key: &[u8; 32]) -> bool {
+        let here = self.this_device();
+        here.is_some() && kotton_crypto::DidKeyMethod::from_public_key_bytes(key).ok().map(|did| did.to_string()) == here
+    }
 }
 
 /// The membership verbs and the views projected from them.
@@ -492,6 +498,55 @@ mod tests {
             for (store, on) in [(&a, "A"), (&b, "B")] {
                 assert!(store.list_members().await.unwrap().is_empty(), "device first: {device_first}: back on {on}");
             }
+        }
+    }
+
+    /// The machine database of the device whose directory is `dir`.
+    async fn machine_db(dir: &TempDir) -> std::sync::Arc<sqlx::SqlitePool> {
+        let options = sqlx::sqlite::SqliteConnectOptions::new().filename(dir.path().join("agent.db")).create_if_missing(true);
+        let pool = sqlx::SqlitePool::connect_with(options).await.unwrap();
+        sqlx::migrate!("../device/migrations").run(&pool).await.unwrap();
+        std::sync::Arc::new(pool)
+    }
+
+    /// **A removal holds against an entry taken in after it**, whichever of the entry's two
+    /// writers wrote first: A removes a device B also wrote the entry of, before it has taken in
+    /// B's, and once both have synced it is in neither set and has no row on A. **A device paired
+    /// here again is one of the person's again**, and its entry stands.
+    #[tokio::test]
+    async fn a_removal_holds_against_an_entry_taken_in_after_it_until_the_device_is_paired_again() {
+        use crate::daemon::{db as network_db, nodes};
+        for a_first in [true, false] {
+            let (dir_a, dir_b, at) = (TempDir::new().unwrap(), TempDir::new().unwrap(), TempDir::new().unwrap());
+            let (a, b) = (on_a_drive(&dir_a, "did:key:zA", &at), on_a_drive(&dir_b, "did:key:zB", &at));
+            let db = machine_db(&dir_a).await;
+            let live = std::sync::Arc::new(std::sync::RwLock::new(std::collections::HashSet::new()));
+            let other = own(8, Posture::Full);
+            let by_b = Member { added_at: "2026-06-27T00:00:00Z".into(), ..other.clone() };
+            for (store, entry) in if a_first { [(&a, &other), (&b, &by_b)] } else { [(&b, &by_b), (&a, &other)] } {
+                store.write_member(entry).await.unwrap();
+                store.get_remote("local").unwrap().pack_loose().await.unwrap();
+            }
+            nodes::project_membership_into_allowlist(&a, &db, &live, "alice").await;
+
+            let named = nodes::node_named(&db, "alice", &other.did, nodes::Asked::Locally.reach(&a)).await.unwrap().unwrap();
+            nodes::revoke_named(&a, &db, "alice", &named, &live).await.unwrap();
+            for _ in 0..2 {
+                both_pass(&a, &b).await;
+                nodes::project_membership_into_allowlist(&a, &db, &live, "alice").await;
+            }
+            for (store, on) in [(&a, "A"), (&b, "B")] {
+                assert!(store.list_members().await.unwrap().is_empty(), "A first: {a_first}: back on {on}");
+            }
+            assert!(network_db::list_paired_nodes(&db, "alice").await.unwrap().is_empty(), "A first: {a_first}: a row");
+            assert!(live.read().unwrap().is_empty(), "A first: {a_first}: admitted");
+
+            let key = kotton_crypto::ed25519::VerifyingKey::from_bytes(&other.public_key).unwrap();
+            network_db::insert_paired_node(&db, "home-vps", "alice", &key, "[]", 1, None).await.unwrap();
+            a.write_member(&other).await.unwrap();
+            nodes::project_membership_into_allowlist(&a, &db, &live, "alice").await;
+            assert_eq!(a.list_members().await.unwrap(), std::slice::from_ref(&other), "A first: {a_first}");
+            assert!(live.read().unwrap().contains(&key), "A first: {a_first}: not admitted");
         }
     }
 

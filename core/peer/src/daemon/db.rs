@@ -3,7 +3,8 @@
 //!
 //! Tables: `paired_nodes`, `ephemeral_sessions`, `mount_configs`,
 //! created by `migrations/0002_v0_3_network.sql`; and `operator_key`, by
-//! `migrations/0024_operator_key.sql`. The `drives` table beside `paired_nodes`
+//! `migrations/0024_operator_key.sql`; and `removed_devices`, by
+//! `migrations/0036_removed_devices.sql`. The `drives` table beside `paired_nodes`
 //! is [`super::drives`]'s, which says what a drive record is; the two functions
 //! here that write or remove a node row keep its drive with it. A device's
 //! sync rules, which name drives, are [`super::drive_rules`]'s.
@@ -136,7 +137,8 @@ pub(crate) async fn row_for_key(
 ///
 /// A write that follows this one names the row by the DID returned (the relay a
 /// ceremony learned, [`update_paired_node_relay`]). A drive under the key shows
-/// the row's label ([`super::drives`]), written in the same transaction.
+/// the row's label ([`super::drives`]), written in the same transaction, and so is that the
+/// key is no longer one the person removed here ([`record_removed`]).
 // Seven arguments: the row's columns that a writer brings.
 #[allow(clippy::too_many_arguments)]
 pub async fn insert_paired_node(
@@ -153,8 +155,38 @@ pub async fn insert_paired_node(
     // a row that says one thing and a record that says another.
     let mut tx = kotton_record::immediate::Immediate::begin(db).await?;
     let node = write_row(tx.conn(), id, user_id, key, addresses_json, now, posture).await?;
+    sqlx::query("DELETE FROM removed_devices WHERE user_id = ? AND public_key = ?")
+        .bind(user_id)
+        .bind(key.as_bytes().as_slice())
+        .execute(tx.conn())
+        .await
+        .map_err(db_err)?;
     tx.commit().await?;
     Ok(node)
+}
+
+/// Record that `user_id` removed the node under `key` on this device, so an entry of their set
+/// under it that comes in later is removed too
+/// ([`super::nodes::project_membership_into_allowlist`]). It stands until the person pairs the
+/// key here again ([`insert_paired_node`]).
+pub async fn record_removed(db: &SqlitePool, user_id: &str, key: &[u8; 32]) -> io::Result<()> {
+    sqlx::query("INSERT OR IGNORE INTO removed_devices (user_id, public_key) VALUES (?, ?)")
+        .bind(user_id)
+        .bind(key.as_slice())
+        .execute(db)
+        .await
+        .map_err(db_err)?;
+    Ok(())
+}
+
+/// The keys `user_id` removed on this device ([`record_removed`]).
+pub async fn removed_keys(db: &SqlitePool, user_id: &str) -> io::Result<HashSet<Vec<u8>>> {
+    let keys: Vec<Vec<u8>> = sqlx::query_scalar("SELECT public_key FROM removed_devices WHERE user_id = ?")
+        .bind(user_id)
+        .fetch_all(db)
+        .await
+        .map_err(db_err)?;
+    Ok(keys.into_iter().collect())
 }
 
 /// [`insert_paired_node`] where no row of `user_id`'s holds `key`; `Ok(None)`,

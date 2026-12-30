@@ -556,7 +556,8 @@ pub enum Named {
 /// ([`network_db::paired_node_named`]); then, with [`Reach::RowsAndMembers`] and
 /// only where no row carries the name, an own-device member of the person's set
 /// under it as its DID as stored that no row stands for, found in the set's own
-/// listing ([`crate::membership::Membership::list_found`]). With
+/// listing ([`crate::membership::Membership::list_found`]), and never the device this runs on.
+/// With
 /// [`Reach::Drives`], the same order over the rows the drive record names only:
 /// one by its DID as stored, then one by its label, refused where two of those
 /// rows carry it; it never reaches a member. A contact or a relay is never
@@ -590,7 +591,10 @@ pub async fn node_named(
         .await
         .map_err(|e| io::Error::other(format!("could not read your membership set to look for '{name}': {e:#}")))?;
     let rows = network_db::list_paired_nodes(db, user_id).await?;
-    let named: Vec<_> = members_with_no_row(&rows, found).into_iter().filter(|f| f.member.did == name).collect();
+    let named: Vec<_> = members_with_no_row(&rows, found)
+        .into_iter()
+        .filter(|f| f.member.did == name && !store.is_this_device(&f.member.public_key))
+        .collect();
     Ok((!named.is_empty()).then_some(Named::Members(named)))
 }
 
@@ -639,6 +643,10 @@ async fn drive_node_named(db: &Arc<SqlitePool>, user_id: &str, name: &str) -> io
 /// ([`network_db::name_of`]), printed as data ([`kotton_wire::note::quoted`]).
 /// Only the person's own rows are named: another person's row under the key is
 /// theirs ([`still_paired_as`]).
+///
+/// **The removal holds whichever writer's entry this device has taken in.** The key is recorded
+/// first ([`network_db::record_removed`]), and an entry under it that comes in later is removed
+/// by the projection ([`project_membership_into_allowlist`]).
 pub async fn revoke_named(
     member_store: &dyn crate::membership::MemberStore,
     db: &Arc<SqlitePool>,
@@ -647,7 +655,14 @@ pub async fn revoke_named(
     paired_keys: &Arc<RwLock<HashSet<VerifyingKey>>>,
 ) -> io::Result<UserResponse> {
     let mut still: Option<(String, Vec<String>)> = None;
-    let keys: Vec<[u8; 32]> = match named {
+    let removed: Vec<[u8; 32]> = match named {
+        Named::Row(node) => vec![node.public_key],
+        Named::Members(found) => found.iter().map(|f| f.member.public_key).collect(),
+    };
+    for key in &removed {
+        network_db::record_removed(db, user_id, key).await?;
+    }
+    match named {
         Named::Row(node) => {
             match member_store.list_found().await {
                 Ok(found) => {
@@ -668,16 +683,14 @@ pub async fn revoke_named(
             if !others.is_empty() {
                 still = Some((name, others));
             }
-            vec![node.public_key]
         }
         Named::Members(found) => {
             for f in found {
                 member_store.remove_found(f).await.map_err(|e| io::Error::other(format!("{e:#}")))?;
             }
-            found.iter().map(|f| f.member.public_key).collect()
         }
-    };
-    for key in keys {
+    }
+    for key in removed {
         if !still_paired(db, &key).await? {
             unadmit(paired_keys, &key);
         }
@@ -1094,7 +1107,7 @@ pub async fn record_own_device_member(
 /// are computed views, not independently edited. This adds every
 /// **own-device** member's key to the live allowlist and ensures a `paired_nodes`
 /// cache row exists for it (so it is dialable; an address-less row is filled later
-/// by presence/connect). It **never removes a key** — revocation is an explicit
+/// by presence/connect). It **removes no key for its member being absent** — revocation is an explicit
 /// act (`device revoke`, whose [`revoke_named`] drops the member and the key
 /// together), and a reproject-*with-removal* against a not-yet-synced (incomplete) membership set
 /// would wrongly drop legitimately-paired keys (the "revoke-wins /
@@ -1103,10 +1116,17 @@ pub async fn record_own_device_member(
 /// **It passes over the device it runs on** ([`crate::membership::MemberStore::this_device`]):
 /// the set names every device of the person's, and rows and the allowlist are of the others.
 ///
-/// What it does remove is a `paired_nodes` row for a member who is not an own device, and
-/// one for the device it runs on — a repair, not a revocation, and safe against an incomplete
-/// set because it acts only on members the store actually returned, or on this device's own
-/// key. Best-effort: reading the CEK-encrypted
+/// What it does remove, each safe against an incomplete set because it acts only on members the
+/// store actually returned or on this device's own key:
+///
+/// - **An own-device member under a key the person removed on this device**
+///   ([`network_db::removed_keys`]): the entry goes from the set, and no row is made and no key
+///   admitted for it, so a removal holds whichever writer's entry comes in after it. Where what
+///   was removed cannot be read, nothing is projected.
+/// - A `paired_nodes` row for a member who is not an own device, and the row and the key of the
+///   device it runs on: repairs, not revocations.
+///
+/// Best-effort: reading the CEK-encrypted
 /// set needs the user's operational CEK, so a locked/CEK-less user is a no-op and
 /// the `paired_nodes`-seeded allowlist still stands. Returns the count of keys
 /// newly added to the live allowlist.
@@ -1120,26 +1140,35 @@ pub async fn project_membership_into_allowlist(
     paired_keys: &Arc<RwLock<HashSet<VerifyingKey>>>,
     user_id: &str,
 ) -> usize {
-    let members = match member_store.list_members().await {
-        Ok(m) => m,
+    let found = match member_store.list_found().await {
+        Ok(found) => found,
         Err(e) => {
             tracing::debug!(user_id, error = %e, "membership not readable; allowlist projection skipped");
             return 0;
         }
     };
+    let removed = match network_db::removed_keys(db, user_id).await {
+        Ok(keys) => keys,
+        Err(e) => {
+            tracing::warn!(user_id, error = %e, "what was removed here could not be read; allowlist projection skipped");
+            return 0;
+        }
+    };
+    let (gone, found): (Vec<_>, Vec<_>) =
+        found.into_iter().partition(|f| f.member.is_own_device() && removed.contains(f.member.public_key.as_slice()));
+    for f in &gone {
+        if let Err(e) = member_store.remove_found(f).await {
+            tracing::warn!(user_id, member = %f.member.did, "a removed device's entry was not removed; the next projection tries again: {e:#}");
+        }
+    }
     let existing = network_db::list_paired_nodes(db, user_id).await.unwrap_or_default();
     // A contact cached as a device is found by the DID it was cached under: the
     // repair below removes the row an earlier build wrote for the member, by
     // the name it wrote it under, and no row of the person's own that happens
     // to hold the same bytes.
     let existing_dids: HashSet<String> = existing.iter().map(|n| n.device_did.to_string()).collect();
-    let this_device = member_store.this_device();
-    let is_this_device = |key: &[u8; 32]| {
-        this_device.is_some()
-            && kotton_crypto::DidKeyMethod::from_public_key_bytes(key).ok().map(|did| did.to_string()) == this_device
-    };
     // A row an earlier build wrote for this device goes, and its key with it.
-    for row in existing.iter().filter(|n| is_this_device(&n.public_key)) {
+    for row in existing.iter().filter(|n| member_store.is_this_device(&n.public_key)) {
         match network_db::delete_paired_node(db, user_id, &row.device_did.to_string()).await {
             Ok(_) if !still_paired(db, &row.public_key).await.unwrap_or(true) => unadmit(paired_keys, &row.public_key),
             Ok(_) => {}
@@ -1155,7 +1184,7 @@ pub async fn project_membership_into_allowlist(
     // the peer handshake — so filtering the loop by it would keep contacts out of
     // the repair below. The filter belongs on the allowlist insert, which is the
     // one thing it is about.
-    for m in members.into_iter().filter(|m| !is_this_device(&m.public_key)) {
+    for m in found.into_iter().map(|f| f.member).filter(|m| !member_store.is_this_device(&m.public_key)) {
         // A member is recorded here as a key or not at all: for bytes the Ed25519
         // rule refuses, nothing is written below — no allowlist entry, no
         // `paired_nodes` row, no drive.

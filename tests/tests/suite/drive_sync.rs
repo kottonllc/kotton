@@ -374,6 +374,41 @@ async fn a_recovered_computer_lists_both_of_a_persons_other_devices() {
     let mut both = vec![did_of(&a), did_of(&b)];
     both.sort();
     assert_eq!(listed, both);
+
+    client_c.revoke_node(USER, "device-b").await.expect("revoke the second by its name");
+    assert_eq!(devices_listed(&mut client_c).await.into_keys().collect::<Vec<_>>(), [did_of(&a)]);
+}
+
+/// **A removal holds whichever writer's entry the remover has taken in.** B wrote an entry of A at
+/// its join and has not synced since. C recovers and removes A, then B syncs: A is in the set on
+/// neither, and C does not list it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_removal_holds_when_a_device_that_has_not_synced_since_its_join_syncs() {
+    init_crypto();
+    let vault = spawn_vault("vault").await;
+    let (a, phrase, drive) = a_person_who_can_recover(&vault).await;
+    let mut client_a = connect_when_ready(&a.ipc, "client A").await;
+    client_a.unlock_with_pin(USER, crate::common::TEST_PASSPHRASE).await.expect("unlock A");
+    let b = spawn_device("device B").await;
+    let client_b = connect_when_ready(&b.ipc, "client B").await;
+    let (mut client_a, mut client_b, _node_b) =
+        enroll_streamed_as(client_a, client_b, USER, "device-a", "device-b", Posture::Full).await;
+    synced(&mut client_a, "A").await;
+
+    let (c, mut client_c) = recover_from(&phrase, USER, &drive).await;
+    synced(&mut client_c, "C").await;
+    client_c.revoke_node(USER, &did_of(&a)).await.expect("C removes A");
+    synced(&mut client_c, "C").await;
+    synced(&mut client_b, "B").await;
+    for _ in 0..2 {
+        synced(&mut client_c, "C").await;
+        synced(&mut client_b, "B").await;
+    }
+    let mut left = vec![did_of(&b), did_of(&c)];
+    left.sort();
+    assert_eq!(devices_in_the_set_on(&c).await, left);
+    assert_eq!(devices_in_the_set_on(&b).await, left);
+    assert_eq!(devices_listed(&mut client_c).await.into_keys().collect::<Vec<_>>(), [did_of(&b)]);
 }
 
 /// **A device is in the set once and never among its own others.** A wrote its own entry and B's,
