@@ -634,12 +634,13 @@ async fn all_three(window: &mut Window, id: u64, hers: &str, line: &str) {
     then(window, id, typed(NEW_PASSPHRASE), json!({ "Working": { "doing": "AskingYourHost" } })).await;
 }
 
-/// Read what follows a recovery that went well, and answer it: `name` is what Ana is called.
-async fn came_back(window: &mut Window, name: &str, things: bool) {
+/// Read what follows a recovery that went well, and answer it: `name` is what Ana is called,
+/// and `coming` whether her things are still to come.
+async fn came_back(window: &mut Window, name: &str, things: bool, coming: bool) {
     assert_eq!(window.asked().await.1, json!({ "Working": { "doing": "BringingThingsBack" } }));
     let (id, asked) = window.asked().await;
     let said = &asked["Recovered"];
-    assert_eq!((&said["name"], &said["words_retired"], &said["still_coming"]), (&json!(name), &json!(0), &json!(false)));
+    assert_eq!((&said["name"], &said["words_retired"], &said["still_coming"]), (&json!(name), &json!(0), &json!(coming)));
     assert_eq!(said["things"].as_u64().is_some_and(|n| n > 0), things, "{asked}");
     window.answer(id, PromptAnswer::Seen).await;
 }
@@ -702,7 +703,7 @@ async fn a_person_who_lost_their_device_gets_their_identity_back_at_another_wind
     assert_eq!(people(&env), [], "somebody was made before all three were in hand");
 
     then(&mut window, id, typed(NEW_PASSPHRASE), json!({ "Working": { "doing": "AskingYourHost" } })).await;
-    came_back(&mut window, "Ana", true).await;
+    came_back(&mut window, "Ana", true, false).await;
     window.the_desk().await;
     assert_eq!(people(&env).into_iter().map(|(id, _)| id).collect::<Vec<_>>(), std::slice::from_ref(&ana));
     env.client.unlock_with_pin(&ana, NEW_PASSPHRASE).await.expect("her own terminal unlocks");
@@ -764,6 +765,64 @@ async fn good_words_at_a_host_that_holds_nothing_for_them_are_said_as_that() {
     assert_eq!(people(&env), []);
 }
 
+/// Lock Ana from her own terminal, and read the unlock her window then asks: its id, and it.
+async fn locked(device: &crate::vault::RunningDevice, window: &mut Window, ana: &str) -> (u64, Value) {
+    let mut client = kotton::KottonClient::connect_to((*device.ipc).clone()).await.expect("connect");
+    client.unlock_with_pin(ana, TEST_PASSPHRASE).await.expect("her own terminal unlocks");
+    client.lock_custody(ana).await.expect("and locks");
+    let unlock = json!({ "Unlock": { "name": "Ana", "refused": null } });
+    loop {
+        let (id, asked) = window.asked().await;
+        if asked == unlock {
+            return (id, unlock);
+        }
+    }
+}
+
+/// **The unlock is of one person, and so is a recovery begun at it.** Somebody else's words, good
+/// ones at the host they name, get nobody back there: there is said to be nothing for them, no
+/// host is dialled, and nobody is put on the device.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial]
+async fn another_persons_words_at_an_unlock_get_nobody_back_and_dial_nobody() {
+    crate::common::init_crypto();
+    let host = crate::vault::spawn_vault("vault").await;
+    let (theirs, them, line) = {
+        let device = crate::vault::spawn_device("somebody else's device").await;
+        let mut window = Window::open(&device.daemon).await;
+        ana_with_a_host(&device, &mut window, &host).await
+    };
+    let device = crate::vault::spawn_device("her device").await;
+    let mut window = Window::open(&device.daemon).await;
+    let (_, ana, _) = ana_with_a_host(&device, &mut window, &host).await;
+    let (id, _) = locked(&device, &mut window, &ana).await;
+
+    let id = then(&mut window, id, PromptAnswer::AnotherWay, empty_words()).await;
+    all_three(&mut window, id, &theirs, &line).await;
+    assert_eq!(window.asked().await.1, json!({ "RecoverStopped": { "why": "NothingForTheseWords" } }));
+    for who in ["", ana.as_str(), them.as_str()] {
+        assert!(device.daemon.runtime().recovery_dials.came(who).is_empty(), "a host was dialled");
+    }
+    assert_eq!(device.daemon.users().ids(), [ana], "somebody was put on her device");
+}
+
+/// **A person whose host is off gets back in from the unlock, and is told that their things are
+/// still to come**, and not that none did.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial]
+async fn a_person_whose_host_is_off_is_told_that_their_things_are_still_coming() {
+    crate::common::init_crypto();
+    let host = crate::vault::spawn_vault("vault").await;
+    let device = crate::vault::spawn_device("the device she still has").await;
+    let mut window = Window::open(&device.daemon).await;
+    let (hers, ana, line) = ana_with_a_host(&device, &mut window, &host).await;
+    let (id, _) = locked(&device, &mut window, &ana).await;
+    host.stop().await;
+    let id = then(&mut window, id, PromptAnswer::AnotherWay, empty_words()).await;
+    all_three(&mut window, id, &hers, &line).await;
+    came_back(&mut window, "Ana", false, true).await;
+}
+
 /// **A person who forgot their passphrase gets back in from the unlock** with their words, on the
 /// device that still holds them: greeted by their name, under the passphrase they chose and
 /// under the old one no more.
@@ -775,24 +834,15 @@ async fn a_person_who_forgot_their_passphrase_gets_back_in_from_the_unlock() {
     let device = crate::vault::spawn_device("the device she still has").await;
     let mut window = Window::open(&device.daemon).await;
     let (hers, ana, line) = ana_with_a_host(&device, &mut window, &host).await;
-    let mut client = kotton::KottonClient::connect_to((*device.ipc).clone()).await.expect("connect");
-    client.unlock_with_pin(&ana, TEST_PASSPHRASE).await.expect("her own terminal unlocks");
-    client.lock_custody(&ana).await.expect("and locks");
-
-    let unlock = json!({ "Unlock": { "name": "Ana", "refused": null } });
-    let id = loop {
-        let (id, asked) = window.asked().await;
-        if asked == unlock {
-            break id;
-        }
-    };
+    let (id, unlock) = locked(&device, &mut window, &ana).await;
     let id = then(&mut window, id, PromptAnswer::AnotherWay, empty_words()).await;
     let id = then(&mut window, id, PromptAnswer::Back, unlock.clone()).await;
     let id = then(&mut window, id, PromptAnswer::AnotherWay, empty_words()).await;
     all_three(&mut window, id, &hers, &line).await;
-    came_back(&mut window, "Ana", false).await;
+    came_back(&mut window, "Ana", false, false).await;
     assert_eq!(window.asked().await.1, json!("NoDesk"), "she is in, and there is no desk here to start");
 
+    let mut client = kotton::KottonClient::connect_to((*device.ipc).clone()).await.expect("connect");
     client.unlock_with_pin(&ana, NEW_PASSPHRASE).await.expect("the passphrase she chose");
     assert_eq!(client.read_file(&ana, "notes.txt").await.expect("her file"), NOTE);
     let old = client.unlock_with_pin(&ana, TEST_PASSPHRASE).await;

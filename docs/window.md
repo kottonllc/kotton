@@ -458,14 +458,23 @@ one, and it crosses the one boundary that cannot be removed while the compositor
 keyboard. The compositor does not keep it past the answer. No key leaves the daemon for this,
 which is the clause *never carry a key across a process boundary*.
 
-**The words a person keeps for recovery cross the same boundary, once, and only when they are
-asked for.** They are key material, so that they may is the maintainer's answer and not this
-page's: Kotton's own window may show the recovery words, only when the person asks to see them
+**The words a person keeps for recovery cross the same boundary, and only to be shown or to be
+typed.** They are key material, so that they may is the maintainer's answer and not this page's.
+
+*Shown:* Kotton's own window may show the recovery words, only when the person asks to see them
 right then. After making an identity the daemon asks *now or later*, and until the answer is
 *now* no words exist. They are made then, shown by the compositor until the person has seen
-them, kept by neither side past that, and in no app's reach. A person who answers *later* makes
-them from the terminal. The clause *never carry a key across a process boundary* has this one
-exception, and no other.
+them, and kept by neither side past that. A person who answers *later* makes them from the
+terminal.
+
+*Typed:* a person who gets their identity back types their words in Kotton's own window. They
+cross to the daemon over the pipe the front door's questions use, and come back only in the
+question that asks for them again: where they were refused, or where the person went back to it.
+A question that is declined and put up again has none. The daemon holds them until the person
+is in or has left those questions, and no longer.
+
+No app and no other process sees them, either way. The window and the daemon are the one pair
+the clause *never carry a key across a process boundary* leaves out, and for these words alone.
 
 **A person who is let in stays in until they lock or their session ends,** so a compositor that
 starts again is drawn the desk and asks nothing. When they are in no longer, the desk and the
@@ -588,8 +597,9 @@ grants, where it was. Its first opening is then behind it, whatever was installe
 ## Built today
 
 - The daemon's half of the compositor's channel and of the prompt layer, and their wire
-  types, are in this tree. The daemon asks the welcome, the offer of recovery words and the
-  unlock on that layer, and starts the desk after them; tests that play the compositor hold each,
+  types, are in this tree. The daemon asks the welcome, the offer of recovery words, the
+  unlock and the questions that get an identity back on that layer, and starts the desk after
+  them; tests that play the compositor hold each,
   and that no line of the daemon's log carries a passphrase or the words. The screens that draw
   them are `kotton-compositor`'s to land.
 - One frame on that channel is at most 20 MiB each way, `MAX_KUID_FRAME_LEN` in

@@ -207,6 +207,38 @@ async fn a_person_who_comes_by_another_door_takes_the_question_of_the_words_down
     assert_eq!(window.asked().await.1, unlock_ana(serde_json::Value::Null));
 }
 
+/// **Words the window declined to ask for do not cross again**: the question put up after is
+/// empty. They come back only where the person is asked to put them right.
+#[tokio::test]
+async fn words_whose_question_is_declined_are_not_sent_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_daemon, mut window) = Window::on(dir.path()).await;
+    let (id, _) = window.asked().await;
+    window.answer(id, PromptAnswer::AnotherWay).await;
+    let (id, _) = window.asked().await;
+    window.answer(id, PromptAnswer::Words(SecretText::new("abandon zebrra"))).await;
+    let (id, asked) = window.asked().await;
+    assert_eq!(asked["RecoverWords"]["words"], "abandon zebrra", "{asked}");
+    window.write(&FromCompositor::Event(CompositorEvent::PromptAnswered { id, answer: None })).await;
+    let empty = serde_json::json!({ "RecoverWords": { "words": "", "refused": null } });
+    assert_eq!(window.asked().await.1, empty);
+}
+
+/// **A count of things is given only by a sync that was the one to bring them.** One that ended
+/// with another running for the person, or that failed or is not done, leaves them still coming.
+#[test]
+fn a_count_of_things_is_given_only_by_the_sync_that_brought_them() {
+    use kotton_sync::engine::AwaitResult;
+    let ended = |pulled| {
+        let outcome = kotton_wire::ipc::SyncOutcome { files: 0, pulled, bytes: 0, conflicts_resolved: 0, duration_ms: 0 };
+        AwaitResult::Complete(outcome)
+    };
+    let came = |ended, another| super::get_it_back::what_came("ana", ended, another);
+    assert_eq!((came(ended(3), false), came(ended(0), false)), (Some(3), Some(0)));
+    assert_eq!((came(ended(0), true), came(AwaitResult::Timeout, false)), (None, None));
+    assert_eq!(came(AwaitResult::Failed("no host answered".to_owned()), false), None);
+}
+
 /// **Words that could not be made are one line in the log, and the desk is started all the
 /// same.** Her key log is gone while the offer stands, so none can be made for her; the daemon
 /// goes on to the desk, which is not there here and is said to be missing.

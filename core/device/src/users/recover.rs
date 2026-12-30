@@ -876,7 +876,7 @@ async fn fetch_beside_a_held_log(
         if proved {
             e
         } else {
-            anyhow!("the line does not name a vault that answered for these words; nothing was changed")
+            said_as(&e, "the line does not name a vault that answered for these words; nothing was changed".to_string())
         }
     })
 }

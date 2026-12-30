@@ -1345,8 +1345,8 @@ async fn answer_request(
                     sessions,
                     &holders,
                     user_id,
-                    recovery_key.expose().to_owned(),
-                    passphrase.expose().to_owned(),
+                    &recovery_key,
+                    &passphrase,
                     vault_line,
                 )
                     .await

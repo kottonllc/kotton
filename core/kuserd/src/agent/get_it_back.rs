@@ -6,9 +6,11 @@
 //! passphrase. It asks for the words, the line of the host that keeps their copy, and a new
 //! passphrase, each checked here before the next is asked, and dials nobody until it has all
 //! three. Then it is the one recovery every door runs
-//! ([`handlers::user::recover`]), with no name: the words say whose it is, and the host the name
-//! it keeps them under. The person is let in under the passphrase they chose, and once their
-//! things are asked for they are told what came back, and go on to the desk.
+//! ([`handlers::user::recover`]). From the unlock it is of the person the unlock asks for, by
+//! their name here, and words that are not theirs get nobody back. From the welcome it has no
+//! name: the words say whose it is, and the host the name it keeps them under. The person is let
+//! in under the passphrase they chose, and once their things are asked for they are told what
+//! came back, and go on to the desk.
 //!
 //! What a recovery answers a terminal is a sentence, and the window is told its kind
 //! ([`RecoverStop`]) and never the sentence, which is for the log. The words and the passphrase
@@ -68,9 +70,11 @@ enum NotIn {
 impl DeviceDaemon {
     /// Ask for the words, the host's line and a passphrase, and recover with them.
     ///
-    /// `nobody` is whether the device held nobody when it began: then each question is up only
-    /// while that is so, as the welcome is.
-    pub(super) async fn get_it_back(&self, ctx: &AgentContext, nobody: bool) -> Result<Walked, Stopped> {
+    /// `whose` is the person the unlock it began at asks for, and whose recovery it is. With
+    /// `None` the device held nobody when it began: then each question is up only while that is
+    /// so, as the welcome is.
+    pub(super) async fn get_it_back(&self, ctx: &AgentContext, whose: Option<&str>) -> Result<Walked, Stopped> {
+        let nobody = whose.is_none();
         let (mut words, mut line, mut passphrase) = (SecretText::new(""), String::new(), SecretText::new(""));
         let mut at = At::Words(None);
         loop {
@@ -80,11 +84,9 @@ impl DeviceDaemon {
                 At::Passphrase(refused) => PlatformPrompt::NewPassphrase { why_asked: WhyPassphrase::GetItBack, refused },
                 At::Stopped(why) => PlatformPrompt::RecoverStopped { why },
                 At::Recovering => {
-                    if nobody && ctx.users.count() > 0 {
-                        return Ok(Walked::Out(None));
-                    }
                     let (theirs, given) = (self.agent_context(), (words.clone(), line.clone(), passphrase.clone()));
-                    let recovering = async move { recover(&theirs, given).await };
+                    let named = whose.map(str::to_owned);
+                    let recovering = async move { recover(&theirs, named, given).await };
                     match self.working(Doing::AskingYourHost, recovering).await? {
                         Some(Ok(seat)) => return Ok(Walked::In(seat)),
                         Some(Err(NotIn::Shut(refusal))) => return Ok(Walked::Out(Some(refusal))),
@@ -102,6 +104,10 @@ impl DeviceDaemon {
                 return Ok(Walked::Out(None));
             }
             let Some(answer) = answer else {
+                // Declined and not refused: the words are not sent again for that.
+                if matches!(at, At::Words(_)) {
+                    (words, at) = (SecretText::new(""), At::Words(None));
+                }
                 tokio::time::sleep(ASKED_AGAIN_AFTER).await;
                 continue;
             };
@@ -135,19 +141,12 @@ impl DeviceDaemon {
     pub(super) async fn bring_things_back(&self, ctx: &AgentContext, seat: &Seat, words_retired: u32) -> Result<(), Stopped> {
         let (engine, user_id) = (std::sync::Arc::clone(&ctx.sync_engine), seat.user_id.clone());
         let syncing = async move {
+            let begun = engine.is_syncing(&user_id);
             let (job, _) = engine.enqueue(&user_id).await;
-            engine.await_job(&job, THINGS_WITHIN).await
+            let ended = engine.await_job(&job, THINGS_WITHIN).await;
+            what_came(&user_id, ended, begun || engine.is_syncing(&user_id))
         };
-        let pulled = match self.working(Doing::BringingThingsBack, syncing).await? {
-            // A pass already begun for them is bringing them, and this one had nothing to do.
-            Some(AwaitResult::Complete(_)) if ctx.sync_engine.is_syncing(&seat.user_id) => None,
-            Some(AwaitResult::Complete(outcome)) => Some(outcome.pulled),
-            Some(AwaitResult::Failed(why)) => {
-                tracing::warn!(user_id = %seat.user_id, "kuserd: the first sync after a recovery did not finish: {why}");
-                None
-            }
-            _ => None,
-        };
+        let pulled = self.working(Doing::BringingThingsBack, syncing).await?.flatten();
         let listed = device_users::load(&ctx.base).ok().and_then(|mut listed| listed.remove(&seat.user_id));
         let name = listed.and_then(|record| record.display_name).unwrap_or_default();
         let recovered =
@@ -190,6 +189,20 @@ impl DeviceDaemon {
     }
 }
 
+/// How many of `user_id`'s things a sync that `ended` brought back; `None` where that is not
+/// known, or not all of them. Where `another` ran for them when it began or ended, that one is
+/// what brings them, and the count of this one leaves them out.
+pub(super) fn what_came(user_id: &str, ended: AwaitResult, another: bool) -> Option<u32> {
+    match ended {
+        AwaitResult::Complete(outcome) => (!another).then_some(outcome.pulled),
+        AwaitResult::Failed(why) => {
+            tracing::warn!(%user_id, "kuserd: the first sync after a recovery did not finish: {why}");
+            None
+        }
+        AwaitResult::NotFound | AwaitResult::Timeout => None,
+    }
+}
+
 /// What is wrong with `words` as one set of recovery words; `None` where nothing is.
 fn wrong_with_the_words(words: &str) -> Option<WordsRefusal> {
     if let Some(number) = kotton_crypto::first_not_a_recovery_word(words) {
@@ -212,15 +225,20 @@ fn wrong_with_the_line(line: &str) -> Option<LineRefusal> {
     }
 }
 
-/// Whether `passphrase` is below the bar a recovery that names nobody holds it to.
+/// Whether `passphrase` is below the highest bar a recovery holds one to: that of one that names
+/// nobody.
 fn is_weak(passphrase: &str) -> bool {
     use kotton_crypto::daily_credential::{assess, required_entropy_bits_for};
     assess(passphrase, required_entropy_bits_for(AttemptLimiting::None)).is_err()
 }
 
-/// Recover the person the words are of, and let them in under the passphrase they chose.
-async fn recover(ctx: &AgentContext, given: (SecretText, String, SecretText)) -> Result<Seat, NotIn> {
-    let (words, line, passphrase) = given;
+/// Recover the person `named`, or with nobody named the one the words are of, and let them in
+/// under the passphrase they chose.
+async fn recover(
+    ctx: &AgentContext,
+    named: Option<String>,
+    (words, line, passphrase): (SecretText, String, SecretText),
+) -> Result<Seat, NotIn> {
     let holders = handlers::user::Holders {
         runtime: &ctx.runtime,
         users: &ctx.users,
@@ -239,9 +257,9 @@ async fn recover(ctx: &AgentContext, given: (SecretText, String, SecretText)) ->
         &ctx.stands,
         &ctx.sessions,
         &holders,
-        None,
-        words.expose().to_owned(),
-        passphrase.expose().to_owned(),
+        named,
+        &words,
+        &passphrase,
         line.trim().to_owned(),
     )
     .await;

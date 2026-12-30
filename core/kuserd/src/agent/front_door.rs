@@ -250,7 +250,7 @@ impl DeviceDaemon {
             self.end_what_was_started_for_a_person(before.map(|b| b.user_id.as_str())).await;
             let let_in = match who {
                 None => match self.ask_while_nobody_is_here(ctx, PlatformPrompt::Welcome { refused: unwelcome.take() }).await? {
-                    Some(PromptAnswer::AnotherWay) => match self.get_it_back(ctx, true).await? {
+                    Some(PromptAnswer::AnotherWay) => match self.get_it_back(ctx, None).await? {
                         Walked::In(seat) => Some(seat),
                         Walked::Out(refused) => {
                             shut = refused;
@@ -283,7 +283,7 @@ impl DeviceDaemon {
                                 }
                             }
                         }
-                        Some(PromptAnswer::AnotherWay) => match self.get_it_back(ctx, false).await? {
+                        Some(PromptAnswer::AnotherWay) => match self.get_it_back(ctx, Some(&user_id)).await? {
                             Walked::In(seat) => Some(seat),
                             Walked::Out(refused) => {
                                 shut = refused;

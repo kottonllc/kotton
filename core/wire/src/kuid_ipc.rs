@@ -551,7 +551,8 @@ pub enum Doing {
 pub enum RecoverStop {
     /// Nothing answered as the host the line names.
     NotReached,
-    /// The host answered, and holds nothing for these words.
+    /// The host answered, and holds nothing for these words; or they are not the words of the
+    /// person the unlock asks for, which this device finds before it dials.
     NothingForTheseWords,
     /// The host does not say which name it keeps the person under, as an older one does not.
     HostSaysNoName,
@@ -592,7 +593,7 @@ pub enum PromptAnswer {
     Seen,
     /// The way in that is not this question's: with the words.
     AnotherWay,
-    /// The recovery words as typed, a space between each two.
+    /// The recovery words, in lowercase, a space between each two.
     Words(SecretText),
     /// A host's line, whole.
     Line(String),
