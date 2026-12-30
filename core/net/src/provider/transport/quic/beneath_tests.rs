@@ -4,20 +4,26 @@
 //! what a listener writes to a connection that sends nothing or arrives past its bound
 //! ([`super::beneath`], [`super::connection`]).
 
-use std::collections::HashSet;
-use std::net::SocketAddr;
+use std::collections::{HashMap, HashSet};
+use std::io::{self, IoSliceMut};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::pin::Pin;
 use std::sync::{Arc, Mutex, RwLock};
+use std::task::{ready, Context, Poll};
 use std::time::Duration;
 
 use ed25519_dalek::SigningKey;
 use kotton_crypto::ed25519::VerifyingKey;
 use kotton_sys::net::TransportError;
+use quinn::udp::{RecvMeta, Transmit};
+use quinn::{AsyncUdpSocket, Runtime as _, UdpPoller};
 use tokio::net::UdpSocket;
 
 use super::beneath::{self, Ceremony, UNSENT_NAME};
 use super::connection::{self, QuicDoorListener};
-use crate::transport::relayed::{FIRST_FRAME_WAIT, MAX_LISTENER_OPENING};
-use crate::transport::{CircuitOffer, DialEnded, Door, HeldKeys};
+use super::OnLink;
+use crate::transport::relayed::{FIRST_FRAME_WAIT, MAX_ADDRESS_OPENING, MAX_LISTENER_OPENING, MAX_OPENING};
+use crate::transport::{CircuitOffer, DialEnded, Door, HeldKeys, Openings};
 
 fn key(n: u8) -> SigningKey {
     SigningKey::from_bytes(&[n; 32])
@@ -454,7 +460,11 @@ async fn a_connection_that_opens_no_stream_is_closed_at_the_first_frames_wait() 
 /// What a listener sends back, within `wait`, to a dial's first packet: the dial is made to
 /// a socket that hands its first packet on to the listener and keeps what comes back.
 async fn sent_back_within(listener: SocketAddr, wait: Duration) -> Vec<Vec<u8>> {
-    let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    sent_back_to(UdpSocket::bind("127.0.0.1:0").await.unwrap(), listener, wait).await
+}
+
+/// [`sent_back_within`], handing the packet on from `socket`.
+async fn sent_back_to(socket: UdpSocket, listener: SocketAddr, wait: Duration) -> Vec<Vec<u8>> {
     let front = socket.local_addr().unwrap();
     let dialled = raw_dial(beneath::dial_config(None).unwrap())(front);
     let mut buf = vec![0u8; 65536];
@@ -473,28 +483,222 @@ async fn sent_back_within(listener: SocketAddr, wait: Duration) -> Vec<Vec<u8>> 
     back
 }
 
+/// A listener's socket at loopback that shows each dialler placed on it ([`Self::place`]) at the
+/// address it was placed at, and any other at loopback: so one machine dials from as many
+/// addresses as a case needs, whatever addresses it has.
+#[derive(Debug)]
+struct Elsewhere {
+    inner: Arc<dyn AsyncUdpSocket>,
+    /// The address each dialler's port is shown at.
+    at: Mutex<HashMap<u16, IpAddr>>,
+}
+
+impl Elsewhere {
+    fn new() -> Arc<Self> {
+        let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let inner = quinn::TokioRuntime.wrap_udp_socket(socket).unwrap();
+        Arc::new(Self { inner, at: Mutex::new(HashMap::new()) })
+    }
+
+    /// Show what comes from `dialler`'s port as from the `n`th address.
+    fn place(&self, dialler: SocketAddr, n: u8) {
+        self.at.lock().unwrap().insert(dialler.port(), Ipv4Addr::new(192, 0, 2, n).into());
+    }
+
+    /// A dialler's endpoint, shown at the `n`th address.
+    fn dialler(&self, n: u8) -> quinn::Endpoint {
+        let endpoint = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+        self.place(endpoint.local_addr().unwrap(), n);
+        endpoint
+    }
+
+    /// What is sent back within a second to a first packet shown at the `n`th address.
+    async fn sent_back_at(&self, n: u8) -> Vec<Vec<u8>> {
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        self.place(socket.local_addr().unwrap(), n);
+        sent_back_to(socket, self.local_addr().unwrap(), Duration::from_secs(1)).await
+    }
+}
+
+impl AsyncUdpSocket for Elsewhere {
+    fn create_io_poller(self: Arc<Self>) -> Pin<Box<dyn UdpPoller>> {
+        Arc::clone(&self.inner).create_io_poller()
+    }
+
+    fn try_send(&self, transmit: &Transmit) -> io::Result<()> {
+        let destination = SocketAddr::from((Ipv4Addr::LOCALHOST, transmit.destination.port()));
+        self.inner.try_send(&Transmit { destination, ..transmit.clone() })
+    }
+
+    fn poll_recv(&self, cx: &mut Context, bufs: &mut [IoSliceMut<'_>], meta: &mut [RecvMeta]) -> Poll<io::Result<usize>> {
+        let read = ready!(self.inner.poll_recv(cx, bufs, meta))?;
+        let at = self.at.lock().unwrap();
+        for meta in &mut meta[..read] {
+            if let Some(shown) = at.get(&meta.addr.port()) {
+                meta.addr.set_ip(*shown);
+            }
+        }
+        Poll::Ready(Ok(read))
+    }
+
+    fn local_addr(&self) -> io::Result<SocketAddr> {
+        self.inner.local_addr()
+    }
+
+    fn may_fragment(&self) -> bool {
+        self.inner.may_fragment()
+    }
+}
+
+/// A listener on `socket` at the door `doors` gives, holding the places the peer listener does.
+fn listening_on(socket: &Arc<Elsewhere>, doors: connection::Doors) -> QuicDoorListener {
+    let socket: Arc<dyn AsyncUdpSocket> = Arc::clone(socket) as _;
+    QuicDoorListener::on_socket(socket, doors, Openings::for_listener().shared_by_address()).unwrap()
+}
+
+/// `count` connections from `endpoint` to `listener`, each validated and holding an opening
+/// place, having sent no first frame.
+async fn holding(endpoint: &quinn::Endpoint, listener: SocketAddr, count: usize) -> Vec<quinn::Connection> {
+    let mut held = Vec::new();
+    for _ in 0..count {
+        let conn = endpoint
+            .connect_with(beneath::dial_config(None).unwrap(), listener, UNSENT_NAME)
+            .unwrap()
+            .await
+            .expect("a place is free");
+        held.push(conn);
+    }
+    held
+}
+
+/// Every opening place of the listener on `socket` held, each address holding its whole share.
+async fn every_place_held(socket: &Elsewhere) -> Vec<quinn::Connection> {
+    let mut held = Vec::new();
+    for n in 1..=MAX_LISTENER_OPENING.div_ceil(MAX_ADDRESS_OPENING) {
+        let count = MAX_ADDRESS_OPENING.min(MAX_LISTENER_OPENING - held.len());
+        held.extend(holding(&socket.dialler(n as u8), socket.local_addr().unwrap(), count).await);
+    }
+    held
+}
+
+/// **One address holds a share of the opening places, and another is admitted beside it.** With
+/// one address holding its whole share, one more first packet from it is answered with no packet
+/// at all, where the same packet a place earlier is answered with a Retry; and in the same
+/// moment a device at a second address is admitted. The share holds at the peer listener however
+/// it is bound ([`QuicDoorListener::bind`], [`QuicDoorListener::bind_on_link`]).
+#[tokio::test]
+async fn one_address_holds_a_share_of_the_opening_places_and_another_is_admitted_beside_it() {
+    let (door_key, device) = (key(1), key(2));
+    let door = || connection::fixed(Door::one(&door_key, Arc::new(HeldKeys::only(held(&[&device])))));
+    let socket = Elsewhere::new();
+    let listener = listening_on(&socket, door());
+    let addr = listener.local_addr();
+    let one = socket.dialler(1);
+    let mut holds = holding(&one, addr, MAX_ADDRESS_OPENING - 1).await;
+    let control = socket.sent_back_at(1).await;
+    assert_eq!(control.len(), 1, "the control: one packet back");
+    assert_eq!(control[0][0] & 0xb0, 0xb0, "the control: a Retry, {:#04x}", control[0][0]);
+    holds.extend(holding(&one, addr, 1).await);
+    let past = socket.sent_back_at(1).await;
+    assert!(past.is_empty(), "a connection past its address's share was sent {} packets", past.len());
+
+    let responder = door_key.verifying_key().to_bytes();
+    let beside = connection::dial(addr, &device, &responder, &CircuitOffer::default(), None, Duration::from_secs(5)).await;
+    assert!(beside.is_ok(), "a second address was not admitted: {:?}", beside.err());
+    for conn in &holds {
+        assert!(conn.close_reason().is_none(), "the first address no longer held its share: {:?}", conn.close_reason());
+    }
+
+    let on: OnLink = "127.0.0.1/8".parse().unwrap();
+    for listener in [
+        QuicDoorListener::bind("127.0.0.1:0".parse().unwrap(), door()).unwrap(),
+        QuicDoorListener::bind_on_link(on, 0, door()).unwrap(),
+    ] {
+        let one = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+        let _holds = holding(&one, listener.local_addr(), MAX_ADDRESS_OPENING).await;
+        let past = sent_back_within(listener.local_addr(), Duration::from_secs(1)).await;
+        assert!(past.is_empty(), "past its share at a bound listener, sent {} packets", past.len());
+    }
+}
+
+/// **A share is given back when its connection ends.** With one address a place short of its
+/// share, a device admitted from it, a key refused from it and connections whose wait for a
+/// first frame ran out each give their place back: a first packet from that address is answered
+/// again after each. The admitted connection is still open, and holds no part of the share.
+#[tokio::test]
+async fn a_share_is_given_back_when_its_connection_ends() {
+    let (door_key, device) = (key(1), key(2));
+    let socket = Elsewhere::new();
+    let listener = listening_on(&socket, connection::fixed(Door::one(&door_key, Arc::new(HeldKeys::only(held(&[&device]))))));
+    let addr = listener.local_addr();
+    let one = socket.dialler(1);
+    let started = tokio::time::Instant::now();
+    let mut holds = holding(&one, addr, MAX_ADDRESS_OPENING - 1).await;
+
+    let responder = door_key.verifying_key().to_bytes();
+    let dial = |own: SigningKey| {
+        // A socket of the dial's own, placed before anything is sent from it.
+        let from = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        socket.place(from.local_addr().unwrap(), 1);
+        let from = quinn::TokioRuntime.wrap_udp_socket(from).unwrap();
+        async move { connection::dial_on(from, addr, &own, &responder, &CircuitOffer::default(), Duration::from_secs(5)).await }
+    };
+    let admitted = dial(device).await.expect("admitted in the last place of the share");
+    assert_eq!(socket.sent_back_at(1).await.len(), 1, "an admitted connection kept its place");
+    let refused = dial(key(3)).await;
+    assert!(matches!(refused, Err(DialEnded::Answered(TransportError::NotAdmitted))), "refused: {:?}", refused.err());
+    assert_eq!(socket.sent_back_at(1).await.len(), 1, "a refused connection kept its place");
+
+    holds.extend(holding(&one, addr, 1).await);
+    assert!(socket.sent_back_at(1).await.is_empty(), "the share is not held whole");
+    assert!(started.elapsed() < FIRST_FRAME_WAIT, "the first wait ran out before the share was held whole");
+    for conn in &holds {
+        tokio::time::timeout(FIRST_FRAME_WAIT + Duration::from_secs(5), conn.closed()).await.expect("closed at the wait");
+    }
+    assert_eq!(socket.sent_back_at(1).await.len(), 1, "a connection timed out kept its place");
+    assert!(!admitted.is_closed(), "the admitted connection was closed");
+}
+
+/// **A listener on a carrying socket counts no address.** On a socket it is handed, a listener
+/// holds the places it is handed and no share of them: one address holds every place, for a
+/// listener of many sessions and for one of one session, and only then is one more first packet
+/// sent nothing.
+#[tokio::test]
+async fn a_carrying_listener_counts_no_address() {
+    const _: () = assert!(MAX_OPENING > MAX_ADDRESS_OPENING);
+    let door = || connection::fixed(Door::one(&key(1), Arc::new(HeldKeys::only(held(&[])))));
+    for one_session in [false, true] {
+        let socket = Elsewhere::new();
+        let carrying: Arc<dyn AsyncUdpSocket> = Arc::clone(&socket) as _;
+        let listener = if one_session {
+            QuicDoorListener::for_one_session(carrying, door(), Openings::default())
+        } else {
+            QuicDoorListener::on_socket(carrying, door(), Openings::default())
+        }
+        .unwrap();
+        let one = socket.dialler(1);
+        let mut holds = holding(&one, listener.local_addr(), MAX_OPENING - 1).await;
+        assert_eq!(socket.sent_back_at(1).await.len(), 1, "a place is free, one session: {one_session}");
+        holds.extend(holding(&one, listener.local_addr(), 1).await);
+        assert!(socket.sent_back_at(1).await.is_empty(), "every place is held, one session: {one_session}");
+        drop(holds);
+    }
+}
+
 /// **A connection past the listener's bound is sent nothing.** With every opening place held
 /// by a validated connection that has not sent its first frame, one more dial's first packet
 /// is answered with no packet at all. The control, the same first packet while a place is
 /// free, is answered with a Retry.
 #[tokio::test]
 async fn a_connection_past_the_listeners_bound_is_sent_nothing() {
-    let listener = listening(&key(1), &[]);
+    let socket = Elsewhere::new();
+    let listener = listening_on(&socket, connection::fixed(Door::one(&key(1), Arc::new(HeldKeys::only(held(&[]))))));
     let addr = listener.local_addr();
     let control = sent_back_within(addr, Duration::from_secs(1)).await;
     assert_eq!(control.len(), 1, "the control: one packet back");
     assert_eq!(control[0][0] & 0xb0, 0xb0, "the control: a Retry, {:#04x}", control[0][0]);
 
-    let endpoint = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
-    let mut held = Vec::new();
-    for _ in 0..MAX_LISTENER_OPENING {
-        let conn = endpoint
-            .connect_with(beneath::dial_config(None).unwrap(), addr, UNSENT_NAME)
-            .unwrap()
-            .await
-            .expect("a place is free");
-        held.push(conn);
-    }
+    let held = every_place_held(&socket).await;
     let past = sent_back_within(addr, Duration::from_secs(1)).await;
     assert!(past.is_empty(), "a connection past the bound was sent {} packets", past.len());
     drop(held);
@@ -613,18 +817,10 @@ async fn a_connection_given_no_place_asks_for_no_door() {
             Arc::clone(&door)
         })
     };
-    let listener = QuicDoorListener::bind("127.0.0.1:0".parse().unwrap(), doors).unwrap();
+    let socket = Elsewhere::new();
+    let listener = listening_on(&socket, doors);
     let addr = listener.local_addr();
-    let endpoint = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
-    let mut held = Vec::new();
-    for _ in 0..MAX_LISTENER_OPENING {
-        let conn = endpoint
-            .connect_with(beneath::dial_config(None).unwrap(), addr, UNSENT_NAME)
-            .unwrap()
-            .await
-            .expect("a place is free");
-        held.push(conn);
-    }
+    let held = every_place_held(&socket).await;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     while asked.load(Ordering::SeqCst) < MAX_LISTENER_OPENING && tokio::time::Instant::now() < deadline {
         tokio::time::sleep(Duration::from_millis(20)).await;

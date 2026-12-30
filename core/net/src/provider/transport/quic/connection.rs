@@ -37,14 +37,21 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 // when the listener is handed the incoming connection, before TLS completes, so a connection
 // that stalls in TLS, one that opens no stream and one that sends half a frame are all closed
 // by the one wait. A connection that arrives while every opening place is held is ignored: it
-// is sent no packet. Otherwise one whose address QUIC has not validated is sent a Retry, whose
-// token answers that one attempt and is kept by neither side; a place is taken by a connection
-// whose address QUIC has validated. On the dialer's side the QUIC connection has the dial's
-// own wait, and the handshake then has [`ADMIT_WAIT`] from its first frame.
+// is sent no packet. Of those places one address, an IPv4 address or an IPv6 /64, holds at most
+// a share ([`MAX_ADDRESS_OPENING`]), given back with the place, and a connection past its
+// address's share is ignored in the same way. The share is a listener's whose socket shows the
+// caller's own address ([`QuicDoorListener::bind`], [`QuicDoorListener::bind_on_link`]); on a
+// socket that puts sixteen bytes on the front of every datagram the bounds are those of the
+// [`Openings`] it is handed. Otherwise a connection whose address QUIC has not validated is
+// sent a Retry, whose token answers that one attempt and is kept by neither side; a place is
+// taken, and counted to its address, by a connection whose address QUIC has validated. On the
+// dialer's side the QUIC connection has the dial's own wait, and the handshake then has
+// [`ADMIT_WAIT`] from its first frame.
 //
-// **What is written.** Nothing on a refusal: no line, no key, no address. An admitted
-// connection carries the handshake's [`Peer`]: the admitted key, or a recovery claim's
-// standing, which names no key; and the Ed25519 key of the door's static that answered
+// **What is written.** Nothing on a refusal: no line, no key, no address. The count of the
+// places an address holds is in memory alone, and its entry goes with the last of them. An
+// admitted connection carries the handshake's [`Peer`]: the admitted key, or a recovery
+// claim's standing, which names no key; and the Ed25519 key of the door's static that answered
 // ([`QuicChannel::answered_under`]) with the number its standing was built with
 // ([`QuicChannel::answered_by`]).
 
@@ -308,7 +315,8 @@ pub struct QuicDoorListener {
 impl QuicDoorListener {
     /// Bind at `addr`, answering at the door `doors` gives for each connection, under
     /// [`super::beneath::listener_config`], holding a listener's places
-    /// ([`Openings::for_listener`]).
+    /// ([`Openings::for_listener`]), of which one address holds only a share
+    /// ([`Openings::shared_by_address`]).
     pub fn bind(addr: SocketAddr, doors: Doors) -> Result<Self, TransportError> {
         Self::bind_with(super::beneath::listener_config()?, addr, doors)
     }
@@ -316,7 +324,7 @@ impl QuicDoorListener {
     /// [`Self::bind`] under `config`.
     pub fn bind_with(config: quinn::ServerConfig, addr: SocketAddr, doors: Doors) -> Result<Self, TransportError> {
         let endpoint = Endpoint::server(config, addr).map_err(|e| TransportError::ConnectionFailed(e.to_string()))?;
-        Self::start(endpoint, doors, Openings::for_listener(), None)
+        Self::start(endpoint, doors, Openings::for_listener().shared_by_address(), None)
     }
 
     /// [`Self::bind`] at the address of `on` and no other, hearing its network alone: a packet
@@ -330,7 +338,7 @@ impl QuicDoorListener {
                 Endpoint::new_with_abstract_socket(EndpointConfig::default(), Some(config), socket, Arc::new(TokioRuntime))
             })
             .map_err(|e| TransportError::ConnectionFailed(e.to_string()))?;
-        Self::start(endpoint, doors, Openings::for_listener(), None)
+        Self::start(endpoint, doors, Openings::for_listener().shared_by_address(), None)
     }
 
     /// Answer at the door `doors` gives for each connection on `socket`, a socket that puts
@@ -418,7 +426,8 @@ async fn drive(
         if out.is_closed() {
             break;
         }
-        if session.as_ref().is_some_and(|s| *s.borrow()) || !openings.has_room() {
+        let from = incoming.remote_address().ip();
+        if session.as_ref().is_some_and(|s| *s.borrow()) || !openings.has_room_for(from) {
             incoming.ignore();
             continue;
         }
@@ -428,7 +437,7 @@ async fn drive(
             }
             continue;
         }
-        let Some(place) = openings.admit() else {
+        let Some(place) = openings.admit_from(from) else {
             incoming.ignore();
             continue;
         };
