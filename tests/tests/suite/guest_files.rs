@@ -20,7 +20,7 @@
 #[allow(dead_code)] // Of the apps it makes, only one that acts on an input event is wanted here.
 mod guest;
 mod across;
-mod drive_card;
+pub(crate) mod drive_card;
 
 use std::path::Path;
 use std::time::Duration;
@@ -428,7 +428,7 @@ fn give_the_probe_what_it_asks(cli: &Cli) {
 }
 
 /// The next patch on `surface`, which is the probe's report.
-async fn reported(window: &mut Window, surface: &Value) -> Value {
+pub(crate) async fn reported(window: &mut Window, surface: &Value) -> Value {
     loop {
         let commit = window.next("SurfaceCommit").await;
         if commit["handle"] == *surface {

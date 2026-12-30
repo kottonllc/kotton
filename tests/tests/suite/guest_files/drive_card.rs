@@ -8,7 +8,7 @@ use kotton_wire::ipc::types::InputEventPayload;
 use kotton_wire::DriveCardAnswer;
 
 /// The probe called `id`, given every drive to read and to write, or its folder alone.
-async fn installed(env: &mut TestEnv, id: &str, every_drive: bool) -> String {
+pub(crate) async fn installed(env: &mut TestEnv, id: &str, every_drive: bool) -> String {
     let (manifest, wasm) = probe();
     let folder = "[capabilities]\n\"files.read\" = [\"/Notebook\"]\n";
     let every = "[[capabilities]]\nid = \"all\"\ntype = \"vfs-tree\"\ndrives = \"all\"\naccess = [\"read\", \"write\"]\ndefault = \"/\"\n";
@@ -19,7 +19,7 @@ async fn installed(env: &mut TestEnv, id: &str, every_drive: bool) -> String {
 }
 
 /// Launch `app_id`, and answer its window once it has reported.
-async fn opened(env: &mut TestEnv, window: &mut Window, app_id: &str, args: &[(&str, &str)]) -> (SurfaceHandle, Value) {
+pub(crate) async fn opened(env: &mut TestEnv, window: &mut Window, app_id: &str, args: &[(&str, &str)]) -> (SurfaceHandle, Value) {
     let args = args.iter().map(|(key, value)| (key.to_string(), value.to_string())).collect();
     env.client.app_launch(app_id, args).await.expect("the probe launches");
     let handle = window.next("SurfaceOpen").await["handle"].clone();
@@ -27,12 +27,12 @@ async fn opened(env: &mut TestEnv, window: &mut Window, app_id: &str, args: &[(&
     (serde_json::from_value(handle).expect("a handle"), report)
 }
 
-async fn strikes(window: &Window, surface: SurfaceHandle, key: &str) {
+pub(crate) async fn strikes(window: &Window, surface: SurfaceHandle, key: &str) {
     let event = InputEventPayload::Key { key: key.into(), pressed: true, shift: false, ctrl: false, alt: false };
     window.say(CompositorEvent::SurfaceInputEvent { handle: surface, event }).await;
 }
 
-async fn answers(window: &Window, id: &Value, answer: DriveCardAnswer) {
+pub(crate) async fn answers(window: &Window, id: &Value, answer: DriveCardAnswer) {
     window.say(CompositorEvent::DriveCardAnswered { id: id.as_u64().expect("an id"), answer }).await;
 }
 
@@ -91,9 +91,11 @@ async fn apps_are_told_drives_changed_after_the_card_and_the_asker_no_sooner() {
     assert!(asked[0].is_null() && asked[1].is_string(), "once in a call: {asked}");
     let raised = window.next("DriveCardRaise").await;
     let id = &raised["id"];
-    assert_eq!(raised, json!({ "id": id, "handle": maker, "card": { "New": { "refused": null } } }));
+    let can_keep = json!(if cfg!(target_os = "macos") { &["OnlyThisComputer"][..] } else { &["ThisComputer", "OnlyThisComputer"] });
+    let new = |refused: Value| json!({ "New": { "refused": refused, "keepers": can_keep } });
+    assert_eq!(raised, json!({ "id": id, "handle": maker, "card": new(Value::Null) }));
     answers(&window, id, named(STARTING_NAME)).await;
-    let taken = json!({ "id": id, "card": { "New": { "refused": "Taken" } } });
+    let taken = json!({ "id": id, "card": new(json!("Taken")) });
     assert_eq!(window.next("DriveCardNow").await, taken);
     assert_eq!(own(&env), [STARTING_NAME]);
     assert_eq!((told(&window, maker), told(&window, settings)), (0, 0), "an app was told before anything changed");

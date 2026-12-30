@@ -309,6 +309,10 @@ pub struct Origin {
 pub struct SealedName {
     pub name: String,
     pub id: String,
+    /// What its person calls it where that is not `name` ([`Drive::called`]). A build before it
+    /// reads the name without it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub called: Option<String>,
 }
 
 /// A sealed name as it may have been sealed: with an id, or, by kotton #155,
@@ -320,6 +324,8 @@ struct AsSealed {
     id: Option<String>,
     #[serde(default)]
     origin: Option<Origin>,
+    #[serde(default)]
+    called: Option<String>,
 }
 
 impl SealedName {
@@ -332,9 +338,10 @@ impl SealedName {
     /// so carries [`legacy_id`]'s id for `here`, the place it is listed at).
     fn read(bytes: &[u8], here: &Origin) -> Result<(Self, bool), String> {
         let sealed: AsSealed = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
+        let (name, called) = (sealed.name, sealed.called);
         Ok(match sealed.id {
-            Some(id) => (Self { name: sealed.name, id }, false),
-            None => (Self { name: sealed.name, id: legacy_id(sealed.origin.as_ref().unwrap_or(here)) }, true),
+            Some(id) => (Self { name, id, called }, false),
+            None => (Self { name, id: legacy_id(sealed.origin.as_ref().unwrap_or(here)), called }, true),
         })
     }
 }
@@ -362,6 +369,8 @@ pub struct Copy {
     pub name: String,
     /// The drive's id, from its sealed name (module doc).
     pub id: String,
+    /// [`SealedName::called`].
+    pub called: Option<String>,
     /// Sealed bytes the vault holds in the tree.
     pub held: u64,
     /// A name sealed finished: a drive. Unfinished: a move's tree.
@@ -374,6 +383,11 @@ pub struct Copy {
 impl Copy {
     fn made(&self) -> Option<MadeDrive> {
         MadeDrive::from_tree(&self.tree)
+    }
+
+    /// Its name as every copy of it is sealed.
+    fn sealed(&self) -> SealedName {
+        SealedName { name: self.name.clone(), id: self.id.clone(), called: self.called.clone() }
     }
 }
 
@@ -411,17 +425,17 @@ pub async fn follow(
         UserResponse::Error { message } | UserResponse::NotPairedAs { message, .. } => return Err(io::Error::other(vault_answered(&message))),
         other => return Err(io::Error::other(format!("the storage answered {} to TenantDrives", unasked(&other)))),
     };
-    let recorded: Vec<(String, String, Option<String>)> = record::all(db, user_id)
+    let recorded: Vec<Recorded> = record::all(db, user_id)
         .await?
         .into_iter()
         .filter(|d| d.vault_key == *vault_key)
-        .map(|d| (d.tree, d.name, d.id))
+        .map(|d| (d.tree, d.name, d.id, d.called))
         .collect();
     let copies = read_listing(store, user_id, vault_key, &listed, &recorded);
     let made: Vec<record::Listed> = copies
         .iter()
         .filter(|c| c.finished)
-        .map(|c| record::Listed { tree: c.tree.clone(), name: c.name.clone(), id: c.id.clone() })
+        .map(|c| record::Listed { tree: c.tree.clone(), name: c.name.clone(), id: c.id.clone(), called: c.called.clone() })
         .collect();
     record::reconcile(db, user_id, vault_key, &made).await?;
     for copy in copies.iter().filter(|c| c.sealed_before_ids && c.finished) {
@@ -440,7 +454,7 @@ pub async fn follow(
 /// move that finishes meanwhile.
 async fn seal_with_id(store: &UserStore, user_id: &str, client: &KottonPeerObjectStorage, copy: &Copy) -> io::Result<()> {
     let Some(drive) = copy.made() else { return Ok(()) };
-    let sealed_name = SealedName { name: copy.name.clone(), id: copy.id.clone() }.seal(store, &copy.tree, true)?;
+    let sealed_name = copy.sealed().seal(store, &copy.tree, true)?;
     match ask(client, VaultPeerRequest::TenantDriveName { user_id: user_id.to_string(), drive, sealed_name }).await? {
         UserResponse::Ok => Ok(()),
         // Another device holds the tree, to move it (kotton #143): the name is
@@ -455,6 +469,9 @@ async fn seal_with_id(store: &UserStore, user_id: &str, client: &KottonPeerObjec
     }
 }
 
+/// A made drive as this device records it: its tree, its name, its id and what it is called.
+type Recorded = (String, String, Option<String>, Option<String>);
+
 /// A vault's listing, read as copies: each made drive whose name opens,
 /// finished or not, and a made drive whose name does not open, under the name
 /// `recorded` has for its tree if any, or not at all. The tenancy's own tree
@@ -464,16 +481,17 @@ fn read_listing(
     user_id: &str,
     vault_key: &[u8; 32],
     listed: &[TenantDrive],
-    recorded: &[(String, String, Option<String>)],
+    recorded: &[Recorded],
 ) -> Vec<Copy> {
     let mut copies = Vec::new();
     for drive in listed {
         let here = Origin { vault_key: hex::encode(vault_key), tree: drive.tree.clone() };
-        let copy = |name: String, id: String, finished: bool, sealed_before_ids: bool| Copy {
+        let copy = |sealed: SealedName, finished: bool, sealed_before_ids: bool| Copy {
             vault_key: *vault_key,
             tree: drive.tree.clone(),
-            name,
-            id,
+            name: sealed.name,
+            id: sealed.id,
+            called: sealed.called,
             held: drive.held,
             finished,
             sealed_before_ids,
@@ -486,12 +504,12 @@ fn read_listing(
             .map_err(|e| format!("{e:#}"))
             .and_then(|(bytes, finished)| SealedName::read(&bytes, &here).map(|(n, before)| (n, finished, before)));
         match opened {
-            Ok((sealed, finished, before)) => copies.push(copy(sealed.name, sealed.id, finished, before)),
+            Ok((sealed, finished, before)) => copies.push(copy(sealed, finished, before)),
             Err(e) => {
                 tracing::warn!(user_id, tree = %drive.tree, error = %e, "a drive's name did not open");
-                if let Some((_, name, id)) = recorded.iter().find(|(tree, _, _)| *tree == drive.tree) {
+                if let Some((_, name, id, called)) = recorded.iter().find(|(tree, ..)| *tree == drive.tree) {
                     let id = id.clone().unwrap_or_else(|| legacy_id(&here));
-                    copies.push(copy(name.clone(), id, true, false));
+                    copies.push(copy(SealedName { name: name.clone(), id, called: called.clone() }, true, false));
                 }
             }
         }
@@ -948,7 +966,7 @@ async fn free_here(store: &UserStore, db: &Arc<SqlitePool>, user_id: &str, name:
         Ok(own) => own,
         Err(why) => return Ok(Err(NotNamed::failed(why))),
     };
-    let is_shown = own.iter().any(|d| d.name == name && Some(d.id.as_str()) != but) || record::kept(db, user_id).await?.iter().any(|d| d.name == name);
+    let is_shown = own.iter().any(|d| d.name == name && Some(d.id.as_str()) != but) || record::kept(db, user_id).await?.iter().any(|d| d.name == name || d.called.as_deref() == Some(name));
     Ok(match is_shown {
         true => Err(NotNamed::new(DriveNameRefusal::Taken, already(name))),
         false if name == FIRST_DRIVE_NAME => Err(NotNamed::new(DriveNameRefusal::NotUsable, already(name))),
@@ -978,6 +996,14 @@ async fn make_here(runtime: &DeviceRuntime, store: &UserStore, db: &Arc<SqlitePo
 /// `drive create <name> --here` makes.
 pub async fn make_named(runtime: &DeviceRuntime, store: &UserStore, db: &Arc<SqlitePool>, user_id: &str, name: &str) -> Result<OwnDrive, NotNamed> {
     make_here(runtime, store, db, user_id, &name_said(name)?).await.map_err(NotNamed::failed)?
+}
+
+/// What its person typed on Kotton's card, as a first drive kept at a host is called, or why it
+/// cannot be: held to the rule a drive of this device's own is ([`make_named`]).
+pub async fn free_for_the_first(store: &UserStore, db: &Arc<SqlitePool>, user_id: &str, name: &str) -> Result<String, NotNamed> {
+    let name = name_said(name)?;
+    free_here(store, db, user_id, &name, None).await.map_err(NotNamed::failed)??;
+    Ok(name)
 }
 
 /// `drive create <name> --here`.
@@ -1108,7 +1134,7 @@ fn name_is_free(seen: &Seen, name: &str) -> Result<(), String> {
             seen.unanswered.join(", ")
         ));
     }
-    if seen.copies.iter().any(|c| c.name == name) {
+    if seen.copies.iter().any(|c| c.name == name || c.called.as_deref() == Some(name)) {
         return Err(already(name));
     }
     Ok(())
@@ -1192,7 +1218,7 @@ async fn create_holding(
     // is the first drive, which [`make_first`] makes at enrolment, and takes
     // its id.
     let id = if name == FIRST_DRIVE_NAME { FIRST_DRIVE_ID.to_string() } else { mint_id() };
-    let sealed_name = SealedName { name: name.clone(), id }.seal(store, &tree, true)?;
+    let sealed_name = SealedName { name: name.clone(), id, called: None }.seal(store, &tree, true)?;
     match ask(&client, VaultPeerRequest::TenantDriveMake { user_id: user_id.to_string(), drive, sealed_name }).await? {
         // The new tree's lease, which nothing here holds it under: let go.
         UserResponse::DriveHold { lease, .. } => holds.keep(&Leased::holding(client.clone(), &device_names(runtime, store, user_id).await, user_id, Holding::Drive(drive), lease)),
@@ -1242,14 +1268,22 @@ pub enum MadeFirst {
 /// every vault this device records answers and no listing carries
 /// [`FIRST_DRIVE_ID`]. Its name is sealed there as any drive's, with that id,
 /// and this device keeps it whole until told otherwise ([`made_here`]). A
-/// vault enrolled after it holds nothing until a drive is made or moved there.
-pub async fn make_first(runtime: &DeviceRuntime, store: &UserStore, db: &Arc<SqlitePool>, user_id: &str, vault_key: &[u8; 32]) -> io::Result<MadeFirst> {
+/// vault enrolled after it holds nothing until a drive is made or moved there. `called` is what
+/// its person typed for it, if anything ([`free_for_the_first`]), sealed beside its name.
+pub async fn make_first(
+    runtime: &DeviceRuntime,
+    store: &UserStore,
+    db: &Arc<SqlitePool>,
+    user_id: &str,
+    vault_key: &[u8; 32],
+    called: Option<&str>,
+) -> io::Result<MadeFirst> {
     // Held across the listing, the make and the mark: two enrolments at once
     // on this device make one `personal`, the second reading the first's.
     let _held = runtime.lock_mount(user_id, &drive_lock(FIRST_DRIVE_NAME)).await;
     // And across the person's devices, as `drive create` holds it.
     let holds = Holds::default();
-    let made = make_first_holding(runtime, store, db, user_id, vault_key, &holds).await;
+    let made = make_first_holding(runtime, store, db, user_id, vault_key, called, &holds).await;
     holds.let_go().await;
     made
 }
@@ -1261,6 +1295,7 @@ async fn make_first_holding(
     db: &Arc<SqlitePool>,
     user_id: &str,
     vault_key: &[u8; 32],
+    called: Option<&str>,
     holds: &Holds,
 ) -> io::Result<MadeFirst> {
     let making = match take_making(runtime, store, db, user_id, holds).await? {
@@ -1287,7 +1322,8 @@ async fn make_first_holding(
     let client = dial(runtime, &vault.node, user_id).await?;
     let drive = MadeDrive(rand::random());
     let tree = drive.tree();
-    let sealed_name = SealedName { name: FIRST_DRIVE_NAME.to_string(), id: FIRST_DRIVE_ID.to_string() }.seal(store, &tree, true)?;
+    let name = SealedName { name: FIRST_DRIVE_NAME.to_string(), id: FIRST_DRIVE_ID.to_string(), called: called.map(str::to_owned) };
+    let sealed_name = name.seal(store, &tree, true)?;
     match ask(&client, VaultPeerRequest::TenantDriveMake { user_id: user_id.to_string(), drive, sealed_name }).await? {
         UserResponse::DriveHold { lease, .. } => holds.keep(&Leased::holding(client.clone(), &device_names(runtime, store, user_id).await, user_id, Holding::Drive(drive), lease)),
         UserResponse::Error { message } | UserResponse::NotPairedAs { message, .. } => return Err(io::Error::other(format!("the storage '{}' refused it: {}", vault.node.id, quoted_cut(&message)))),
@@ -1302,6 +1338,15 @@ async fn make_first_holding(
     made_here(db, user_id, &made).await?;
     tracing::info!(user_id, vault = %vault.node.id, "made the first drive at the first storage");
     Ok(MadeFirst::Made)
+}
+
+/// Finish a first drive that was made at the host `vault_key` by a setup that stopped before it
+/// marked it ([`made_here`]). Whether that host keeps one at all.
+pub async fn finish_first(db: &Arc<SqlitePool>, user_id: &str, vault_key: &[u8; 32]) -> io::Result<bool> {
+    match record::firsts(db, user_id).await?.iter().find(|first| first.vault_key == *vault_key) {
+        Some(made) => made_here(db, user_id, made).await.map(|()| true),
+        None => Ok(false),
+    }
 }
 
 /// `personal`, made by this device at `made`: the copy its tree syncs with
@@ -2085,7 +2130,7 @@ async fn move_holding(
     let to_id = MadeDrive(rand::random());
     let to_tree = to_id.tree();
     // The copy carries the drive's id; its tree gets an id of its own there.
-    let carried_name = SealedName { name: name.to_string(), id: source.id.clone() };
+    let carried_name = source.sealed();
     let unfinished_name = carried_name.seal(store, &to_tree, false)?;
     let finished_name = carried_name.seal(store, &to_tree, true)?;
     // The copy's lease is renewed on a connection of its own (module doc),
@@ -2846,6 +2891,7 @@ mod tests {
             tree: MadeDrive([tree; 16]).tree(),
             name: name.into(),
             id: hex::encode([drive; 16]),
+            called: None,
             held: 1,
             finished: true,
             sealed_before_ids: false,
@@ -3019,6 +3065,59 @@ mod tests {
         assert_eq!(plan_move(&[unfinished], "photos", &V2, None), Plan::NoSuch);
     }
 
+    /// **A first drive is called what its person typed and is still `personal` to a device's pins**: a
+    /// listing says both, the copy a move carries is sealed under both, and this device's settings
+    /// name it by the first.
+    #[test]
+    fn the_first_drive_is_called_what_its_person_typed_and_is_still_personal_to_pins() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = a_store(dir.path());
+        let tree = |id: u8| MadeDrive([id; 16]).tree();
+        let read = |t: u8, sealed_name: Vec<u8>| {
+            read_listing(&store, "alice", &V1, &[TenantDrive { tree: tree(t), sealed_name, held: 1 }], &[]).remove(0)
+        };
+        let name = SealedName { name: FIRST_DRIVE_NAME.into(), id: FIRST_DRIVE_ID.into(), called: Some("Family".into()) };
+        let listed = read(1, name.seal(&store, &tree(1), true).unwrap());
+        let carried = read(2, listed.sealed().seal(&store, &tree(2), true).unwrap());
+        for copy in [listed, carried] {
+            assert_eq!((copy.name.as_str(), copy.id.as_str(), copy.called.as_deref()), (FIRST_DRIVE_NAME, FIRST_DRIVE_ID, Some("Family")));
+        }
+    }
+
+    /// **A name sealed with nothing beside it reads as before**, and one with nothing to say beside it
+    /// is sealed as it was.
+    #[test]
+    fn a_name_sealed_before_this_reads_with_no_other_name() {
+        let here = Origin { vault_key: hex::encode(V1), tree: MadeDrive([1; 16]).tree() };
+        let before = br#"{"name":"personal","id":"personal-id"}"#;
+        let (read, _) = SealedName::read(before, &here).unwrap();
+        assert_eq!(read, SealedName { name: "personal".into(), id: "personal-id".into(), called: None });
+        assert_eq!(serde_json::to_vec(&read).unwrap(), before);
+    }
+
+    /// **What the first drive is called is a name its person has**: no other drive takes it, whichever
+    /// way one is named.
+    #[tokio::test]
+    async fn what_the_first_drive_is_called_is_a_name_taken() {
+        let device = AtADevice::new().await;
+        let alice = device.person("alice").await;
+        assert_eq!(free_for_the_first(&alice.store, &device.db, alice.id, "Family").await.unwrap(), "Family");
+        device.a_storage_that_counts(&alice).await;
+        let key = kotton_crypto::ed25519::verifying_key(&ed25519_dalek::SigningKey::from_bytes(&[9; 32]));
+        let first = record::Listed {
+            tree: MadeDrive([1; 16]).tree(),
+            name: FIRST_DRIVE_NAME.into(),
+            id: FIRST_DRIVE_ID.into(),
+            called: Some("Family".into()),
+        };
+        record::reconcile(&device.db, alice.id, key.as_bytes(), &[first]).await.unwrap();
+        let taken = |refused: NotNamed| refused.kind;
+        assert_eq!(taken(free_for_the_first(&alice.store, &device.db, alice.id, "Family").await.unwrap_err()), DriveNameRefusal::Taken);
+        assert_eq!(taken(make_named(&device.rt, &alice.store, &device.db, alice.id, "Family").await.unwrap_err()), DriveNameRefusal::Taken);
+        let called = Copy { called: Some("Family".into()), ..a_copy(V1, 1, FIRST_DRIVE_NAME, 7) };
+        assert!(name_is_free(&Seen { copies: vec![called], unanswered: vec![] }, "Family").is_err());
+    }
+
     /// **`create` takes a name only on what every vault says**: a drive made on
     /// another vault by another device — one this device's record lacks — is
     /// a name taken, and a vault that did not answer is a name that cannot be
@@ -3045,7 +3144,7 @@ mod tests {
         let tree = |id: u8| MadeDrive([id; 16]).tree();
         let (photos, work) = (mint_id(), mint_id());
         let seal = |t: u8, id: &str, finished: bool| {
-            SealedName { name: "photos".into(), id: id.into() }.seal(&store, &tree(t), finished).unwrap()
+            SealedName { name: "photos".into(), id: id.into(), called: None }.seal(&store, &tree(t), finished).unwrap()
         };
         let listed = vec![
             TenantDrive { tree: TENANCY_TREE.into(), sealed_name: vec![], held: 1 },
@@ -3054,7 +3153,7 @@ mod tests {
             TenantDrive { tree: tree(3), sealed_name: b"altered".to_vec(), held: 1 },
             TenantDrive { tree: tree(4), sealed_name: b"altered".to_vec(), held: 1 },
         ];
-        let recorded = vec![(tree(3), "work".to_string(), Some(work.clone()))];
+        let recorded = vec![(tree(3), "work".to_string(), Some(work.clone()), None)];
         let copies = read_listing(&store, "alice", &V2, &listed, &recorded);
         let said: Vec<(String, String, bool, String, bool)> =
             copies.into_iter().map(|c| (c.tree, c.name, c.finished, c.id, c.sealed_before_ids)).collect();
@@ -3096,7 +3195,7 @@ mod tests {
         let copies: Vec<Copy> = at_v1.into_iter().chain(at_v2).collect();
         assert_eq!(plan_move(&copies, "photos", &V2, Some(&V1)), Plan::AtDestination { keep: copies[1].clone(), retire: vec![copies[0].clone()] });
 
-        let resealed = SealedName { name: "photos".into(), id: id.clone() }.seal(&store, &tree(2), true).unwrap();
+        let resealed = SealedName { name: "photos".into(), id: id.clone(), called: None }.seal(&store, &tree(2), true).unwrap();
         let read = read_listing(&store, "alice", &V2, &[TenantDrive { tree: tree(2), sealed_name: resealed, held: 1 }], &[]);
         assert_eq!((read[0].id.as_str(), read[0].sealed_before_ids), (id.as_str(), false), "a name sealed again with its id reads as one before ids");
     }
@@ -3111,7 +3210,7 @@ mod tests {
         let store = a_store(dir.path());
         let id = mint_id();
         let tree = MadeDrive(rand::random()).tree();
-        let sealed = SealedName { name: "photos".into(), id: id.clone() }.seal(&store, &tree, true).unwrap();
+        let sealed = SealedName { name: "photos".into(), id: id.clone(), called: None }.seal(&store, &tree, true).unwrap();
         assert!(!tree.contains(&id), "the tree id carries the drive's id");
         let hex_sealed = hex::encode(&sealed);
         assert!(!hex_sealed.contains(&id) && !String::from_utf8_lossy(&sealed).contains(&id), "the sealed name carries the id in the clear");
@@ -3150,8 +3249,8 @@ mod tests {
             record::record(&db, "alice", &k).await.unwrap();
         }
         let (recorded, raced) = ("ab".repeat(16), "cd".repeat(16));
-        let listed = |tree: String, id: &str| record::Listed { tree, name: "photos".into(), id: id.into() };
-        let personal = record::Listed { tree: MadeDrive([5; 16]).tree(), name: FIRST_DRIVE_NAME.into(), id: FIRST_DRIVE_ID.into() };
+        let listed = |tree: String, id: &str| record::Listed { tree, name: "photos".into(), id: id.into(), called: None };
+        let personal = record::Listed { tree: MadeDrive([5; 16]).tree(), name: FIRST_DRIVE_NAME.into(), id: FIRST_DRIVE_ID.into(), called: None };
         record::reconcile(&db, "alice", &key(9), &[listed(MadeDrive([1; 16]).tree(), &recorded), personal]).await.unwrap();
         record::reconcile(&db, "alice", &key(4), &[listed(MadeDrive([2; 16]).tree(), &raced)]).await.unwrap();
         let seen = Seen {
@@ -3160,6 +3259,7 @@ mod tests {
                 tree: MadeDrive([3; 16]).tree(),
                 name: "photos".into(),
                 id: recorded.clone(),
+                called: None,
                 held: 7,
                 finished: false,
                 sealed_before_ids: false,
@@ -3281,7 +3381,7 @@ mod tests {
                 .await
                 .unwrap();
             record::record(&self.db, who.id, key.as_bytes()).await.unwrap();
-            let photos = record::Listed { tree: MadeDrive([1; 16]).tree(), name: "photos".into(), id: mint_id() };
+            let photos = record::Listed { tree: MadeDrive([1; 16]).tree(), name: "photos".into(), id: mint_id(), called: None };
             record::reconcile(&self.db, who.id, key.as_bytes(), &[photos]).await.unwrap();
             let reached = Arc::new(std::sync::atomic::AtomicUsize::new(0));
             let counting = Arc::clone(&reached);
@@ -3561,7 +3661,7 @@ mod tests {
         let alice = device.person("alice").await;
         device.a_storage_that_counts(&alice).await;
         let key = kotton_crypto::ed25519::verifying_key(&ed25519_dalek::SigningKey::from_bytes(&[9; 32]));
-        let listed = record::Listed { tree: MadeDrive([1; 16]).tree(), name: STARTING_NAME.into(), id: mint_id() };
+        let listed = record::Listed { tree: MadeDrive([1; 16]).tree(), name: STARTING_NAME.into(), id: mint_id(), called: None };
         record::reconcile(&device.db, alice.id, key.as_bytes(), &[listed]).await.unwrap();
         assert_eq!(device.first_of_its_own(&alice).await, made(&format!("{STARTING_NAME} 2")), "one at a storage has it");
         // The naming alone, since a person who has a drive of the device's own is given no other.

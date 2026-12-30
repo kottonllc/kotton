@@ -57,7 +57,7 @@ impl Log {
 }
 
 /// The compositor's end of the pair.
-struct Window {
+pub(super) struct Window {
     read: DuplexStream,
     write: DuplexStream,
     /// How many questions it answers, before any other, that it cannot raise.
@@ -81,10 +81,26 @@ impl Window {
         let daemon = Arc::new(daemon.with_desk(base.join("no-desk-here")));
         daemon.start_compositor_events();
         daemon.start_front_door();
+        let window = Self::attached_to(&daemon).await;
+        (daemon, window)
+    }
+
+    pub(super) async fn attached_to(daemon: &DeviceDaemon) -> Self {
         let (read, daemon_write) = tokio::io::duplex(1 << 16);
         let (daemon_read, write) = tokio::io::duplex(1 << 16);
         daemon.desk().attach(daemon_write, daemon_read).await;
-        (daemon, Self { read, write, cannot_raise: 0 })
+        Self { read, write, cannot_raise: 0 }
+    }
+
+    /// [`Self::asked`], passing over what says that something is being done.
+    #[cfg(all(unix, not(target_os = "macos")))]
+    pub(super) async fn asked_past_the_work(&mut self) -> (u64, serde_json::Value) {
+        loop {
+            let (id, asked) = self.asked().await;
+            if asked.get("Working").is_none() {
+                return (id, asked);
+            }
+        }
     }
 
     /// The next question asked, read as JSON: the daemon's request type has one reader.
@@ -115,7 +131,7 @@ impl Window {
         kotton_ipc::write_frame_within(&mut self.write, frame, MAX_KUID_FRAME_LEN).await.unwrap();
     }
 
-    async fn answer(&mut self, id: u64, answer: PromptAnswer) {
+    pub(super) async fn answer(&mut self, id: u64, answer: PromptAnswer) {
         self.write(&FromCompositor::Event(CompositorEvent::PromptAnswered { id, answer: Some(answer) })).await;
     }
 

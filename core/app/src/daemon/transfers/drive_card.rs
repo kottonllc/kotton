@@ -5,7 +5,8 @@
 //! card, and for a drive's own the number this start of the app knows the drive by. One that is not
 //! taken shows nothing, and the app is told nothing either way.
 //!
-//! What the person does on the card is what acts ([`Ask::run`]): a name they give makes a drive, or
+//! What the person does on the card is what acts ([`Ask::run`]): a name they give makes a drive, on
+//! this device alone or on the host on this computer as they say on the card, or
 //! renames the one that was resolved when the ask was taken, for the person the app was started for.
 //! The compositor is told which drive by its name and the size of its files, and is never told its id.
 //! What came of it the app learns as every app that holds the drive does, by its drives having changed.
@@ -17,7 +18,7 @@ use crate::daemon::apps::{drives_now, tell_drives_changed, Drives};
 use kotton_schemas::CapabilityKind;
 use kotton_wire::ipc::SecretText;
 use kotton_wire::runner::{RunnerDriveCardAsk, RunnerKeeperKind};
-use kotton_wire::{DriveCard, DriveCardAnswer, DriveNameRefusal, SurfaceHandle};
+use kotton_wire::{DriveCard, DriveCardAnswer, DriveKeeper, DriveNameRefusal, SurfaceHandle};
 use std::sync::Arc;
 use tokio::sync::{mpsc, watch};
 
@@ -86,7 +87,7 @@ impl Ask {
     /// `changed` is given the person's drives as they were before each act that changed one.
     async fn work(mut self, host: &dyn AppHost, changed: mpsc::UnboundedSender<Drives>) {
         let mut says = match &self.drive {
-            None => DriveCard::New { refused: None, keepers: Vec::new() },
+            None => DriveCard::New { refused: None, keepers: host.keepers(&self.person).await },
             Some(drive) => match host.drive_facts(&self.person, drive).await {
                 Some(facts) if facts.kept_by == RunnerKeeperKind::ThisDevice => {
                     DriveCard::OneComputer { name: SecretText::new(facts.name), space_used: None, refused: None }
@@ -120,22 +121,39 @@ impl Ask {
                 }
                 answer = card.answers.recv() => answer,
             };
-            let name = match answer {
-                Some(DriveCardAnswer::Named(name)) => name,
-                // No card raised here lists a keeper, and no drive is made for one: the card says
-                // it failed.
-                Some(DriveCardAnswer::NamedFor { .. }) => {
-                    tracing::warn!(app_id = %self.started.app_id(), "a card about a drive was answered with a keeper it did not list; nothing was made");
-                    let (DriveCard::New { refused, .. } | DriveCard::OneComputer { refused, .. }) = &mut says;
-                    *refused = Some(DriveNameRefusal::Failed);
-                    host.surface_drive_card_now(card.id, says.clone()).await;
-                    continue;
-                }
+            let (name, keeper) = match answer {
+                Some(DriveCardAnswer::Named(name)) => (name, None),
+                Some(DriveCardAnswer::NamedFor { name, keeper }) => (name, Some(keeper)),
                 // Anything else and the card is down already.
                 Some(DriveCardAnswer::Closed | DriveCardAnswer::NotShown) | None => return,
             };
             if !self.is_there(host).await {
                 break;
+            }
+            if let Some(keeper) = keeper {
+                // Who can keep it is asked again: it may be another's to keep since the card was raised.
+                let is_offered = drive.is_none() && host.keepers(&person).await.contains(&keeper);
+                let checked = match keeper {
+                    _ if !is_offered => {
+                        tracing::warn!(app_id = %self.started.app_id(), "a card about a drive was answered with a keeper that cannot keep it; nothing was made");
+                        Err(DriveNameRefusal::Failed)
+                    }
+                    DriveKeeper::OnlyThisComputer => Ok(None),
+                    DriveKeeper::ThisComputer => host.check_drive_name(&person, name.expose()).await.map(Some),
+                };
+                match checked {
+                    Ok(None) => {}
+                    Ok(Some(name)) => {
+                        host.surface_withdraw_drive_card(card.id).await;
+                        return host.keep_at_this_computer(&person, &name).await;
+                    }
+                    Err(why) => {
+                        let (DriveCard::New { refused, .. } | DriveCard::OneComputer { refused, .. }) = &mut says;
+                        *refused = Some(why);
+                        host.surface_drive_card_now(card.id, says.clone()).await;
+                        continue;
+                    }
+                }
             }
             let before = drives_now(host, &person).await;
             let done = match &drive {
@@ -189,6 +207,7 @@ pub(super) mod tests {
         TookDown,
         Made(String),
         Renamed(String, String),
+        KeptHere(String),
     }
 
     /// A person's drives, and a compositor whose card is answered by [`Hand::person`].
@@ -196,6 +215,8 @@ pub(super) mod tests {
     pub(crate) struct Hand {
         /// Whether the compositor can show no card.
         shows_none: bool,
+        /// Who can keep a new drive.
+        pub(crate) keepers: std::sync::Mutex<Vec<DriveKeeper>>,
         pub(crate) drives: std::sync::Mutex<Vec<(String, RunnerDriveFacts)>>,
         did: std::sync::Mutex<Vec<Did>>,
         does: tokio::sync::Notify,
@@ -228,9 +249,13 @@ pub(super) mod tests {
             self.note(Did::TookDown);
         }
 
-        fn takes(&self, name: &str) -> Result<(), DriveNameRefusal> {
+        pub(crate) fn takes(&self, name: &str) -> Result<(), DriveNameRefusal> {
             let taken = self.drives.lock().unwrap().iter().any(|(_, facts)| facts.name == name);
             if taken { Err(DriveNameRefusal::Taken) } else { Ok(()) }
+        }
+
+        pub(crate) fn keep_here(&self, name: &str) {
+            self.note(Did::KeptHere(name.into()));
         }
 
         pub(crate) fn make(&self, name: &str) -> Result<(), DriveNameRefusal> {
@@ -423,6 +448,66 @@ pub(super) mod tests {
             desk.hand.answers(DriveCardAnswer::Closed);
         });
         assert_eq!(desk.hand.did().len(), 2, "a drive was made, or the card was told more");
+    }
+
+    /// The New drive card, with this computer and only this computer listed.
+    fn new_for_either(refused: Option<DriveNameRefusal>) -> DriveCard {
+        DriveCard::New { refused, keepers: vec![DriveKeeper::ThisComputer, DriveKeeper::OnlyThisComputer] }
+    }
+
+    fn either_can_keep() -> Hand {
+        Hand { keepers: vec![DriveKeeper::ThisComputer, DriveKeeper::OnlyThisComputer].into(), ..Default::default() }
+    }
+
+    fn named_for(name: &str, keeper: DriveKeeper) -> DriveCardAnswer {
+        DriveCardAnswer::NamedFor { name: SecretText::new(name), keeper }
+    }
+
+    /// **The New drive card lists who can keep one, as the daemon says it**, and a drive for only this
+    /// computer is made as one is with nobody listed.
+    #[tokio::test]
+    async fn the_new_card_lists_the_keepers_it_is_given() {
+        let desk = at_her_desk(either_can_keep());
+        let open = Open::on(&desk).await;
+        let ask = asks(&desk, &open, &every_drive(), NEW).unwrap();
+        tokio::join!(ask.run(&desk, &open.live, None), async {
+            desk.hand.until(1).await;
+            desk.hand.answers(named_for("Work", DriveKeeper::OnlyThisComputer));
+        });
+        assert_eq!(desk.hand.did(), [Did::Raised(open.window, new_for_either(None)), Did::Made("Work".into()), Did::TookDown]);
+    }
+
+    /// **A name for this computer takes the card down before anything else is done**, and makes no
+    /// drive of this device's own.
+    #[tokio::test]
+    async fn a_name_for_this_computer_takes_the_card_down_and_sets_up_the_host() {
+        let desk = at_her_desk(either_can_keep());
+        let open = Open::on(&desk).await;
+        let ask = asks(&desk, &open, &every_drive(), NEW).unwrap();
+        tokio::join!(ask.run(&desk, &open.live, None), async {
+            desk.hand.until(1).await;
+            desk.hand.answers(named_for("Work", DriveKeeper::ThisComputer));
+        });
+        assert_eq!(desk.hand.did()[1..], [Did::TookDown, Did::KeptHere("Work".into())]);
+    }
+
+    /// **A name that cannot be used is said on the card, which stays with whom it listed**, and no
+    /// host is set up. So is a name for a keeper that can no longer keep one.
+    #[tokio::test]
+    async fn a_refused_name_stays_on_the_card_with_its_keepers() {
+        let desk = at_her_desk(either_can_keep());
+        let open = Open::on(&desk).await;
+        let ask = asks(&desk, &open, &every_drive(), NEW).unwrap();
+        tokio::join!(ask.run(&desk, &open.live, None), async {
+            desk.hand.until(1).await;
+            desk.hand.answers(named_for("Letters", DriveKeeper::ThisComputer));
+            assert_eq!(desk.hand.until(2).await[1], Did::Says(new_for_either(Some(DriveNameRefusal::Taken))));
+            desk.hand.keepers.lock().unwrap().remove(0);
+            desk.hand.answers(named_for("Work", DriveKeeper::ThisComputer));
+            assert_eq!(desk.hand.until(3).await[2], Did::Says(new_for_either(Some(DriveNameRefusal::Failed))));
+            desk.hand.answers(DriveCardAnswer::Closed);
+        });
+        assert_eq!(desk.hand.did().len(), 3);
     }
 
     /// **A name that comes once the person's keys are closed makes nothing and renames nothing**, nor

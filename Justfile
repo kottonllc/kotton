@@ -118,7 +118,7 @@ terminal user:
 # Run all tests
 [env("KOTTON_PAIR_LOCAL_ONLY", "1")]
 test:
-    cargo build --locked --bin kotton --bin kotton-mock-runner --bin kotton-runner --bin kuserd --bin kquicd --bin kvaultd
+    cargo build --locked --bin kotton --bin kotton-mock-runner --bin kotton-runner --bin kuserd --bin kquicd --bin kvaultd --bin ksyncd
     cargo build --locked --release --target wasm32-wasip2 --manifest-path tests/fixtures/files-probe/Cargo.toml
     # The relay is its own workspace; the relay tests spawn this binary, from `out/relay`.
     cargo xtask build-relay
@@ -138,7 +138,7 @@ test:
 # Build every input the integration suite needs, then run the suite tests named, exactly.
 [env("KOTTON_PAIR_LOCAL_ONLY", "1")]
 test_suite +tests:
-    cargo build --locked --bin kotton --bin kotton-mock-runner --bin kotton-runner --bin kuserd --bin kquicd --bin kvaultd
+    cargo build --locked --bin kotton --bin kotton-mock-runner --bin kotton-runner --bin kuserd --bin kquicd --bin kvaultd --bin ksyncd
     cargo build --locked --release --target wasm32-wasip2 --manifest-path tests/fixtures/files-probe/Cargo.toml
     cargo xtask build-relay
     cargo test --locked -p kotton-integration-tests --test suite -- --exact {{tests}}

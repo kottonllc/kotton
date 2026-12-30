@@ -1055,6 +1055,7 @@ mod tests {
             tree: kotton_wire::ipc::MadeDrive([tree; 16]).tree(),
             name: FIRST_DRIVE_NAME.into(),
             id: FIRST_DRIVE_ID.into(),
+            called: None,
         }
     }
 
@@ -1275,7 +1276,7 @@ mod tests {
         use kotton_peer::daemon::drives as record;
         let f = fixture().await;
         let home = ed25519_dalek::SigningKey::from_bytes(&[9; 32]).verifying_key().to_bytes();
-        let photos = record::Listed { tree: kotton_wire::ipc::MadeDrive([2; 16]).tree(), name: "photos".into(), id: "ab".repeat(16) };
+        let photos = record::Listed { tree: kotton_wire::ipc::MadeDrive([2; 16]).tree(), name: "photos".into(), id: "ab".repeat(16), called: None };
         record::reconcile(&f.db, "alice", &home, &[photos.clone(), personal_at(1)]).await.unwrap();
         let me = key(1);
         let devices = vec![(*me.as_bytes(), THIS_DEVICE.to_string())];
