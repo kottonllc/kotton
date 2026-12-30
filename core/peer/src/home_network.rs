@@ -7,8 +7,9 @@
 //! dialler read, and they answer nothing on Windows; this one has a read of its own there
 //! (`windows`). On Linux it is those two. On a Mac it answers nothing.
 //!
-//! No read sends anything: nothing is asked of the router, and one that this computer has not
-//! heard from is a router that cannot be read.
+//! A home network's address is a private one: a network this computer holds any other on cannot be
+//! told ([`told`]). The read on Linux sends nothing. The one on Windows asks the network for the
+//! router's hardware address where Windows does not hold it, and nothing else.
 
 #[cfg(any(target_os = "linux", windows, test))]
 use std::net::{IpAddr, Ipv4Addr};
@@ -20,7 +21,8 @@ use crate::local_door::RouterKey;
 #[cfg(windows)]
 mod windows;
 
-/// The network this computer is on.
+/// The network this computer is on. The router is none too where the address was asked for and is
+/// not to be had, or is not a private one.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct HomeNetworkHere {
     /// The mark of its router, or none where that cannot be read.
@@ -35,12 +37,15 @@ pub fn home_network_here(is_home: impl FnOnce(RouterKey) -> bool) -> HomeNetwork
     #[cfg(target_os = "linux")]
     {
         let router = crate::local_door::network_here().router;
-        let on = router.filter(|router| is_home(*router)).and_then(|_| {
+        if !router.is_some_and(is_home) {
+            return HomeNetworkHere { router, on: None };
+        }
+        let on = || {
             let route = std::fs::read_to_string("/proc/net/route").ok()?;
             let (interface, gateway) = crate::local_door::default_gateway(&route)?;
             on_the_link_of(gateway, crate::local_door::lan_ip_here()?, on_link_prefix(&route, &interface, gateway)?)
-        });
-        HomeNetworkHere { router, on }
+        };
+        told(router, on())
     }
     #[cfg(windows)]
     {
@@ -51,6 +56,16 @@ pub fn home_network_here(is_home: impl FnOnce(RouterKey) -> bool) -> HomeNetwork
     {
         let _ = is_home;
         HomeNetworkHere::default()
+    }
+}
+
+/// The network of `router`, on which this computer holds `on`: one that can be told only where that
+/// is a private address (RFC 1918) or a link-local one.
+#[cfg(any(target_os = "linux", windows, test))]
+fn told(router: Option<RouterKey>, on: Option<OnLink>) -> HomeNetworkHere {
+    match on.filter(|on| on.ip().is_private() || on.ip().is_link_local()) {
+        Some(on) => HomeNetworkHere { router, on: Some(on) },
+        None => HomeNetworkHere::default(),
     }
 }
 
@@ -101,15 +116,19 @@ struct Answered {
 #[cfg(any(windows, test))]
 const HELD: std::ops::RangeInclusive<i32> = 2..=6;
 
+/// The hardware address in a neighbour's row, or none where Windows does not hold it.
+#[cfg(any(windows, test))]
+fn held(hardware: &[u8; 32], len: u32, state: i32) -> Option<[u8; 6]> {
+    let mac: [u8; 6] = hardware[..6].try_into().expect("six of thirty-two");
+    (len == 6 && mac != [0; 6] && HELD.contains(&state)).then_some(mac)
+}
+
 #[cfg(any(windows, test))]
 fn here_of(answered: Answered) -> HomeNetworkHere {
     let Answered { next_hop, source, prefix, settled, hardware, hardware_len, state } = answered;
-    let mac: [u8; 6] = hardware[..6].try_into().expect("six of thirty-two");
-    if next_hop.is_unspecified() || hardware_len != 6 || mac == [0; 6] || !HELD.contains(&state) {
-        return HomeNetworkHere::default();
-    }
-    let on = on_the_link_of(next_hop, source, prefix).filter(|_| settled);
-    HomeNetworkHere { router: Some(RouterKey::of_gateway_mac(mac)), on }
+    let router = held(&hardware, hardware_len, state).filter(|_| !next_hop.is_unspecified());
+    let Some(mac) = router else { return HomeNetworkHere::default() };
+    told(Some(RouterKey::of_gateway_mac(mac)), on_the_link_of(next_hop, source, prefix).filter(|_| settled))
 }
 
 #[cfg(test)]
@@ -159,6 +178,7 @@ mod tests {
         }
     }
 
+    /// A network on which this computer holds no address, or one that is not settled, cannot be told.
     #[test]
     fn an_address_that_is_not_on_the_routers_network_or_not_settled_is_none() {
         for (why, not) in [
@@ -167,9 +187,23 @@ mod tests {
             ("no address", Answered { source: Ipv4Addr::UNSPECIFIED, ..answered() }),
             ("not settled", Answered { settled: false, ..answered() }),
         ] {
-            let here = here_of(not);
-            assert!(here.router.is_some() && here.on.is_none(), "{why}: {here:?}");
+            assert_eq!(here_of(not), HomeNetworkHere::default(), "{why}");
         }
+    }
+
+    /// **A network on which this computer holds an address that is not a private one cannot be
+    /// told.**
+    #[test]
+    fn only_a_private_address_is_a_home_networks() {
+        let router = Some(RouterKey::of_gateway_mac(HOME));
+        for on in ["10.1.2.3/8", "172.16.0.9/12", "172.31.0.9/16", "192.168.4.31/22", "169.254.7.7/16"] {
+            let on = Some(on.parse().unwrap());
+            assert_eq!(told(router, on), HomeNetworkHere { router, on });
+        }
+        for on in ["8.8.8.8/24", "172.32.0.9/16", "192.169.0.1/16", "100.64.0.9/10", "192.0.2.2/24", "127.0.0.1/8"] {
+            assert_eq!(told(router, Some(on.parse().unwrap())), HomeNetworkHere::default(), "{on}");
+        }
+        assert_eq!(told(router, None), HomeNetworkHere::default());
     }
 
     /// Linux's table: `192.168.4.0/22` directly on `wlan0`, whose router is `192.168.4.1`.

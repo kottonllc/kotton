@@ -149,7 +149,8 @@ async fn the_host_is_gone_once_the_daemon_stops() {
 
 /// **On another network the host's process is gone and its port is free, and back on the home
 /// network it answers again under the same key**, at that network's address and no other. The
-/// network is handed in, and its address is one that every machine has.
+/// network is handed in, and its address is one that every machine has. Nothing here asks for a
+/// look: the daemon's own timer finds each change.
 #[tokio::test]
 #[serial]
 async fn on_another_network_the_host_is_gone_and_back_home_it_answers_again() {
@@ -159,7 +160,7 @@ async fn on_another_network_the_host_is_gone_and_back_home_it_answers_again() {
     };
     let (home, elsewhere) = (network(1), network(2));
     let mut env = alice().await;
-    env.is_on_the_network(home).await;
+    env.daemon.is_on_the_network(home);
     let (made, door) = set_up(&mut env).await;
     assert_eq!(key_at(&door).await, None, "no network was said to be home");
     assert_eq!(env.client.host_home(USER, None).await.unwrap(), (made.clone(), HostNetwork::NotSaid));
@@ -174,13 +175,18 @@ async fn on_another_network_the_host_is_gone_and_back_home_it_answers_again() {
     let pid = running(&mut env).await.pid.expect("it is a process");
     assert_eq!(bound(pid), [format!("0100007F:{:04X}", at.port())]);
 
-    env.is_on_the_network(elsewhere).await;
-    assert!(!is_a_process(pid));
+    env.daemon.is_on_the_network(elsewhere);
+    let gone = tokio::time::timeout(WITHIN, async {
+        while is_a_process(pid) {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    });
+    gone.await.expect("the timer ends it");
     assert_eq!(key_at(&door).await, None);
     drop(std::net::UdpSocket::bind(("0.0.0.0", at.port())).expect("its port is free at every address"));
     assert_eq!(env.client.host_home(USER, None).await.unwrap(), (line.clone(), HostNetwork::Elsewhere));
 
-    env.is_on_the_network(home).await;
+    env.daemon.is_on_the_network(home);
     answers(&door, &line).await;
 }
 

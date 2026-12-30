@@ -63,7 +63,7 @@
 //!
 //! `KVAULTD_LISTEN_ADDR` names the one address the peer port is at and the network it answers,
 //! `192.168.4.31/22`: how Kotton keeps a host to a home network. A packet from an address that is
-//! not on that network is dropped unread. Unset, the port is at every address of the host.
+//! not on that network is dropped unread. Unset, the port is bound where it always was.
 //!
 //! The door is a local socket named by `KVAULTD_IPC_NAME` (default `kvaultd`).
 //! `join`, `invite`, `capacity`, `tenants`, `drop` and `operator` are what a

@@ -66,6 +66,9 @@ impl FromStr for OnLink {
     }
 }
 
+/// How many reads that keep nothing one poll makes.
+const READS_IN_ONE_POLL: usize = 32;
+
 /// `inner`, hearing the network of `on` and nothing else.
 #[derive(Debug)]
 pub(super) struct OnLinkSocket {
@@ -83,7 +86,7 @@ impl AsyncUdpSocket for OnLinkSocket {
     }
 
     fn poll_recv(&self, cx: &mut Context, bufs: &mut [IoSliceMut<'_>], meta: &mut [RecvMeta]) -> Poll<io::Result<usize>> {
-        loop {
+        for _ in 0..READS_IN_ONE_POLL {
             let read = ready!(self.inner.poll_recv(cx, bufs, meta))?;
             let mut kept = 0;
             for at in 0..read {
@@ -93,11 +96,13 @@ impl AsyncUdpSocket for OnLinkSocket {
                     kept += 1;
                 }
             }
-            // A read that kept nothing is read again: the socket says when it has no more.
             if kept > 0 || read == 0 {
                 return Poll::Ready(Ok(kept));
             }
         }
+        // After 32 reads that kept nothing, the socket yields so that other work runs.
+        cx.waker().wake_by_ref();
+        Poll::Pending
     }
 
     fn local_addr(&self) -> io::Result<SocketAddr> {
@@ -199,6 +204,33 @@ mod tests {
         }
         let from = |ip: &str, byte| (ip.to_owned(), byte);
         assert_eq!(heard, [vec![from("192.168.4.2", 2), from("192.168.5.3", 4)], vec![from("192.168.4.2", 7)]]);
+    }
+
+    /// **After 32 reads that kept nothing the socket yields, and asks to be polled again**, which
+    /// goes on from the read it stopped at.
+    #[test]
+    fn a_socket_that_drops_everything_yields_and_is_woken() {
+        struct Woken(std::sync::atomic::AtomicUsize);
+        impl std::task::Wake for Woken {
+            fn wake(self: Arc<Self>) {
+                self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+        let mut reads = VecDeque::from(vec![vec![("10.0.0.1", 0)]; READS_IN_ONE_POLL + 1]);
+        reads.push_back(vec![("192.168.4.2", 7)]);
+        let inner = Arc::new(Reads(Mutex::new(reads)));
+        let socket = OnLinkSocket { inner: Arc::clone(&inner) as Arc<dyn AsyncUdpSocket>, on: on("192.168.4.31/22") };
+        let woken = Arc::new(Woken(Default::default()));
+        let waker = Arc::clone(&woken).into();
+        let mut byte = [0; 1];
+        let mut poll = || {
+            let mut bufs = [IoSliceMut::new(&mut byte)];
+            socket.poll_recv(&mut Context::from_waker(&waker), &mut bufs, &mut [RecvMeta::default()])
+        };
+        assert!(poll().is_pending());
+        assert_eq!((inner.0.lock().unwrap().len(), woken.0.load(std::sync::atomic::Ordering::Relaxed)), (2, 1));
+        assert!(matches!(poll(), Poll::Ready(Ok(1))));
+        assert_eq!(byte, [7]);
     }
 
     /// **A packet from an address that is not on the network is answered nothing**, where QUIC

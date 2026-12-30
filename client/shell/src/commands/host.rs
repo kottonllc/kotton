@@ -23,6 +23,9 @@ USAGE:
 
 const IS_IT_HOME: &str = "Is this your home network? [y/N]";
 
+/// Said where a home network is kept and the question got neither a yes nor a no.
+const UNCHANGED: &str = "Nothing was changed.";
+
 #[async_trait]
 impl Command for HostCommand {
     fn verbs(&self) -> &'static [Verb] {
@@ -65,17 +68,30 @@ async fn said_of_the_host(sets_up: bool, state: &mut ShellState) -> Result<std::
         Err(e) => return Ok(Err(e)),
     };
     if asks(sets_up, network) {
-        if let Some(answer) = state.ask(&mut said, IS_IT_HOME)? {
-            let is_home = matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes");
-            (line, network) = match client.lock().await.host_home(&user_id, Some(is_home)).await {
-                Ok(stands) => stands,
-                Err(e) => return Ok(Err(e)),
-            };
+        match state.ask(&mut said, IS_IT_HOME)?.map(|answer| is_home(&answer)) {
+            Some(Some(is_home)) => {
+                (line, network) = match client.lock().await.host_home(&user_id, Some(is_home)).await {
+                    Ok(stands) => stands,
+                    Err(e) => return Ok(Err(e)),
+                };
+            }
+            Some(None) if network != HostNetwork::NotSaid => said.push(Out::Note(UNCHANGED.into())),
+            Some(None) | None => {}
         }
     }
     said.push(Out::Data(line));
     said.extend(follows(network).map(|note| Out::Note(note.into())));
     Ok(Ok(said))
+}
+
+/// The answer to the question: a yes, a no, or neither, which a bare Enter is and which changes
+/// nothing.
+fn is_home(answer: &str) -> Option<bool> {
+    match answer.trim().to_ascii_lowercase().as_str() {
+        "y" | "yes" => Some(true),
+        "n" | "no" => Some(false),
+        _ => None,
+    }
 }
 
 /// Whether to ask of the network: at `host here` where no home network was said yet, and at `host
@@ -111,6 +127,18 @@ mod tests {
         let asked = |sets_up| [Home, Elsewhere, NotSaid, CannotTell, SameMachine].map(|network| asks(sets_up, network));
         assert_eq!(asked(true), [false, false, true, false, false]);
         assert_eq!(asked(false), [true, true, true, false, false]);
+    }
+
+    /// **Only a no that was typed is a no**: a bare Enter, and what is neither, says nothing to the
+    /// daemon, so a mark that is kept stays.
+    #[test]
+    fn a_bare_enter_is_no_answer() {
+        for (typed, answer) in [
+            ("\n", None), ("", None), ("  \r\n", None), ("maybe\n", None),
+            ("n\n", Some(false)), ("No\r\n", Some(false)), ("y\n", Some(true)), (" YES ", Some(true)),
+        ] {
+            assert_eq!(is_home(typed), answer, "{typed:?}");
+        }
     }
 
     /// A host that is up on the home network is said to be up, and every other but one kept to this

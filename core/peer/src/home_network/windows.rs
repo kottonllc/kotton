@@ -1,19 +1,20 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! What Windows holds of the network, read from its own tables: three calls into `iphlpapi`, none
-//! of which sends a packet. What the answers come to is [`super::here_of`]'s to say.
+//! What Windows holds of the network, read from its own tables by three calls into `iphlpapi`. A
+//! fourth asks the network for the router's hardware address, once, where the table does not hold
+//! it, and can take seconds. What the answers come to is [`super::here_of`]'s to say.
 
 use std::net::Ipv4Addr;
 use std::ptr::null;
 
 use windows_sys::Win32::Foundation::NO_ERROR;
 use windows_sys::Win32::NetworkManagement::IpHelper::{
-    GetBestRoute2, GetIpNetEntry2, GetUnicastIpAddressEntry, MIB_IPFORWARD_ROW2, MIB_IPNET_ROW2, MIB_UNICASTIPADDRESS_ROW,
+    GetBestRoute2, GetIpNetEntry2, GetUnicastIpAddressEntry, ResolveIpNetEntry2, MIB_IPFORWARD_ROW2, MIB_IPNET_ROW2, MIB_UNICASTIPADDRESS_ROW,
 };
 use windows_sys::Win32::Networking::WinSock::{
     NldsPreferred, NlnsDelay, NlnsPermanent, NlnsProbe, NlnsReachable, NlnsStale, AF_INET, SOCKADDR_INET,
 };
 
-use super::{Answered, HELD};
+use super::{held, Answered, HELD};
 
 /// An address on no network of this computer's (RFC 5737), which only the default route leads to.
 /// Nothing is sent there.
@@ -53,11 +54,17 @@ pub(super) fn read() -> Option<Answered> {
     if found != NO_ERROR {
         return None;
     }
-    // It reads the table and asks the network nothing, unlike `ResolveIpNetEntry2`.
-    let mut router = MIB_IPNET_ROW2 { Address: route.NextHop, InterfaceLuid: route.InterfaceLuid, ..Default::default() };
+    let next_hop = read_from(&route.NextHop).filter(|hop| !hop.is_unspecified())?;
+    let asked = MIB_IPNET_ROW2 { Address: route.NextHop, InterfaceLuid: route.InterfaceLuid, ..Default::default() };
+    let mut router = asked;
     // SAFETY: the row is this function's own, and names the address and the interface it asks of.
-    if unsafe { GetIpNetEntry2(&mut router) } != NO_ERROR {
-        return None;
+    let found = unsafe { GetIpNetEntry2(&mut router) };
+    if found != NO_ERROR || held(&router.PhysicalAddress, router.PhysicalAddressLength, router.State).is_none() {
+        router = asked;
+        // SAFETY: as above, and with no source address, which the call takes as "any".
+        if unsafe { ResolveIpNetEntry2(&mut router, null()) } != NO_ERROR {
+            return None;
+        }
     }
     let mut own = MIB_UNICASTIPADDRESS_ROW { Address: source, InterfaceLuid: route.InterfaceLuid, ..Default::default() };
     // SAFETY: as above.
@@ -65,7 +72,7 @@ pub(super) fn read() -> Option<Answered> {
         return None;
     }
     Some(Answered {
-        next_hop: read_from(&route.NextHop)?,
+        next_hop,
         source: read_from(&source)?,
         prefix: own.OnLinkPrefixLength,
         settled: own.DadState == NldsPreferred,
