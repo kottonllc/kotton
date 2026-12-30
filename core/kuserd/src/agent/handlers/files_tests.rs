@@ -99,7 +99,7 @@ mod reassembly_tests {
                 off as u64,
                 total,
                 hash.clone(),
-                Some((reasm, SENDER)),
+                Some((reasm, SENDER, None)),
             )
             .await
             .unwrap();
@@ -180,7 +180,7 @@ mod reassembly_tests {
             0,
             blob.len() as u64,
             wrong,
-            Some((&reasm, SENDER)),
+            Some((&reasm, SENDER, None)),
         )
         .await
         .unwrap();
@@ -386,7 +386,7 @@ mod reassembly_tests {
             0,
             8,
             hash.clone(),
-            Some((&reasm, SENDER)),
+            Some((&reasm, SENDER, None)),
         )
         .await
         .unwrap();
@@ -402,7 +402,7 @@ mod reassembly_tests {
             6,
             8,
             hash,
-            Some((&reasm, SENDER)),
+            Some((&reasm, SENDER, None)),
         )
         .await
         .unwrap();

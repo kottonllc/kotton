@@ -389,7 +389,7 @@ async fn keep(room: &Room, user_id: &str, handle_did: &str, sealed: SealedDm) ->
 /// It is kept only where it fits in the person's room and leaves the disk its
 /// floor ([`Room::takes`]). Where it is not, nothing is kept, it stays with
 /// whoever handed it here, and they are answered in the words a full vault uses;
-/// this vault's journal says why.
+/// this vault's journal says why at `debug`.
 pub(crate) async fn keep_at(
     room: &Room,
     user_id: &str,
@@ -432,7 +432,7 @@ pub(crate) async fn keep_at(
         return refused("that message could not be kept as it came".to_string());
     };
     if let Err(why) = room.takes(user_id, 0, text.len() as u64).await {
-        tracing::info!(?why, "a delivery was not taken");
+        tracing::debug!(?why, "a delivery was not taken");
         return full();
     }
     // Kept only for a person this vault still holds a door for, in the same

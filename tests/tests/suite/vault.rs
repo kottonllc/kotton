@@ -1510,13 +1510,18 @@ impl BobIsAway {
     }
 
     async fn write(&self, path: &str, body: &[u8]) -> UserResponse {
+        self.send(path, body, 0..body.len()).await
+    }
+
+    /// Send the vault one chunk of the object `body`.
+    async fn send(&self, path: &str, body: &[u8], chunk: std::ops::Range<usize>) -> UserResponse {
         self.ask(VaultPeerRequest::WriteSealed {
             user_id: "bob".into(),
             mount: "local".into(),
             path: path.into(),
-            blob: body.to_vec(),
+            blob: body[chunk.clone()].to_vec(),
             domain_id: "domain".into(),
-            offset: 0,
+            offset: chunk.start as u64,
             total_size: body.len() as u64,
             content_hash: blake3::hash(body).to_hex().to_string(),
         })
@@ -1585,6 +1590,44 @@ async fn a_person_at_their_number_is_refused_a_file_a_delivery_and_a_carry() {
         tokio::time::sleep(Duration::from_millis(250)).await;
     }
     assert!(away.number().await > number, "what is held is in the number");
+}
+
+/// **Two transfers started together into a room that fits one: one lands, the
+/// other is refused, and the room is not passed.** The room is what is in use
+/// and one object and a half. Once the first has landed the second is refused
+/// still, and lands when the landlord raises the number.
+#[tokio::test]
+async fn two_transfers_started_together_do_not_pass_the_room() {
+    let away = within_for(Duration::from_secs(120), "bob going away", BobIsAway::begin()).await;
+    const LEN: usize = 64 * 1024;
+    const HALF: usize = LEN / 2;
+    let before = away.number().await;
+    let number = before + (LEN + HALF) as u64;
+    set_quota_at_the_door(&away.vault.ipc, "bob", number).await;
+
+    let objects = [("_pack/i-1", vec![1u8; LEN]), ("_pack/i-2", vec![2u8; LEN])];
+    let begin = |n: usize| away.send(objects[n].0, &objects[n].1, 0..HALF);
+    let answers: [UserResponse; 2] = tokio::join!(begin(0), begin(1)).into();
+    let taken = answers.iter().position(|a| matches!(a, UserResponse::Ok)).expect("one is begun");
+    let other = 1 - taken;
+    assert!(
+        matches!(answers[other], UserResponse::VaultFull { held, quota } if (held, quota) == (before, number)),
+        "the other: {:?}",
+        answers[other]
+    );
+
+    let landed = away.send(objects[taken].0, &objects[taken].1, HALF..LEN).await;
+    assert!(matches!(landed, UserResponse::Ok), "the one begun lands: {landed:?}");
+    assert_eq!(away.number().await, before + LEN as u64, "the room holds one of them");
+    let again = begin(other).await;
+    assert!(matches!(again, UserResponse::VaultFull { .. }), "{again:?}");
+
+    set_quota_at_the_door(&away.vault.ipc, "bob", before + 2 * LEN as u64).await;
+    for chunk in [0..HALF, HALF..LEN] {
+        let sent = away.send(objects[other].0, &objects[other].1, chunk).await;
+        assert!(matches!(sent, UserResponse::Ok), "{sent:?}");
+    }
+    assert_eq!(away.number().await, before + 2 * LEN as u64);
 }
 
 /// **The number a person is shown is their files, what is held for them and

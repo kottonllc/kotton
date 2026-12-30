@@ -104,6 +104,8 @@ services:
       KVAULTD_QUOTA_BYTES: "${KVAULTD_QUOTA_BYTES:-0}"
       # The free space left on the disk. 0 is no floor.
       KVAULTD_FREE_FLOOR_BYTES: "${KVAULTD_FREE_FLOOR_BYTES:-1073741824}"
+      # The bytes held in memory for files still arriving. 0 is no number.
+      KVAULTD_INFLIGHT_BYTES: "${KVAULTD_INFLIGHT_BYTES:-536870912}"
       # Where the pools rest: `local` (the volume below) or `s3` (a bucket,
       # named by the KVAULTD_S3_* variables — see the README).
       KVAULTD_SHELF: "${KVAULTD_SHELF:-local}"
