@@ -8,6 +8,17 @@ publish = false
 [dependencies]
 anyhow = "1.0"
 
+# The owner and access list of what this account holds alone (`own_account`): the device's
+# store and each daemon's door. `windows-sys` at the version its two callers already take.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Threading",
+] }
+
 [lints]
 workspace = true
 

@@ -105,8 +105,8 @@ async fn speak_as(at: &IpcEndpoint, key: &SigningKey, person: &str) -> Result<()
 }
 
 async fn dial(at: &IpcEndpoint, key: &SigningKey, person: &str) -> Result<(), String> {
-    // kdeviced spawned this daemon as its own user: on Unix nothing is sent, and so
-    // nothing signed, unless the socket's server is this uid
+    // kdeviced spawned this daemon as its own user: nothing is sent, and so nothing signed,
+    // unless that user serves the socket, or on Windows owns the pipe
     // (`IpcClient::connect_to_own_user`, `kotton_wire::sys_ipc`).
     let mut client = IpcClient::<DeviceRequest, DeviceResponse>::connect_to_own_user(at.clone())
         .await

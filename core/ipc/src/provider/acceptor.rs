@@ -58,8 +58,9 @@ const MAX_FRAME_LEN: usize = 32 * 1024 * 1024;
 /// name as one of them is closed as it is accepted: before a frame is read, with
 /// no reply, and the handler never sees it. The rule is here, once, so kdeviced's,
 /// kuserd's and kvaultd's doors hold it alike; a door says which users it admits in
-/// its own source, where a reviewer sees it. On Windows the pipe's caller is not
-/// held to it here.
+/// its own source, where a reviewer sees it. On Windows the pipe is
+/// opened to this process's own user and to no other, by Windows, before a connection
+/// reaches the acceptor ([`OsListener::bind`]).
 pub struct ChannelAcceptor<Req, Resp> {
     listener: OsListener,
     #[cfg(unix)]
@@ -72,8 +73,9 @@ where
     Req: for<'de> Deserialize<'de>,
     Resp: Serialize + From<io::Error>,
 {
-    /// Bind the endpoint, admitting connections only from `admits`. Off Unix the
-    /// acceptor holds no user set and admits every peer, as [`PeerUsers`] says.
+    /// Bind the endpoint, admitting connections only from `admits`. On Windows
+    /// the pipe's own access list admits this process's user alone, as [`PeerUsers`] says,
+    /// and the acceptor holds no user set.
     #[cfg_attr(not(unix), allow(unused_variables))]
     pub async fn listen(endpoint: IpcEndpoint, admits: PeerUsers) -> io::Result<Self> {
         let listener = OsListener::bind(endpoint)
@@ -88,7 +90,8 @@ where
     }
 
     /// Whether this door admits `peer` ([`PeerUsers::require`]). A refusal is
-    /// logged with who it was, and the caller closes the connection unread.
+    /// logged with who it was, and the caller closes the connection unread. On Windows a
+    /// peer the door does not admit never opened the pipe, so nothing is left to refuse.
     #[cfg_attr(not(unix), allow(unused_variables))]
     fn admits(&self, peer: &Caller) -> bool {
         #[cfg(unix)]

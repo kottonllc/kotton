@@ -321,8 +321,9 @@ pub struct Supervision {
 /// any other uid, or does not name, is closed as it is accepted, before a frame is
 /// read and with no reply (`kotton_ipc::ChannelAcceptor`). The rule is kdeviced's
 /// (`kotton_wire::sys_ipc`), and every client holds kuserd to it as well
-/// (`kotton_ipc::IpcClient::connect_to_own_user`). On Windows the pipe's caller is
-/// not checked here.
+/// (`kotton_ipc::IpcClient::connect_to_own_user`). On Windows the pipe is
+/// made for that user and opened to no other (`kotton_ipc::OsListener::bind`), and a
+/// client holds the pipe's owner to its own user.
 pub(crate) const ADMITS: PeerUsers = PeerUsers::OwnUser;
 
 pub struct DeviceDaemon {

@@ -29,6 +29,8 @@ pub mod crypto;
 pub mod fs;
 pub mod listen;
 pub mod namespace;
+#[cfg(windows)]
+pub mod own_account;
 pub mod paths;
 pub mod time;
 

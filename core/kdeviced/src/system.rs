@@ -4,8 +4,8 @@
 //! Listens on the `kdeviced` IPC socket and manages per-user `kuserd`
 //! child processes.  All device-level operations except `Ping`, `Challenge`,
 //! and `Authenticate` require the caller to first prove DID ownership via the
-//! challenge-response protocol defined in [`kotton_wire::sys_ipc`], and on Unix
-//! only a connection from kdeviced's own uid is answered at all.
+//! challenge-response protocol defined in [`kotton_wire::sys_ipc`], and only a
+//! connection from kdeviced's own user is answered at all.
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
@@ -455,7 +455,8 @@ impl SystemDaemon {
 /// peer the kernel names as any other uid, or does not name, is closed as it is
 /// accepted, before a frame is read and with no reply (`kotton_ipc::ChannelAcceptor`,
 /// `kotton_wire::sys_ipc`). The check is [`PeerUsers::OwnUser`], the one every client
-/// holds kdeviced to as well. On Windows the pipe's caller is not checked here.
+/// holds kdeviced to as well. On Windows the pipe is made for that user and
+/// opened to no other (`kotton_ipc::OsListener::bind`).
 const ADMITS: PeerUsers = PeerUsers::OwnUser;
 
 // ── Supervised-child requests ─────────────────────────────────────────────────

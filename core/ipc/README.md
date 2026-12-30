@@ -17,6 +17,10 @@ All messages are length-prefixed (4-byte little-endian), JSON-encoded typed Rust
 - `OsUserId` — the OS-reported PID/UID of the connecting process. Recorded as
   diagnostic metadata; the auth gate is the session token, not peer credentials.
 
+A daemon's door is held to its own OS user at both ends (`PeerUsers`, `OsListener::bind`,
+`OsConnection::connect_holding`): on Unix by the socket's directory and the kernel's name for
+the peer, on Windows by the pipe's owner and access list, which name that user alone.
+
 The length-prefix framing is identical on both sides so the daemon and SDK
 always agree on message boundaries without a handshake.
 

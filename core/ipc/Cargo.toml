@@ -16,7 +16,8 @@ tracing = "0.1"
 # A frame's bytes are zeroed once they are written or decoded: some carry a passphrase.
 zeroize = "1"
 # The pipe path a `NamedPipe`'s name opens at (`kotton_common::paths::pipe_path`), and on
-# Unix the entry a socket directory is checked by (`kotton_common::fs::own_entry`).
+# Unix the entry a socket directory is checked by (`kotton_common::fs::own_entry`); on
+# Windows whose pipe a door is (`kotton_common::own_account`).
 kotton-common = { path = "../common" }
 
 # The uid this process runs as, which a socket's directory must be owned by and the peer

@@ -115,7 +115,10 @@ impl Caller {
 /// before it writes a frame ([`OsConnection::connect_holding`]). A peer the
 /// kernel does not name ([`OsUserId::Unknown`]) is never one of them.
 ///
-/// Unix only in effect: on Windows the pipe's peer is not held to it here.
+/// On Windows every door is its own user's alone, whichever of these it names: the pipe
+/// is made for this process's user and Windows opens it to no other
+/// ([`OsListener::bind`]), and a client goes no further unless this process's user owns
+/// the pipe it reached. There is no root there, and no group stands for the user.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PeerUsers {
     /// This process's own effective uid ([`own_uid`]) and no other: kdeviced's and
@@ -125,7 +128,7 @@ pub enum PeerUsers {
     /// shell reaches as root or as the vault's own user.
     OwnUserOrRoot,
     /// Exactly this uid: how a test with one uid stands in a peer of another.
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     Only(u32),
 }
 
@@ -141,7 +144,7 @@ impl PeerUsers {
                 peer.user == OsUserId::Uid(me) || peer.user == OsUserId::Uid(0),
                 format!("uid {me}, the user this process runs as, nor root"),
             ),
-            #[cfg(test)]
+            #[cfg(all(test, unix))]
             Self::Only(uid) => (peer.user == OsUserId::Uid(uid), format!("uid {uid}")),
         };
         if admitted {
@@ -403,6 +406,9 @@ enum WindowsPipe {
 /// After a client connects to a named pipe server instance, impersonate them
 /// for just long enough to call `GetUserNameA`, then revert.  Returns the
 /// Windows account name (e.g. `"DESKTOP-123\\alice"`) on success.
+///
+/// The name is a record of who called, for a log. Nothing is admitted or refused by it:
+/// who may open the pipe is its descriptor's ([`pipe_instance`]).
 #[cfg(windows)]
 #[allow(unsafe_code)]
 fn windows_pipe_peer(pipe: &NamedPipeServer) -> OsUserId {
@@ -434,6 +440,42 @@ fn windows_pipe_peer(pipe: &NamedPipeServer) -> OsUserId {
             Err(_) => OsUserId::Unknown,
         }
     }
+}
+
+/// One instance of the pipe at `pipe_path`, **this process's user's alone**: the user is
+/// its owner and the one entry of its access list (`kotton_common::own_account`), and a
+/// client on another machine is rejected. Windows holds each open to that before the
+/// server sees it. `first` is the instance that makes the name, and is refused where
+/// anything already holds it.
+///
+/// Every instance of a door is made here, so none is made another way.
+#[cfg(windows)]
+#[allow(unsafe_code)]
+fn pipe_instance(pipe_path: &str, first: bool) -> std::io::Result<NamedPipeServer> {
+    let owner_only = kotton_common::own_account::OwnerOnly::new()?;
+    let mut attributes = owner_only.attributes();
+    let mut options = ServerOptions::new();
+    options.first_pipe_instance(first).reject_remote_clients(true);
+    // SAFETY: `attributes` is a valid `SECURITY_ATTRIBUTES`, and it and what it points
+    // to, in `owner_only`, are live for the call.
+    unsafe { options.create_with_security_attributes_raw(pipe_path, std::ptr::from_mut(&mut attributes).cast()) }
+}
+
+/// **A client speaks only at a pipe its own user made**: `owned` is whether this
+/// process's user owns the pipe at `pipe_path`, or why Windows did not say, which is
+/// never read as permission. The refusal's kind is
+/// [`std::io::ErrorKind::PermissionDenied`].
+#[cfg(any(windows, test))]
+fn hold_pipe_owner(pipe_path: &str, owned: std::io::Result<bool>) -> std::io::Result<()> {
+    let why = match owned {
+        Ok(true) => return Ok(()),
+        Ok(false) => "is not owned by the user this process runs as".to_string(),
+        Err(e) => format!("did not say who owns it ({e})"),
+    };
+    Err(std::io::Error::new(
+        std::io::ErrorKind::PermissionDenied,
+        format!("the pipe at {pipe_path} {why}; nothing was sent to it"),
+    ))
 }
 
 /// A connection **opened by name** — the host's native local IPC transport.
@@ -480,10 +522,27 @@ impl OsConnection {
     /// nothing a client would sign or say — a token, a PIN, a phrase, a code —
     /// reaches a process of another user.
     ///
-    /// On Windows it is the crate's unheld `connect`: the pipe's server is not
-    /// identified here.
+    /// On Windows the pipe's owner is held to this process's user, whichever `users`
+    /// are named ([`PeerUsers`]): a pipe any other user owns, one whose owner Windows
+    /// does not say, and one Windows does not open to this user are each refused, and
+    /// nothing is written.
     #[cfg_attr(not(unix), allow(unused_variables))]
     pub async fn connect_holding(endpoint: &IpcEndpoint, users: PeerUsers) -> std::io::Result<Self> {
+        #[cfg(windows)]
+        let connection = {
+            let IpcEndpoint::NamedPipe(name) = endpoint;
+            let pipe_path = kotton_common::paths::pipe_path(name);
+            let connection = Self::connect(endpoint).await.map_err(|e| match e {
+                IpcError::PermissionDenied(_) => std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    format!("the pipe at {pipe_path} is not open to the user this process runs as; nothing was sent to it"),
+                ),
+                e => std::io::Error::other(e),
+            })?;
+            hold_pipe_owner(&pipe_path, connection.pipe_is_own_users())?;
+            connection
+        };
+        #[cfg(unix)]
         let connection = Self::connect(endpoint).await.map_err(std::io::Error::other)?;
         #[cfg(unix)]
         users.require(&connection.peer()).map_err(|e| {
@@ -540,6 +599,16 @@ impl OsConnection {
         unix_peer(&self.stream)
     }
 
+    /// Whether this process's user owns the pipe this connection is to.
+    #[cfg(windows)]
+    fn pipe_is_own_users(&self) -> std::io::Result<bool> {
+        use kotton_common::own_account::{owned_by_this_account, Kind};
+        match &self.stream {
+            WindowsPipe::Client(pipe) => owned_by_this_account(pipe, Kind::Pipe),
+            WindowsPipe::Server(pipe) => owned_by_this_account(pipe, Kind::Pipe),
+        }
+    }
+
     /// Open the endpoint's pipe. **This is the unheld open**, as on Unix, and is
     /// `pub(crate)`: a client outside this crate opens a door only through
     /// [`Self::connect_holding`].
@@ -550,12 +619,16 @@ impl OsConnection {
         let IpcEndpoint::NamedPipe(name) = endpoint;
         let pipe_path = kotton_common::paths::pipe_path(name);
 
+        /// Win32's SECURITY_IDENTIFICATION: a door this client goes on to refuse may identify
+        /// it and no more.
+        const IDENTIFY_ONLY: u32 = 0x0001_0000;
+
         // Retry with exponential backoff when pipe is busy
         let mut retry_delay_ms = 10;
         let max_retries = 5;
 
         for attempt in 0..=max_retries {
-            match ClientOptions::new().open(&pipe_path) {
+            match ClientOptions::new().security_qos_flags(IDENTIFY_ONLY).open(&pipe_path) {
                 Ok(stream) => {
                     return Ok(Self {
                         stream: WindowsPipe::Client(stream),
@@ -690,6 +763,8 @@ impl OsListener {
         Ok(Self { endpoint, listener })
     }
 
+    /// Create a new IPC listener at the given endpoint: a pipe of this process's user
+    /// alone, on this machine alone, refused where the name is already held.
     #[cfg(windows)]
     pub async fn bind(endpoint: IpcEndpoint) -> IpcResult<Self> {
         let IpcEndpoint::NamedPipe(ref name) = endpoint;
@@ -698,9 +773,7 @@ impl OsListener {
 
         // Create the FIRST server instance so the named pipe exists immediately.
         // Clients can connect as soon as bind() returns.
-        let first = ServerOptions::new()
-            .first_pipe_instance(true)
-            .create(&pipe_path)
+        let first = pipe_instance(&pipe_path, true)
             .map_err(|e| map_io_error(e, "bind"))?;
 
         Ok(Self {
@@ -731,9 +804,7 @@ impl Listener for OsListener {
         // Prepare a fresh pending instance BEFORE we start waiting on the
         // current one.  This way the pipe always has a listening slot available
         // for the next client before we block.
-        let next = ServerOptions::new()
-            .first_pipe_instance(false)
-            .create(&pipe_path)
+        let next = pipe_instance(&pipe_path, false)
             .map_err(|e| map_io_error(e, "create pipe instance"))?;
 
         // Atomically swap out the pending instance.
@@ -785,9 +856,7 @@ impl OsListener {
         {
             let pipe_path = kotton_common::paths::pipe_path(&self.pipe_name);
 
-            let next = ServerOptions::new()
-                .first_pipe_instance(false)
-                .create(&pipe_path)
+            let next = pipe_instance(&pipe_path, false)
                 .map_err(|e| map_io_error(e, "create pipe instance"))?;
 
             let current = {
@@ -833,10 +902,73 @@ pub(crate) fn map_io_error(error: std::io::Error, context: &str) -> IpcError {
 
 #[cfg(test)]
 pub(crate) mod tests {
-    // The tests here are Unix-only, so the glob is too — importing it
-    // unconditionally warns on Windows.
-    #[cfg(unix)]
     use super::*;
+
+    /// **A client goes on only to a pipe its own user owns**: another's, and one whose
+    /// owner was not told, are refused naming the pipe and saying nothing was sent.
+    #[test]
+    fn a_pipe_is_spoken_at_only_when_this_user_owns_it() {
+        let pipe = kotton_common::paths::pipe_path("kvaultd");
+        assert!(hold_pipe_owner(&pipe, Ok(true)).is_ok());
+        for owned in [Ok(false), Err(std::io::Error::other("no answer"))] {
+            let refused = hold_pipe_owner(&pipe, owned).unwrap_err();
+            assert_eq!(refused.kind(), std::io::ErrorKind::PermissionDenied);
+            let said = refused.to_string();
+            assert!(said.contains(&pipe) && said.contains("nothing was sent"), "{said}");
+        }
+    }
+
+    #[cfg(windows)]
+    fn a_pipe() -> IpcEndpoint {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        IpcEndpoint::NamedPipe(format!("kotton-test-{}-{n}", std::process::id()))
+    }
+
+    /// **A door on Windows is this user's alone, and answers this user**: a client that
+    /// holds the pipe's owner reaches it and its words cross both ways, twice, since each
+    /// accept makes the next instance; and every instance reads back as owned by this
+    /// account with one entry, for this account.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn a_door_is_this_users_alone_and_answers_this_user() {
+        use kotton_common::own_account::{read_back, Kind, ReadBack};
+        let endpoint = a_pipe();
+        let listener = OsListener::bind(endpoint.clone()).await.expect("bind");
+        for users in [PeerUsers::OwnUser, PeerUsers::OwnUserOrRoot] {
+            let (accepted, client) =
+                tokio::join!(listener.accept_with_peer(), OsConnection::connect_holding(&endpoint, users));
+            let (mut server, mut client) = (accepted.expect("accept").connection, client.expect("connect"));
+            let WindowsPipe::Client(pipe) = &client.stream else { panic!("a client's end") };
+            assert_eq!(read_back(pipe, Kind::Pipe).expect("read back"), ReadBack::OWNER_ONLY);
+            assert_eq!(
+                read_back(&*listener.pending.lock().unwrap(), Kind::Pipe).expect("read back"),
+                ReadBack::OWNER_ONLY,
+                "the instance waiting for the next client"
+            );
+            let mut buf = [0u8; 5];
+            assert_eq!(client.write(b"hello").await.expect("write"), 5);
+            assert_eq!(server.read(&mut buf).await.expect("read"), 5);
+            assert_eq!(&buf, b"hello");
+            assert_eq!(server.write(b"there").await.expect("write"), 5);
+            assert_eq!(client.read(&mut buf).await.expect("read"), 5);
+            assert_eq!(&buf, b"there");
+        }
+    }
+
+    /// **A door's name is held once**: a second bind of it is refused while the first
+    /// stands, and the first still answers.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn a_second_bind_of_a_held_name_is_refused() {
+        let endpoint = a_pipe();
+        let listener = OsListener::bind(endpoint.clone()).await.expect("bind");
+        assert!(OsListener::bind(endpoint.clone()).await.is_err(), "the name was bound twice");
+        let (accepted, client) =
+            tokio::join!(listener.accept(), OsConnection::connect_holding(&endpoint, PeerUsers::OwnUser));
+        assert!(accepted.is_ok() && client.is_ok(), "the first door stopped answering");
+    }
 
     /// The acceptor learns who connected, over a real socket.
     ///
