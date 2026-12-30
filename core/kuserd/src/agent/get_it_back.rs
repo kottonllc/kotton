@@ -7,7 +7,9 @@
 //! passphrase, each checked here before the next is asked, and dials nobody until it has all
 //! three. Then it is the one recovery every door runs
 //! ([`handlers::user::recover`]). From the unlock it is of the person the unlock asks for, by
-//! their name here, and words that are not theirs get nobody back. From the welcome it has no
+//! their name here, and words that are not theirs get nobody back: refused before any dial
+//! where this device keeps that person's recovery copy, and once the host typed has answered
+//! where it keeps none. From the welcome it has no
 //! name: the words say whose it is, and the host the name it keeps them under. The person is let
 //! in under the passphrase they chose, and once their things are asked for they are told what
 //! came back, and go on to the desk.
