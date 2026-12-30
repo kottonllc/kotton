@@ -17,7 +17,7 @@ use crate::daemon::apps::{drives_now, tell_drives_changed, Drives};
 use kotton_schemas::CapabilityKind;
 use kotton_wire::ipc::SecretText;
 use kotton_wire::runner::{RunnerDriveCardAsk, RunnerKeeperKind};
-use kotton_wire::{DriveCard, DriveCardAnswer, SurfaceHandle};
+use kotton_wire::{DriveCard, DriveCardAnswer, DriveNameRefusal, SurfaceHandle};
 use std::sync::Arc;
 use tokio::sync::{mpsc, watch};
 
@@ -86,7 +86,7 @@ impl Ask {
     /// `changed` is given the person's drives as they were before each act that changed one.
     async fn work(mut self, host: &dyn AppHost, changed: mpsc::UnboundedSender<Drives>) {
         let mut says = match &self.drive {
-            None => DriveCard::New { refused: None },
+            None => DriveCard::New { refused: None, keepers: Vec::new() },
             Some(drive) => match host.drive_facts(&self.person, drive).await {
                 Some(facts) if facts.kept_by == RunnerKeeperKind::ThisDevice => {
                     DriveCard::OneComputer { name: SecretText::new(facts.name), space_used: None, refused: None }
@@ -120,8 +120,20 @@ impl Ask {
                 }
                 answer = card.answers.recv() => answer,
             };
-            // Anything else and the card is down already.
-            let Some(DriveCardAnswer::Named(name)) = answer else { return };
+            let name = match answer {
+                Some(DriveCardAnswer::Named(name)) => name,
+                // No card raised here lists a keeper, and no drive is made for one: the card says
+                // it failed.
+                Some(DriveCardAnswer::NamedFor { .. }) => {
+                    tracing::warn!(app_id = %self.started.app_id(), "a card about a drive was answered with a keeper it did not list; nothing was made");
+                    let (DriveCard::New { refused, .. } | DriveCard::OneComputer { refused, .. }) = &mut says;
+                    *refused = Some(DriveNameRefusal::Failed);
+                    host.surface_drive_card_now(card.id, says.clone()).await;
+                    continue;
+                }
+                // Anything else and the card is down already.
+                Some(DriveCardAnswer::Closed | DriveCardAnswer::NotShown) | None => return,
+            };
             if !self.is_there(host).await {
                 break;
             }
@@ -137,7 +149,7 @@ impl Ask {
             match (done, &mut says) {
                 (Ok(Some(new)), DriveCard::OneComputer { name, refused, .. }) => (*name, *refused) = (SecretText::new(new), None),
                 (Ok(_), _) => break,
-                (Err(why), DriveCard::New { refused } | DriveCard::OneComputer { refused, .. }) => *refused = Some(why),
+                (Err(why), DriveCard::New { refused, .. } | DriveCard::OneComputer { refused, .. }) => *refused = Some(why),
             }
             host.surface_drive_card_now(card.id, says.clone()).await;
         }
@@ -166,7 +178,6 @@ pub(super) mod tests {
     use super::*;
     use kotton_schemas::{CapabilityGrant, GrantDrive, NamedDrive, FIRST_DRIVE_ID};
     use kotton_wire::runner::RunnerDriveFacts;
-    use kotton_wire::DriveNameRefusal;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::Duration;
 
@@ -389,12 +400,29 @@ pub(super) mod tests {
         tokio::join!(ask.run(&desk, &open.live, None), async {
             desk.hand.until(1).await;
             desk.hand.types("Letters");
-            let taken = DriveCard::New { refused: Some(DriveNameRefusal::Taken) };
-            let raised = Did::Raised(open.window, DriveCard::New { refused: None });
+            let taken = DriveCard::New { refused: Some(DriveNameRefusal::Taken), keepers: Vec::new() };
+            let raised = Did::Raised(open.window, DriveCard::New { refused: None, keepers: Vec::new() });
             assert_eq!(desk.hand.until(2).await, [raised, Did::Says(taken)]);
             desk.hand.types("Work");
         });
         assert_eq!(desk.hand.did()[2..], [Did::Made("Work".into()), Did::TookDown]);
+    }
+
+    /// **A name for a keeper the card did not list makes nothing**, and the card says it failed.
+    #[tokio::test]
+    async fn a_name_for_a_keeper_never_offered_makes_nothing() {
+        let desk = at_her_desk(Hand::default());
+        let open = Open::on(&desk).await;
+        let ask = asks(&desk, &open, &every_drive(), NEW).unwrap();
+        tokio::join!(ask.run(&desk, &open.live, None), async {
+            desk.hand.until(1).await;
+            let keeper = kotton_wire::DriveKeeper::ThisComputer;
+            desk.hand.answers(DriveCardAnswer::NamedFor { name: SecretText::new("Work"), keeper });
+            let failed = DriveCard::New { refused: Some(DriveNameRefusal::Failed), keepers: Vec::new() };
+            assert_eq!(desk.hand.until(2).await[1], Did::Says(failed));
+            desk.hand.answers(DriveCardAnswer::Closed);
+        });
+        assert_eq!(desk.hand.did().len(), 2, "a drive was made, or the card was told more");
     }
 
     /// **A name that comes once the person's keys are closed makes nothing and renames nothing**, nor

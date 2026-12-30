@@ -318,7 +318,13 @@ pub enum ClosingWhy {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DriveCard {
     /// A new drive, which the person names on the card. `refused` is why the name before made none.
-    New { refused: Option<DriveNameRefusal> },
+    /// `keepers` is what "Which computer keeps it" lists, in this order. Empty: the card has no such
+    /// list, a name makes a drive of this device's own, and the card's bytes hold no `keepers`.
+    New {
+        refused: Option<DriveNameRefusal>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        keepers: Vec<DriveKeeper>,
+    },
     /// A drive this device keeps and nothing else does.
     OneComputer {
         name: SecretText,
@@ -327,6 +333,16 @@ pub enum DriveCard {
         /// Why the name before did not become this drive's.
         refused: Option<DriveNameRefusal>,
     },
+}
+
+/// Who may keep a new drive ([`DriveCard::New`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DriveKeeper {
+    /// The host on this computer, which is set up if there is none. The drive can be added on
+    /// the person's other computers. The only full copy is on this computer.
+    ThisComputer,
+    /// This device and nothing else: a drive of its own.
+    OnlyThisComputer,
 }
 
 /// Why a name given on a card did not become a drive's.
@@ -344,8 +360,11 @@ pub enum DriveNameRefusal {
 /// What the person did on a card about a drive.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DriveCardAnswer {
-    /// The name they gave: for a new drive, or for this one. The card stays up.
+    /// The name they gave: for this drive, or for a new one on a card that lists no keeper. The
+    /// card stays up.
     Named(SecretText),
+    /// A new drive's name and who keeps it. The card stays up, as for [`Self::Named`].
+    NamedFor { name: SecretText, keeper: DriveKeeper },
     /// Cancel, Done or Escape. The card is down.
     Closed,
     /// No card was shown, or it went with its window.
@@ -499,6 +518,15 @@ pub enum PlatformPrompt {
     /// many other sets of their words stopped working. Where `still_coming`, the rest is not
     /// here yet and `things` counts nothing. Answered as [`PromptAnswer::Seen`].
     Recovered { name: String, things: u32, words_retired: u32, still_coming: bool },
+    /// Whether the network this computer is on is the person's home network. Answered as
+    /// [`PromptAnswer::Yes`] or [`PromptAnswer::No`].
+    HomeNetwork,
+    /// The host on this computer keeps the drive that was asked for. `line` is the host's line,
+    /// which confers nothing. Answered as [`PromptAnswer::Seen`].
+    HostReady { line: String },
+    /// No drive was made. Answered as [`PromptAnswer::Seen`], or [`PromptAnswer::Again`] where
+    /// [`HostStop::again`].
+    HostStopped { why: HostStop },
 }
 
 impl PlatformPrompt {
@@ -516,6 +544,13 @@ impl PlatformPrompt {
             Self::NewPassphrase { .. } => matches!(answer, PromptAnswer::Typed(_) | PromptAnswer::Back),
             Self::Working { .. } => false,
             Self::RecoverStopped { .. } => matches!(answer, PromptAnswer::Again | PromptAnswer::Back),
+            Self::HomeNetwork => matches!(answer, PromptAnswer::Yes | PromptAnswer::No),
+            Self::HostReady { .. } => matches!(answer, PromptAnswer::Seen),
+            Self::HostStopped { why } => match answer {
+                PromptAnswer::Seen => true,
+                PromptAnswer::Again => why.again(),
+                _ => false,
+            },
         }
     }
 }
@@ -559,6 +594,37 @@ pub enum PassphraseRefusal {
 pub enum Doing {
     AskingYourHost,
     BringingThingsBack,
+    SettingUpYourHost,
+}
+
+/// Why no drive was made on the host on this computer ([`PlatformPrompt::HostStopped`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum HostStop {
+    /// The host did not start.
+    NotStarted,
+    /// The network this computer is on is not the person's home network.
+    NotHome,
+    /// Which network this computer is on could not be told.
+    CannotTellNetwork,
+    /// The host that answered is not the person's.
+    NotYourHost,
+    /// The digits to be compared were not the same.
+    DigitsDiffer,
+    /// The host was not reached.
+    NotReached,
+    /// The daemon could not finish. Its log says why.
+    Failed,
+}
+
+impl HostStop {
+    /// Whether the card offers to try once more: where a second try can end otherwise. It does
+    /// not where the network is not the person's home or another host answered.
+    pub fn again(self) -> bool {
+        match self {
+            Self::NotStarted | Self::CannotTellNetwork | Self::DigitsDiffer | Self::NotReached | Self::Failed => true,
+            Self::NotHome | Self::NotYourHost => false,
+        }
+    }
 }
 
 /// Why an identity was not got back.
@@ -615,6 +681,8 @@ pub enum PromptAnswer {
     Line(String),
     Back,
     Again,
+    Yes,
+    No,
 }
 
 /// Replies from `kuid`.
@@ -1166,7 +1234,7 @@ mod tests {
     fn a_drive_card_does_not_print_the_name() {
         let handle = crate::surface::SurfaceHandle::from_uuid(uuid::Uuid::nil());
         let name = || SecretText::new("Letters");
-        let new = |refused| DriveCard::New { refused };
+        let new = |refused| DriveCard::New { refused, keepers: Vec::new() };
         let one = |space_used, refused| DriveCard::OneComputer { name: name(), space_used, refused };
         for (card, wire) in [
             (new(None), serde_json::json!({ "New": { "refused": null } })),
@@ -1213,6 +1281,64 @@ mod tests {
                 panic!("the answer did not arrive as itself")
             };
             assert_eq!(back, answer);
+        }
+    }
+
+    #[test]
+    fn a_new_drive_card_lists_its_keepers_in_these_bytes() {
+        let card = DriveCard::New { refused: None, keepers: vec![DriveKeeper::ThisComputer, DriveKeeper::OnlyThisComputer] };
+        let wire = r#"{"New":{"refused":null,"keepers":["ThisComputer","OnlyThisComputer"]}}"#;
+        assert_eq!(serde_json::to_string(&card).unwrap(), wire);
+        assert_eq!(serde_json::from_str::<DriveCard>(wire).unwrap(), card);
+    }
+
+    #[test]
+    fn a_card_with_no_keepers_is_the_bytes_it_was() {
+        let card = DriveCard::New { refused: None, keepers: Vec::new() };
+        let wire = r#"{"New":{"refused":null}}"#;
+        assert_eq!(serde_json::to_string(&card).unwrap(), wire);
+        assert_eq!(serde_json::from_str::<DriveCard>(wire).unwrap(), card);
+    }
+
+    #[test]
+    fn a_name_for_a_keeper_is_these_bytes() {
+        for (keeper, said) in [(DriveKeeper::ThisComputer, "ThisComputer"), (DriveKeeper::OnlyThisComputer, "OnlyThisComputer")] {
+            let answer = DriveCardAnswer::NamedFor { name: SecretText::new("Letters"), keeper };
+            let wire = format!(r#"{{"NamedFor":{{"name":"Letters","keeper":"{said}"}}}}"#);
+            assert!(!format!("{answer:?}").contains("Letters"), "{answer:?}");
+            assert_eq!(serde_json::to_string(&answer).unwrap(), wire);
+            assert_eq!(serde_json::from_str::<DriveCardAnswer>(&wire).unwrap(), answer);
+        }
+    }
+
+    #[test]
+    fn the_hosts_three_cards_are_these_bytes() {
+        fn is<T: Serialize + serde::de::DeserializeOwned + PartialEq + std::fmt::Debug>(value: T, wire: &str) {
+            assert_eq!(serde_json::to_string(&value).unwrap(), wire);
+            assert_eq!(serde_json::from_str::<T>(wire).unwrap(), value);
+        }
+        is(PlatformPrompt::HomeNetwork, r#""HomeNetwork""#);
+        is(PlatformPrompt::HostReady { line: "kotton-instance abc".into() }, r#"{"HostReady":{"line":"kotton-instance abc"}}"#);
+        for (why, said) in [
+            (HostStop::NotStarted, "NotStarted"),
+            (HostStop::NotHome, "NotHome"),
+            (HostStop::CannotTellNetwork, "CannotTellNetwork"),
+            (HostStop::NotYourHost, "NotYourHost"),
+            (HostStop::DigitsDiffer, "DigitsDiffer"),
+            (HostStop::NotReached, "NotReached"),
+            (HostStop::Failed, "Failed"),
+        ] {
+            is(PlatformPrompt::HostStopped { why }, &format!(r#"{{"HostStopped":{{"why":"{said}"}}}}"#));
+        }
+        is(PlatformPrompt::Working { doing: Doing::SettingUpYourHost }, r#"{"Working":{"doing":"SettingUpYourHost"}}"#);
+        is(PromptAnswer::Yes, r#""Yes""#);
+        is(PromptAnswer::No, r#""No""#);
+    }
+
+    #[test]
+    fn home_network_takes_yes_and_no_and_nothing_else() {
+        for (kind, answer) in every_answer() {
+            assert_eq!(PlatformPrompt::HomeNetwork.takes(&answer), ["yes", "no"].contains(&kind), "{kind}");
         }
     }
 
@@ -1271,10 +1397,20 @@ mod tests {
                 PlatformPrompt::Recovered { name: "Ada".into(), things: 3, words_retired: 1, still_coming: false },
                 &["seen"],
             ),
+            (PlatformPrompt::HomeNetwork, &["yes", "no"]),
+            (PlatformPrompt::HostReady { line: "a line".into() }, &["seen"]),
+            (PlatformPrompt::HostStopped { why: HostStop::NotStarted }, &["seen", "again"]),
+            (PlatformPrompt::HostStopped { why: HostStop::NotHome }, &["seen"]),
+            (PlatformPrompt::HostStopped { why: HostStop::CannotTellNetwork }, &["seen", "again"]),
+            (PlatformPrompt::HostStopped { why: HostStop::NotYourHost }, &["seen"]),
+            (PlatformPrompt::HostStopped { why: HostStop::DigitsDiffer }, &["seen", "again"]),
+            (PlatformPrompt::HostStopped { why: HostStop::NotReached }, &["seen", "again"]),
+            (PlatformPrompt::HostStopped { why: HostStop::Failed }, &["seen", "again"]),
+            (PlatformPrompt::Working { doing: Doing::SettingUpYourHost }, &[]),
         ]
     }
 
-    fn every_answer() -> [(&'static str, PromptAnswer); 10] {
+    fn every_answer() -> [(&'static str, PromptAnswer); 12] {
         let passphrase = SecretText::new(PASSPHRASE);
         [
             ("typed", PromptAnswer::Typed(passphrase.clone())),
@@ -1287,6 +1423,8 @@ mod tests {
             ("line", PromptAnswer::Line("a line".into())),
             ("back", PromptAnswer::Back),
             ("again", PromptAnswer::Again),
+            ("yes", PromptAnswer::Yes),
+            ("no", PromptAnswer::No),
         ]
     }
 
