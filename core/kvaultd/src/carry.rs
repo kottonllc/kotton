@@ -46,12 +46,14 @@
 //! answer it by guessing (the record's 2026-09-26 heading).
 
 use crate::doors::decode32;
+use crate::meter::Room;
 use ed25519_dalek::SigningKey;
 use kotton_crypto::did::DidKeyMethod;
 use kotton_device::DeviceRuntime;
 use kotton_peer::rendezvous::{self, DeliveryAttempt};
 use kotton_wire::ipc::{CarriedMessage, Carrying, ContactRequest, ContactResponse, HeldDoor, SealedDm, UserResponse};
 use sqlx::{Row, SqlitePool};
+use std::collections::HashMap;
 use std::io;
 use std::sync::Arc;
 use std::time::Duration;
@@ -61,11 +63,10 @@ use std::time::Duration;
 /// and is tried by the sender's device when one is awake.
 pub const CARRY_CAP: usize = 1024;
 
-/// How many doors one carried message may bring: a little over a week of
-/// hours, the window a device hands its vault for its own inbox. A message is
-/// carried for as long as its doors last and no longer, which is the time half
-/// of R3's bound.
-pub const DOORS_PER_MESSAGE: usize = 24 * 7 + 2;
+/// How many doors one carried message may bring: the window a device hands its
+/// vault for its own inbox. A message is carried for as long as its doors last
+/// and no longer, which is the time half of R3's bound.
+pub const DOORS_PER_MESSAGE: usize = rendezvous::WINDOW_DOORS;
 
 /// How long one dial is given before the message waits for its next try.
 const DIAL_WITHIN: Duration = Duration::from_secs(15);
@@ -122,14 +123,18 @@ pub async fn init(db: &SqlitePool) -> io::Result<()> {
 ///
 /// Every bound holds against the set that results, not the request: what is
 /// carried never passes [`CARRY_CAP`] however many requests built it, and a
-/// request that would take it past is refused whole, changing nothing.
+/// request that would take it past is refused whole, changing nothing. The same
+/// holds for the person's room and the disk's floor ([`Room::takes`]): what is
+/// new here is taken only where it fits, once what `drop` names has gone. A
+/// request that adds no message asks neither.
 pub async fn carry(
-    db: &Arc<SqlitePool>,
+    room: &Room,
     user_id: &str,
     messages: Vec<CarriedMessage>,
     drop: Vec<String>,
 ) -> UserResponse {
     let refused = |message: String| UserResponse::Error { message };
+    let db = &room.db;
     if messages.len() > CARRY_CAP || drop.len() > CARRY_CAP {
         return refused(format!("a vault carries at most {CARRY_CAP} messages for one person"));
     }
@@ -151,6 +156,32 @@ pub async fn carry(
     let err = |e: sqlx::Error| UserResponse::Error {
         message: format!("could not keep what is carried: {e}"),
     };
+    let _keeping = room.meter.keeping(user_id).await;
+    // Asked before the transaction, so a walk of the shelves holds up no writer.
+    if !rows.is_empty() {
+        let mut carried: HashMap<String, u64> = match sqlx::query(
+            "SELECT ephemeral_pub, LENGTH(CAST(sealed AS BLOB)) AS n FROM carried_messages WHERE user_id = ?",
+        )
+        .bind(user_id)
+        .fetch_all(db.as_ref())
+        .await
+        {
+            Ok(r) => r.into_iter().map(|r| (r.get("ephemeral_pub"), r.get::<i64, _>("n") as u64)).collect(),
+            Err(e) => return err(e),
+        };
+        let leaving: u64 = drop.iter().filter_map(|id| carried.remove(id)).sum();
+        let mut incoming = 0u64;
+        for (id, sealed, _, _) in &rows {
+            if carried.insert(id.clone(), sealed.len() as u64).is_none() {
+                incoming += sealed.len() as u64;
+            }
+        }
+        if incoming > 0 {
+            if let Err(why) = room.takes(user_id, leaving, incoming).await {
+                return why.into();
+            }
+        }
+    }
     let now = rendezvous::unix_now() as i64;
     // One transaction, as the doors' window is: a pass never sees half a
     // request, and a refused one leaves what was carried as it was.
@@ -245,20 +276,21 @@ fn schedule() -> (u64, u64) {
 
 /// Try every carried message that is due, on a tick as short as the shortest
 /// wait and never longer than thirty seconds.
-pub fn spawn(runtime: Arc<DeviceRuntime>, db: Arc<SqlitePool>) -> tokio::task::JoinHandle<()> {
+pub fn spawn(runtime: Arc<DeviceRuntime>, room: Room) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let tick = Duration::from_secs(schedule().0.clamp(1, 30));
         // Until the vault closes its database at shutdown.
-        while !db.is_closed() {
+        while !room.db.is_closed() {
             tokio::time::sleep(tick).await;
-            pass(&runtime, &db).await;
+            pass(&runtime, &room).await;
         }
     })
 }
 
 /// One pass: each carried message that is due is dialled once, in the order it
 /// was handed here.
-pub async fn pass(runtime: &Arc<DeviceRuntime>, db: &Arc<SqlitePool>) {
+pub async fn pass(runtime: &Arc<DeviceRuntime>, room: &Room) {
+    let db = &room.db;
     if db.is_closed() {
         return;
     }
@@ -325,10 +357,11 @@ pub async fn pass(runtime: &Arc<DeviceRuntime>, db: &Arc<SqlitePool>) {
         .await;
         match answer {
             Ok(Ok(ContactResponse::SignedSealed { ack, .. })) => {
-                match keep_signature(db, &user_id, handed_at, ack).await {
+                match keep_signature(room, &user_id, handed_at, ack).await {
                     ContactResponse::Delivered { .. } => drop_carried(db, &user_id, &id).await,
-                    // Not kept — the held deliveries are full, or the person
-                    // holds no door here any more. Tried again: the device that
+                    // Not kept — the person's room or the held deliveries are
+                    // full, the disk is at its floor, or the person holds no
+                    // door here any more. Tried again: the device that
                     // holds it signs for it again.
                     _ => reschedule(db, &user_id, &id, attempts).await,
                 }
@@ -376,8 +409,8 @@ async fn due(db: &SqlitePool, now: u64) -> Result<Vec<(String, String)>, sqlx::E
 /// the row has no need to say: the sender's pickup opens the envelope and reads
 /// no door (`file_from_vault`). Ruled by the owner 2026-09-26
 /// (`TASK-a-message-stays-in-the-outbox-until-one-of-their-devices-signs-for-it`).
-async fn keep_signature(db: &SqlitePool, user_id: &str, handed_at: u64, ack: SealedDm) -> ContactResponse {
-    crate::doors::keep_at(db, user_id, "", ack, handed_at).await
+async fn keep_signature(room: &Room, user_id: &str, handed_at: u64, ack: SealedDm) -> ContactResponse {
+    crate::doors::keep_at(room, user_id, "", ack, handed_at).await
 }
 
 /// The dials for `now`: this hour's door, then the last hour's — a recipient
@@ -439,7 +472,13 @@ async fn drop_carried(db: &SqlitePool, user_id: &str, id: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::meter::tests::a_room;
     use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
+
+    /// [`super::carry`], for people held to no number.
+    async fn carry(db: &Arc<SqlitePool>, user_id: &str, messages: Vec<CarriedMessage>, drop: Vec<String>) -> UserResponse {
+        super::carry(&a_room(db, None), user_id, messages, drop).await
+    }
 
     fn door(epoch: u64, seed: u8) -> HeldDoor {
         let admit = SigningKey::from_bytes(&[seed.wrapping_add(1); 32]).verifying_key().to_bytes();
@@ -657,6 +696,31 @@ mod tests {
         assert_eq!(count(&db, "alice").await, 0);
     }
 
+    /// **What does not fit in the person's room is refused whole**: neither
+    /// message of the request is carried, nothing it names is dropped, and the
+    /// answer says both numbers. A request that drops as much as it adds fits,
+    /// and so does one that adds nothing, however full the room is.
+    #[tokio::test]
+    async fn a_carry_past_the_room_is_refused_whole() {
+        let (_dir, db) = db().await;
+        crate::doors::init(&db).await.unwrap();
+        let now = kotton_crypto::epoch_at(rendezvous::unix_now());
+        let one = |id: &str| message(id, vec![door(now, 1)]);
+        let len = serde_json::to_string(&one("m1").sealed).unwrap().len() as u64;
+        let room = a_room(&db, Some(2 * len + 1));
+
+        let two = super::carry(&room, "alice", vec![one("m1"), one("m2")], vec![]).await;
+        assert!(matches!(two, UserResponse::FrameCarried { carried: 2, .. }), "{two:?}");
+        let past = super::carry(&room, "alice", vec![one("m3"), one("m4")], vec!["m1".into()]).await;
+        let UserResponse::VaultFull { held, quota } = past else { panic!("{past:?}") };
+        assert_eq!((held, quota), (len, 2 * len + 1), "what stays once m1 has gone, and the number");
+        let same = super::carry(&room, "alice", vec![one("m1"), one("m2")], vec![]).await;
+        let UserResponse::FrameCarried { carrying, .. } = same else { panic!("{same:?}") };
+        assert_eq!(sorted(carrying), ["m1", "m2"], "the refused request changed what is carried");
+        let swapped = super::carry(&room, "alice", vec![one("m3")], vec!["m1".into()]).await;
+        assert!(matches!(swapped, UserResponse::FrameCarried { carried: 2, .. }), "{swapped:?}");
+    }
+
     /// A signature is kept under no door and stamped with the hand-over, never
     /// the signing: signed hours later, while the hand-over hour's door is in
     /// the set or after every door in it has passed, the row names no door and
@@ -673,7 +737,7 @@ mod tests {
         for (ack, hours_ago) in [("in-the-set", 3), ("every-door-passed", 24 * 8)] {
             let handed_at = rendezvous::unix_now() - hours_ago * 3600;
             let sealed = SealedDm { ephemeral_pub: ack.into(), nonce: "n".into(), body: "b".into() };
-            let kept = keep_signature(&db, "alice", handed_at, sealed).await;
+            let kept = keep_signature(&a_room(&db, None), "alice", handed_at, sealed).await;
             assert!(matches!(kept, ContactResponse::Delivered { stored: true, .. }), "{kept:?}");
             let row = sqlx::query("SELECT handle_did, received_at FROM held_deliveries WHERE ephemeral_pub = ?")
                 .bind(ack)

@@ -18,6 +18,7 @@
 pub mod carry;
 pub mod control;
 pub mod devices;
+mod disk;
 pub mod doors;
 pub mod drives;
 pub mod host;
@@ -206,7 +207,7 @@ impl Vault {
 
         // The meter, seeded by measuring what is already on the shelf, with
         // each pool's own quota read back from beside the doors (`pool_quotas`).
-        let meter = Arc::new(Meter::from_env());
+        let meter = Arc::new(Meter::from_env(&base));
         meter::init(&db).await?;
         meter.load(&db).await?;
         for (id, store) in pools.all() {
@@ -218,10 +219,7 @@ impl Vault {
         // restart reserves where it reserved before with the keys it presented.
         reach::init(&db).await?;
         reach::restore(&runtime, &db, nat_at_start).await?;
-        // The doors held for the people this vault keeps for (`DEC-0056`),
-        // reloaded so a restart answers the same doors it did before.
         doors::init(&db).await?;
-        doors::refresh(&runtime, &db).await;
         carry::init(&db).await?;
         devices::init(&db).await?;
         drives::init(&db).await?;
@@ -235,6 +233,9 @@ impl Vault {
             drops: tokio::sync::Mutex::new(()),
             trees: Default::default(),
         });
+        // The doors held for the people this vault keeps for (`DEC-0056`),
+        // reloaded so a restart answers the same doors it did before.
+        doors::refresh(&runtime, &peer.room()).await;
         let device_db = Arc::new(device_db);
         let control = Arc::new(control::ControlContext {
             peer: Arc::clone(&peer),
@@ -390,7 +391,7 @@ impl Vault {
         self.peer.runtime.start_relay_reservations();
         // Carry what each person's outbox handed here, while no device of
         // theirs is awake to try it.
-        let _carrying = carry::spawn(Arc::clone(&self.peer.runtime), Arc::clone(&self.peer.db));
+        let _carrying = carry::spawn(Arc::clone(&self.peer.runtime), self.peer.room());
         if let Some(port) = self.peer.runtime.config().peer_listen_port {
             self.peer.runtime.start_peer_listener(port).await.map_err(io::Error::other)?;
         }

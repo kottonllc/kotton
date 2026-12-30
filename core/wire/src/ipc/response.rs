@@ -742,7 +742,9 @@ pub enum UserResponse {
     Status {
         status: crate::ipc::DeviceStatus,
     },
-    /// A sealed write refused because it would exceed the quota (RFC-0084 V3).
+    /// A sealed write, or messages handed to be carried, refused because they
+    /// would exceed the person's quota (RFC-0084 V3). `held` is everything kept
+    /// for them, files and messages.
     /// Typed rather than an `Error` string so a device can show the person the
     /// two numbers instead of a failure.
     VaultFull {

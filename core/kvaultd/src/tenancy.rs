@@ -163,11 +163,12 @@ pub async fn names(ctx: &PeerContext) -> io::Result<BTreeSet<String>> {
     Ok(names)
 }
 
-/// One tenant's readout: bytes held, the number they are held to, and how
+/// One tenant's readout: bytes held for them, the number they are held to, and how
 /// many of their devices are paired here — a count, never a device's name.
 async fn readout(ctx: &PeerContext, user_id: &str) -> io::Result<VaultTenant> {
     let (held, quota) = match capacity(ctx, user_id).await {
         kotton_wire::ipc::UserResponse::VaultCapacityResult { held, quota } => (held, quota),
+        kotton_wire::ipc::UserResponse::Error { message } => return Err(io::Error::other(message)),
         _ => (0, ctx.meter.quota(user_id)),
     };
     let devices: i64 = sqlx::query("SELECT COUNT(*) AS n FROM paired_nodes WHERE user_id = ?")
@@ -333,7 +334,7 @@ pub async fn drop_tenant(
         .map(|(id, s)| (id, s as Arc<dyn kotton_peer::membership::MemberStore>))
         .collect();
     kotton_peer::daemon::nodes::reproject_allowlist(&stores, &ctx.db, &ctx.runtime.node_set()).await;
-    crate::doors::refresh(&ctx.runtime, &ctx.db).await;
+    crate::doors::refresh(&ctx.runtime, &ctx.room()).await;
     // Nothing of theirs is reachable now; everyone else is served again.
     drop(alone);
 

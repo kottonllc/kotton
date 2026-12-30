@@ -41,10 +41,10 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 
-/// How far ahead a device hands its vault doors: a week, at the current epoch
-/// length. A person whose every device sleeps longer is unreachable by each
-/// contact until one wakes — a floor named rather than hidden.
-pub const WINDOW_EPOCHS: u64 = 24 * 7;
+/// How far ahead a device hands its vault doors. A person whose every device
+/// sleeps longer is unreachable by each contact until one wakes — a floor named
+/// rather than hidden.
+pub use kotton_peer::rendezvous::WINDOW_EPOCHS;
 
 /// How many bytes of carried messages one `CarryFrame` request hands, past
 /// its first: the request travels as one message, and the handshake's channel
@@ -588,7 +588,7 @@ pub async fn doors_for(
 fn window(own_identity: &ed25519_dalek::SigningKey, contacts: &[[u8; 32]]) -> Vec<HeldDoor> {
     let now = kotton_crypto::epoch_at(rendezvous::unix_now());
     let first = now.saturating_sub(1);
-    let mut doors = Vec::with_capacity(contacts.len() * (WINDOW_EPOCHS as usize + 2));
+    let mut doors = Vec::with_capacity(contacts.len() * rendezvous::WINDOW_DOORS);
     for contact in contacts {
         for epoch in first..=now + WINDOW_EPOCHS {
             match rendezvous::dm_door(own_identity, contact, epoch) {
@@ -839,6 +839,7 @@ mod tests {
         // Then the ranges, in the same order: kept as `a0`, `a1`, … at one second.
         assert_eq!(ids[2..], ranges[..], "then the ranges, in order");
         let week = window(&alice, &[bob_pub]);
+        assert_eq!(week.len(), rendezvous::WINDOW_DOORS, "a vault bounds the doors of each person known by this number");
         assert!(handed.iter().all(|m| m.doors == week), "each with the pair's week of doors");
 
         let frames = frames(difference(vec![], handed, 0).1);

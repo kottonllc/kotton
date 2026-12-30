@@ -99,8 +99,11 @@ services:
       # RFC-0084 V12): a vault stands where its owner's desktop tells it, and
       # keeps that in its own state. `KOTTON_RELAY_URL` stood here from
       # 2026-09-11 to 2026-09-29 and is read by nothing now.
-      # The one meter: bytes each pool may hold. 0 or unset is no quota.
+      # The one meter: bytes kept for each person, their files and messages
+      # together. 0 or unset is no quota.
       KVAULTD_QUOTA_BYTES: "${KVAULTD_QUOTA_BYTES:-0}"
+      # The free space left on the disk. 0 is no floor.
+      KVAULTD_FREE_FLOOR_BYTES: "${KVAULTD_FREE_FLOOR_BYTES:-1073741824}"
       # Where the pools rest: `local` (the volume below) or `s3` (a bucket,
       # named by the KVAULTD_S3_* variables — see the README).
       KVAULTD_SHELF: "${KVAULTD_SHELF:-local}"

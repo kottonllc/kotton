@@ -71,9 +71,13 @@ libsqlite3-sys = { version = "0.28", features = ["bundled-sqlcipher-vendored-ope
 # (`instance::own_state_dir`): `geteuid`, safely, as the workspace denies
 # `unsafe`. Already in the tree. `fs`, for the one open of the settings file a
 # root verb reads (`read_root_settings`: `O_NOFOLLOW`, then the open file's own
-# owner and mode).
+# owner and mode), and the free space on the disk the state is on (`disk`).
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1.1", features = ["fs", "process"] }
+
+# The same free space on Windows, at the version `core/common` and `core/ipc` take.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem"] }
 
 [dev-dependencies]
 # `kel_store::holds`, for the case that holds an adoption of a key log inside its lock, and

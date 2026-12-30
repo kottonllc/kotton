@@ -24,6 +24,15 @@ use kotton_crypto::PairHandle;
 use kotton_crypto::{dm_inbox_handle, dm_inbox_target, epoch_at, lookup_handle, publish_handle};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+/// How far ahead a device hands its vault doors: a week, at the current epoch
+/// length.
+pub const WINDOW_EPOCHS: u64 = 24 * 7;
+
+/// How many doors one key's window is: the week, this hour, and the hour before
+/// it, for a clock on the other side of the boundary. What a device hands for
+/// each person it knows, and what a vault bounds by.
+pub const WINDOW_DOORS: usize = WINDOW_EPOCHS as usize + 2;
+
 
 /// Seconds since the Unix epoch, or `0` if the clock is before it.
 ///

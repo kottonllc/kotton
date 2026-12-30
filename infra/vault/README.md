@@ -34,7 +34,8 @@ the files beside it.
 | `KOTTON_PUBLIC_ADDR` | empty | the host's one address: what a device dials, the vault announces in the ceremony, and its owner's desktop first reaches it at. `KOTTON_PUBLIC_ADDR=<ip> sh install.sh` writes it on the first install. A vault with none is not on 0.1's path |
 | `KOTTON_BASE_DIR` | `/var/lib/kotton-vault` | everything it keeps |
 | `KOTTON_PEER_LISTEN_PORT` | `7710` | UDP, where devices reach it — the [port table](../README.md)'s |
-| `KVAULTD_QUOTA_BYTES` | `0` | the number a pool starts with when its invite set none; `0` or unset is none. A pool with its own number ignores a change here |
+| `KVAULTD_QUOTA_BYTES` | `0` | the number a person starts with when their invite set none; `0` or unset is none. A person with their own number is not moved by a change here |
+| `KVAULTD_FREE_FLOOR_BYTES` | `1073741824` (1 GiB) | the free space left on the disk `KOTTON_BASE_DIR` is on, whichever shelf the pools rest on; unset is the same 1 GiB, `0` is no floor. A file, a delivery or a message to carry that would leave less is refused, for everyone, with a sentence that says so. Reads, pickups and recovery are answered all the same |
 | `KVAULTD_SHELF` | `local` | where pools rest: `local` (`KOTTON_BASE_DIR`) or `s3` |
 | `KVAULTD_S3_ENDPOINT`, `_BUCKET`, `_REGION`, `_PREFIX` | empty; region `us-east-1` | an S3-compatible bucket — MinIO, Garage, Ceph, AWS. Path-style requests; the bucket must exist; pools live under `<prefix>/<person>/local/` |
 | `KVAULTD_S3_ACCESS_KEY`, `_SECRET_KEY` | empty | a secret, which is why the file is 0640 and no one's but root's and the vault's user's. `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` are read when these are absent |
@@ -69,6 +70,14 @@ On a bucket, what stays on the vault's own disk is small and its own: its key, e
 identity chain and sealed recovery copy, and who is paired. A person's device is told a number
 of bytes, the same whichever shelf is beneath.
 
+**What a person's number covers.** Their sealed files on every drive they keep here, the sealed
+messages held for their devices until one takes them, and the sealed messages carried for them
+until they are signed for: one number, which `capacity` and `tenants` print and their own device
+is told. At their number they are refused one more of any of the three, and nothing kept is
+changed; a delivery refused stays in its sender's outbox. A pickup gives back the room of what it
+clears. Beside the number, one person has at most 4,096 messages held, 1,024 carried and 43,520
+doors: a week of doors for each of 256 people they know.
+
 ## The verbs at the door
 
 Typed at the host's shell, as root or as `kotton-vault`:
@@ -88,8 +97,8 @@ do on the channel it started it with. On Unix the channel is a connected socket 
 | --- | --- |
 | `invite <user> [--quota <bytes>] [--ttl <seconds>]` | mints an invite at the relay — its URL and three words — and waits (a day by default) for `drive enrol <invite>`. A name already kept is refused |
 | `join <user> <code>` | the vault dials instead, for a device on its own network running `device add --blind` |
-| `tenants` | everyone kept for: name, bytes held, quota, how many devices paired — never a device's name or a key |
-| `capacity <user> [--set <bytes>]` | one person's bytes and number; `--set` changes it while it runs. Lower than what is held deletes nothing: the next write is refused |
+| `tenants` | everyone kept for: name, bytes held (files and messages), quota, how many devices paired — never a device's name or a key |
+| `capacity <user> [--set <bytes>]` | one person's bytes, files and messages together, and their number; `--set` changes it while it runs. Lower than what is held deletes nothing: the next write, delivery or carry is refused |
 | `drop <user> [--yes]` | removes that one person's pool, chain, recovery copy, pairings and quota, after their name is typed back; nobody else's. The vault cannot rotate the relay's key for the people its operator invites: where it holds that key, one more line names the relay's address and `relay rotate`, typed at the desktop that operates the relay, and where it could not be asked whether it holds one, one line says so with the same command |
 | `create --state-dir <dir> --operator <key>` | creates the vault for its operator's key, once, before it serves — `install.sh` runs it as `kotton-vault` when given `KOTTON_OPERATOR_KEY`: the vault's own key, the key given as its first operator, and the vault's line as the last output, `kotton-instance:vault:<its key>@<address:port>`. Over a vault that has an operator it refuses and changes nothing; over older state that names none it adopts it, keeping its key and its tenants; it never makes a key over existing state. A vault with no operator refuses to start and names this; every start prints the line again, and it confers nothing |
 | `operator enrol <key>` · `operator revoke <key>` · `operator revoke --all --keep <key>` | the operator credential's public half: its acts (invite and the six digits an invite's device asks for, tenants, space, drop) said from a desktop's `vault` verb, under a key of the vault's own (the relay's is another, DEC-0087). Prints the vault's line for the desktop's `enrol <line>`, and says where the vault stands — nowhere until its desktop tells it. Said at the running vault's door; there is no offline enrol. The last operator is never revoked: `--all --keep` names the one that stays |
