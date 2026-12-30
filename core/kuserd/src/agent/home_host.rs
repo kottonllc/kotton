@@ -16,6 +16,9 @@
 //! ([`stands`] is the whole rule). A Kotton started for this computer alone reads no network, and
 //! its host listens on this computer alone.
 //!
+//! **It is told what to do on its standard input and nowhere else on this computer**
+//! ([`Running::tell`]): it has no door here, so no other program can ask it anything.
+//!
 //! **It ends with its starter.** It serves until its standard input ends, and [`Keeper::stop`] and
 //! the end of this process both end that: so no host outlives the daemon that started it.
 //!
@@ -30,18 +33,19 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use kotton_device::config::db as device_config_db;
+use kotton_ipc::FrameRead;
 use kotton_net::transport::quic::OnLink;
 use kotton_peer::home_network::{home_network_here, HomeNetworkHere};
 use kotton_peer::local_door::RouterKey;
 use kotton_sync::engine::HOME_HOST_DIR;
-use kotton_wire::ipc::{HostNetwork, OperatedService, UserResponse, CREATED_ALREADY};
+use kotton_wire::ipc::{HostNetwork, HostStarterRequest, OperatedService, UserResponse, CREATED_ALREADY};
 use kotton_wire::line::InstanceLine;
 use kotton_wire::ClosingWhy;
 use serde::{Deserialize, Serialize};
 use sqlx::SqlitePool;
 use tokio::io::{AsyncBufReadExt as _, AsyncRead, BufReader};
-use tokio::process::Command;
-use tokio::sync::watch;
+use tokio::process::{ChildStdin, Command};
+use tokio::sync::{broadcast, watch};
 use tokio::task::JoinHandle;
 
 use super::{give_up, liveness, note_failure, operator, SidecarState, SidecarStates};
@@ -71,8 +75,6 @@ pub(super) const LOOK_EVERY: Duration = Duration::from_secs(5);
 struct Kept {
     /// Whose it is.
     user_id: String,
-    /// The name of its door, drawn at random: on some computers every program sees the name.
-    door: String,
     /// The port it listens on.
     port: u16,
     /// Its line as it last said it, or none where the setup that wrote this did not finish.
@@ -112,14 +114,13 @@ fn stands(home: Option<&str>, here: Here) -> (HostNetwork, Option<Listens>) {
 }
 
 impl Kept {
-    /// A host for `user_id` that shares no door and no port with those of `others`.
+    /// A host for `user_id` that shares no port with those of `others`.
     fn draw(user_id: &str, others: &[Kept]) -> Option<Self> {
         let free = |port: &u16| {
             let ours = others.iter().any(|other| other.port == *port);
             !ours && std::net::UdpSocket::bind((std::net::Ipv4Addr::LOCALHOST, *port)).is_ok()
         };
-        let door = format!("khost-{}", hex::encode(rand::random::<[u8; 8]>()));
-        Some(Self { user_id: user_id.to_owned(), door, port: PORTS.clone().find(free)?, line: None, home: None })
+        Some(Self { user_id: user_id.to_owned(), port: PORTS.clone().find(free)?, line: None, home: None })
     }
 
     /// Its state directory, under this daemon's `base`.
@@ -153,7 +154,6 @@ fn command(program: &Path, dir: &Path, kept: &Kept, listens: Listens, named: imp
     super::leave_out_kottons(&mut command, named, &["KUID_"]);
     command
         .env("KOTTON_BASE_DIR", dir)
-        .env("KVAULTD_IPC_NAME", &kept.door)
         .env("KOTTON_PEER_LISTEN_PORT", kept.port.to_string());
     match listens {
         Listens::OnThisComputer => command.env("KOTTON_PAIR_LOCAL_ONLY", "1"),
@@ -202,11 +202,31 @@ struct Running {
     listens: Listens,
     /// Its line at each start, closed where it was given up on.
     line: watch::Receiver<Option<String>>,
+    channel: Channel,
     stop: watch::Sender<bool>,
     supervised: JoinHandle<()>,
 }
 
+/// The channel a host was started with: the input of the one that runs, which is closed to end it,
+/// and what each start writes on its output after its line, for whoever listens then.
+#[derive(Clone)]
+struct Channel {
+    input: Arc<tokio::sync::Mutex<Option<ChildStdin>>>,
+    said: broadcast::Sender<UserResponse>,
+}
+
 impl Running {
+    /// Tell the host `request`, and hear what it says from then on. An error where none runs. What
+    /// ends a join is its last frame ([`HostStarterRequest::Join`]); a host that ends says nothing.
+    #[cfg_attr(not(test), expect(dead_code, reason = "the New drive card's *This computer* is its caller, and is not here yet"))]
+    async fn tell(&self, request: &HostStarterRequest) -> std::io::Result<broadcast::Receiver<UserResponse>> {
+        let mut input = self.channel.input.lock().await;
+        let input = input.as_mut().ok_or(std::io::ErrorKind::NotConnected)?;
+        let hears = self.channel.said.subscribe();
+        kotton_ipc::write_frame(input, request).await?;
+        Ok(hears)
+    }
+
     async fn stop(self) {
         self.stop.send_replace(true);
         let _ = self.supervised.await;
@@ -434,7 +454,7 @@ impl Keeper {
         }
         let operator = operator_key(users, user_id)?;
         // On disk before the host is made, so that a setup stopped here is finished with the same
-        // door and port.
+        // port.
         let at = match at {
             Some(at) => at,
             None => {
@@ -485,6 +505,7 @@ impl Keeper {
         let mut rows = (1..).map(named);
         let row = rows.find(|row| !running.values().any(|other| other.row == *row)).expect("the names have no end");
         let ((says, line), (stop, stopped)) = (watch::channel(None), watch::channel(false));
+        let channel = Channel { input: Default::default(), said: broadcast::channel(16).0 };
         let program = self.0.program.lock().unwrap().clone();
         let start = {
             let (kept, dir) = (kept.clone(), kept.dir(&self.0.base));
@@ -495,8 +516,8 @@ impl Keeper {
                 command
             }
         };
-        let supervised = tokio::spawn(supervise(row.clone(), start, Arc::clone(&self.0.states), says, stopped));
-        running.insert(kept.user_id.clone(), Running { row, listens, line, stop, supervised });
+        let supervised = tokio::spawn(supervise(row.clone(), start, Arc::clone(&self.0.states), says, channel.clone(), stopped));
+        running.insert(kept.user_id.clone(), Running { row, listens, line, channel, stop, supervised });
     }
 
     /// End `user_id`'s host, and its row with it.
@@ -556,21 +577,6 @@ impl Keeper {
             }
         }
     }
-
-    /// Where `user_id`'s host answers its own computer's callers, for a case that asks it.
-    #[cfg(any(test, feature = "test-support"))]
-    pub(super) async fn door(&self, user_id: &str) -> Option<kotton_sys::ipc::IpcEndpoint> {
-        let host = kept(&self.0.device_db).await.ok()?.into_iter().find(|host| host.user_id == user_id)?;
-        #[cfg(windows)]
-        return Some(kotton_sys::ipc::IpcEndpoint::NamedPipe(host.door));
-        #[cfg(unix)]
-        {
-            let dir = host.dir(&self.0.base).to_string_lossy().into_owned();
-            let env = |name: &str| if name == "KOTTON_BASE_DIR" { Some(dir.clone()) } else { std::env::var(name).ok() };
-            let path = kotton_common::paths::daemon_socket_path_in(&env, &host.door).ok()?;
-            Some(kotton_sys::ipc::IpcEndpoint::UnixSocket(path))
-        }
-    }
 }
 
 /// The public half of the key `user_id`'s host is made for: the one that waits under [`NAME`], and
@@ -614,12 +620,13 @@ fn ending(ended: &std::io::Result<std::process::ExitStatus>) -> String {
 /// Run the host `start` makes the command of until `stop` says to end it, as the row `row` of the
 /// readout. **Any end that was not asked for is started again**, a clean one too, since a host that
 /// is kept is meant to be up; one that never got going is given up on ([`liveness`]), and `says` is
-/// let go. `says` is told the line of each start.
+/// let go. `says` is told the line of each start, and `channel` is each start's in turn.
 async fn supervise(
     row: String,
     start: impl Fn() -> Command,
     states: SidecarStates,
     says: watch::Sender<Option<String>>,
+    channel: Channel,
     mut stop: watch::Receiver<bool>,
 ) {
     const FIRST_WAIT: Duration = Duration::from_secs(1);
@@ -645,9 +652,9 @@ async fn supervise(
             states.insert(row.clone(), state);
         }
         // Held to the child's end: it serves for as long as this is open.
-        let input = started.as_mut().ok().and_then(|child| child.stdin.take());
+        *channel.input.lock().await = started.as_mut().ok().and_then(|child| child.stdin.take());
         if let Some(output) = started.as_mut().ok().and_then(|child| child.stdout.take()) {
-            tokio::spawn(read_from_the_host(output, row.clone(), says.clone()));
+            tokio::spawn(read_from_the_host(output, row.clone(), says.clone(), channel.said.clone()));
         }
         if let Some(log) = started.as_mut().ok().and_then(|child| child.stderr.take()) {
             tokio::spawn(log_of_the_host(log, row.clone()));
@@ -659,8 +666,11 @@ async fn supervise(
                     _ = stop.wait_for(|stop| *stop) => None,
                 };
                 if ended.is_none() {
-                    drop(input);
-                    if tokio::time::timeout(TO_CLOSE, child.wait()).await.is_err() {
+                    let closed = async {
+                        channel.input.lock().await.take();
+                        child.wait().await
+                    };
+                    if tokio::time::timeout(TO_CLOSE, closed).await.is_err() {
                         tracing::warn!("{row} did not close in {}s, so it was killed", TO_CLOSE.as_secs());
                         let _ = child.kill().await;
                     }
@@ -691,9 +701,15 @@ async fn supervise(
 }
 
 /// Tell `says` the host's line, which is the first line of its standard output. Started by Kotton,
-/// the host writes its log to standard error; standard output carries its line and nothing else.
-/// What else comes is read to its end and dropped, so that the host never waits on a full pipe.
-async fn read_from_the_host(output: impl AsyncRead + Unpin, row: String, says: watch::Sender<Option<String>>) {
+/// the host writes its log to standard error; standard output carries its line, then the frames of
+/// what it answers, which are told to `said`. All of it is read to its end, whoever listens, so
+/// that the host never waits on a full pipe.
+async fn read_from_the_host(
+    output: impl AsyncRead + Unpin,
+    row: String,
+    says: watch::Sender<Option<String>>,
+    said: broadcast::Sender<UserResponse>,
+) {
     let mut output = BufReader::new(output);
     let mut line = Vec::new();
     if matches!(output.read_until(b'\n', &mut line).await, Ok(read) if read > 0) {
@@ -701,6 +717,9 @@ async fn read_from_the_host(output: impl AsyncRead + Unpin, row: String, says: w
             Ok(line) => drop(says.send_replace(Some(line))),
             Err(why) => tracing::error!("{row}: {why}"),
         }
+    }
+    while let FrameRead::Frame(frame) = kotton_ipc::read_frame(&mut output).await {
+        let _ = said.send(frame);
     }
     let _ = tokio::io::copy(&mut output, &mut tokio::io::sink()).await;
 }
@@ -745,7 +764,7 @@ mod tests {
     }
 
     fn a_host_of(user_id: &str) -> Kept {
-        Kept { user_id: user_id.into(), door: "khost-0011223344556677".into(), port: 7710, line: None, home: None }
+        Kept { user_id: user_id.into(), port: 7710, line: None, home: None }
     }
 
     fn waiting(users: &UserRegistry, user_id: &str) -> Vec<String> {
@@ -760,16 +779,16 @@ mod tests {
     }
 
     /// **The host is started on this computer alone whatever this daemon was started with, and with
-    /// no variable of Kotton's but its own four.** What is not Kotton's it keeps.
+    /// no variable of Kotton's but its own three**: it is given no name for a
+    /// door. What is not Kotton's it keeps.
     #[test]
-    fn the_host_is_started_same_machine_only_whatever_the_daemon_was_started_with() {
-        let kottons = ["KOTTON_PAIR_LOCAL_ONLY", "KOTTON_SECRETS", "KOTTON_BASE_DIR", "KUSERD_IPC_NAME", "KVAULTD_QUOTA_BYTES", "KUID_X"];
+    fn the_host_is_started_same_machine_only_and_with_no_door_name() {
+        let kottons = ["KOTTON_PAIR_LOCAL_ONLY", "KOTTON_SECRETS", "KOTTON_BASE_DIR", "KUSERD_IPC_NAME", "KVAULTD_IPC_NAME", "KUID_X"];
         let named = kottons.iter().chain(&["SystemRoot", "PATH", "XDG_RUNTIME_DIR"]).map(OsString::from);
         let command = command(Path::new("host"), Path::new("state"), &a_host_of("lee"), Listens::OnThisComputer, named);
         let mut expected: std::collections::BTreeMap<_, _> = kottons.map(|name| (name.to_owned(), None)).into();
         for (name, value) in [
             ("KOTTON_BASE_DIR", "state"),
-            ("KVAULTD_IPC_NAME", "khost-0011223344556677"),
             ("KOTTON_PEER_LISTEN_PORT", "7710"),
             ("KOTTON_PAIR_LOCAL_ONLY", "1"),
         ] {
@@ -846,19 +865,17 @@ mod tests {
             (String::new(), None),
         ] {
             let (says, line) = watch::channel(None);
-            read_from_the_host(printed.as_bytes(), "host".into(), says).await;
+            read_from_the_host(printed.as_bytes(), "host".into(), says, broadcast::channel(1).0).await;
             assert_eq!(*line.borrow(), taken, "{printed:?}");
         }
     }
 
     #[test]
-    fn two_people_get_two_doors_two_ports_and_two_directories() {
+    fn two_people_get_two_ports_and_two_directories() {
         let ana = Kept::draw("ana", &[]).expect("a port is free");
         let ben = Kept::draw("ben", std::slice::from_ref(&ana)).expect("and another");
-        assert_ne!(ana.door, ben.door);
         assert_ne!(ana.port, ben.port);
         assert_ne!(ana.dir(Path::new("base")), ben.dir(Path::new("base")));
-        assert!(!ana.door.contains("ana") && ana.door.len() == "khost-".len() + 16, "{}", ana.door);
         let every_port: Vec<_> = PORTS.map(|port| Kept { port, ..ana.clone() }).collect();
         assert_eq!(Kept::draw("ben", &every_port), None);
     }
@@ -874,6 +891,69 @@ mod tests {
         assert_eq!(kept(db).await.unwrap(), all);
         keep(db, &[]).await.unwrap();
         assert_eq!(kept(db).await.unwrap(), []);
+    }
+
+    /// A row that names a door is read, and is kept again without one.
+    #[tokio::test]
+    async fn a_record_kept_with_a_door_still_reads() {
+        let base = tempfile::tempdir().unwrap();
+        let (keeper, _) = a_keeper(base.path(), &[]).await;
+        let db = &keeper.0.device_db;
+        let row = r#"[{"user_id":"lee","door":"khost-0011223344556677","port":7710,"line":null}]"#;
+        device_config_db::set_key(db, HOME_HOSTS_KEY, Some(row)).await.unwrap();
+        let all = kept(db).await.unwrap();
+        assert_eq!(all, [a_host_of("lee")]);
+        keep(db, &all).await.unwrap();
+        assert!(!device_config_db::get_key(db, HOME_HOSTS_KEY).await.unwrap().unwrap().contains("door"));
+    }
+
+    /// **What a host writes after its line is read as frames**, each told to whoever listens, and
+    /// what comes after one that is no frame is passed over.
+    #[tokio::test]
+    async fn what_the_host_writes_after_its_line_is_read_as_frames() {
+        let line = InstanceLine::new(OperatedService::Vault, "", [9u8; 32]).unwrap().to_text();
+        let mut printed = format!("{line}\n").into_bytes();
+        for frame in [UserResponse::PairConnecting, UserResponse::PairConfirmAck] {
+            kotton_ipc::write_frame(&mut printed, &frame).await.unwrap();
+        }
+        printed.extend(b"no frame at all");
+        let ((says, said_line), (said, mut hears)) = (watch::channel(None), broadcast::channel(4));
+        read_from_the_host(&*printed, "host".into(), says, said).await;
+        assert_eq!(*said_line.borrow(), Some(line));
+        assert!(matches!(hears.recv().await, Ok(UserResponse::PairConnecting)));
+        assert!(matches!(hears.recv().await, Ok(UserResponse::PairConfirmAck)));
+        assert!(hears.recv().await.is_err(), "more was told");
+    }
+
+    /// **A host that runs is told a request on its input, and its answer is heard**; one that was
+    /// ended is told nothing.
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[tokio::test]
+    async fn a_host_that_runs_is_told_on_its_input_and_is_heard() {
+        let base = tempfile::tempdir().unwrap();
+        let (keeper, _) = a_keeper(base.path(), &["lee"]).await;
+        let (program, _, line) = a_program_in(base.path(), 0);
+        let request = HostStarterRequest::Digits { token: kotton_wire::ipc::SecretText::new("a token"), matches: true };
+        let (mut asked, mut answer) = (Vec::new(), Vec::new());
+        kotton_ipc::write_frame(&mut asked, &request).await.unwrap();
+        kotton_ipc::write_frame(&mut answer, &UserResponse::PairConfirmAck).await.unwrap();
+        let answer_at = base.path().join("answer");
+        std::fs::write(&answer_at, answer).unwrap();
+        let answers = format!("head -c {} > /dev/null; cat '{}'; exec cat", asked.len(), answer_at.display());
+        std::fs::write(&program, std::fs::read_to_string(&program).unwrap().replace("exec cat", &answers)).unwrap();
+        keeper.run_with(program);
+        keep(&keeper.0.device_db, &[Kept { line: Some(line), ..a_host_of("lee") }]).await.unwrap();
+        keeper.start_kept().await;
+        let lees = keeper.0.running.lock().await.remove("lee").expect("it runs");
+        lees.line.clone().wait_for(Option::is_some).await.expect("it starts");
+        let mut hears = lees.tell(&request).await.expect("it is told");
+        let heard = tokio::time::timeout(WITHIN, hears.recv()).await.expect("it answers");
+        assert!(matches!(heard, Ok(UserResponse::PairConfirmAck)));
+
+        let (channel, never) = (lees.channel.clone(), watch::channel(false).0);
+        lees.stop().await;
+        let ended = Running { row: "host".into(), listens: Listens::OnThisComputer, line: watch::channel(None).1, channel, stop: never, supervised: tokio::spawn(async {}) };
+        assert_eq!(ended.tell(&request).await.unwrap_err().kind(), std::io::ErrorKind::NotConnected);
     }
 
     /// A record that does not read starts no host, and no setup writes over it.
@@ -941,7 +1021,7 @@ mod tests {
     }
 
     /// **A setup that stopped after the host was made is finished by the next**, with the key that
-    /// waits, the door and the port of the first. The program refuses to make a host again, and
+    /// waits and the port of the first. The program refuses to make a host again, and
     /// says that the one there is this key's. Neither start is given a word on its input.
     #[cfg(all(unix, not(target_os = "macos")))]
     #[tokio::test]
@@ -1028,7 +1108,6 @@ mod tests {
             ("KOTTON_PAIR_LOCAL_ONLY", None),
             ("KOTTON_PEER_LISTEN_PORT", Some("7710")),
             ("KOTTON_PUBLIC_ADDR", Some("192.168.4.31")),
-            ("KVAULTD_IPC_NAME", Some("khost-0011223344556677")),
             ("KVAULTD_LISTEN_ADDR", Some("192.168.4.31/22")),
         ];
         assert_eq!(told, expected.map(|(name, value)| (name.to_owned(), value.map(str::to_owned))).into());
@@ -1280,7 +1359,8 @@ mod tests {
         let (_stop, stopped) = watch::channel(false);
         let states = SidecarStates::default();
         let start = || Command::new("/no/such/host");
-        supervise("host".into(), start, Arc::clone(&states), says, stopped).await;
+        let channel = Channel { input: Default::default(), said: broadcast::channel(1).0 };
+        supervise("host".into(), start, Arc::clone(&states), says, channel, stopped).await;
         assert!(line.has_changed().is_err(), "it may still say its line");
         let states = states.read().unwrap();
         assert!(!states["host"].running);

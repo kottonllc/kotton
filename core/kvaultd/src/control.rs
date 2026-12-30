@@ -28,7 +28,7 @@ use kotton_ipc::{ChannelAcceptor, HandlerOutput, OsConnection, PeerUsers};
 use kotton_peer::daemon::nodes::PendingConfirms;
 use kotton_session::service::tokens::SessionMap;
 use kotton_sys::ipc::IpcEndpoint;
-use kotton_wire::ipc::{LandlordVerb, UserResponse, VaultRequest};
+use kotton_wire::ipc::{LandlordVerb, SecretText, UserResponse, VaultRequest};
 use sqlx::SqlitePool;
 use std::io;
 use std::sync::Arc;
@@ -159,6 +159,36 @@ pub async fn serve(endpoint: IpcEndpoint, ctx: Arc<ControlContext>) -> io::Resul
         .await
 }
 
+/// Join, blind, the ceremony `code` names, for `user_id`: the join's frames, as the door and the
+/// host's starter ([`crate::starter`]) both hand them on.
+pub(crate) async fn join(
+    ctx: &ControlContext,
+    user_id: String,
+    code: &SecretText,
+    as_name: Option<String>,
+) -> io::Result<tokio::sync::mpsc::Receiver<UserResponse>> {
+    let peer = &ctx.peer;
+    let users: Arc<dyn kotton_device::users::residency::Residency> = Arc::new(peer.pools.clone());
+    kotton_device::users::pairing::handle_device_join(
+        Arc::clone(&peer.runtime),
+        users,
+        Arc::clone(&peer.db),
+        Arc::clone(&ctx.device_db),
+        Arc::clone(&ctx.sessions),
+        Arc::clone(&ctx.pending_confirms),
+        user_id,
+        code.expose().to_owned(),
+        as_name,
+        JoinPolicy::BlindOnly,
+        // A vault joins as itself: it announces and proves its own key, whichever
+        // tenant the join is for, and keeps no person's key.
+        kotton_peer::relay_keys::StandsAs::Node,
+        // Nothing a vault's join keeps is sealed under a passphrase.
+        None,
+    )
+    .await
+}
+
 async fn dispatch(ctx: &ControlContext, request: VaultRequest) -> io::Result<HandlerOutput<UserResponse>> {
     let peer = &ctx.peer;
     match request {
@@ -166,29 +196,7 @@ async fn dispatch(ctx: &ControlContext, request: VaultRequest) -> io::Result<Han
             user_id,
             code,
             as_name,
-        } => {
-            let users: Arc<dyn kotton_device::users::residency::Residency> =
-                Arc::new(peer.pools.clone());
-            kotton_device::users::pairing::handle_device_join(
-                Arc::clone(&peer.runtime),
-                users,
-                Arc::clone(&peer.db),
-                Arc::clone(&ctx.device_db),
-                Arc::clone(&ctx.sessions),
-                Arc::clone(&ctx.pending_confirms),
-                user_id,
-                code.expose().to_owned(),
-                as_name,
-                JoinPolicy::BlindOnly,
-                // A vault joins as itself: it announces and proves its own key, whichever
-                // tenant the join is for, and keeps no person's key.
-                kotton_peer::relay_keys::StandsAs::Node,
-                // Nothing a vault's join keeps is sealed under a passphrase.
-                None,
-            )
-            .await
-            .map(HandlerOutput::Stream)
-        }
+        } => join(ctx, user_id, &code, as_name).await.map(HandlerOutput::Stream),
         // The join hands the joining client a session token; binding it is the
         // client's next frame. A vault has no verb that needs a session, so the
         // answer is only whether the token is live — nothing is unlocked by it.

@@ -4,11 +4,11 @@
 
 use std::time::Duration;
 
-use kotton_ipc::{IpcClient, OsConnection, PeerUsers};
+use kotton_net::transport::{CircuitOffer, DialEnded};
 use kotton_peer::home_network::HomeNetworkHere;
 use kotton_peer::local_door::RouterKey;
-use kotton_sys::ipc::IpcEndpoint;
-use kotton_wire::ipc::{HostNetwork, SidecarInfo, UserResponse, VaultRequest};
+use kotton_sys::net::TransportError;
+use kotton_wire::ipc::{HostNetwork, SidecarInfo};
 use kotton_wire::line::InstanceLine;
 use kotton_wire::CompositorEvent;
 use serde_json::json;
@@ -25,20 +25,6 @@ const WITHIN: Duration = Duration::from_secs(60);
 /// Long enough to say that the window was told nothing.
 const A_WHILE: Duration = Duration::from_secs(2);
 
-/// Where a host's door is, whose directory goes with the test where the product had to put it
-/// outside the test's own.
-struct Door(IpcEndpoint);
-
-#[cfg(unix)]
-impl Drop for Door {
-    fn drop(&mut self) {
-        let IpcEndpoint::UnixSocket(path) = &self.0;
-        if let Some(dir) = kotton_common::paths::daemon_socket_fallback_dir(path) {
-            let _ = std::fs::remove_dir_all(dir);
-        }
-    }
-}
-
 /// A daemon that holds alice, unlocked.
 async fn alice() -> TestEnv {
     let mut env = TestEnv::spawn().await;
@@ -46,35 +32,40 @@ async fn alice() -> TestEnv {
     env
 }
 
-/// Set up her host, and answer its line and its door.
-async fn set_up(env: &mut TestEnv) -> (String, Door) {
+/// Set up her host, and answer its line.
+async fn set_up(env: &mut TestEnv) -> String {
     let (line, made) = env.client.host_set_up(USER).await.expect("a host is set up");
     assert!(made);
-    (line, Door(env.daemon.home_host_door(USER).await.expect("she keeps one")))
+    line
 }
 
-/// The key the host answers its door under, or none where nothing answers there.
-async fn key_at(door: &Door) -> Option<String> {
-    let connection = OsConnection::connect_holding(&door.0, PeerUsers::OwnUser).await.ok()?;
-    let mut client = IpcClient::<VaultRequest, UserResponse>::from_connection(connection);
-    match client.send(&VaultRequest::GetNodeIdentity).await.ok()? {
-        UserResponse::NodeIdentity { signing_pubkey_hex, .. } => Some(signing_pubkey_hex),
-        other => panic!("it did not say who it is: {}", other.name()),
-    }
+/// The process that runs her host's state, found with nobody asked.
+fn process(env: &TestEnv) -> Option<u32> {
+    let state = format!("KOTTON_BASE_DIR={}", env.base_dir.join("users").join(USER).join("host").display());
+    let pids = std::fs::read_dir("/proc").expect("the processes").filter_map(|entry| entry.ok()?.file_name().to_str()?.parse().ok());
+    pids.into_iter().find(|pid: &u32| {
+        let told = std::fs::read(format!("/proc/{pid}/environ")).unwrap_or_default();
+        *pid != std::process::id() && told.split(|byte| *byte == 0).any(|variable| variable == state.as_bytes())
+    })
 }
 
-/// Wait for the host of `line` to answer at `door`.
-async fn answers(door: &Door, line: &str) {
-    let key = hex::encode(InstanceLine::parse(line).expect("a line").key);
+/// Wait for her host to answer under the key of `line`, at the port it is bound to, and say which
+/// process it is. A device it does not know is told so by the key it dialled, and by no other.
+async fn answers(env: &TestEnv, line: &str) -> u32 {
+    let (key, stranger) = (InstanceLine::parse(line).expect("a line").key, ed25519_dalek::SigningKey::from_bytes(&[73; 32]));
     let answered = tokio::time::timeout(WITHIN, async {
         loop {
-            match key_at(door).await {
-                Some(said) => return said,
-                None => tokio::time::sleep(Duration::from_millis(50)).await,
+            if let Some((pid, port)) = process(env).and_then(|pid| Some((pid, port_of(&bound(pid))?))) {
+                let at = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+                let said = kotton_net::transport::quic::connection::dial(at, &stranger, &key, &CircuitOffer::default(), None, WITHIN).await;
+                if matches!(said, Err(DialEnded::Answered(TransportError::NotAdmitted))) {
+                    return pid;
+                }
             }
+            tokio::time::sleep(Duration::from_millis(50)).await;
         }
     });
-    assert_eq!(answered.await.expect("the host answers its door"), key);
+    answered.await.expect("the host answers under its key")
 }
 
 /// The host's row in the readout, once it runs.
@@ -96,12 +87,30 @@ fn is_a_process(pid: u32) -> bool {
     std::path::Path::new(&format!("/proc/{pid}")).exists()
 }
 
+/// The inode of every socket of `pid`'s, or none where it has gone.
+fn sockets(pid: u32) -> Vec<String> {
+    let Ok(descriptors) = std::fs::read_dir(format!("/proc/{pid}/fd")) else { return Vec::new() };
+    descriptors
+        .filter_map(|fd| std::fs::read_link(fd.ok()?.path()).ok()?.to_str()?.strip_prefix("socket:[")?.strip_suffix(']').map(str::to_owned))
+        .collect()
+}
+
+/// The port of the one address in `bound`, once there is one.
+fn port_of(bound: &[String]) -> Option<u16> {
+    u16::from_str_radix(bound.first()?.split_once(':')?.1, 16).ok()
+}
+
+/// Every name on this computer that a socket of `pid`'s is at: a Unix socket's path.
+fn doors(pid: u32) -> Vec<String> {
+    let its = sockets(pid);
+    let table = std::fs::read_to_string("/proc/net/unix").expect("the sockets of this computer");
+    let rows = table.lines().skip(1).map(|row| row.split_whitespace().collect::<Vec<_>>());
+    rows.filter(|columns| columns.len() > 7 && its.iter().any(|inode| inode == columns[6])).map(|columns| columns[7].to_owned()).collect()
+}
+
 /// The address of every socket of `pid`'s that is bound to one, as the kernel writes it.
 fn bound(pid: u32) -> Vec<String> {
-    let descriptors = std::fs::read_dir(format!("/proc/{pid}/fd")).expect("its descriptors");
-    let its: Vec<String> = descriptors
-        .filter_map(|fd| std::fs::read_link(fd.ok()?.path()).ok()?.to_str()?.strip_prefix("socket:[")?.strip_suffix(']').map(str::to_owned))
-        .collect();
+    let its = sockets(pid);
     let mut bound = Vec::new();
     for table in ["udp", "udp6", "tcp", "tcp6"] {
         for row in std::fs::read_to_string(format!("/proc/net/{table}")).unwrap_or_default().lines().skip(1) {
@@ -120,31 +129,43 @@ fn bound(pid: u32) -> Vec<String> {
 #[serial]
 async fn a_host_that_was_set_up_is_up_after_the_daemon_starts() {
     let mut env = alice().await;
-    let (line, door) = set_up(&mut env).await;
-    answers(&door, &line).await;
+    let line = set_up(&mut env).await;
+    answers(&env, &line).await;
 
     env.restarts().await;
-    answers(&door, &line).await;
+    answers(&env, &line).await;
     env.client.unlock_with_pin(USER, TEST_PASSPHRASE).await.expect("she unlocks, to read the readout");
     let pid = running(&mut env).await.pid.expect("it is a process");
     let bound = bound(pid);
     assert!(!bound.is_empty() && bound.iter().all(|at| at.starts_with("0100007F:")), "{bound:?}");
 }
 
-/// **No host outlives the daemon**: once it has stopped nothing answers at the door, and what was
-/// the host is no process.
+/// **No host outlives the daemon**: once it has stopped, what was the host is no process, and no other
+/// runs its state.
 #[tokio::test]
 #[serial]
 async fn the_host_is_gone_once_the_daemon_stops() {
     let mut env = alice().await;
-    let (line, door) = set_up(&mut env).await;
-    answers(&door, &line).await;
+    let line = set_up(&mut env).await;
+    answers(&env, &line).await;
     let pid = running(&mut env).await.pid.expect("it is a process");
     assert!(is_a_process(pid));
 
     env.daemon.shutdown().await;
     assert!(!is_a_process(pid));
-    assert_eq!(key_at(&door).await, None);
+    assert_eq!(process(&env), None);
+}
+
+/// **No door of the host is on this computer**: nothing of its process has a name another program
+/// could open. Its daemon, read the same way, has one.
+#[tokio::test]
+#[serial]
+async fn no_door_of_the_host_is_on_this_computer() {
+    let mut env = alice().await;
+    let line = set_up(&mut env).await;
+    let pid = answers(&env, &line).await;
+    assert_eq!(doors(pid), Vec::<String>::new());
+    assert_ne!(doors(std::process::id()), Vec::<String>::new(), "the daemon's own door was not seen");
 }
 
 /// **On another network the host's process is gone and its port is free, and back on the home
@@ -161,13 +182,13 @@ async fn on_another_network_the_host_is_gone_and_back_home_it_answers_again() {
     let (home, elsewhere) = (network(1), network(2));
     let mut env = alice().await;
     env.daemon.is_on_the_network(home);
-    let (made, door) = set_up(&mut env).await;
-    assert_eq!(key_at(&door).await, None, "no network was said to be home");
+    let made = set_up(&mut env).await;
+    assert_eq!(process(&env), None, "no network was said to be home");
     assert_eq!(env.client.host_home(USER, None).await.unwrap(), (made.clone(), HostNetwork::NotSaid));
 
     let (line, said) = env.client.host_home(USER, Some(true)).await.expect("this is home");
     assert_eq!(said, HostNetwork::Home);
-    answers(&door, &line).await;
+    answers(&env, &line).await;
     let named = |line: &str| InstanceLine::parse(line).expect("a line");
     assert_eq!(named(&line).key, named(&made).key);
     let at: std::net::SocketAddr = named(&line).hint().parse().expect("its line names its address");
@@ -182,12 +203,12 @@ async fn on_another_network_the_host_is_gone_and_back_home_it_answers_again() {
         }
     });
     gone.await.expect("the timer ends it");
-    assert_eq!(key_at(&door).await, None);
+    assert_eq!(process(&env), None);
     drop(std::net::UdpSocket::bind(("0.0.0.0", at.port())).expect("its port is free at every address"));
     assert_eq!(env.client.host_home(USER, None).await.unwrap(), (line.clone(), HostNetwork::Elsewhere));
 
     env.daemon.is_on_the_network(home);
-    answers(&door, &line).await;
+    answers(&env, &line).await;
 }
 
 /// **A host that ends by itself is started again**, and the readout says why it ended.
@@ -195,8 +216,8 @@ async fn on_another_network_the_host_is_gone_and_back_home_it_answers_again() {
 #[serial]
 async fn a_host_that_dies_is_started_again() {
     let mut env = alice().await;
-    let (line, door) = set_up(&mut env).await;
-    answers(&door, &line).await;
+    let line = set_up(&mut env).await;
+    answers(&env, &line).await;
     let first = running(&mut env).await;
     let pid = first.pid.expect("it is a process");
     assert_eq!((first.restart_count, first.failed), (0, None));
@@ -213,7 +234,7 @@ async fn a_host_that_dies_is_started_again() {
     });
     let again = again.await.expect("it is started again");
     assert_eq!((again.restart_count, again.failed.as_deref()), (1, Some("was killed by a signal")));
-    answers(&door, &line).await;
+    answers(&env, &line).await;
 }
 
 /// **A second setup makes no second host**, and says the line of the one there is.
@@ -221,7 +242,7 @@ async fn a_host_that_dies_is_started_again() {
 #[serial]
 async fn a_second_setup_makes_no_second_host() {
     let mut env = alice().await;
-    let (line, door) = set_up(&mut env).await;
+    let line = set_up(&mut env).await;
     let pid = running(&mut env).await.pid;
     assert_eq!(env.client.host_set_up(USER).await.expect("said again"), (line.clone(), false));
     assert_eq!(running(&mut env).await.pid, pid);
@@ -230,7 +251,7 @@ async fn a_second_setup_makes_no_second_host() {
     assert_eq!(names, ["this-computer"]);
     let rows = env.client.daemon_sidecars().await.expect("the readout");
     assert_eq!(rows.iter().filter(|row| row.name.starts_with("host")).count(), 1);
-    answers(&door, &line).await;
+    answers(&env, &line).await;
 }
 
 /// **A Kotton started for this computer alone reads no network**: its host stays as it was set up,
@@ -239,11 +260,11 @@ async fn a_second_setup_makes_no_second_host() {
 #[serial]
 async fn a_same_machine_run_reads_no_network_and_keeps_the_host_up() {
     let mut env = alice().await;
-    let (line, door) = set_up(&mut env).await;
+    let line = set_up(&mut env).await;
     let pid = running(&mut env).await.pid;
     assert_eq!(env.client.host_home(USER, Some(true)).await.unwrap(), (line.clone(), HostNetwork::SameMachine));
     assert_eq!(running(&mut env).await.pid, pid);
-    answers(&door, &line).await;
+    answers(&env, &line).await;
 }
 
 /// **The host's real program refuses to make a host again, and a setup that stopped just after it
@@ -252,7 +273,7 @@ async fn a_same_machine_run_reads_no_network_and_keeps_the_host_up() {
 #[serial]
 async fn a_setup_that_stopped_after_the_host_was_made_is_finished_by_the_next() {
     let mut env = alice().await;
-    let (line, door) = set_up(&mut env).await;
+    let line = set_up(&mut env).await;
     env.daemon.shutdown().await;
     let db = kotton_record::open_sqlite(&env.base_dir.join("system").join("device.db")).await.expect("the device's rows");
     let undone = "UPDATE device_config SET value = json_replace(value, '$[0].line', NULL) WHERE key = 'home-hosts'";
@@ -261,9 +282,9 @@ async fn a_setup_that_stopped_after_the_host_was_made_is_finished_by_the_next() 
 
     env.restarts().await;
     env.client.unlock_with_pin(USER, TEST_PASSPHRASE).await.expect("she unlocks");
-    let (again, _door) = set_up(&mut env).await;
+    let again = set_up(&mut env).await;
     assert_eq!(again, line);
-    answers(&door, &line).await;
+    answers(&env, &line).await;
 }
 
 /// **The window is told that closing asks where a host is kept, nothing where none is**: at once
@@ -274,7 +295,7 @@ async fn the_window_is_told_closing_asks_with_a_host_and_not_without() {
     let mut env = alice().await;
     let mut window = Window::open(&env.daemon).await;
     assert!(window.next_within("ClosingAsks", A_WHILE).await.is_none(), "there is no host");
-    let (_, _door) = set_up(&mut env).await;
+    set_up(&mut env).await;
     assert_eq!(window.next("ClosingAsks").await, json!({ "why": "KeepsAHost" }));
 
     drop(window);
@@ -288,8 +309,8 @@ async fn the_window_is_told_closing_asks_with_a_host_and_not_without() {
 #[serial]
 async fn a_window_that_cannot_read_the_question_still_closes_kotton() {
     let mut env = alice().await;
-    let (line, door) = set_up(&mut env).await;
-    answers(&door, &line).await;
+    let line = set_up(&mut env).await;
+    answers(&env, &line).await;
     let pid = running(&mut env).await.pid.expect("it is a process");
     let mut window = Window::open_not_knowing(&env.daemon, Some("ClosingAsks")).await;
     window.next("ClosingAsks").await;
@@ -301,7 +322,7 @@ async fn a_window_that_cannot_read_the_question_still_closes_kotton() {
         }
     });
     gone.await.expect("the host stops with Kotton");
-    assert_eq!(key_at(&door).await, None);
+    assert_eq!(process(&env), None);
 }
 
 /// **A person who leaves this computer takes their host with them**: its process, its state and the
@@ -310,8 +331,8 @@ async fn a_window_that_cannot_read_the_question_still_closes_kotton() {
 #[serial]
 async fn a_person_who_leaves_takes_their_host_with_them() {
     let mut env = alice().await;
-    let (line, door) = set_up(&mut env).await;
-    answers(&door, &line).await;
+    let line = set_up(&mut env).await;
+    answers(&env, &line).await;
     let pid = running(&mut env).await.pid.expect("it is a process");
     let mut window = Window::open(&env.daemon).await;
     assert_eq!(window.next("ClosingAsks").await, json!({ "why": "KeepsAHost" }));

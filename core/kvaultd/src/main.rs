@@ -6,8 +6,9 @@
 //!                               create the vault for its operator's key, offline
 //!                               and before it serves, and print its line
 //! kvaultd                       serve: the peer port and the landlord's door
-//! kvaultd --until-input-ends    serve, and end when standard input does: how
-//!                               Kotton keeps a host on a person's own computer
+//! kvaultd --until-input-ends    serve the peer port, and what standard input
+//!                               says to standard output, until that input ends:
+//!                               how Kotton keeps a host on a person's own computer
 //! kvaultd join <user> <code>    hand a pairing code to the running vault's door
 //! kvaultd invite <user> [--ttl secs] [--quota bytes]
 //!                               mint an invite, set the pool's quota if
@@ -64,6 +65,10 @@
 //! `KVAULTD_LISTEN_ADDR` names the one address the peer port is at and the network it answers,
 //! `192.168.4.31/22`: how Kotton keeps a host to a home network. A packet from an address that is
 //! not on that network is dropped unread. Unset, the port is bound where it always was.
+//!
+//! **Started with `--until-input-ends`, it makes no door.** What starts it holds its input, and
+//! tells it there to join a ceremony or whether the six digits matched, and nothing else; it answers
+//! on its output, after its line. `KVAULTD_IPC_NAME` is not read, and no verb below reaches it.
 //!
 //! The door is a local socket named by `KVAULTD_IPC_NAME` (default `kvaultd`).
 //! `join`, `invite`, `capacity`, `tenants`, `drop` and `operator` are what a
@@ -309,7 +314,7 @@ fn main() -> io::Result<()> {
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     let command = parse(&args);
     // Started by Kotton, the host writes its log to standard error; standard output carries its
-    // line and nothing else.
+    // line, then what it answers its starter.
     let log = match command {
         Ok(Command::Serve { until_input_ends: true }) => BoxMakeWriter::new(io::stderr),
         _ => BoxMakeWriter::new(io::stdout),
@@ -346,11 +351,15 @@ fn main() -> io::Result<()> {
     let outcome = runtime.block_on(async {
         match command {
             Command::Serve { until_input_ends } => {
-                let vault = std::sync::Arc::new(Vault::new(endpoint()?).await?);
+                let vault = std::sync::Arc::new(Vault::new(if until_input_ends { None } else { Some(endpoint()?) }).await?);
                 // Every start prints the vault's line (RFC-0084 V20): it names
                 // the vault's key and where it is reached, and confers nothing.
                 println!("{}", vault.line().to_text());
-                vault.run_until(until_input_ends.then(tokio::io::stdin)).await
+                if until_input_ends {
+                    vault.run_for_its_starter(tokio::io::stdin(), tokio::io::stdout()).await
+                } else {
+                    vault.run().await
+                }
             }
             Command::Create { state_dir, operator } => create(state_dir, operator).await,
             Command::Join { user, code } => join(user, code).await,

@@ -789,7 +789,6 @@ mod tests {
         const PATH_RULE: &[(&str, &str)] = &[
             ("client/cli/src/kctl.rs", "`endpoint_for` is handed the per-user name `start_user` returns; `kdeviced`'s door is `kdeviced_door`"),
             ("core/common/src/paths.rs", "the rule itself"),
-            ("core/kuserd/src/agent/home_host.rs", "the door of a host kept here, by the name drawn for each person's when it is set up, over the environment the host is started with; a case asks it"),
             ("core/kuserd/src/main.rs", "the per-user door `kdeviced` names from a DID; the direct-launch door is `kuserd_door`"),
             ("core/kvaultd/src/instance.rs", "a test serves a vault at the tier-3 door `daemon_socket_path_in` resolves for an env naming only `KOTTON_BASE_DIR`, as a hand-started vault gets it"),
             ("core/kvaultd/src/main.rs", "`kvaultd` binds its own door"),
@@ -916,7 +915,6 @@ mod tests {
             ("core/kuserd/src/agent/first_drive_tests.rs", "`booted` hands a daemon `kuserd.sock` under its tempdir base and never calls `run`, the one place the daemon listens: nothing binds the path"),
             ("core/kuserd/src/agent/front_door_tests.rs", "`Window::on_with` hands a daemon `kuserd.sock` under its tempdir base and never calls `run`, the one place the daemon listens, and its window is an in-memory pair: nothing binds the path"),
             ("core/kuserd/src/agent/handlers/device_config.rs", "`construct` hands a daemon `kuserd.sock` under its tempdir base and never serves it: nothing in the file listens, so nothing binds the path"),
-            ("core/kuserd/src/agent/home_host.rs", "the host's door is `daemon_socket_path_in`, which asks `socket_path_fits`; its `tempdir()`s are bases of cases that run no real host, and no socket joins them"),
             ("core/kuserd/src/agent/message_open_tests.rs", "`alice_unlocked` hands a daemon `kuserd.sock` under its tempdir base and never calls `run`, the one place the daemon listens: nothing binds the path"),
             ("core/kuserd/src/agent/mod.rs", "its `UnixSocket(` are match arms reading an endpoint it was handed; the one it makes itself, for a daemon it runs, is in a `tempfile::tempdir_in(\"/tmp\")` that test owns; no other tempdir there holds a socket"),
             ("core/kuserd/src/agent/revoke_device_tests.rs", "`alice_at` hands a daemon `kuserd.sock` under its tempdir base and never calls `run`, the one place the daemon listens: nothing binds the path"),

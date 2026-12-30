@@ -919,8 +919,8 @@ pub enum UserResponse {
     PairFailed {
         reason: String,
     },
-    /// Answer to `PairConfirmCode`: the verdict was delivered to the parked
-    /// ceremony.
+    /// Answer to `PairConfirmCode` or `HostStarterRequest::Digits`: the verdict was delivered to
+    /// the parked ceremony.
     PairConfirmAck,
     /// Answer to `DeviceName`: this device's current human name.
     DeviceNameInfo {
