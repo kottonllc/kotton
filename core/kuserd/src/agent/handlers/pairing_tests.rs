@@ -347,7 +347,7 @@ mod enrollment_tests {
                 paired_keys.write().unwrap().insert(key);
             }
             let device_db = kotton_device::db::open_device_db(base.path(), &db).await.unwrap();
-            kotton_device::users::own_entry::write_where_missing(&runtime, &store, &device_db, "alice", None).await;
+            kotton_device::users::own_entry::write_where_missing(&runtime, &store, &device_db, "alice").await;
             assert_eq!(store.list_members().await.unwrap().len(), 1, "the device's own entry");
             let added = project_membership_into_allowlist(store.as_ref(), &db, &paired_keys, "alice").await;
             assert_eq!(added, 0);

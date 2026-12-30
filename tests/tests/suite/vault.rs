@@ -139,7 +139,7 @@ impl RunningDevice {
     }
 
     /// Stop this device's daemon, and start another on its directory and store beneath custody.
-    async fn restarts(self, label: &str) -> RunningDevice {
+    pub(crate) async fn restarts(self, label: &str) -> RunningDevice {
         let RunningDevice { _base, secrets, daemon, _task, .. } = self;
         _task.abort();
         let _ = _task.await;

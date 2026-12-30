@@ -1276,11 +1276,6 @@ pub async fn handle_device_join(
                     joined,
                 )
                 .await;
-                // Named among the person's devices as it announced itself to the issuer, which
-                // writes the same name.
-                if let (Ok(UserResponse::PairingComplete { .. }), Some(store)) = (&outcome, users.get(&user_id)) {
-                    crate::users::own_entry::write_where_missing(&runtime, &store, &device_db, &user_id, Some(&self_name)).await;
-                }
                 let outcome = outcome_of_the_join(outcome, "This device was not joined: saving your keys failed");
                 answer_the_issuer(answer, &sessions, outcome).await
             }
