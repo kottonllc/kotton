@@ -86,11 +86,13 @@ number printed is what has landed.
 **The memory a host needs.** A file larger than one request arrives in parts and is held in memory
 until it is whole and written, counted at its whole size from its first part. `KVAULTD_INFLIGHT_BYTES`
 is the most a host holds that way: past it, or past one device's share, a new file is refused, the
-ones arriving go on, and the refused one is sent again at its device's next pass. A part left
+ones arriving go on, and the refused one is sent again at its device's next pass. A file left
 unfinished for two minutes gives its bytes back, and a file that arrives in one request is never
-refused for this. A host needs that much memory beside what it uses to run and to answer requests: a
-server with 1 GB of memory sets `KVAULTD_INFLIGHT_BYTES=268435456` in place of the 512 MiB a host
-starts with. Below 256 MiB, a file larger than the number is taken only in one request.
+refused for this. A host needs up to twice that much memory while files land, beside what it uses to
+run and to answer requests: a server with 1 GB of memory sets `KVAULTD_INFLIGHT_BYTES=268435456` in
+place of the 512 MiB a host starts with. At that setting one file of the largest size arriving is
+the whole number, and large files from the rest wait for it. Below 256 MiB, a file larger than the
+number is taken only in one request.
 
 Keep it smaller than `KVAULTD_FREE_FLOOR_BYTES`. The floor is asked when a file starts to arrive, so
 the files already arriving when the disk reaches it still land, and take at most this number from
