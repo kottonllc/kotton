@@ -1,13 +1,20 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! The one meter a keeper has (RFC-0084 V3): sealed bytes held per pool, and
-//! the quota each pool may fill.
+//! The one meter a keeper has (RFC-0084 V3): the sealed bytes kept for each
+//! person, and the quota they may fill.
+//!
+//! **What the number covers.** The sealed files on every shelf of the person's,
+//! the sealed messages held for their devices (`crate::doors`) and the sealed
+//! messages carried for them (`crate::carry`): one number, which the landlord
+//! reads, the person's device is told, and [`Room::takes`] holds every write,
+//! delivery and carry to. The small rows beside those, such as who is paired
+//! and the keys of the doors, are bounded by count and are not in it.
 //!
 //! What a vault can see about what it holds is a byte count and when it
 //! changes. That is the whole of what it may charge for, so it is the whole of
 //! what is measured here. There is no meter for files and none for records,
 //! because the vault cannot tell them apart.
 //!
-//! `held` is a cached count: measured by walking the pool's shelves — one per
+//! The files' part, `held`, is a cached count: measured by walking the pool's shelves — one per
 //! drive the tenant keeps here (`crate::drives`) — when the pool is loaded,
 //! moved by each object that lands, by what the shelf then holds of it over
 //! what it held before ([`Meter::landing`]), and re-measured before any
@@ -15,6 +22,15 @@
 //! paid only at the boundary rather than on every write. An object written
 //! again is counted once, and a transfer that does not land is not counted.
 //! The count is not stored anywhere: the shelf *is* the record of what is held.
+//! The messages' part is not cached either: it is summed from the rows
+//! themselves when it is asked for ([`Room::messages`]), so a pickup gives its
+//! room back by deleting them.
+//!
+//! **The floor** is the free space the vault leaves on the disk its state is
+//! on, `KVAULTD_FREE_FLOOR_BYTES` ([`FREE_FLOOR`] when it is not set). No
+//! write, delivery or carry that would leave less is taken, whoever it is for
+//! and whether or not they have a quota ([`Meter::above_the_floor`]); reads,
+//! pickups and recovery ask nothing of it.
 //!
 //! The quota is the landlord's number for one tenant — the space set aside for
 //! them at `kvaultd invite <user> --quota <bytes>` and changed since with
@@ -35,12 +51,15 @@
 //! because a shelf need not be a directory (RFC-0084 V5): a bucket answers the
 //! same listing, and the meter is the same meter.
 
+use crate::residency::Pools;
+use kotton_device::users::residency::Residency as _;
 use kotton_store::StorageKey;
 use kotton_sys::store::{ObjectStorageError, SyncableStore};
+use kotton_wire::ipc::{UserResponse, TAKES_NOTHING_NEW};
 use sqlx::{Row as _, SqlitePool};
 use std::collections::HashMap;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock, Weak};
 
@@ -49,6 +68,75 @@ use std::sync::{Arc, Mutex, RwLock, Weak};
 pub struct Full {
     pub held: u64,
     pub quota: u64,
+}
+
+/// Why something new was not taken ([`Room::takes`]).
+#[derive(Debug)]
+pub enum NotTaken {
+    /// The person is at their number.
+    Full(Full),
+    /// The disk is at its floor, or what is kept could not be read: the
+    /// sentence that says so.
+    Said(String),
+}
+
+impl From<NotTaken> for UserResponse {
+    fn from(why: NotTaken) -> Self {
+        match why {
+            NotTaken::Full(Full { held, quota }) => Self::VaultFull { held, quota },
+            NotTaken::Said(message) => Self::Error { message },
+        }
+    }
+}
+
+/// The free space left on the disk when `KVAULTD_FREE_FLOOR_BYTES` sets none:
+/// 1 GiB.
+pub const FREE_FLOOR: u64 = 1 << 30;
+
+/// What is asked before anything new is kept for a person: the one meter,
+/// with the shelves and the rows it counts.
+#[derive(Clone)]
+pub struct Room {
+    pub db: Arc<SqlitePool>,
+    pub pools: Pools,
+    pub meter: Arc<Meter>,
+}
+
+impl Room {
+    /// The sealed bytes of the messages held and carried for a person, summed
+    /// from the rows.
+    pub async fn messages(&self, user_id: &str) -> io::Result<u64> {
+        let bytes: i64 = sqlx::query(
+            "SELECT COALESCE(SUM(LENGTH(CAST(sealed AS BLOB))), 0) AS n FROM (
+                SELECT sealed FROM held_deliveries WHERE user_id = ?1
+                UNION ALL SELECT sealed FROM carried_messages WHERE user_id = ?1)",
+        )
+        .bind(user_id)
+        .fetch_one(self.db.as_ref())
+        .await
+        .map_err(io::Error::other)?
+        .get("n");
+        Ok(bytes.max(0) as u64)
+    }
+
+    /// May `incoming` more bytes be kept for a person, once `leaving` bytes of
+    /// their messages have gone? Asked of the floor first, then of their number.
+    pub async fn takes(&self, user_id: &str, leaving: u64, incoming: u64) -> Result<(), NotTaken> {
+        self.meter.above_the_floor(incoming).map_err(NotTaken::Said)?;
+        if self.meter.quota(user_id).is_none() {
+            return Ok(());
+        }
+        let messages = self
+            .messages(user_id)
+            .await
+            .map_err(|e| NotTaken::Said(format!("could not count what is held: {e}")))?;
+        let shelves = self.pools.get(user_id).map(|pool| crate::peer::pool_shelves(&pool)).unwrap_or_default();
+        let shelves: Vec<&dyn SyncableStore> = shelves.iter().map(|s| s.as_ref()).collect();
+        self.meter
+            .admits(user_id, &shelves, messages.saturating_sub(leaving), incoming)
+            .await
+            .map_err(NotTaken::Full)
+    }
 }
 
 /// A pool's cached count.
@@ -88,6 +176,9 @@ pub struct Meter {
     /// One landlord's set at a time, so the row and the map cannot be left
     /// saying different numbers by two sets racing for one pool.
     setting: tokio::sync::Mutex<()>,
+    /// The free space left on the disk `state` is on; `0` is no floor.
+    floor: AtomicU64,
+    state: PathBuf,
 }
 
 /// Make the table the per-pool quotas persist in, in the vault's machine db —
@@ -115,17 +206,44 @@ impl Meter {
             default: AtomicU64::new(default.unwrap_or(0)),
             quotas: RwLock::new(HashMap::new()),
             setting: tokio::sync::Mutex::new(()),
+            floor: AtomicU64::new(0),
+            state: PathBuf::new(),
         }
     }
 
-    /// The default read from the keeper's environment: `KVAULTD_QUOTA_BYTES`,
-    /// absent or `0` meaning none.
-    pub fn from_env() -> Self {
+    /// The default quota and the floor read from the keeper's environment:
+    /// `KVAULTD_QUOTA_BYTES`, absent or `0` meaning none, and
+    /// `KVAULTD_FREE_FLOOR_BYTES`, `0` meaning none, kept on the disk `state`
+    /// is on.
+    pub fn from_env(state: &Path) -> Self {
         let quota = std::env::var("KVAULTD_QUOTA_BYTES")
             .ok()
             .and_then(|s| s.trim().parse::<u64>().ok())
             .filter(|q| *q > 0);
-        Self::new(quota)
+        let floor = floor_from(std::env::var("KVAULTD_FREE_FLOOR_BYTES").ok().as_deref());
+        Self { floor: AtomicU64::new(floor), state: state.to_path_buf(), ..Self::new(quota) }
+    }
+
+    /// Change the floor while serving, as [`Self::set_default_quota`] does the
+    /// default quota.
+    pub fn set_floor(&self, floor: u64) {
+        self.floor.store(floor, Ordering::Relaxed);
+    }
+
+    /// Would `incoming` more bytes leave the floor free on the disk the state
+    /// is on? A disk that does not say how much is free takes nothing.
+    pub fn above_the_floor(&self, incoming: u64) -> Result<(), String> {
+        let floor = self.floor.load(Ordering::Relaxed);
+        if floor == 0 {
+            return Ok(());
+        }
+        let free = crate::disk::free_space(&self.state)
+            .map_err(|e| format!("{TAKES_NOTHING_NEW}: it could not read how much space is free on its disk: {e}"))?;
+        if free.checked_sub(incoming).is_some_and(|left| left >= floor) {
+            return Ok(());
+        }
+        tracing::warn!(free, floor, incoming, "the disk is at its floor; nothing new is taken");
+        Err(format!("{TAKES_NOTHING_NEW}: it is low on disk space; what it holds can still be read"))
     }
 
     /// Read back every pool's own number from `pool_quotas`. Called once when
@@ -278,6 +396,21 @@ impl Meter {
     /// an object it did hold is counted beside its old length: the count may
     /// stand above what is held until the next measure, not below it.
     pub async fn landing(&self, user_id: &str, drive: &str, shelf: &dyn SyncableStore, key: &StorageKey) -> Landing {
+        let one_at_a_time = self.one_at_a_time(user_id, drive).await;
+        let measures = self.held.read().unwrap().get(user_id).map_or(0, |count| count.measures);
+        let was = shelf.metadata(key.as_path()).await.map_or(0, |held| held.size);
+        Landing { user_id: user_id.to_string(), was, measures, _one_at_a_time: one_at_a_time }
+    }
+
+    /// Hold a person's messages still while one is checked against their room
+    /// and kept, so of two that arrive at once the second is counted after the
+    /// first. A pickup does not wait: it only gives room back.
+    pub async fn keeping(&self, user_id: &str) -> tokio::sync::OwnedMutexGuard<()> {
+        // No drive has the empty name, so this is no landing's lock.
+        self.one_at_a_time(user_id, "").await
+    }
+
+    async fn one_at_a_time(&self, user_id: &str, drive: &str) -> tokio::sync::OwnedMutexGuard<()> {
         let lock = {
             let mut locks = self.landings.lock().unwrap();
             locks.retain(|_, lock| lock.strong_count() > 0);
@@ -288,10 +421,7 @@ impl Meter {
                 lock
             })
         };
-        let one_at_a_time = lock.lock_owned().await;
-        let measures = self.held.read().unwrap().get(user_id).map_or(0, |count| count.measures);
-        let was = shelf.metadata(key.as_path()).await.map_or(0, |held| held.size);
-        Landing { user_id: user_id.to_string(), was, measures, _one_at_a_time: one_at_a_time }
+        lock.lock_owned().await
     }
 
     /// The object of `landing` landed, and the shelf holds `now` bytes of it:
@@ -335,40 +465,52 @@ impl Meter {
         }
     }
 
-    /// May a write of `incoming` bytes land in this pool, under this pool's
-    /// own number? A write that brings the pool to exactly its quota lands;
-    /// one byte past it is refused — `held + incoming <= quota`, the rule the
-    /// single quota had. The pool's shelves — every drive it keeps — are
+    /// May `incoming` bytes land in this pool, under this pool's own number,
+    /// beside its files and the `messages` bytes held and carried for the
+    /// person ([`Room::messages`])? What brings the pool to exactly its quota
+    /// lands; one byte past it is refused —
+    /// `files + messages + incoming <= quota`. The pool's shelves — every drive it keeps — are
     /// walked only when the cached count says no, so the answer at the
     /// boundary is exact and the walk is not paid on every write.
     pub async fn admits(
         &self,
         user_id: &str,
         shelves: &[&dyn SyncableStore],
+        messages: u64,
         incoming: u64,
     ) -> Result<(), Full> {
         let Some(quota) = self.quota(user_id) else {
             return Ok(());
         };
         let cached = self.held(user_id).unwrap_or(0);
-        if cached.saturating_add(incoming) <= quota {
+        if cached.saturating_add(messages).saturating_add(incoming) <= quota {
             return Ok(());
         }
         let measured = Self::measure_all(shelves).await;
         self.set(user_id, measured);
-        if measured.saturating_add(incoming) <= quota {
+        let held = measured.saturating_add(messages);
+        if held.saturating_add(incoming) <= quota {
             Ok(())
         } else {
-            Err(Full {
-                held: measured,
-                quota,
-            })
+            Err(Full { held, quota })
         }
     }
 }
 
+/// `KVAULTD_FREE_FLOOR_BYTES` as it was set: a number of bytes, [`FREE_FLOOR`]
+/// where it is not set or is not one.
+fn floor_from(set: Option<&str>) -> u64 {
+    match set.map(str::trim) {
+        None | Some("") => FREE_FLOOR,
+        Some(set) => set.parse().unwrap_or_else(|_| {
+            tracing::warn!("KVAULTD_FREE_FLOOR_BYTES is not a number of bytes; the floor is {FREE_FLOOR}");
+            FREE_FLOOR
+        }),
+    }
+}
+
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     use kotton_store::fetch::Bytes;
@@ -434,28 +576,28 @@ mod tests {
         let m = Meter::new(Some(100));
         m.set("a", 101);
         assert_eq!(Meter::measure_all(&[&first, &made]).await, 100);
-        assert_eq!(m.admits("a", &[&first, &made], 0).await, Ok(()), "exactly at the quota, across both");
-        assert_eq!(m.admits("a", &[&first, &made], 1).await, Err(Full { held: 100, quota: 100 }));
+        assert_eq!(m.admits("a", &[&first, &made], 0, 0).await, Ok(()), "exactly at the quota, across both");
+        assert_eq!(m.admits("a", &[&first, &made], 0, 1).await, Err(Full { held: 100, quota: 100 }));
     }
 
     #[tokio::test]
     async fn a_pool_fills_to_its_quota_and_no_further() {
         let shelf = MemoryObjectStorage::new();
         let m = Meter::new(Some(100));
-        assert_eq!(m.admits("a", &[&shelf], 60).await, Ok(()));
+        assert_eq!(m.admits("a", &[&shelf], 0, 60).await, Ok(()));
         m.set("a", 60);
-        assert_eq!(m.admits("a", &[&shelf], 40).await, Ok(()));
+        assert_eq!(m.admits("a", &[&shelf], 0, 40).await, Ok(()));
         m.set("a", 100);
         // The cache says full; the walk says the shelf is empty, so the
         // refusal is re-measured and the write lands. The number is honest.
-        assert_eq!(m.admits("a", &[&shelf], 1).await, Ok(()));
+        assert_eq!(m.admits("a", &[&shelf], 0, 1).await, Ok(()));
         assert_eq!(m.held("a"), Some(0), "the re-measure corrected the cache");
         // Now the bytes are really there, counted as a completed write counts
         // them: the cache says full, the walk agrees, and the refusal carries
         // the measured number.
         land(&m, "a", &shelf, "packs/pack", 100).await;
         assert_eq!(
-            m.admits("a", &[&shelf], 1).await,
+            m.admits("a", &[&shelf], 0, 1).await,
             Err(Full {
                 held: 100,
                 quota: 100
@@ -483,9 +625,9 @@ mod tests {
         assert_eq!(m.quota("large"), Some(1000));
 
         land(&m, "small", &small, "packs/a", 60).await;
-        assert_eq!(m.admits("small", &[&small], 40).await, Ok(()), "exactly at the quota lands");
+        assert_eq!(m.admits("small", &[&small], 0, 40).await, Ok(()), "exactly at the quota lands");
         assert_eq!(
-            m.admits("small", &[&small], 41).await,
+            m.admits("small", &[&small], 0, 41).await,
             Err(Full { held: 60, quota: 100 }),
             "one byte past it is refused, and the refusal names the pool's own number"
         );
@@ -493,9 +635,9 @@ mod tests {
         // The small pool is full; the large one takes what the small one
         // could not, up to its own number and no further.
         land(&m, "small", &small, "packs/b", 40).await;
-        assert_eq!(m.admits("small", &[&small], 1).await, Err(Full { held: 100, quota: 100 }));
-        assert_eq!(m.admits("large", &[&large], 1000).await, Ok(()));
-        assert_eq!(m.admits("large", &[&large], 1001).await, Err(Full { held: 0, quota: 1000 }));
+        assert_eq!(m.admits("small", &[&small], 0, 1).await, Err(Full { held: 100, quota: 100 }));
+        assert_eq!(m.admits("large", &[&large], 0, 1000).await, Ok(()));
+        assert_eq!(m.admits("large", &[&large], 0, 1001).await, Err(Full { held: 0, quota: 1000 }));
     }
 
     #[tokio::test]
@@ -509,14 +651,14 @@ mod tests {
         let m = Meter::new(Some(50));
         m.set_pool_quota(&db, "own", 500).await.unwrap();
         assert_eq!(m.quota("other"), Some(50));
-        assert_eq!(m.admits("other", &[&shelf], 51).await, Err(Full { held: 0, quota: 50 }));
+        assert_eq!(m.admits("other", &[&shelf], 0, 51).await, Err(Full { held: 0, quota: 50 }));
         // Moving the default moves every pool without a number, and none with one.
         m.set_default_quota(Some(80));
         assert_eq!(m.quota("other"), Some(80));
         assert_eq!(m.quota("own"), Some(500));
         m.set_default_quota(None);
         assert_eq!(m.quota("other"), None);
-        assert_eq!(m.admits("other", &[&shelf], u64::MAX).await, Ok(()));
+        assert_eq!(m.admits("other", &[&shelf], 0, u64::MAX).await, Ok(()));
     }
 
     /// Lowered below what the pool holds: nothing is removed, and the next
@@ -533,7 +675,7 @@ mod tests {
         m.set_pool_quota(&db, "a", 1000).await.unwrap();
         land(&m, "a", &shelf, "packs/a", 300).await;
         m.set_pool_quota(&db, "a", 100).await.unwrap();
-        assert_eq!(m.admits("a", &[&shelf], 1).await, Err(Full { held: 300, quota: 100 }));
+        assert_eq!(m.admits("a", &[&shelf], 0, 1).await, Err(Full { held: 300, quota: 100 }));
         assert_eq!(Meter::measure(&shelf).await, 300, "the shelf still holds every byte");
         assert_eq!(m.held("a"), Some(300));
     }
@@ -658,6 +800,61 @@ mod tests {
     async fn no_quota_admits_everything() {
         let shelf = MemoryObjectStorage::new();
         let m = Meter::new(None);
-        assert_eq!(m.admits("a", &[&shelf], u64::MAX).await, Ok(()));
+        assert_eq!(m.admits("a", &[&shelf], 0, u64::MAX).await, Ok(()));
+    }
+
+    /// A person's room over `db`, their pool on no shelf, held to `quota` and
+    /// to no floor.
+    pub(crate) fn a_room(db: &Arc<SqlitePool>, quota: Option<u64>) -> Room {
+        Room { db: Arc::clone(db), pools: Pools::new(), meter: Arc::new(Meter::new(quota)) }
+    }
+
+    /// **The number covers the files, what is held and what is carried**, in
+    /// bytes, and nobody else's. What brings the three to the number is taken;
+    /// one byte past it is refused with the whole of what is kept.
+    #[tokio::test]
+    async fn a_pools_room_counts_what_is_held_at_its_doors_and_what_is_carried() {
+        let db = Arc::new(SqlitePool::connect("sqlite::memory:").await.unwrap());
+        crate::doors::init(&db).await.unwrap();
+        crate::carry::init(&db).await.unwrap();
+        for (who, id, sealed) in [("alice", "h1", "ten bytes."), ("alice", "h2", "é"), ("bob", "h3", "bob's own")] {
+            sqlx::query("INSERT INTO held_deliveries (user_id, handle_did, ephemeral_pub, sealed, received_at) VALUES (?, '', ?, ?, 0)")
+                .bind(who).bind(id).bind(sealed).execute(db.as_ref()).await.unwrap();
+        }
+        sqlx::query("INSERT INTO carried_messages (user_id, ephemeral_pub, sealed, doors, handed_at, attempts, next_at) VALUES ('alice', 'c1', 'carried', '[]', 0, 0, 0)")
+            .execute(db.as_ref()).await.unwrap();
+        let room = a_room(&db, Some(100));
+        let messages = room.messages("alice").await.unwrap();
+        assert_eq!(messages, 10 + 2 + 7, "bytes held and carried for alice");
+        assert_eq!(room.messages("nobody").await.unwrap(), 0);
+
+        let shelf = MemoryObjectStorage::new();
+        land(&room.meter, "alice", &shelf, "packs/a", 60).await;
+        assert_eq!(room.meter.admits("alice", &[&shelf], messages, 21).await, Ok(()));
+        assert_eq!(room.meter.admits("alice", &[&shelf], messages, 22).await, Err(Full { held: 79, quota: 100 }));
+    }
+
+    /// The floor is what is left free after what arrives, on the disk the
+    /// state is on; a disk that cannot be read takes nothing, and no floor
+    /// asks nothing.
+    #[test]
+    fn the_floor_is_the_space_left_free_on_the_disk_the_state_is_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let on = |state: &Path, floor| Meter { floor: AtomicU64::new(floor), state: state.to_path_buf(), ..Meter::new(None) };
+        assert_eq!(on(dir.path(), 1).above_the_floor(1), Ok(()));
+        assert!(on(dir.path(), 1).above_the_floor(u64::MAX).is_err(), "more than the disk has free");
+        let low = on(dir.path(), u64::MAX).above_the_floor(1).unwrap_err();
+        assert!(low.contains("low on disk space"), "{low}");
+        let gone = dir.path().join("gone");
+        let unread = on(&gone, 1).above_the_floor(1).unwrap_err();
+        assert!(unread.contains("could not read how much space is free"), "{unread}");
+        assert_eq!(on(&gone, 0).above_the_floor(u64::MAX), Ok(()));
+    }
+
+    #[test]
+    fn the_floor_is_one_gib_where_the_setting_is_absent_or_no_number() {
+        for (set, floor) in [(None, FREE_FLOOR), (Some(""), FREE_FLOOR), (Some("1 GiB"), FREE_FLOOR), (Some(" 4096 "), 4096), (Some("0"), 0)] {
+            assert_eq!(floor_from(set), floor, "{set:?}");
+        }
     }
 }

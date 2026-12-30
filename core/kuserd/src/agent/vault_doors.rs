@@ -35,16 +35,16 @@ use kotton_peer::daemon::nodes::load_signing_key;
 use kotton_peer::membership::Membership as _;
 use kotton_peer::rendezvous;
 use kotton_schemas::membership::Role;
-use kotton_wire::ipc::{CarriedMessage, Carrying, HeldDoor, UserResponse, VaultPeerRequest};
+use kotton_wire::ipc::{CarriedMessage, Carrying, HeldDoor, UserResponse, VaultPeerRequest, TAKES_NOTHING_NEW};
 use sqlx::SqlitePool;
 use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 
-/// How far ahead a device hands its vault doors: a week, at the current epoch
-/// length. A person whose every device sleeps longer is unreachable by each
-/// contact until one wakes — a floor named rather than hidden.
-pub const WINDOW_EPOCHS: u64 = 24 * 7;
+/// How far ahead a device hands its vault doors. A person whose every device
+/// sleeps longer is unreachable by each contact until one wakes — a floor named
+/// rather than hidden.
+pub use kotton_peer::rendezvous::WINDOW_EPOCHS;
 
 /// How many bytes of carried messages one `CarryFrame` request hands, past
 /// its first: the request travels as one message, and the handshake's channel
@@ -56,18 +56,19 @@ pub const WINDOW_EPOCHS: u64 = 24 * 7;
 /// stuck behind this bound. The largest first entry is a share at
 /// `kotton_msg::share::INLINE_MAX` — five MiB of plaintext, which seals to a
 /// little under nine — with a week of doors (about 20 kB); the rest of the
-/// frame is the drop list (at most `CARRY_CAP` ids of 44 characters, under 50
-/// kB) and the request's own few dozen bytes. So a frame past its first entry
+/// frame is the request's own few dozen bytes, since what the vault may drop is
+/// named in a request of its own (at most `CARRY_CAP` ids of 44 characters,
+/// under 50 kB). So a frame past its first entry
 /// holds at most this many bytes, and two near-cap shares never share one: six
 /// MiB, the bound the pickup's answer already uses, leaves every frame of small
-/// messages under ten with room for the drop list, and sends a lone share by
+/// messages under ten, and sends a lone share by
 /// itself, as it does each full range of a share above the inline cap (about
 /// seven MiB sealed, so never two to a frame). A message larger than the frame (none
 /// is built today: a share above the inline cap streams) goes alone and fails
 /// alone, never taking another message with it.
 pub const CARRY_FRAME_BYTES: usize = 6 * 1024 * 1024;
 
-/// How many `CarryFrame` requests one pass hands a vault. At most a little
+/// How many frames of messages one pass hands a vault. At most a little
 /// over half a gigabyte a pass with every frame full of shares; what is left is
 /// handed on the next pass, which asks the vault again what it carries.
 pub const CARRY_FRAMES_PER_PASS: usize = 64;
@@ -303,7 +304,7 @@ pub async fn sync_once(
             // remembered from the last: the vault drops a message itself once
             // it is signed for or its doors have passed, and only it knows.
             // Handing nothing and naming nothing is the readout.
-            let (carrying, mut room) = match conn
+            let (carrying, room) = match conn
                 .send_to_vault(&VaultPeerRequest::CarryFrame {
                     user_id: user_id.clone(),
                     messages: vec![],
@@ -323,64 +324,106 @@ pub async fn sync_once(
             };
             let already: HashSet<String> = carrying.iter().map(|c| c.ephemeral_pub.clone()).collect();
             let now_epoch = kotton_crypto::epoch_at(rendezvous::unix_now());
-            let (mut drop, add) = difference(carrying, messages, now_epoch);
-            // Only what the vault has room for, counted after what this pass
-            // names for dropping: what does not fit waits in the outbox and is
-            // not handed, where handed it would be refused whole every pass.
-            let add = within_room(add, &already, room.saturating_add(drop.len()));
-            let mut frames = frames(add).into_iter();
-            for _frame in 0..CARRY_FRAMES_PER_PASS {
-                let messages = frames.next().unwrap_or_default();
-                if messages.is_empty() && drop.is_empty() {
-                    break;
-                }
-                // Room is read again after every frame, so another device of
-                // this person's handing the same vault at once is seen here,
-                // and the rest of the pass waits rather than being refused.
-                let new = messages.iter().filter(|m| !already.contains(&m.sealed.ephemeral_pub)).count();
-                if new > room.saturating_add(drop.len()) {
-                    tracing::info!(user_id, vault = %label, room, "the vault has no room for the rest of the outbox; it waits for signatures to free some");
-                    break;
-                }
-                let handed = messages.len();
-                match conn
-                    .send_to_vault(&VaultPeerRequest::CarryFrame {
-                        user_id: user_id.clone(),
-                        messages,
-                        drop: std::mem::take(&mut drop),
-                    })
-                    .await
-                {
-                    Ok(UserResponse::FrameCarried { carried, room: left, .. }) => {
-                        room = left as usize;
-                        tracing::debug!(user_id, vault = %label, handed, carried, room, "vault carries a frame of the outbox");
-                    }
-                    // A frame refused is that frame's, and the vault is asked
-                    // its room again: refused for room — another device took
-                    // it — the check above ends the pass at the next frame; for
-                    // anything else, the next frame is still handed, so a
-                    // message the vault will not take never keeps the rest
-                    // from it. Either way the next pass tries it again.
-                    Ok(other) => {
-                        tracing::warn!(user_id, vault = %label, handed, answer = %other.name(), "vault refused to carry a frame of the outbox");
-                        match conn
-                            .send_to_vault(&VaultPeerRequest::CarryFrame { user_id: user_id.clone(), messages: vec![], drop: vec![] })
-                            .await
-                        {
-                            Ok(UserResponse::FrameCarried { room: left, .. }) => room = left as usize,
-                            _ => break,
-                        }
-                    }
-                    Err(e) => {
-                        tracing::warn!(user_id, vault = %label, handed, error = %e, "handing a frame of the outbox over failed")
-                    }
-                }
+            let (drop, add) = difference(carrying, messages, now_epoch);
+            let conn = &conn;
+            hand(&user_id, &label, drop, add, &already, room, |request| async move {
+                conn.send_to_vault(&request).await
+            })
+            .await;
+        }
+    }
+}
+
+/// Hand a vault what one pass has for it: `drop` first and by itself, then as
+/// much of `add` as it has room for, a frame at a time. `already` is what the
+/// vault carries, `room` how many more it said it would, and `ask` says one
+/// request to it.
+///
+/// A vault takes a request whole or not at all, so what may go is named in a
+/// request that asks for nothing: it lands, and frees its room, whatever comes
+/// of the frames after it. The pass ends at the first frame the vault has no
+/// room for ([`no_room`]); what is left waits in the outbox for the next.
+async fn hand<F, A>(
+    user_id: &str,
+    vault: &str,
+    drop: Vec<String>,
+    add: Vec<CarriedMessage>,
+    already: &HashSet<String>,
+    mut room: usize,
+    ask: F,
+) where
+    F: Fn(VaultPeerRequest) -> A,
+    A: std::future::Future<Output = anyhow::Result<UserResponse>>,
+{
+    let request = |messages, drop| VaultPeerRequest::CarryFrame { user_id: user_id.to_string(), messages, drop };
+    if !drop.is_empty() {
+        let dropped = drop.len();
+        match ask(request(vec![], drop)).await {
+            Ok(UserResponse::FrameCarried { room: left, .. }) => {
+                room = left as usize;
+                tracing::debug!(user_id, vault, dropped, room, "vault dropped what the outbox no longer holds");
             }
-            let left = frames.len();
-            if left > 0 {
-                tracing::info!(user_id, vault = %label, frames = left, "more of the outbox than one pass hands; the rest goes on the next");
+            Ok(other) => {
+                tracing::warn!(user_id, vault, dropped, answer = %other.name(), "vault would not drop what the outbox no longer holds; the outbox is not handed this pass");
+                return;
+            }
+            Err(e) => {
+                tracing::warn!(user_id, vault, dropped, error = %e, "naming what the outbox no longer holds failed; the outbox is not handed this pass");
+                return;
             }
         }
+    }
+    // Only as many as the vault said it would carry, now that what this pass
+    // names has gone: a message past that count waits in the outbox.
+    let mut frames = frames(within_room(add, already, room)).into_iter();
+    for messages in frames.by_ref().take(CARRY_FRAMES_PER_PASS) {
+        // Room is read again after every frame, so another device of this
+        // person's handing the same vault at once is seen here, and the rest of
+        // the pass waits rather than being refused.
+        let new = messages.iter().filter(|m| !already.contains(&m.sealed.ephemeral_pub)).count();
+        if new > room {
+            tracing::info!(user_id, vault, room, "the vault has no room for the rest of the outbox; it waits for signatures to free some");
+            break;
+        }
+        let handed = messages.len();
+        match ask(request(messages, vec![])).await {
+            Ok(UserResponse::FrameCarried { carried, room: left, .. }) => {
+                room = left as usize;
+                tracing::debug!(user_id, vault, handed, carried, room, "vault carries a frame of the outbox");
+            }
+            Ok(answer) if no_room(&answer) => {
+                tracing::info!(user_id, vault, handed, answer = %answer.name(), "the vault has no room for a frame of the outbox; the rest waits for the next pass");
+                break;
+            }
+            // Any other refusal is that frame's, and the vault is asked its
+            // room again: where another device took it, the check above ends the
+            // pass at the next frame; for anything else, the next frame is still
+            // handed. Either way the next pass tries it again.
+            Ok(other) => {
+                tracing::warn!(user_id, vault, handed, answer = %other.name(), "vault refused to carry a frame of the outbox");
+                match ask(request(vec![], vec![])).await {
+                    Ok(UserResponse::FrameCarried { room: left, .. }) => room = left as usize,
+                    _ => break,
+                }
+            }
+            Err(e) => {
+                tracing::warn!(user_id, vault, handed, error = %e, "handing a frame of the outbox over failed")
+            }
+        }
+    }
+    let left = frames.len();
+    if left > 0 {
+        tracing::info!(user_id, vault, frames = left, "more of the outbox than one pass hands; the rest goes on the next");
+    }
+}
+
+/// Whether a vault's answer to a frame says it has no room: the person is at
+/// their number, or the vault's disk is at its floor.
+fn no_room(answer: &UserResponse) -> bool {
+    match answer {
+        UserResponse::VaultFull { .. } => true,
+        UserResponse::Error { message } => message.starts_with(TAKES_NOTHING_NEW),
+        _ => false,
     }
 }
 
@@ -499,10 +542,11 @@ pub fn difference(
 /// room before a share's bytes do. The rest waits in the outbox for the next
 /// pass, after signatures have freed room.
 ///
-/// The vault refuses a frame that would take what
-/// it carries past its cap, whole, and a pass that handed everything new would
-/// hand the same refused frames — up to 63 ranges, about 450 MiB — every
-/// minute.
+/// The vault refuses whole a frame that would take what it carries past its
+/// cap, so what is past that count is not handed. This counts messages and not
+/// their bytes, which the vault's `room` does not say: a frame that fits the
+/// count and not the person's room or the vault's disk is refused, and ends the
+/// pass ([`hand`]), so a pass sends at most one such frame.
 pub fn within_room(add: Vec<CarriedMessage>, carried: &HashSet<String>, room: usize) -> Vec<CarriedMessage> {
     let mut left = room;
     add.into_iter()
@@ -588,7 +632,7 @@ pub async fn doors_for(
 fn window(own_identity: &ed25519_dalek::SigningKey, contacts: &[[u8; 32]]) -> Vec<HeldDoor> {
     let now = kotton_crypto::epoch_at(rendezvous::unix_now());
     let first = now.saturating_sub(1);
-    let mut doors = Vec::with_capacity(contacts.len() * (WINDOW_EPOCHS as usize + 2));
+    let mut doors = Vec::with_capacity(contacts.len() * rendezvous::WINDOW_DOORS);
     for contact in contacts {
         for epoch in first..=now + WINDOW_EPOCHS {
             match rendezvous::dm_door(own_identity, contact, epoch) {
@@ -676,8 +720,8 @@ mod tests {
 
     /// **An outbox of two shares at the inline cap and a text message is
     /// handed to its vault in frames that each fit the peer frame**, all three
-    /// handed and each once, with the largest drop list a vault can be told
-    /// riding in the first, measured as the request travels. Handed whole, the
+    /// handed and each once, measured as the request travels; the largest drop
+    /// list a vault can be told fits in the request of its own. Handed whole, the
     /// request is near eighteen MiB and no vault can read it.
     #[test]
     fn two_shares_at_the_inline_cap_and_a_message_are_handed_in_frames_that_fit() {
@@ -691,6 +735,8 @@ mod tests {
         // What a vault holding the most it may can be told to drop: ids of the
         // same shape as the outbox's own.
         let gone: Vec<String> = (0..kvault_cap()).map(|_| ids[2].clone()).collect();
+        let named = VaultPeerRequest::CarryFrame { user_id: "alice".into(), messages: vec![], drop: gone };
+        assert!(serde_json::to_vec(&named).unwrap().len() < FRAME_CAP);
 
         let (drop, add) = difference(vec![], outbox, 0);
         assert!(drop.is_empty());
@@ -701,7 +747,7 @@ mod tests {
             let request = VaultPeerRequest::CarryFrame {
                 user_id: "alice".into(),
                 messages: frame.clone(),
-                drop: if i == 0 { gone.clone() } else { vec![] },
+                drop: vec![],
             };
             let bytes = serde_json::to_vec(&request).unwrap().len();
             assert!(bytes < FRAME_CAP, "frame {i} is {bytes} bytes in a {FRAME_CAP} byte frame");
@@ -839,6 +885,7 @@ mod tests {
         // Then the ranges, in the same order: kept as `a0`, `a1`, … at one second.
         assert_eq!(ids[2..], ranges[..], "then the ranges, in order");
         let week = window(&alice, &[bob_pub]);
+        assert_eq!(week.len(), rendezvous::WINDOW_DOORS, "a vault bounds the doors of each person known by this number");
         assert!(handed.iter().all(|m| m.doors == week), "each with the pair's week of doors");
 
         let frames = frames(difference(vec![], handed, 0).1);
@@ -879,6 +926,60 @@ mod tests {
         let full: Vec<String> =
             within_room(add, &already, 0).into_iter().map(|m| m.sealed.ephemeral_pub).collect();
         assert_eq!(full, [extended], "a full vault is handed only what extends a window");
+    }
+
+    /// One pass's [`hand`] to a vault that answers a frame of messages with
+    /// `answer` and drops what it is told: what it was sent, as the count of
+    /// messages and the ids named for dropping, in order.
+    async fn sent_to(drop: Vec<String>, add: Vec<CarriedMessage>, room: usize, answer: UserResponse) -> Vec<(usize, Vec<String>)> {
+        let sent = std::sync::Mutex::new(Vec::new());
+        hand("alice", "vault", drop, add, &HashSet::new(), room, |request| {
+            let VaultPeerRequest::CarryFrame { messages, drop, .. } = request else { panic!("{request:?}") };
+            let said = if messages.is_empty() {
+                UserResponse::FrameCarried { carried: 0, carrying: vec![], room: 1024 }
+            } else {
+                answer.clone()
+            };
+            sent.lock().unwrap().push((messages.len(), drop));
+            async move { Ok(said) }
+        })
+        .await;
+        sent.into_inner().unwrap()
+    }
+
+    /// Three messages, each past half a frame, so each goes in a frame alone.
+    fn three_frames() -> Vec<CarriedMessage> {
+        (0..3)
+            .map(|i| CarriedMessage {
+                sealed: kotton_wire::ipc::SealedDm { ephemeral_pub: format!("m{i}"), nonce: String::new(), body: "x".repeat(CARRY_FRAME_BYTES / 2) },
+                doors: vec![],
+            })
+            .collect()
+    }
+
+    /// **What the outbox no longer holds is dropped first, in a request of its
+    /// own, and the pass ends at the first frame there is no room for**, at the
+    /// person's number and at the disk's floor alike: the drop lands and one
+    /// frame is refused, of three. The room a drop frees is used in the same
+    /// pass.
+    #[tokio::test]
+    async fn a_full_vault_takes_the_drops_and_is_handed_one_frame_a_pass() {
+        let floor = UserResponse::Error { message: format!("{TAKES_NOTHING_NEW}: it is low on disk space") };
+        for full in [UserResponse::VaultFull { held: 9, quota: 9 }, floor] {
+            let sent = sent_to(vec!["signed-for".into()], three_frames(), 0, full.clone()).await;
+            assert_eq!(sent, [(0, vec!["signed-for".to_string()]), (1, vec![])], "{full:?}");
+            let sent = sent_to(vec![], three_frames(), 3, full.clone()).await;
+            assert_eq!(sent, [(1, vec![])], "nothing to drop is no request: {full:?}");
+        }
+    }
+
+    /// A frame refused for anything but room is that frame's: the vault is
+    /// asked its room again and handed the rest.
+    #[tokio::test]
+    async fn a_frame_refused_for_its_own_sake_does_not_keep_the_rest() {
+        let refused = UserResponse::Error { message: "a carried message could not be kept as it came".into() };
+        let sent = sent_to(vec![], three_frames(), 3, refused).await;
+        assert_eq!(sent.iter().map(|(n, _)| *n).collect::<Vec<_>>(), [1, 0, 1, 0, 1, 0]);
     }
 
     fn carried(id: &str, through_epoch: u64) -> Carrying {

@@ -1444,6 +1444,177 @@ async fn a_pool_fills_to_its_quota_and_the_number_is_shown() {
     assert!(held >= 2 * PACK_SIZE as u64, "held {held} counts both content packs");
 }
 
+/// Alice and Bob, paired, and Bob's host on the same relay, holding his doors
+/// for her and one message of hers. Bob's device is dark: it left the relay and
+/// was taken to where a restart leaves it, so it picks nothing up and hands
+/// nothing over. The case speaks for him under the key of a second device,
+/// paired while the host was off, so what his host keeps moves only when the
+/// case moves it.
+struct BobIsAway {
+    _relay: crate::common::relay::Relay,
+    alice: crate::common::TestEnv,
+    _bob: crate::common::TestEnv,
+    bob_did: String,
+    tablet: ed25519_dalek::SigningKey,
+    vault: RunningVault,
+    identity: VaultIdentity,
+}
+
+impl BobIsAway {
+    async fn begin() -> Self {
+        use crate::contact_pairing::{mailbox_open, pair, two_nodes};
+        // As `contact_pairing` sets them, and for its reasons: bob's device hands
+        // his doors within two seconds, and alice's outbox tries again each second.
+        std::env::set_var("KOTTON_VAULT_PICKUP_SECS", "2");
+        std::env::set_var("KOTTON_OUTBOX_RETRY_SECS", "1");
+        init_crypto();
+        let (relay, mut alice, _, mut bob, bob_did) = two_nodes().await;
+        pair(&alice, &bob).await;
+        mailbox_open(&mut alice, "alice").await;
+        mailbox_open(&mut bob, "bob").await;
+        let relay_url = bob.runtime.reachability().nat().relay_url;
+        let vault = spawn_vault_at(relay_url.trim_start_matches("http://"), "bob's vault").await;
+        let placeholder = connect_when_ready(&bob.endpoint, "placeholder").await;
+        let client = std::mem::replace(&mut bob.client, placeholder);
+        let (client, identity) = enrol_vault(client, &vault, "bob", "vault").await;
+        bob.client = client;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+        while vault.vault.doors_held("bob").await == 0 {
+            assert!(tokio::time::Instant::now() < deadline, "the vault was never handed bob's doors");
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+        bob.client.node_rendezvous_set(None).await.expect("bob leaves the relay");
+        bob.lock_as_a_restart_would("bob").await;
+
+        let off = vault.goes_off().await;
+        let tablet = ed25519_dalek::SigningKey::from_bytes(&rand::random());
+        let db = Arc::new(kotton_device::db::open_machine_db(kvaultd::instance::machine_db(off.base.path())).await.unwrap());
+        let public = kotton_crypto::ed25519::verifying_key(&tablet);
+        kotton_peer::daemon::db::insert_paired_node(&db, "tablet", "bob", &public, "[]", 0, Some("full")).await.expect("paired");
+        db.close().await;
+        let vault = off.starts("bob's vault, with his tablet").await;
+
+        alice.client.message_send_delivery("alice", &bob_did, "the milk is in the fridge", None).await.expect("send");
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+        while alice.client.message_deliveries("alice", &bob_did).await.expect("readings")[0].word != "sent" {
+            assert!(tokio::time::Instant::now() < deadline, "bob's vault never held alice's message");
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+        Self { _relay: relay, alice, _bob: bob, bob_did, tablet, vault, identity }
+    }
+
+    /// Say `request` to the vault under the key of Bob's second device.
+    async fn ask(&self, request: VaultPeerRequest) -> UserResponse {
+        let request = serde_json::to_vec(&request).unwrap();
+        try_ask_the_vault_with(&self.tablet, &Default::default(), &self.identity, request).await.expect("the vault answers bob's device")
+    }
+
+    async fn write(&self, path: &str, body: &[u8]) -> UserResponse {
+        self.ask(VaultPeerRequest::WriteSealed {
+            user_id: "bob".into(),
+            mount: "local".into(),
+            path: path.into(),
+            blob: body.to_vec(),
+            domain_id: "domain".into(),
+            offset: 0,
+            total_size: body.len() as u64,
+            content_hash: blake3::hash(body).to_hex().to_string(),
+        })
+        .await
+    }
+
+    /// Hand the vault one message to carry, and answer the bytes it is kept in.
+    async fn carry(&self, id: &str) -> (u64, UserResponse) {
+        use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
+        let sealed = kotton_wire::ipc::SealedDm { ephemeral_pub: id.into(), nonce: "n".into(), body: "sealed".into() };
+        let len = serde_json::to_string(&sealed).unwrap().len() as u64;
+        // A door for an hour not come yet, so it is dialled nowhere meanwhile.
+        let epoch = kotton_crypto::epoch_at(kotton_peer::rendezvous::unix_now()) + 100;
+        let doors = vec![kotton_wire::ipc::HeldDoor { epoch, seed: B64.encode([5; 32]), admit: B64.encode([6; 32]) }];
+        let messages = vec![kotton_wire::ipc::CarriedMessage { sealed, doors }];
+        (len, self.ask(VaultPeerRequest::CarryFrame { user_id: "bob".into(), messages, drop: vec![] }).await)
+    }
+
+    /// Bob's number, as the landlord's door says it and as his device is told.
+    async fn number(&self) -> u64 {
+        let mut door = connect_when_ready(&self.vault.ipc, "door").await;
+        let (shown, _) = door.vault_capacity("bob").await.expect("capacity");
+        match self.ask(VaultPeerRequest::VaultCapacity { user_id: "bob".into() }).await {
+            UserResponse::VaultCapacityResult { held, .. } => assert_eq!(held, shown, "his device is told another number"),
+            other => panic!("no capacity readout: {other:?}"),
+        }
+        shown
+    }
+}
+
+/// **A person at their number is refused one more file, one more delivery and
+/// one more message to carry, and nothing kept changes.** The delivery waits in
+/// its sender's outbox, and lands with nobody sending it again once the
+/// landlord raises the number.
+#[tokio::test]
+async fn a_person_at_their_number_is_refused_a_file_a_delivery_and_a_carry() {
+    let mut away = within_for(Duration::from_secs(120), "bob going away", BobIsAway::begin()).await;
+    let written = away.write("_pack/i-1", b"one sealed pack.").await;
+    assert!(matches!(written, UserResponse::Ok), "{written:?}");
+    let number = away.number().await;
+    let (held, quota) = set_quota_at_the_door(&away.vault.ipc, "bob", number).await;
+    assert_eq!((held, quota), (number, Some(number)), "bob is at his number");
+    let waiting = away.vault.vault.deliveries_held("bob").await;
+    let files = pool_of(&away.vault, "bob");
+
+    let file = away.write("_pack/i-2", b"x").await;
+    assert!(matches!(file, UserResponse::VaultFull { held, quota } if (held, quota) == (number, number)), "a file: {file:?}");
+    let (_, carried) = away.carry("one-more").await;
+    assert!(matches!(carried, UserResponse::VaultFull { held, quota } if (held, quota) == (number, number)), "a carry: {carried:?}");
+    let (_id, delivery) =
+        away.alice.client.message_send_delivery("alice", &away.bob_did, "and the bread", None).await.expect("send");
+    assert!(matches!(delivery, Some(kotton_wire::ipc::Delivery::Unreachable { .. })), "a delivery: {delivery:?}");
+    let readings = away.alice.client.message_deliveries("alice", &away.bob_did).await.expect("readings");
+    let words: Vec<&str> = readings.iter().map(|r| r.word.as_str()).collect();
+    assert_eq!((words.len(), words.iter().filter(|w| **w == "waiting at home").count()), (2, 1), "{readings:?}");
+
+    assert_eq!(away.number().await, number, "a refusal changed the number");
+    assert_eq!(pool_of(&away.vault, "bob"), files, "a refused file was kept");
+    assert_eq!(away.vault.vault.carried("bob").await, 0, "a refused message is carried");
+    assert_eq!(away.vault.vault.deliveries_held("bob").await, waiting, "a refused delivery is held");
+
+    set_quota_at_the_door(&away.vault.ipc, "bob", number + 1024 * 1024).await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+    while away.vault.vault.deliveries_held("bob").await == waiting {
+        assert!(tokio::time::Instant::now() < deadline, "alice's outbox never tried again");
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    assert!(away.number().await > number, "what is held is in the number");
+}
+
+/// **The number a person is shown is their files, what is held for them and
+/// what is carried for them, before a restart and after it**, and a pickup that
+/// clears what is held takes it off.
+#[tokio::test]
+async fn the_number_a_person_is_shown_survives_a_restart_with_messages_held() {
+    let mut away = within_for(Duration::from_secs(120), "bob going away", BobIsAway::begin()).await;
+    let written = away.write("_pack/i-1", b"one sealed pack.").await;
+    assert!(matches!(written, UserResponse::Ok), "{written:?}");
+    let (carried, answer) = away.carry("one").await;
+    assert!(matches!(answer, UserResponse::FrameCarried { carried: 1, .. }), "{answer:?}");
+    let before = away.number().await;
+
+    let off = away.vault.goes_off().await;
+    away.vault = off.starts("bob's vault, restarted").await;
+    assert_eq!(away.number().await, before, "the number moved over a restart");
+
+    let UserResponse::Deliveries { items } = away.ask(VaultPeerRequest::TakeDeliveries { user_id: "bob".into(), ack: vec![] }).await else {
+        panic!("the pickup is not answered")
+    };
+    let held: usize = items.iter().map(|i| serde_json::to_string(&i.sealed).unwrap().len()).sum();
+    assert!(held > 0, "nothing is held");
+    assert_eq!(before, on_disk(&away.vault, "bob") + carried + held as u64, "files, carried and held");
+
+    let ack = items.into_iter().map(|i| i.sealed.ephemeral_pub).collect();
+    away.ask(VaultPeerRequest::TakeDeliveries { user_id: "bob".into(), ack }).await;
+    assert_eq!(away.number().await, before - held as u64, "the pickup gave the room back");
+}
+
 /// What `kvaultd invite <user> --quota <bytes>` sends once the invite is
 /// minted, and what `kvaultd capacity <user> --set <bytes>` sends: the door's
 /// own verb, which no device's wire can say. Answers the pool's readout.

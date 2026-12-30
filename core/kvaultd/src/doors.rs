@@ -17,12 +17,14 @@
 //! told which contact a door is for; it learns what the relay learns — a handle
 //! got some bytes at some time.
 
+use crate::meter::Room;
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use ed25519_dalek::SigningKey;
 use kotton_crypto::did::DidKeyMethod;
 use kotton_device::DeviceRuntime;
 use kotton_peer::contact_door::contact_door;
 use kotton_peer::reachability::DmDoor;
+use kotton_peer::rendezvous::WINDOW_DOORS;
 use kotton_peer::PeerHandler;
 use kotton_wire::ipc::{ContactResponse, HeldDoor, PendingDelivery, SealedDm, UserResponse};
 use sqlx::{Row, SqlitePool};
@@ -34,6 +36,16 @@ use std::sync::Arc;
 /// time) is a number and not a hope. A refused delivery stays at the sender,
 /// who is told. The time half is [`HELD_FOR_SECS`].
 pub const DELIVERY_CAP: i64 = 4096;
+
+/// How many people a vault holds a week of doors for, for one person: their
+/// contacts, and those they share a channel with.
+pub const KEYS_PER_PERSON: usize = 256;
+
+/// How many doors a vault holds for one person: a whole window for each of
+/// [`KEYS_PER_PERSON`]. A request past it is refused whole, and the window held
+/// before it stands. Only the doors of the current hours are reserved at the
+/// relay.
+pub const DOORS_PER_PERSON: usize = WINDOW_DOORS * KEYS_PER_PERSON;
 
 /// How long a vault holds a delivery once a device of the person's has been
 /// handed it and has not acknowledged it: a week from when it arrived here,
@@ -144,10 +156,16 @@ pub async fn init(db: &SqlitePool) -> io::Result<()> {
 /// `HoldDoors`: replace the window this vault holds for `user_id`.
 pub async fn hold(
     runtime: &Arc<DeviceRuntime>,
-    db: &Arc<SqlitePool>,
+    room: &Room,
     user_id: &str,
     doors: Vec<HeldDoor>,
 ) -> UserResponse {
+    let db = &room.db;
+    if doors.len() > DOORS_PER_PERSON {
+        return UserResponse::Error {
+            message: format!("a host holds at most {DOORS_PER_PERSON} doors for one person"),
+        };
+    }
     let now_epoch = kotton_crypto::epoch_at(kotton_peer::rendezvous::unix_now());
     let mut rows = Vec::with_capacity(doors.len());
     for d in doors {
@@ -203,7 +221,7 @@ pub async fn hold(
     if let Err(e) = tx.commit().await {
         return err(e);
     }
-    refresh(runtime, db).await;
+    refresh(runtime, room).await;
     UserResponse::DoorsHeld {
         held: rows.len() as u32,
         through_epoch: through,
@@ -303,7 +321,8 @@ pub(crate) async fn take_at(db: &Arc<SqlitePool>, user_id: &str, ack: Vec<String
 /// Rebuild the door registry from the table, dropping doors whose epoch has
 /// passed. Whole-set replacement, as the mailbox registry is: the table is the
 /// truth, and `Reachability` reconciles the reservations on its next pass.
-pub async fn refresh(runtime: &Arc<DeviceRuntime>, db: &Arc<SqlitePool>) {
+pub async fn refresh(runtime: &Arc<DeviceRuntime>, room: &Room) {
+    let db = &room.db;
     let now_epoch = kotton_crypto::epoch_at(kotton_peer::rendezvous::unix_now()) as i64;
     let _ = sqlx::query("DELETE FROM held_doors WHERE epoch < ?")
         .bind(now_epoch - 1)
@@ -335,7 +354,7 @@ pub async fn refresh(runtime: &Arc<DeviceRuntime>, db: &Arc<SqlitePool>) {
             epoch: r.get::<i64, _>("epoch") as u64,
             handle: kotton_crypto::PairHandle { did, signing_key },
             admit,
-            handler: door_handler(Arc::clone(db), user_id, handle_did),
+            handler: door_handler(room.clone(), user_id, handle_did),
         });
     }
     let count = doors.len();
@@ -346,18 +365,18 @@ pub async fn refresh(runtime: &Arc<DeviceRuntime>, db: &Arc<SqlitePool>) {
 /// The door itself: takes one sealed message and keeps it as it came —
 /// handed over or carried alike, since a vault answers both as a vault: it
 /// holds, and signs for nothing.
-fn door_handler(db: Arc<SqlitePool>, user_id: String, handle_did: String) -> PeerHandler {
+fn door_handler(room: Room, user_id: String, handle_did: String) -> PeerHandler {
     contact_door(move |request| {
         let sealed = request.sealed().clone();
-        let db = Arc::clone(&db);
+        let room = room.clone();
         let user_id = user_id.clone();
         let handle_did = handle_did.clone();
-        async move { keep(&db, &user_id, &handle_did, sealed).await }
+        async move { keep(&room, &user_id, &handle_did, sealed).await }
     })
 }
 
-async fn keep(db: &SqlitePool, user_id: &str, handle_did: &str, sealed: SealedDm) -> ContactResponse {
-    keep_at(db, user_id, handle_did, sealed, kotton_peer::rendezvous::unix_now()).await
+async fn keep(room: &Room, user_id: &str, handle_did: &str, sealed: SealedDm) -> ContactResponse {
+    keep_at(room, user_id, handle_did, sealed, kotton_peer::rendezvous::unix_now()).await
 }
 
 /// Keep `sealed` for `user_id` under the door `handle_did` — empty for a
@@ -366,14 +385,22 @@ async fn keep(db: &SqlitePool, user_id: &str, handle_did: &str, sealed: SealedDm
 /// now; a carried message's acknowledgement is stamped with when the message
 /// was handed to the vault (`carry`), so the row records nothing about when a
 /// device signed.
+///
+/// It is kept only where it fits in the person's room and leaves the disk its
+/// floor ([`Room::takes`]). Where it is not, nothing is kept, it stays with
+/// whoever handed it here, and they are answered in the words a full vault uses;
+/// this vault's journal says why.
 pub(crate) async fn keep_at(
-    db: &SqlitePool,
+    room: &Room,
     user_id: &str,
     handle_did: &str,
     sealed: SealedDm,
     received_at: u64,
 ) -> ContactResponse {
     let refused = |reason: String| ContactResponse::Refused { reason };
+    let full = || refused("this vault is holding as much as it will for them".to_string());
+    let db = room.db.as_ref();
+    let _keeping = room.meter.keeping(user_id).await;
     let held: i64 = match sqlx::query("SELECT COUNT(*) AS n FROM held_deliveries WHERE user_id = ?")
         .bind(user_id)
         .fetch_one(db)
@@ -399,11 +426,15 @@ pub(crate) async fn keep_at(
         return ContactResponse::Delivered { stored: false, ack: None };
     }
     if held >= DELIVERY_CAP {
-        return refused("this vault is holding as much as it will for them".to_string());
+        return full();
     }
     let Ok(text) = serde_json::to_string(&sealed) else {
         return refused("that message could not be kept as it came".to_string());
     };
+    if let Err(why) = room.takes(user_id, 0, text.len() as u64).await {
+        tracing::info!(?why, "a delivery was not taken");
+        return full();
+    }
     // Kept only for a person this vault still holds a door for, in the same
     // statement as the insert: a delivery racing the landlord's drop of this
     // tenant either lands before the drop's sweep and goes with it, or finds
@@ -615,5 +646,68 @@ mod tests {
             ["eph-1", "eph-2"],
             "an unreadable row took up room in the answer"
         );
+    }
+
+    /// A vault's db in a file, as it runs, holding a door for "bob".
+    async fn bobs_db(dir: &std::path::Path) -> Arc<SqlitePool> {
+        let db = Arc::new(kotton_device::db::open_machine_db(dir.join("agent.db")).await.unwrap());
+        init(&db).await.unwrap();
+        crate::carry::init(&db).await.unwrap();
+        sqlx::query("INSERT INTO held_doors (user_id, epoch, handle_did, seed, admit) VALUES ('bob', 1, 'did:key:door', '', '')")
+            .execute(db.as_ref())
+            .await
+            .unwrap();
+        db
+    }
+
+    fn stored(answer: &ContactResponse) -> bool {
+        matches!(answer, ContactResponse::Delivered { stored: true, .. })
+    }
+
+    /// **A delivery that does not fit in the person's room is refused**, in the
+    /// words of a full vault, and nothing of it is kept: a refusal is what
+    /// leaves it in its sender's outbox. Deliveries for one person are checked and
+    /// kept one at a time. A copy already held is answered as held.
+    #[tokio::test]
+    async fn a_delivery_past_the_room_is_refused_and_stays_with_its_sender() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = bobs_db(dir.path()).await;
+        let len = serde_json::to_string(&sealed_of(0, 100)).unwrap().len() as u64;
+        let room = crate::meter::tests::a_room(&db, Some(2 * len));
+        assert!(stored(&keep(&room, "bob", "did:key:door", sealed_of(0, 100)).await));
+
+        // While another of bob's is being kept, this one waits to be counted.
+        let another = room.meter.keeping("bob").await;
+        let mut second = Box::pin(keep(&room, "bob", "did:key:door", sealed_of(1, 100)));
+        let waited = tokio::time::timeout(std::time::Duration::from_millis(200), &mut second).await;
+        assert!(waited.is_err(), "two of bob's were checked against his room at once");
+        drop(another);
+        assert!(stored(&second.await), "what brings bob to his number is kept");
+        assert_eq!(room.messages("bob").await.unwrap(), 2 * len);
+
+        match keep(&room, "bob", "did:key:door", sealed_of(3, 1)).await {
+            ContactResponse::Refused { reason } => assert_eq!(reason, "this vault is holding as much as it will for them"),
+            other => panic!("a delivery past the room: {other:?}"),
+        }
+        assert_eq!(room.messages("bob").await.unwrap(), 2 * len, "a refused delivery was kept");
+        let again = keep(&room, "bob", "did:key:door", sealed_of(0, 100)).await;
+        assert!(matches!(again, ContactResponse::Delivered { stored: false, .. }), "{again:?}");
+    }
+
+    /// **A pickup that clears what is held gives its room back.**
+    #[tokio::test]
+    async fn a_pickup_gives_the_room_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = bobs_db(dir.path()).await;
+        let len = serde_json::to_string(&sealed_of(0, 100)).unwrap().len() as u64;
+        let room = crate::meter::tests::a_room(&db, Some(len));
+        assert!(stored(&keep(&room, "bob", "did:key:door", sealed_of(0, 100)).await));
+        assert!(!stored(&keep(&room, "bob", "did:key:door", sealed_of(1, 100)).await));
+
+        assert_eq!(ids(take(&db, "bob", vec![]).await), ["eph-0"]);
+        assert!(!stored(&keep(&room, "bob", "did:key:door", sealed_of(1, 100)).await), "handed out is still held");
+        assert!(ids(take(&db, "bob", vec!["eph-0".into()]).await).is_empty());
+        assert_eq!(room.messages("bob").await.unwrap(), 0);
+        assert!(stored(&keep(&room, "bob", "did:key:door", sealed_of(1, 100)).await), "the room was not given back");
     }
 }

@@ -61,7 +61,7 @@
 
 use crate::control::ControlContext;
 use crate::host::VaultHost;
-use crate::meter::Meter;
+use crate::meter::{Meter, Room};
 use crate::residency::Pools;
 use kotton_device::users::admission::{paired_as_another, peer_standing, user_for_aid, PeerStanding, NOT_PAIRED_WITH};
 use kotton_peer::door::Peer;
@@ -98,6 +98,13 @@ pub struct PeerContext {
     /// for writing by its retire (`crate::drives::retire`), so a write either
     /// lands before the retire begins or finds the tree gone and is refused.
     pub trees: crate::drives::Trees,
+}
+
+impl PeerContext {
+    /// What is asked before anything new is kept for a person here.
+    pub fn room(&self) -> Room {
+        Room { db: Arc::clone(&self.db), pools: self.pools.clone(), meter: Arc::clone(&self.meter) }
+    }
 }
 
 /// Whether a connection of `standing` may say `request`: the table in the
@@ -285,18 +292,12 @@ pub async fn handle(control: &ControlContext, from: &Peer, request: VaultPeerReq
                 Err(refusal) => return *refusal,
             };
             // The meter's one decision, made before any byte is buffered: does
-            // the whole object fit? Checked on the first chunk, so a large
+            // the whole object fit, in the person's room and above the disk's
+            // floor? Checked on the first chunk, so a large
             // object is refused once rather than after occupying a buffer.
             if offset == 0 {
-                if let Some(store) = ctx.pools.get(&user_id) {
-                    let shelves = pool_shelves(&store);
-                    let shelves: Vec<&dyn SyncableStore> = shelves.iter().map(|s| s.as_ref()).collect();
-                    if let Err(full) = ctx.meter.admits(&user_id, &shelves, total_size).await {
-                        return UserResponse::VaultFull {
-                            held: full.held,
-                            quota: full.quota,
-                        };
-                    }
+                if let Err(why) = ctx.room().takes(&user_id, 0, total_size).await {
+                    return why.into();
                 }
             }
             // An object is counted when it lands, by what its shelf then holds
@@ -374,7 +375,7 @@ pub async fn handle(control: &ControlContext, from: &Peer, request: VaultPeerReq
         // The doors held for a person (`DEC-0056`): a device of theirs hands
         // them over and takes what arrived. Paired standing was checked above.
         TenantVerb::HoldDoors { user_id, doors } => {
-            Ok(crate::doors::hold(&ctx.runtime, &ctx.db, &user_id, doors).await)
+            Ok(crate::doors::hold(&ctx.runtime, &ctx.room(), &user_id, doors).await)
         }
         TenantVerb::TakeDeliveries { user_id, ack } => {
             Ok(crate::doors::take(&ctx.db, &user_id, ack).await)
@@ -382,7 +383,7 @@ pub async fn handle(control: &ControlContext, from: &Peer, request: VaultPeerReq
         // What the person's outbox holds, carried while no device of theirs
         // is awake (`carry`). Paired standing was checked above.
         TenantVerb::CarryFrame { user_id, messages, drop } => {
-            Ok(crate::carry::carry(&ctx.db, &user_id, messages, drop).await)
+            Ok(crate::carry::carry(&ctx.room(), &user_id, messages, drop).await)
         }
         // Another device of the person's, admitted or withdrawn under their
         // identity's signature (`devices`). Paired standing was checked above;
@@ -571,10 +572,15 @@ pub async fn measure_pool(store: &kotton_store::runtime::user::UserStore) -> u64
     Meter::measure_all(&shelves).await
 }
 
-/// The meter's readout for a pool: measured now if never measured, and the
-/// pool's own quota (the default when the landlord set it none).
+/// The meter's readout for a person: their files, measured now if never
+/// measured, and the messages held and carried for them; and their own quota
+/// (the default when the landlord set it none).
 pub async fn capacity(ctx: &PeerContext, user_id: &str) -> UserResponse {
-    let held = match ctx.meter.held(user_id) {
+    let messages = match ctx.room().messages(user_id).await {
+        Ok(bytes) => bytes,
+        Err(e) => return UserResponse::Error { message: format!("could not count what is held: {e}") },
+    };
+    let files = match ctx.meter.held(user_id) {
         Some(h) => h,
         None => {
             let measured = match ctx.pools.get(user_id) {
@@ -586,7 +592,7 @@ pub async fn capacity(ctx: &PeerContext, user_id: &str) -> UserResponse {
         }
     };
     UserResponse::VaultCapacityResult {
-        held,
+        held: files.saturating_add(messages),
         quota: ctx.meter.quota(user_id),
     }
 }
@@ -609,6 +615,7 @@ pub(crate) fn where_a_tenant_reserves(runtime: &DeviceRuntime) -> UserResponse {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
     use kotton_store::fetch::Bytes;
     use kotton_sys::store::{ObjectMetadata, ObjectStorage, ObjectStorageError, ObjectStorageResult, SealedObjectAccess};
     use std::path::Path;
@@ -1331,6 +1338,94 @@ mod tests {
                 "a claimant says the recovery fetch and nothing else: {name}"
             );
         }
+    }
+
+    /// **A whole window for each of 256 people is held, and one more door is
+    /// refused whole**: the window held before it stands.
+    #[tokio::test]
+    async fn more_doors_than_a_host_holds_for_one_person_are_refused_whole() {
+        use crate::doors::{hold, DOORS_PER_PERSON};
+        use kotton_peer::rendezvous::WINDOW_DOORS;
+        use kotton_wire::ipc::HeldDoor;
+        assert_eq!(DOORS_PER_PERSON, 256 * (24 * 7 + 2));
+        let base = crate::instance::tests::a_state_dir();
+        let (vault, ..) = a_vault_with_two_of_alices_devices(base.path()).await;
+        let ctx = &vault.control.peer;
+        let first = kotton_crypto::epoch_at(kotton_peer::rendezvous::unix_now()) - 1;
+        let mut doors: Vec<HeldDoor> = (0..DOORS_PER_PERSON)
+            .map(|n| {
+                let mut seed = [1u8; 32];
+                seed[..8].copy_from_slice(&(n as u64).to_le_bytes());
+                HeldDoor { epoch: first + (n % WINDOW_DOORS) as u64, seed: B64.encode(seed), admit: B64.encode([2; 32]) }
+            })
+            .collect();
+        let answer = hold(&ctx.runtime, &ctx.room(), "alice", doors.clone()).await;
+        let UserResponse::DoorsHeld { held, .. } = answer else { panic!("a full window: {answer:?}") };
+        assert_eq!(held as usize, DOORS_PER_PERSON);
+
+        doors.push(HeldDoor { epoch: first, seed: B64.encode([9; 32]), admit: B64.encode([2; 32]) });
+        match hold(&ctx.runtime, &ctx.room(), "alice", doors).await {
+            UserResponse::Error { message } => assert_eq!(message, "a host holds at most 43520 doors for one person"),
+            other => panic!("a door past the bound: {other:?}"),
+        }
+        assert_eq!(vault.doors_held("alice").await as usize, DOORS_PER_PERSON, "the window held before it stands");
+        assert_eq!(ctx.runtime.reachability().dm_doors().read().unwrap().len(), DOORS_PER_PERSON);
+    }
+
+    /// **Below the floor nothing new is taken, from anyone, and what is held is
+    /// still answered.** Alice has no number of her own. With less free than
+    /// the floor, a write and a carry are refused with the sentence that says so
+    /// and a delivery in the words a full vault uses, and nothing kept changes; a read, a pickup, a carry
+    /// that only drops, and recovery are answered as before.
+    #[tokio::test]
+    async fn below_the_floor_nothing_new_is_taken_and_what_is_held_is_still_answered() {
+        use kotton_wire::ipc::{CarriedMessage, ContactResponse, HeldDoor, SealedDm};
+        let base = crate::instance::tests::a_state_dir();
+        let (vault, from, _) = a_vault_with_two_of_alices_devices(base.path()).await;
+        let ctx = &vault.control.peer;
+        ctx.meter.set_floor(0);
+        let ask = |request| handle(&vault.control, &from, request);
+        let sealed = |id: &str| SealedDm { ephemeral_pub: id.into(), nonce: "n".into(), body: "b".into() };
+        let epoch = kotton_crypto::epoch_at(kotton_peer::rendezvous::unix_now());
+        let door = || HeldDoor { epoch, seed: B64.encode([5; 32]), admit: B64.encode([6; 32]) };
+        let carry = |ids: &[&str], drop: &[&str]| VaultPeerRequest::CarryFrame {
+            user_id: "alice".into(),
+            messages: ids.iter().map(|id| CarriedMessage { sealed: sealed(id), doors: vec![door()] }).collect(),
+            drop: drop.iter().map(|id| id.to_string()).collect(),
+        };
+        let low = |answer: &UserResponse| matches!(answer, UserResponse::Error { message } if message.starts_with(kotton_wire::ipc::TAKES_NOTHING_NEW));
+
+        assert!(matches!(send_at_once(&vault, &from, "_pack/i-1", b"one sealed pack.").await, UserResponse::Ok));
+        assert!(matches!(ask(VaultPeerRequest::HoldDoors { user_id: "alice".into(), doors: vec![door()] }).await, UserResponse::DoorsHeld { held: 1, .. }));
+        let kept = crate::doors::keep_at(&ctx.room(), "alice", "did:key:door", sealed("held"), 1).await;
+        assert!(matches!(kept, ContactResponse::Delivered { stored: true, .. }), "{kept:?}");
+        assert!(matches!(ask(carry(&["c1"], &[])).await, UserResponse::FrameCarried { carried: 1, .. }));
+        let UserResponse::VaultCapacityResult { held: before, .. } = capacity(ctx, "alice").await else { panic!() };
+        let recovery = |answer| match answer {
+            UserResponse::RecoveryMaterial { .. } => (),
+            other => panic!("recovery was not answered: {other:?}"),
+        };
+
+        ctx.meter.set_floor(u64::MAX);
+        let written = send_at_once(&vault, &from, "_pack/i-2", b"new").await;
+        assert!(low(&written), "a write: {written:?}");
+        match crate::doors::keep_at(&ctx.room(), "alice", "did:key:door", sealed("new"), 2).await {
+            ContactResponse::Refused { reason } => assert_eq!(reason, "this vault is holding as much as it will for them"),
+            other => panic!("a delivery was kept: {other:?}"),
+        }
+        let carried = ask(carry(&["c2"], &["c1"])).await;
+        assert!(low(&carried), "a carry: {carried:?}");
+        let UserResponse::VaultCapacityResult { held: after, .. } = capacity(ctx, "alice").await else { panic!() };
+        assert_eq!(after, before, "a refusal changed what is kept");
+
+        let read = ask(VaultPeerRequest::ReadSealed { user_id: "alice".into(), mount: "local".into(), path: "_pack/i-1".into(), offset: 0, length: 0 }).await;
+        assert!(matches!(read, UserResponse::SealedObject { .. }), "a read: {read:?}");
+        recovery(ask(VaultPeerRequest::RecoveryFetch { user_id: "alice".into() }).await);
+        match ask(VaultPeerRequest::TakeDeliveries { user_id: "alice".into(), ack: vec![] }).await {
+            UserResponse::Deliveries { items } => assert_eq!(items.len(), 1),
+            other => panic!("a pickup: {other:?}"),
+        }
+        assert!(matches!(ask(carry(&[], &["c1"])).await, UserResponse::FrameCarried { carried: 0, .. }), "a carry that only drops");
     }
 }
 

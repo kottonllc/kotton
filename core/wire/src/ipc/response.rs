@@ -23,6 +23,11 @@ pub struct SealedListEntry {
 /// than `RecoveryMaterial`'s `user_id` answers it to a fetch that names nobody.
 pub const CLAIM_REFUSAL: &str = "a device admitted on a recovery claim may only fetch the identity it claimed";
 
+/// How a vault's `Error` begins when its disk is at the floor it keeps free, or
+/// does not say how much is free: nothing new is taken from anyone. A device
+/// handing it more reads this and stops until its next pass.
+pub const TAKES_NOTHING_NEW: &str = "this host takes nothing new";
+
 /// The refusal of a `Recover` that named nobody, where the host did not say the name either:
 /// a door that can ask the person for it asks, and sends the request again with it.
 pub const RECOVERY_NEEDS_THE_NAME: &str = "the host this line names does not say which name it keeps you under, so \
@@ -742,7 +747,9 @@ pub enum UserResponse {
     Status {
         status: crate::ipc::DeviceStatus,
     },
-    /// A sealed write refused because it would exceed the quota (RFC-0084 V3).
+    /// A sealed write, or messages handed to be carried, refused because they
+    /// would exceed the person's quota (RFC-0084 V3). `held` is everything kept
+    /// for them, files and messages.
     /// Typed rather than an `Error` string so a device can show the person the
     /// two numbers instead of a failure.
     VaultFull {
