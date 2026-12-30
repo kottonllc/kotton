@@ -842,6 +842,7 @@ kinds! {
     InviteDigits => WritesNothing,
     OperatorMint => RunsToItsEnd("mints a new key each time it is said"),
     OperatorMints => WritesNothing,
+    HostSetUp => RunsToItsEnd("mints the key where none waits, creates the host, then keeps the record"),
     OperatorHeld => WritesNothing,
     OperatorForget => RunsToItsEnd("drops the credential from each place it is kept"),
     OperatorEnrol => RunsToItsEnd("keeps the credential, then tells its instance and keeps what it answered"),
@@ -1203,6 +1204,7 @@ async fn answer_request(
         file_reassembly,
         runner: _,
         shipped_apps: _,
+        home_hosts,
         pending_confirms,
         browser_desks: _,
         browser_channels: _,
@@ -1225,7 +1227,7 @@ async fn answer_request(
     // once the lock is given (`custody_window::Asking`), or none.
     let asking = custody_window::Asking::of(session_user.as_ref(), sessions);
     // What a removal of a person lets go of (`handlers::user::remove_person`).
-    let holders = handlers::user::Holders { runtime, users, record_stores, user_dbs, event_log_tasks, sessions, db, gates };
+    let holders = handlers::user::Holders { runtime, users, record_stores, user_dbs, event_log_tasks, sessions, db, gates, home_hosts };
     // Where a case holds a request on a session once the gate has passed it, before its verb.
     #[cfg(test)]
     if let Some(user) = session_user.as_ref() {
@@ -1773,6 +1775,7 @@ async fn answer_request(
             rule,
         } => Ok(super::operator::mint(users, &user_id, service, name.as_deref(), rule)),
         UserRequest::OperatorMints { user_id } => Ok(super::operator::mints(users, &user_id)),
+        UserRequest::HostSetUp { user_id } => Ok(home_hosts.set_up(users, &user_id).await),
         UserRequest::OperatorHeld { user_id, service } => Ok(super::operator::held_of(users, &user_id, service)),
         UserRequest::OperatorForget { user_id, service, name } => {
             Ok(super::operator::forget(runtime, users, &user_id, service, &name).await)
@@ -3704,7 +3707,7 @@ mod kinds_tests {
         assert_eq!(
             named(|kind| matches!(kind, Kind::RunsToItsEnd(_))),
             BTreeSet::from([
-                "WriteFile", "DeleteFile", "ResolveConflict", "PurgeFile", "OperatorMint",
+                "WriteFile", "DeleteFile", "ResolveConflict", "PurgeFile", "OperatorMint", "HostSetUp",
                 "OperatorForget", "OperatorEnrol", "OperatorEnrolLines", "AsOperator",
                 "DriveCreate", "DriveRename", "DriveMove", "PinSet", "WriteSealed", "RemoteAdd", "RemoteRemove",
                 "StorageReload", "SyncMount", "PairNodeEphemeral", "NodeRevoke", "PeerAdd",

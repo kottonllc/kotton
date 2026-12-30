@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 #[cfg(feature = "cli")]
 use crate::commands::{
-    AppCommand, CpCommand, DeviceCommand, DoorCommand, DoctorCommand, IdCommand, IssuerCommand, KeepCommand, LogsCommand,
+    AppCommand, CpCommand, DeviceCommand, DoorCommand, DoctorCommand, HostCommand, IdCommand, IssuerCommand, KeepCommand, LogsCommand,
     DriveCommand, EnrolCommand, MintCommand, PeerCommand, PinCommand, ImportGone, RecordCommand, RelayCommand, SecretCommand, SecretsGone, SessionCommand, StatusCommand, SyncCommand,
     TedCommand, VaultCommand,
 };
@@ -107,6 +107,7 @@ impl ShellExecutor {
             registry.register("device", DeviceCommand);
             registry.register("relay", RelayCommand);
             registry.register("door", DoorCommand);
+            registry.register("host", HostCommand);
             registry.register("mint", MintCommand);
             registry.register("enrol", EnrolCommand);
             registry.register("vault", VaultCommand);

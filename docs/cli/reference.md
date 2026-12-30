@@ -46,6 +46,7 @@ This document contains the help content for the `Kotton` command-line program.
 * [`Kotton sync`↴](#Kotton-sync)
 * [`Kotton drive`↴](#Kotton-drive)
 * [`Kotton pin`↴](#Kotton-pin)
+* [`Kotton host`↴](#Kotton-host)
 * [`Kotton status`↴](#Kotton-status)
 * [`Kotton logs`↴](#Kotton-logs)
 * [`Kotton issuer`↴](#Kotton-issuer)
@@ -119,6 +120,7 @@ A command a readout prints, as `peer show` prints the `peer add` line, is a line
 * `sync` — Sync this device's drives, now — the REPL's `sync`, one parser for both
 * `drive` — Your drives — create, rename, list, show, move, enrol — the REPL's `drive`, one parser for both
 * `pin` — What this device keeps of your drives — default, a drive or folder, list — the REPL's `pin`, one parser for both
+* `host` — A host on this computer, kept while Kotton is open — shares the REPL's `host` verb
 * `status` — When this device last synced, what it keeps of each drive, how many entries waiting to be sent it could not read, and the notices — shares the REPL's `status` verb
 * `logs` — Read your event log — by level, category or age, or follow it live — shares the REPL's `logs` verb
 * `issuer` — Trusted-issuer registry (add, remove, list) — shares the REPL's `issuer` verb
@@ -1009,6 +1011,29 @@ EXAMPLES:
 ###### **Arguments:**
 
 * `<ARGS>` — Arguments: `default whole|on-demand` | `<drive>[:/<folder>] whole|on-demand|default` | `list [--json]`
+
+###### **Options:**
+
+* `--user <USER>` — Identity to act as, before the verb's words (defaults to the active identity / KOTTON_USER)
+
+
+
+## `Kotton host`
+
+A host on this computer, kept while Kotton is open — shares the REPL's `host` verb
+
+**Usage:** `Kotton host [OPTIONS] [ARGS]...`
+
+```text
+host — a host you keep
+
+USAGE:
+  host here                set up a host on this computer, or show its line
+```
+
+###### **Arguments:**
+
+* `<ARGS>` — Arguments to the verb: `here`
 
 ###### **Options:**
 

@@ -307,6 +307,8 @@ mod operated;
 #[cfg(feature = "cli")]
 mod door;
 #[cfg(feature = "cli")]
+mod host;
+#[cfg(feature = "cli")]
 mod relay;
 #[cfg(feature = "cli")]
 mod session;
@@ -380,6 +382,8 @@ pub use peer::PeerCommand;
 pub use operated::{typed_lines, EnrolCommand, MintCommand, TypedLines, VaultCommand};
 #[cfg(feature = "cli")]
 pub use door::DoorCommand;
+#[cfg(feature = "cli")]
+pub use host::HostCommand;
 #[cfg(feature = "cli")]
 pub use relay::RelayCommand;
 #[cfg(feature = "cli")]

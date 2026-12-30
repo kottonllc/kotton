@@ -348,7 +348,15 @@ impl Vault {
 
     /// Start, serve the door until it fails, then close what is held.
     pub async fn run(self: Arc<Self>) -> io::Result<()> {
-        let outcome = Arc::clone(&self).serve().await;
+        self.run_until(None::<tokio::io::Empty>).await
+    }
+
+    /// [`Self::run`], ending too when `input` does, where there is one.
+    pub async fn run_until(self: Arc<Self>, input: Option<impl tokio::io::AsyncRead + Unpin>) -> io::Result<()> {
+        let outcome = tokio::select! {
+            served = Arc::clone(&self).serve() => served,
+            () = ended(input) => Ok(()),
+        };
         self.shutdown().await;
         outcome
     }
@@ -389,5 +397,55 @@ impl Vault {
         // The state is free for another vault, or for `create`, only now.
         self.held.lock().unwrap().take();
         tracing::info!("vault shutdown complete");
+    }
+}
+
+/// Resolves once `input` has reached its end, and never where there is none to read. What it
+/// holds is passed over.
+async fn ended(input: Option<impl tokio::io::AsyncRead + Unpin>) {
+    use tokio::io::AsyncReadExt as _;
+    let Some(mut input) = input else { return std::future::pending().await };
+    let mut passed_over = [0u8; 64];
+    while matches!(input.read(&mut passed_over).await, Ok(1..)) {}
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+    use tokio::io::AsyncWriteExt as _;
+
+    /// A host told to end with its starter's input serves while that is open, whatever comes down
+    /// it, ends when it is closed, and lets its state go: the next host starts on it.
+    #[tokio::test]
+    async fn serving_ends_when_its_starters_input_ends() {
+        let state = instance::tests::a_state_dir();
+        instance::tests::created(state.path()).await;
+        for _ in 0..2 {
+            let (_dir, endpoint) = control::tests::a_door();
+            let secrets = Arc::new(kotton_secret::MemorySecrets::new());
+            let host = Vault::new_with_base_and_secrets(state.path().to_owned(), endpoint.clone(), secrets).await;
+            let (mut starter, input) = tokio::io::duplex(64);
+            let serving = tokio::spawn(Arc::new(host.expect("it starts")).run_until(Some(input)));
+            starter.write_all(b"not a word of this is read").await.unwrap();
+            tokio::time::timeout(Duration::from_secs(30), async {
+                while control::connect_to_door(&endpoint).await.is_err() {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .expect("it serves while its starter's input is open");
+            drop(starter);
+            let ended = tokio::time::timeout(Duration::from_secs(30), serving).await;
+            ended.expect("it went on past its starter").unwrap().expect("that is no failure");
+        }
+    }
+
+    /// A host started with no argument is a unit's, whose input is at its end already.
+    #[tokio::test]
+    async fn with_no_argument_input_is_never_read() {
+        let never = ended(None::<tokio::io::Empty>);
+        assert!(tokio::time::timeout(Duration::from_millis(200), never).await.is_err());
+        ended(Some(tokio::io::empty())).await;
     }
 }

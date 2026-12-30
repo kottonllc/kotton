@@ -53,6 +53,7 @@ async fn run() -> io::Result<()> {
         Commands::Sync { user, args } => kotton_cli::bridge::run_verb(user, "sync", args, json).await,
         Commands::Drive { user, args } => kotton_cli::bridge::run_verb(user, "drive", args, json).await,
         Commands::Pin { user, args } => kotton_cli::bridge::run_verb(user, "pin", args, json).await,
+        Commands::Host { user, args } => kotton_cli::bridge::run_verb(user, "host", args, json).await,
         Commands::Status { user, args } => kotton_cli::bridge::run_verb(user, "status", args, json).await,
         Commands::Logs { user, args } => kotton_cli::bridge::run_verb(user, "logs", args, json).await,
         Commands::Issuer { user, args } => kotton_cli::bridge::run_verb(user, "issuer", args, json).await,

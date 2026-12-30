@@ -127,6 +127,10 @@ impl OperatedService {
     }
 }
 
+/// The status `kvaultd create` exits with where it made nothing because the state already holds a
+/// host of the very operator it was given: one an earlier create made.
+pub const CREATED_ALREADY: i32 = 3;
+
 /// A key this desktop minted and has not yet completed from its instance's
 /// line — what a bare `mint` lists (`TASK-mint-prints-the-hosts-install-command-and-is-verb-first`).
 /// The public half alone, as `OperatorMinted` carries it: the secret stays in

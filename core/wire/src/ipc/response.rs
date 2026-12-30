@@ -599,6 +599,12 @@ pub enum UserResponse {
     OperatorMints {
         mints: Vec<crate::ipc::vault_request::MintWaiting>,
     },
+    /// Answer to [`crate::UserRequest::HostSetUp`]: the line of the host kept here, which confers
+    /// nothing, and whether this ask is what made it.
+    HostKept {
+        line: String,
+        made: bool,
+    },
     /// Answer to [`crate::UserRequest::OperatorHeld`]: the name of each
     /// instance of the kind asked for that this person operates, in the order
     /// kept. Empty when they operate none.
@@ -1532,7 +1538,7 @@ variant_names!(UserResponse {
     GatewayEnded, SealedObject,
     SealedNotFound, SealedDomainMismatch, SealedList, RemoteAdded, RemoteList, Ok, Error,
     SyncComplete, NodePaired, NodeList, NodeRelayResult, OperatorMinted, OperatorMints,
-    OperatorHeld, OperatorForgotten, OperatorEnrolled, OperatorEnrolledLines, RelayRule,
+    HostKept, OperatorHeld, OperatorForgotten, OperatorEnrolled, OperatorEnrolledLines, RelayRule,
     RelayInvite, Introduced, VaultCapacityResult, TenantDrivesResult, DriveHold, DriveHeld, Drives,
     DriveMoved, Pins, Status, VaultFull, VaultKeepsAlready, NotPairedAs, VaultTenants, InviteDigits,
     TenantDropped, NodeRevoked, PairingComplete, PairAdvertising, PairConnecting, PairConnected,

@@ -6,6 +6,8 @@
 //!                               create the vault for its operator's key, offline
 //!                               and before it serves, and print its line
 //! kvaultd                       serve: the peer port and the landlord's door
+//! kvaultd --until-input-ends    serve, and end when standard input does: how
+//!                               Kotton keeps a host on a person's own computer
 //! kvaultd join <user> <code>    hand a pairing code to the running vault's door
 //! kvaultd invite <user> [--ttl secs] [--quota bytes]
 //!                               mint an invite, set the pool's quota if
@@ -82,6 +84,7 @@ use kvaultd::settings::env_file_pairs;
 use kvaultd::Vault;
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
+use tracing_subscriber::fmt::writer::BoxMakeWriter;
 use tracing_subscriber::{fmt, EnvFilter};
 
 fn endpoint() -> io::Result<IpcEndpoint> {
@@ -298,17 +301,25 @@ fn first_missing_above(file: &Path) -> Option<PathBuf> {
 }
 
 fn main() -> io::Result<()> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let command = parse(&args);
+    // Started by Kotton, the host writes its log to standard error; standard output carries its
+    // line and nothing else.
+    let log = match command {
+        Ok(Command::Serve { until_input_ends: true }) => BoxMakeWriter::new(io::stderr),
+        _ => BoxMakeWriter::new(io::stdout),
+    };
     // The caller's log level, taken before the installed settings: the file's
     // RUST_LOG is the journal's.
     fmt()
         .with_env_filter(EnvFilter::from_default_env())
         .with_target(false)
+        .with_writer(log)
         .init();
     tracing_log::LogTracer::init().ok();
 
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    let args: Vec<&str> = args.iter().map(String::as_str).collect();
-    let command = match parse(&args) {
+    let command = match command {
         Ok(command) => command,
         Err(why) => {
             if !why.is_empty() {
@@ -320,7 +331,7 @@ fn main() -> io::Result<()> {
     };
     // The daemon is told by its unit; a verb — `create` among them — reads the
     // settings the unit hands the daemon, so it is told what the daemon is.
-    let serving = command == Command::Serve;
+    let serving = matches!(command, Command::Serve { .. });
     if !serving {
         if let Err(why) = take_installed_env() {
             eprintln!("{why}");
@@ -330,12 +341,12 @@ fn main() -> io::Result<()> {
     let runtime = tokio::runtime::Runtime::new()?;
     let outcome = runtime.block_on(async {
         match command {
-            Command::Serve => {
+            Command::Serve { until_input_ends } => {
                 let vault = std::sync::Arc::new(Vault::new(endpoint()?).await?);
                 // Every start prints the vault's line (RFC-0084 V20): it names
                 // the vault's key and where it is reached, and confers nothing.
                 println!("{}", vault.line().to_text());
-                vault.run().await
+                vault.run_until(until_input_ends.then(tokio::io::stdin)).await
             }
             Command::Create { state_dir, operator } => create(state_dir, operator).await,
             Command::Join { user, code } => join(user, code).await,
@@ -359,7 +370,7 @@ fn main() -> io::Result<()> {
     }
 }
 
-const USAGE: &str = "usage: kvaultd | kvaultd create --state-dir <dir> --operator <key> | \
+const USAGE: &str = "usage: kvaultd [--until-input-ends] | kvaultd create --state-dir <dir> --operator <key> | \
                      kvaultd join <user> <code> | \
                      kvaultd invite <user> [--ttl secs] [--quota bytes] | \
                      kvaultd capacity <user> [--set bytes] | \
@@ -370,7 +381,7 @@ const USAGE: &str = "usage: kvaultd | kvaultd create --state-dir <dir> --operato
 /// What the landlord typed.
 #[derive(Debug, PartialEq, Eq)]
 enum Command<'a> {
-    Serve,
+    Serve { until_input_ends: bool },
     Create { state_dir: &'a str, operator: &'a str },
     Join { user: &'a str, code: &'a str },
     Invite { user: &'a str, ttl: u64, quota: Option<u64> },
@@ -398,7 +409,8 @@ fn parse<'a>(args: &[&'a str]) -> Result<Command<'a>, String> {
             .map_err(|_| format!("{flag} takes a number, got '{v}'"))
     };
     match args {
-        [] => Ok(Command::Serve),
+        [] => Ok(Command::Serve { until_input_ends: false }),
+        ["--until-input-ends"] => Ok(Command::Serve { until_input_ends: true }),
         ["create", rest @ ..] => {
             let (mut state_dir, mut operator) = (None, None);
             let mut flags = rest.iter();
@@ -863,7 +875,19 @@ async fn create(state_dir: &str, operator: &str) -> io::Result<()> {
         _ => None,
     };
     let port = std::env::var("KOTTON_PEER_LISTEN_PORT").ok().and_then(|p| p.trim().parse::<u16>().ok());
-    let line = kvaultd::instance::create(&state_dir, operator, kvaultd::instance::hint(public_ip, port)).await?;
+    let line = match kvaultd::instance::create(&state_dir, operator, kvaultd::instance::hint(public_ip, port)).await {
+        Ok(line) => line,
+        // Refused either way. The status tells a starter that was stopped after an earlier create
+        // that this state is the one it asked for.
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+            if kvaultd::instance::is_operated_by(&state_dir, operator).await? {
+                eprintln!("{e}");
+                std::process::exit(kotton_wire::ipc::CREATED_ALREADY);
+            }
+            return Err(e);
+        }
+        Err(e) => return Err(e),
+    };
     if line.hint().is_empty() {
         eprintln!(
             "this vault announces no address (KOTTON_PUBLIC_ADDR and KOTTON_PEER_LISTEN_PORT), so its line names \
@@ -1189,6 +1213,15 @@ mod tests {
         assert!(parse(&["create", "--state-dir", "/s", "--operator"]).is_err());
         assert!(parse(&["create", "--state-dir", "/s", "--operator", "ab", "--operator", "cd"]).is_err());
         assert!(parse(&["claim"]).is_err(), "there is no claim");
+    }
+
+    /// Serving to the end of its input is asked for by its own argument, and of no verb.
+    #[test]
+    fn until_input_ends_is_a_way_to_serve_and_goes_with_no_verb() {
+        assert_eq!(parse(&[]), Ok(Command::Serve { until_input_ends: false }));
+        assert_eq!(parse(&["--until-input-ends"]), Ok(Command::Serve { until_input_ends: true }));
+        assert!(parse(&["tenants", "--until-input-ends"]).is_err());
+        assert!(parse(&["--until-input-ends", "tenants"]).is_err());
     }
 
     /// The shell's labels a completion's lines are held over

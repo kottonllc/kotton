@@ -39,6 +39,7 @@ mod joined_device;
 mod grant_enforcement;
 mod guest_files;
 mod handler_registry;
+mod home_host;
 mod household_channel;
 mod http_gateway;
 mod import_ics;

@@ -159,6 +159,7 @@ const DOMAINS: &[(&str, &[&str])] = &[
             "InviteDigits",
             "OperatorMint",
             "OperatorMints",
+            "HostSetUp",
             "OperatorHeld",
             "OperatorForget",
             "OperatorEnrol",

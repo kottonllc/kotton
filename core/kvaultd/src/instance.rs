@@ -133,6 +133,21 @@ pub async fn refuse_unless_operated(state_dir: &Path) -> io::Result<()> {
     }
 }
 
+/// Whether `operator` (64 hex) is an operator of the vault at `state_dir`. Reads, makes nothing.
+pub async fn is_operated_by(state_dir: &Path, operator: &str) -> io::Result<bool> {
+    let operator = crate::operator::parse_key(operator)?;
+    let db_path = machine_db(state_dir);
+    if !db_path.exists() {
+        return Ok(false);
+    }
+    let db = kotton_device::db::open_machine_db(&db_path)
+        .await
+        .map_err(|e| io::Error::other(format!("failed to open machine db: {e}")))?;
+    let operators = kotton_peer::daemon::db::operator_keys(&db).await;
+    kotton_record::close_sqlite(&db).await;
+    Ok(operators?.iter().any(|key| key == operator.as_bytes()))
+}
+
 /// The way on where a vault's state holds no store a start can use: the
 /// kvaultd that made the state, where that was an earlier one, still runs it;
 /// or a new vault, with a new key, in an empty state directory.
@@ -729,6 +744,16 @@ pub(crate) mod tests {
         assert!(e.to_string().contains("never makes a new key"), "{e}");
         assert!(the_key(base.path()).is_none(), "a key was minted");
         assert!(operators(base.path()).await.is_empty(), "the refusal recorded an operator");
+    }
+
+    /// A state holds its operator's host alone, and nobody's where there is no state.
+    #[tokio::test]
+    async fn a_state_is_operated_by_the_key_it_was_created_for_and_no_other() {
+        let base = a_state_dir();
+        assert!(!is_operated_by(base.path(), &a_key().1).await.unwrap());
+        let operator = created(base.path()).await;
+        assert!(is_operated_by(base.path(), &operator).await.unwrap());
+        assert!(!is_operated_by(base.path(), &a_key().1).await.unwrap());
     }
 
     /// **`create` over a state that holds what a device's store was made for,

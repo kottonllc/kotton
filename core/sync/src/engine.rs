@@ -1862,9 +1862,21 @@ pub fn is_of_an_own_drive(watch_dirs: &[&std::path::Path], path: &std::path::Pat
     })
 }
 
+/// The directory in a person's own where the host they keep on this computer has its state.
+pub const HOME_HOST_DIR: &str = "host";
+
+/// Return `true` when `path` is in the state of a host kept on this computer, in a person's
+/// directory under one of `watch_dirs` ([`is_a_record_db_file`]). It is another program's, and no
+/// file of any drive's tree.
+pub fn is_of_a_home_host(watch_dirs: &[&std::path::Path], path: &std::path::Path) -> bool {
+    let theirs = watch_dirs.iter().find_map(|dir| path.strip_prefix(dir).ok());
+    theirs.is_some_and(|theirs| theirs.components().nth(1).is_some_and(|part| part.as_os_str() == HOME_HOST_DIR))
+}
+
 /// Return `true` when a change to `paths` under `watch_dirs` (`<base>/users/`, as
 /// [`is_a_record_db_file`] reads it) wakes the background pass: a change to anything but a
-/// person's record database and the drives of the device's own ([`is_of_an_own_drive`]) does.
+/// person's record database, the drives of the device's own ([`is_of_an_own_drive`]) and a host
+/// kept here ([`is_of_a_home_host`]) does.
 ///
 /// **A record write wakes a pass by its schema, not by the file** (kotton #450). The watcher
 /// sees `records.db` change and cannot tell a note's write from an access-log record's, so
@@ -1881,7 +1893,10 @@ pub fn is_of_an_own_drive(watch_dirs: &[&std::path::Path], path: &std::path::Pat
 /// opened. None is a write of a row the person or an app made; the rows they touch were
 /// already logged, or ride the next pass that runs anyway.
 pub fn a_change_wakes_a_pass(watch_dirs: &[&std::path::Path], paths: &[std::path::PathBuf]) -> bool {
-    paths.is_empty() || !paths.iter().all(|p| is_a_record_db_file(watch_dirs, p) || is_of_an_own_drive(watch_dirs, p))
+    let quiet = |p: &std::path::PathBuf| {
+        is_a_record_db_file(watch_dirs, p) || is_of_an_own_drive(watch_dirs, p) || is_of_a_home_host(watch_dirs, p)
+    };
+    paths.is_empty() || !paths.iter().all(quiet)
 }
 
 pub fn spawn_fs_watcher(
@@ -1998,8 +2013,11 @@ pub fn spawn_fs_watcher(
                         // tell a `VfsWatch` subscriber, at `Remote` and the sync sidecar
                         // among them, when each access-log record was written (kotton #450).
                         // Nor for a drive of the device's own: that sidecar syncs on a frame.
+                        // Nor for a host kept here, which writes as other devices send it things.
                         let told = |p: &&std::path::PathBuf| {
-                            !is_a_record_db_file(&watch_dirs, p) && !is_of_an_own_drive(&watch_dirs, p)
+                            !is_a_record_db_file(&watch_dirs, p)
+                                && !is_of_an_own_drive(&watch_dirs, p)
+                                && !is_of_a_home_host(&watch_dirs, p)
                         };
                         for path in event.paths.iter().filter(told) {
                             let _ = vfs_tx.send((
@@ -2785,6 +2803,8 @@ mod fs_watch_readiness_tests {
             assert!(!a_change_wakes_a_pass(&[users], &[at(&format!("alice/{quiet}"))]), "{quiet} woke a pass");
         }
         assert!(a_change_wakes_a_pass(&[users], &[at("alice/drives/0f/a"), at("alice/data/a")]));
+        assert!(!a_change_wakes_a_pass(&[users], &[at("alice/host/system/agent.db-wal")]), "a host kept here woke a pass");
+        assert!(a_change_wakes_a_pass(&[users], &[at("alice/data/host/a"), at("host/data/a")]));
         assert!(a_change_wakes_a_pass(&[users], &[at("alice/data/drives/a")]));
         assert!(a_change_wakes_a_pass(&[users], &[at("drives/data/a")]), "a person called `drives`");
     }

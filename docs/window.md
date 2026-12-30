@@ -446,6 +446,15 @@ Trash included, and is told the number after; no app is told it. It is not what 
 disk, which is padded. A name that comes once the app's window has closed or the person has locked makes
 nothing.
 
+## Closing
+
+**Where this computer keeps a host, closing Kotton's window asks first**, since the host stops
+while Kotton is closed. The daemon tells the compositor so beforehand (`ClosingAsks`), each one
+that attaches and at once when a host is set up, because by the time it hears of a close the
+window is gone. The compositor draws the question: *Keep open* sends the daemon nothing, and
+*Close anyway* is the close it always was. With no host kept nothing is said and nothing asked. A
+compositor that does not know the request answers that it does not, and closes with no question.
+
 ## Before unlock
 
 **Until a person is unlocked, no app runs.** The welcome, making an identity and unlocking are
@@ -714,6 +723,9 @@ grants, where it was. Its first opening is then behind it, whatever was installe
 - A drive is made and renamed on a card an app asks for, through a real daemon and the real runner, with
   a test playing the compositor. The two cards are not drawn yet: `kotton-compositor` has to follow
   `DriveCardRaise`, `DriveCardNow` and `DriveCardWithdraw`. No card is there for a drive a host keeps.
+- A window that attaches where a host is kept is told that closing asks, one where none is kept is
+  told nothing, and one that cannot read the request still closes Kotton, with a test playing the
+  compositor. The question is not drawn yet: `kotton-compositor` has to follow `ClosingAsks`.
 - Not built for a file open outside: choosing which program opens it;
   taking away the card of an ask that ended while it was up, whose answer then moves nothing; and opening a
   file from a mounted drive. An open standing on a grant that ends by time or by count is not ended by that

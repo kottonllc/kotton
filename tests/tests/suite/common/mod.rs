@@ -414,7 +414,8 @@ impl Served {
             let daemon = DeviceDaemon::new_supervised(self.base, self.endpoint, self.secrets, self.relay, supervision)
                 .await
                 .expect("DeviceDaemon::new_supervised");
-            let daemon = Arc::new(daemon.with_runner(self.runner).with_desk(self.desk));
+            let daemon = daemon.with_runner(self.runner).with_desk(self.desk).with_host_program(kvaultd_bin().into());
+            let daemon = Arc::new(daemon);
             // Hand the caller its handle before serving, so it can mint the
             // gateway token and reach the runtime while `run` is blocking.
             ready_tx.send(Arc::clone(&daemon)).ok();
@@ -1460,6 +1461,11 @@ pub fn mock_runner_bin() -> &'static str {
 /// The same, for `kuserd`, which `two_node_transfer` spawns.
 pub fn kuserd_bin() -> &'static str {
     bins::require(bins::Bin::Kuserd).to_str().expect("build.rs emits a UTF-8 path")
+}
+
+/// The same, for `kvaultd`, which a daemon here keeps a host with.
+pub fn kvaultd_bin() -> &'static str {
+    bins::require(bins::Bin::Kvaultd).to_str().expect("build.rs emits a UTF-8 path")
 }
 
 /// The same, for `kquicd`, which [`a_gateway`] runs.
