@@ -364,6 +364,38 @@ async fn a_person_locked_at_the_offer_of_words_is_asked_to_unlock_in_its_place()
     assert_eq!(window.asked().await.1, "RecoveryOffer", "the offer has not been answered");
 }
 
+/// **A person who is being taken off the device is asked for nothing.** Her removal is held for
+/// longer than the front door's look, once she is let go and, in its own run, once everything of
+/// hers is deleted: the door waits on her lock and asks nothing. Released, nobody is welcomed.
+#[tokio::test]
+async fn a_person_who_is_being_taken_off_the_device_is_asked_for_nothing() {
+    use super::custody_window::holds;
+    use super::store_lock_tests::{a_session_for, removal, spawn_send};
+    for point in [holds::REMOVAL_LET_GO, holds::REMOVAL_LISTED_STILL] {
+        let dir = tempfile::tempdir().unwrap();
+        let (daemon, mut window) = Window::on(dir.path()).await;
+        let ana = ana_in(&daemon, &mut window).await;
+        let ctx = daemon.agent_context();
+        let waits = ctx.gates.holds.waits_on(&ana);
+        let hold = ctx.gates.holds.hold(point, &ana);
+        let removing = spawn_send(&ctx, &a_session_for(&ctx, &ana), removal(&ana));
+        hold.reached().await;
+        assert!(front_door::who_is_here(&ctx).unwrap().is_some(), "{point}: the premise, the list names her still");
+
+        // One reading of the pipe across the hold, so no frame is read in part.
+        let mut asked = std::pin::pin!(window.asked());
+        let early = tokio::time::timeout(super::streamed::LIVENESS_TICK * 3, &mut asked).await;
+        assert!(early.is_err(), "{point}: something was asked: {}", early.unwrap().1);
+        assert_eq!(ctx.gates.holds.waits_on(&ana), waits + 1, "{point}: the front door waits on her lock");
+
+        hold.release();
+        let removed = removing.await.unwrap();
+        assert!(matches!(removed, kotton_wire::ipc::UserResponse::UserLoggedOut), "{point}: {removed:?}");
+        assert_eq!(asked.await.1, serde_json::json!({ "Welcome": { "refused": null } }), "{point}");
+        assert!(!ctx.gates.has_lock_for(&ana), "{point}: an entry is left for a name the device does not hold");
+    }
+}
+
 /// **A window that could not raise a question is asked it again while it stays attached.** The
 /// log says the compositor could not, and not that it went.
 #[tokio::test]
