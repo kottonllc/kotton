@@ -6,8 +6,9 @@
 //! the sealed messages held for their devices (`crate::doors`) and the sealed
 //! messages carried for them (`crate::carry`): one number, which the landlord
 //! reads, the person's device is told, and [`Room::takes`] holds every write,
-//! delivery and carry to. The small rows beside those, such as who is paired
-//! and the keys of the doors, are bounded by count and are not in it.
+//! delivery and carry to, beside the declared size of every transfer in progress
+//! for the person, from its first chunk. The small rows beside those, such as
+//! who is paired and the keys of the doors, are bounded by count and are not in it.
 //!
 //! What a vault can see about what it holds is a byte count and when it
 //! changes. That is the whole of what it may charge for, so it is the whole of
@@ -52,6 +53,7 @@
 //! same listing, and the meter is the same meter.
 
 use crate::residency::Pools;
+use kotton_device::users::files::{open_bytes, InFlight, SealedReassembly};
 use kotton_device::users::residency::Residency as _;
 use kotton_store::StorageKey;
 use kotton_sys::store::{ObjectStorageError, SyncableStore};
@@ -93,13 +95,18 @@ impl From<NotTaken> for UserResponse {
 /// 1 GiB.
 pub const FREE_FLOOR: u64 = 1 << 30;
 
+// A transfer is asked of the floor at its first chunk, so what is in progress
+// may land below it: less than the floor, or the disk could fill.
+const _: () = assert!(InFlight::DEFAULT < FREE_FLOOR);
+
 /// What is asked before anything new is kept for a person: the one meter,
-/// with the shelves and the rows it counts.
+/// with the shelves, the rows and the transfers in progress it counts.
 #[derive(Clone)]
 pub struct Room {
     pub db: Arc<SqlitePool>,
     pub pools: Pools,
     pub meter: Arc<Meter>,
+    pub reassembly: SealedReassembly,
 }
 
 impl Room {
@@ -120,7 +127,9 @@ impl Room {
     }
 
     /// May `incoming` more bytes be kept for a person, once `leaving` bytes of
-    /// their messages have gone? Asked of the floor first, then of their number.
+    /// their messages have gone? Asked of the floor first, then of their number,
+    /// beside what the transfers in progress for them will bring. The caller
+    /// holds [`Meter::keeping`] until what it asked for is kept or in progress.
     pub async fn takes(&self, user_id: &str, leaving: u64, incoming: u64) -> Result<(), NotTaken> {
         self.meter.above_the_floor(incoming).map_err(NotTaken::Said)?;
         if self.meter.quota(user_id).is_none() {
@@ -130,6 +139,7 @@ impl Room {
             .messages(user_id)
             .await
             .map_err(|e| NotTaken::Said(format!("could not count what is held: {e}")))?;
+        let incoming = incoming.saturating_add(open_bytes(&self.reassembly, user_id).await);
         let shelves = self.pools.get(user_id).map(|pool| crate::peer::pool_shelves(&pool)).unwrap_or_default();
         let shelves: Vec<&dyn SyncableStore> = shelves.iter().map(|s| s.as_ref()).collect();
         self.meter
@@ -220,7 +230,7 @@ impl Meter {
             .ok()
             .and_then(|s| s.trim().parse::<u64>().ok())
             .filter(|q| *q > 0);
-        let floor = floor_from(std::env::var("KVAULTD_FREE_FLOOR_BYTES").ok().as_deref());
+        let floor = bytes_set("KVAULTD_FREE_FLOOR_BYTES", FREE_FLOOR);
         Self { floor: AtomicU64::new(floor), state: state.to_path_buf(), ..Self::new(quota) }
     }
 
@@ -402,9 +412,10 @@ impl Meter {
         Landing { user_id: user_id.to_string(), was, measures, _one_at_a_time: one_at_a_time }
     }
 
-    /// Hold a person's messages still while one is checked against their room
-    /// and kept, so of two that arrive at once the second is counted after the
-    /// first. A pickup does not wait: it only gives room back.
+    /// Hold a person's room still while something is checked against it and kept,
+    /// a message or an object, so of two that arrive at once the second is
+    /// counted after the first. Taken before a landing's lock, never after. A
+    /// pickup does not wait: it only gives room back.
     pub async fn keeping(&self, user_id: &str) -> tokio::sync::OwnedMutexGuard<()> {
         // No drive has the empty name, so this is no landing's lock.
         self.one_at_a_time(user_id, "").await
@@ -497,14 +508,18 @@ impl Meter {
     }
 }
 
-/// `KVAULTD_FREE_FLOOR_BYTES` as it was set: a number of bytes, [`FREE_FLOOR`]
-/// where it is not set or is not one.
-fn floor_from(set: Option<&str>) -> u64 {
+/// The setting `name` as the keeper's environment has it: a number of bytes,
+/// `unset` where it is not set or is not one.
+pub fn bytes_set(name: &str, unset: u64) -> u64 {
+    bytes_from(name, std::env::var(name).ok().as_deref(), unset)
+}
+
+fn bytes_from(name: &str, set: Option<&str>, unset: u64) -> u64 {
     match set.map(str::trim) {
-        None | Some("") => FREE_FLOOR,
+        None | Some("") => unset,
         Some(set) => set.parse().unwrap_or_else(|_| {
-            tracing::warn!("KVAULTD_FREE_FLOOR_BYTES is not a number of bytes; the floor is {FREE_FLOOR}");
-            FREE_FLOOR
+            tracing::warn!("{name} is not a number of bytes; it is taken as {unset}");
+            unset
         }),
     }
 }
@@ -806,7 +821,7 @@ pub(crate) mod tests {
     /// A person's room over `db`, their pool on no shelf, held to `quota` and
     /// to no floor.
     pub(crate) fn a_room(db: &Arc<SqlitePool>, quota: Option<u64>) -> Room {
-        Room { db: Arc::clone(db), pools: Pools::new(), meter: Arc::new(Meter::new(quota)) }
+        Room { db: Arc::clone(db), pools: Pools::new(), meter: Arc::new(Meter::new(quota)), reassembly: Default::default() }
     }
 
     /// **The number covers the files, what is held and what is carried**, in
@@ -854,7 +869,7 @@ pub(crate) mod tests {
     #[test]
     fn the_floor_is_one_gib_where_the_setting_is_absent_or_no_number() {
         for (set, floor) in [(None, FREE_FLOOR), (Some(""), FREE_FLOOR), (Some("1 GiB"), FREE_FLOOR), (Some(" 4096 "), 4096), (Some("0"), 0)] {
-            assert_eq!(floor_from(set), floor, "{set:?}");
+            assert_eq!(bytes_from("KVAULTD_FREE_FLOOR_BYTES", set, FREE_FLOOR), floor, "{set:?}");
         }
     }
 }

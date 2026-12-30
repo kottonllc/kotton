@@ -628,6 +628,7 @@ mod tests {
             db,
             meter: Arc::new(Meter::new(None)),
             reassembly: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+            in_flight: kotton_device::users::files::InFlight::new(0),
             tenancy: tokio::sync::RwLock::new(()),
             drops: tokio::sync::Mutex::new(()),
             trees: Default::default(),
@@ -788,7 +789,7 @@ mod tests {
                     offset as u64,
                     body.len() as u64,
                     hash,
-                    Some((&ctx.reassembly, DEVICE)),
+                    Some((&ctx.reassembly, DEVICE, None)),
                 )
                 .await
                 .unwrap()
@@ -966,7 +967,7 @@ mod tests {
             0,
             body.len() as u64,
             blake3::hash(&body).to_hex().to_string(),
-            Some((&ctx.reassembly, B)),
+            Some((&ctx.reassembly, B, None)),
         )
         .await
         .unwrap();

@@ -33,6 +33,7 @@ pub mod shelf;
 mod starter;
 pub mod tenancy;
 
+use kotton_device::users::files::InFlight;
 use kotton_device::users::DeviceUsers as _;
 use kotton_device::{DeviceRuntime, RuntimeConfig};
 use kotton_net::transport::quic::OnLink;
@@ -229,6 +230,7 @@ impl Vault {
             db,
             meter,
             reassembly: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+            in_flight: InFlight::new(meter::bytes_set("KVAULTD_INFLIGHT_BYTES", InFlight::DEFAULT)),
             tenancy: tokio::sync::RwLock::new(()),
             drops: tokio::sync::Mutex::new(()),
             trees: Default::default(),

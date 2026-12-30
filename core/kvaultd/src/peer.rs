@@ -65,7 +65,7 @@ use crate::meter::{Meter, Room};
 use crate::residency::Pools;
 use kotton_device::users::admission::{paired_as_another, peer_standing, user_for_aid, PeerStanding, NOT_PAIRED_WITH};
 use kotton_peer::door::Peer;
-use kotton_device::users::files::SealedReassembly;
+use kotton_device::users::files::{sealed_transfer, InFlight, SealedReassembly};
 use kotton_device::users::residency::Residency as _;
 use kotton_device::users::DeviceUsers as _;
 use kotton_device::DeviceRuntime;
@@ -84,6 +84,9 @@ pub struct PeerContext {
     /// Chunks of a large sealed object arrive as separate requests and
     /// accumulate here until complete.
     pub reassembly: SealedReassembly,
+    /// The bytes those transfers may hold: `KVAULTD_INFLIGHT_BYTES`, and each
+    /// device's share of it.
+    pub in_flight: Arc<InFlight>,
     /// Held for reading by every request that touches a pool, and for writing
     /// by the landlord's drop of a tenant while it takes their standing away
     /// (`tenancy::drop_tenant`, step 1), so no write lands in a pool after its
@@ -103,7 +106,12 @@ pub struct PeerContext {
 impl PeerContext {
     /// What is asked before anything new is kept for a person here.
     pub fn room(&self) -> Room {
-        Room { db: Arc::clone(&self.db), pools: self.pools.clone(), meter: Arc::clone(&self.meter) }
+        Room {
+            db: Arc::clone(&self.db),
+            pools: self.pools.clone(),
+            meter: Arc::clone(&self.meter),
+            reassembly: Arc::clone(&self.reassembly),
+        }
     }
 }
 
@@ -291,11 +299,21 @@ pub async fn handle(control: &ControlContext, from: &Peer, request: VaultPeerReq
                 Ok(held) => held,
                 Err(refusal) => return *refusal,
             };
+            // Nothing else is checked against the person's room from a first
+            // chunk's check until its transfer is open, nor from a last chunk's
+            // landing until it is counted, so each check finds every object
+            // either in progress or held.
+            let completes = offset.checked_add(blob.len() as u64) == Some(total_size);
+            let _keeping = if offset == 0 || completes { Some(ctx.meter.keeping(&user_id).await) } else { None };
             // The meter's one decision, made before any byte is buffered: does
             // the whole object fit, in the person's room and above the disk's
             // floor? Checked on the first chunk, so a large
-            // object is refused once rather than after occupying a buffer.
+            // object is refused once rather than after occupying a buffer. A
+            // first chunk starts its object over, so what the same device had
+            // sent of it is let go first.
             if offset == 0 {
+                let again = sealed_transfer(&user_id, &mount, &path, &content_hash, peer_did);
+                ctx.reassembly.lock().await.remove(&again);
                 if let Err(why) = ctx.room().takes(&user_id, 0, total_size).await {
                     return why.into();
                 }
@@ -307,7 +325,7 @@ pub async fn handle(control: &ControlContext, from: &Peer, request: VaultPeerReq
             // holds the object. Any other answer to this one, a refusal's or
             // the shelf's own error, reads alike here, so the shelf is asked
             // again (`Meter::answered_an_error`).
-            let landing = if offset.checked_add(blob.len() as u64) == Some(total_size) {
+            let landing = if completes {
                 match (ctx.pools.get(&user_id).and_then(|store| store.get_remote(&mount)), StorageKey::parse(&path)) {
                     (Some(shelf), Ok(key)) => {
                         let landing = ctx.meter.landing(&user_id, &mount, shelf.as_ref(), &key).await;
@@ -329,7 +347,7 @@ pub async fn handle(control: &ControlContext, from: &Peer, request: VaultPeerReq
                 offset,
                 total_size,
                 content_hash,
-                Some((&ctx.reassembly, peer_did)),
+                Some((&ctx.reassembly, peer_did, Some(&ctx.in_flight))),
             )
             .await;
             if let Some((landing, shelf, key)) = landing {
@@ -1370,6 +1388,85 @@ mod tests {
         }
         assert_eq!(vault.doors_held("alice").await as usize, DOORS_PER_PERSON, "the window held before it stands");
         assert_eq!(ctx.runtime.reachability().dm_doors().read().unwrap().len(), DOORS_PER_PERSON);
+    }
+
+    /// **What is begun together does not pass the room, whatever it is.** Into a
+    /// room that fits one object and no more, two devices begin a transfer each
+    /// and a message arrives, all at once: one is taken. While a transfer is in
+    /// progress a message that fits only without it is refused; begun again the
+    /// transfer is counted once, and once it has landed, no more than once.
+    #[tokio::test]
+    async fn a_transfer_counts_toward_the_room_from_its_first_chunk() {
+        use kotton_wire::ipc::{ContactResponse, HeldDoor, SealedDm};
+        let base = crate::instance::tests::a_state_dir();
+        let (vault, first, second) = a_vault_with_two_of_alices_devices(base.path()).await;
+        let ctx = &vault.control.peer;
+        let epoch = kotton_crypto::epoch_at(kotton_peer::rendezvous::unix_now());
+        let doors = vec![HeldDoor { epoch, seed: B64.encode([5; 32]), admit: B64.encode([6; 32]) }];
+        assert!(matches!(handle(&vault.control, &first, VaultPeerRequest::HoldDoors { user_id: "alice".into(), doors }).await, UserResponse::DoorsHeld { held: 1, .. }));
+        // As long as an object of whole chunks.
+        let sealed = |id: &str, pad: usize| SealedDm { ephemeral_pub: id.into(), nonce: "n".into(), body: "b".repeat(pad) };
+        let bytes = |pad| serde_json::to_string(&sealed("m0", pad)).unwrap().len();
+        let pad = (1..=4).find(|pad| bytes(*pad) % 4 == 0).unwrap();
+        let (message, len) = (|id: &str| sealed(id, pad), bytes(pad));
+        let body = vec![1u8; len];
+        let begin = |from: &Peer, path: &'static str| {
+            let (vault, from, body) = (&vault, from.clone(), &body);
+            async move { handle(&vault.control, &from, chunk(path, body, 0)).await }
+        };
+        let room = ctx.room();
+        let deliver = |id: &'static str| crate::doors::keep_at(&room, "alice", "did:key:door", message(id), 1);
+
+        ctx.meter.set_default_quota(Some(2 * len as u64 - 1));
+        let (a, b, m) = tokio::join!(begin(&first, "_pack/i-1"), begin(&second, "_pack/i-2"), deliver("m1"));
+        let taken = [matches!(a, UserResponse::Ok), matches!(b, UserResponse::Ok), matches!(m, ContactResponse::Delivered { .. })];
+        assert_eq!(taken.iter().filter(|t| **t).count(), 1, "{a:?} {b:?} {m:?}");
+
+        ctx.reassembly.lock().await.clear();
+        let already = room.messages("alice").await.unwrap();
+        ctx.meter.set_default_quota(Some(already + 2 * len as u64 - 1));
+        for _ in 0..2 {
+            assert!(matches!(begin(&first, "_pack/i-5").await, UserResponse::Ok), "begun, and begun again");
+        }
+        assert!(matches!(deliver("m3").await, ContactResponse::Refused { .. }), "a message beside a transfer in progress");
+        // What is being checked against the room is kept before a transfer is
+        // begun or lands.
+        for (path, offset) in [("_pack/i-6", 0), ("_pack/i-5", len - 4)] {
+            let _keeping = ctx.meter.keeping("alice").await;
+            let sent = handle(&vault.control, &first, chunk(path, &body, offset));
+            assert!(tokio::time::timeout(std::time::Duration::from_millis(100), sent).await.is_err(), "{path} at {offset} did not wait");
+        }
+        for offset in (4..len).step_by(4) {
+            assert!(matches!(handle(&vault.control, &first, chunk("_pack/i-5", &body, offset)).await, UserResponse::Ok), "the chunk at {offset}");
+        }
+        ctx.meter.set_default_quota(Some(already + 2 * len as u64));
+        assert!(matches!(deliver("m4").await, ContactResponse::Delivered { stored: true, .. }), "the object is counted once");
+        assert!(matches!(deliver("m5").await, ContactResponse::Refused { .. }), "the room is full");
+    }
+
+    /// **A host holds each device to its share of the bytes in progress**: with
+    /// one object of the largest size begun, a device is refused another, in a
+    /// sentence that is not its room's, and the person's other device is not.
+    #[tokio::test]
+    async fn a_host_holds_each_device_to_its_share_of_what_is_in_progress() {
+        let base = crate::instance::tests::a_state_dir();
+        let (vault, first, second) = a_vault_with_two_of_alices_devices(base.path()).await;
+        vault.control.peer.meter.set_floor(0);
+        let begin = |from: &Peer, path: &str, declared: u64| {
+            let mut request = chunk(path, &[1; 8], 0);
+            if let VaultPeerRequest::WriteSealed { total_size, .. } = &mut request {
+                *total_size = declared;
+            }
+            let (vault, from) = (&vault, from.clone());
+            async move { handle(&vault.control, &from, request).await }
+        };
+        assert!(matches!(begin(&first, "_pack/i-1", 256 * 1024 * 1024).await, UserResponse::Ok));
+        match begin(&first, "_pack/i-2", 8).await {
+            UserResponse::Error { message } => assert!(message.starts_with("this device has as many bytes in progress"), "{message}"),
+            other => panic!("a transfer past the device's share: {other:?}"),
+        }
+        assert!(matches!(begin(&second, "_pack/i-2", 8).await, UserResponse::Ok), "the other device");
+        assert!(matches!(send_at_once(&vault, &first, "_pack/i-3", b"whole").await, UserResponse::Ok), "an object whole in one chunk");
     }
 
     /// **Below the floor nothing new is taken, from anyone, and what is held is
