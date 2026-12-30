@@ -462,6 +462,14 @@ impl TestEnv {
         drives::reconcile(&machine, user, key.as_bytes(), &[listed]).await.expect("it keeps this one");
     }
 
+    /// Have the daemon look on the network `here` ([`DeviceDaemon::look_at_the_home_network`]), on
+    /// its own runtime: the host it starts there is seen to its end by a task of the daemon's.
+    pub async fn is_on_the_network(&self, here: kotton_peer::home_network::HomeNetworkHere) {
+        let daemon = Arc::clone(&self.daemon);
+        let rt = self.daemon_rt.as_ref().expect("the daemon's runtime");
+        rt.spawn(async move { daemon.look_at_the_home_network(here).await }).await.unwrap().expect("it looks");
+    }
+
     /// Quit the daemon, and start another on its directory and on the store beneath its custody, in the
     /// same process. Nobody is unlocked on it, and [`Self::client`] is a new one with no session. The
     /// tokens minted for the first are not the second's.

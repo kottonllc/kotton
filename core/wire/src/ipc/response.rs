@@ -605,6 +605,12 @@ pub enum UserResponse {
         line: String,
         made: bool,
     },
+    /// Answer to [`crate::UserRequest::HostHome`]: the host's line, which names the address it is
+    /// at while it is up, and what the network this computer is on is to it.
+    HostHome {
+        line: String,
+        network: crate::ipc::HostNetwork,
+    },
     /// Answer to [`crate::UserRequest::OperatorHeld`]: the name of each
     /// instance of the kind asked for that this person operates, in the order
     /// kept. Empty when they operate none.
@@ -1538,7 +1544,7 @@ variant_names!(UserResponse {
     GatewayEnded, SealedObject,
     SealedNotFound, SealedDomainMismatch, SealedList, RemoteAdded, RemoteList, Ok, Error,
     SyncComplete, NodePaired, NodeList, NodeRelayResult, OperatorMinted, OperatorMints,
-    HostKept, OperatorHeld, OperatorForgotten, OperatorEnrolled, OperatorEnrolledLines, RelayRule,
+    HostKept, HostHome, OperatorHeld, OperatorForgotten, OperatorEnrolled, OperatorEnrolledLines, RelayRule,
     RelayInvite, Introduced, VaultCapacityResult, TenantDrivesResult, DriveHold, DriveHeld, Drives,
     DriveMoved, Pins, Status, VaultFull, VaultKeepsAlready, NotPairedAs, VaultTenants, InviteDigits,
     TenantDropped, NodeRevoked, PairingComplete, PairAdvertising, PairConnecting, PairConnected,

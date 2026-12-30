@@ -1029,11 +1029,13 @@ host — a host you keep
 
 USAGE:
   host here                set up a host on this computer, or show its line
+  host home                say whether the network you are on is your home network:
+                           your host is up there and nowhere else
 ```
 
 ###### **Arguments:**
 
-* `<ARGS>` — Arguments to the verb: `here`
+* `<ARGS>` — Arguments to the verb: `here` | `home`
 
 ###### **Options:**
 

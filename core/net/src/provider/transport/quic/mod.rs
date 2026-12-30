@@ -21,5 +21,7 @@ mod beneath_tests;
 pub mod connection;
 pub mod introduced;
 pub mod knocked;
+mod on_link;
 
 pub use connection::{Doors, QuicChannel, QuicDoorListener, QuicStream};
+pub use on_link::{NotOnLink, OnLink};

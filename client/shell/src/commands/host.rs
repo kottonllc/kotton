@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! `host here`: a host on this computer, which the daemon makes once and keeps for as long as
-//! Kotton is open. The other words of `host` are not built.
+//! Kotton is open, and is up on the person's home network alone. `host home` says which that is.
+//! The other words of `host` are not built.
 
 use anyhow::Result;
 use async_trait::async_trait;
+use kotton_wire::ipc::HostNetwork;
 
 use super::{Command, CommandOutput, Verb};
 use crate::out::Out;
@@ -15,12 +17,16 @@ const HELP: &str = "\
 host — a host you keep
 
 USAGE:
-  host here                set up a host on this computer, or show its line";
+  host here                set up a host on this computer, or show its line
+  host home                say whether the network you are on is your home network:
+                           your host is up there and nowhere else";
+
+const IS_IT_HOME: &str = "Is this your home network? [y/N]";
 
 #[async_trait]
 impl Command for HostCommand {
     fn verbs(&self) -> &'static [Verb] {
-        const VERBS: &[Verb] = &[Verb::current("here")];
+        const VERBS: &[Verb] = &[Verb::current("here"), Verb::current("home")];
         VERBS
     }
 
@@ -29,33 +35,93 @@ impl Command for HostCommand {
     }
 
     async fn execute(&self, args: &[String], state: &mut ShellState) -> Result<CommandOutput> {
-        if args.len() != 1 || args[0] != "here" {
-            return Ok(CommandOutput::usage("host takes one word", Some("host here".into())));
-        }
-        let user_id = state.user_id.clone();
-        Ok(match state.client.lock().await.host_set_up(&user_id).await {
-            Ok((line, made)) => CommandOutput::shapes(said(line, made)),
+        let sets_up = match args {
+            [word] if word == "here" => true,
+            [word] if word == "home" => false,
+            _ => return Ok(CommandOutput::usage("host takes one word", Some("host here".into()))),
+        };
+        Ok(match said_of_the_host(sets_up, state).await? {
+            Ok(said) => CommandOutput::shapes(said),
             Err(e) => CommandOutput::fail(e.to_string(), None),
         })
     }
 }
 
-/// The host's line, and where this made the host, how long it runs.
-fn said(line: String, made: bool) -> Vec<Out> {
-    let mut out = vec![Out::Data(line)];
-    if made {
-        out.push(Out::Note("This computer keeps your host while Kotton is open.".into()));
+/// Set the host up where `sets_up`, ask of the network where there is something to ask, and say
+/// how the host stands, its line last but for what follows from the network.
+async fn said_of_the_host(sets_up: bool, state: &mut ShellState) -> Result<std::io::Result<Vec<Out>>> {
+    let (client, user_id) = (state.client.clone(), state.user_id.clone());
+    let mut said = Vec::new();
+    if sets_up {
+        match client.lock().await.host_set_up(&user_id).await {
+            Ok((_, true)) => said.push(Out::Note("This computer keeps your host while Kotton is open.".into())),
+            Ok((_, false)) => {}
+            Err(e) => return Ok(Err(e)),
+        }
     }
-    out
+    let asked = client.lock().await.host_home(&user_id, None).await;
+    let (mut line, mut network) = match asked {
+        Ok(stands) => stands,
+        Err(e) => return Ok(Err(e)),
+    };
+    if asks(sets_up, network) {
+        if let Some(answer) = state.ask(&mut said, IS_IT_HOME)? {
+            let is_home = matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes");
+            (line, network) = match client.lock().await.host_home(&user_id, Some(is_home)).await {
+                Ok(stands) => stands,
+                Err(e) => return Ok(Err(e)),
+            };
+        }
+    }
+    said.push(Out::Data(line));
+    said.extend(follows(network).map(|note| Out::Note(note.into())));
+    Ok(Ok(said))
+}
+
+/// Whether to ask of the network: at `host here` where no home network was said yet, and at `host
+/// home` wherever there is a network to ask of.
+fn asks(sets_up: bool, network: HostNetwork) -> bool {
+    match network {
+        HostNetwork::NotSaid => true,
+        HostNetwork::Home | HostNetwork::Elsewhere => !sets_up,
+        HostNetwork::CannotTell | HostNetwork::SameMachine => false,
+    }
+}
+
+/// What the network comes to for the host.
+fn follows(network: HostNetwork) -> Option<&'static str> {
+    match network {
+        HostNetwork::Home => Some("Your host is up on this network, and stops when this computer leaves it."),
+        HostNetwork::Elsewhere => Some("This is not your home network, so your host is stopped until this computer is back there."),
+        HostNetwork::NotSaid => Some("Your host is stopped until you say which network is home. On that network, say `host home`."),
+        HostNetwork::CannotTell => Some("This computer cannot tell which network it is on, so your host is stopped."),
+        HostNetwork::SameMachine => None,
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    /// **Where the network cannot be told nothing is asked**, by either word; `host here` asks where
+    /// no home was said, and `host home` asks again where one was.
     #[test]
-    fn the_line_is_the_answer_and_a_host_that_was_there_is_no_news() {
-        assert!(matches!(said("a line".into(), false).as_slice(), [Out::Data(line)] if line == "a line"));
-        assert!(matches!(said("a line".into(), true).as_slice(), [Out::Data(_), Out::Note(_)]));
+    fn where_the_router_cannot_be_read_nothing_is_asked() {
+        use HostNetwork::*;
+        let asked = |sets_up| [Home, Elsewhere, NotSaid, CannotTell, SameMachine].map(|network| asks(sets_up, network));
+        assert_eq!(asked(true), [false, false, true, false, false]);
+        assert_eq!(asked(false), [true, true, true, false, false]);
+    }
+
+    /// A host that is up on the home network is said to be up, and every other but one kept to this
+    /// computer is said to be stopped.
+    #[test]
+    fn a_host_that_is_stopped_is_said_to_be() {
+        use HostNetwork::*;
+        assert!(follows(Home).is_some_and(|note| note.contains("is up")));
+        for network in [Elsewhere, NotSaid, CannotTell] {
+            assert!(follows(network).is_some_and(|note| note.contains("is stopped")), "{network:?}");
+        }
+        assert_eq!(follows(SameMachine), None);
     }
 }

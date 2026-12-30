@@ -229,6 +229,17 @@ impl KottonClient {
         }
     }
 
+    /// Say whether the network this computer is on is home to the host here, or with `None` ask how
+    /// that stands: the host's line, and what the network is to it.
+    pub async fn host_home(&mut self, user_id: &str, home: Option<bool>) -> io::Result<(String, kotton_wire::ipc::HostNetwork)> {
+        let request = UserRequest::HostHome { user_id: user_id.to_string(), home };
+        match self.client.send(&request).await? {
+            UserResponse::HostHome { line, network } => Ok((line, network)),
+            UserResponse::Error { message } => Err(io::Error::other(message)),
+            got => Err(crate::protocol::unexpected(got)),
+        }
+    }
+
     /// The names of the instances of `service` this person operates, in the
     /// order kept: what an operating verb typed with no name reads, once, to
     /// say itself to the one there is.

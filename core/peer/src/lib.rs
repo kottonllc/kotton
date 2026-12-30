@@ -36,6 +36,8 @@ pub mod pairing;
 pub mod contact_delivery;
 pub mod contact_door;
 pub mod door;
+/// Which network this computer is on, for the keeper of a host alone.
+pub mod home_network;
 pub mod introduction;
 /// The local-network door: closed by default, opened on purpose for ten minutes or
 /// kept open on one network, and shut by itself. Not [`door`], which is a vocabulary.

@@ -2,7 +2,7 @@
 # Regenerate with `cargo xtask wire-surface`; `cargo xtask wire-check` gates it.
 # Variants sorted by name; fields in declaration order, which is the order
 # serde writes them. See xtask/src/wire_check.rs for why this file exists.
-# variants: 178
+# variants: 179
 ActiveSession
     user_id: String
 AppBundlePath
@@ -165,6 +165,9 @@ HandlerNotFound
     nsid: String
 HandlerRegistered
 HandlerUnregistered
+HostHome
+    line: String
+    network: crate::ipc::HostNetwork
 HostKept
     line: String
     made: bool

@@ -227,6 +227,30 @@ fn an_instance_with_no_operator_refuses_to_start_and_names_create() {
     std::net::UdpSocket::bind(("127.0.0.1", host.port)).expect("the peer port is free");
 }
 
+/// **A host told a listen address that is none binds nothing**: its start ends in one sentence.
+/// Told one, its port is at that address and at no other.
+#[test]
+fn with_the_variable_set_and_empty_nothing_is_bound() {
+    let host = Host::new("nowhere");
+    assert!(host.create(OPERATOR).status.success());
+    let out = a_start_that_ends(host.kvaultd().env("KVAULTD_LISTEN_ADDR", ""));
+    refused_in_one_sentence(&out, "KVAULTD_LISTEN_ADDR is ''");
+    drop(std::net::UdpSocket::bind(("0.0.0.0", host.port)).expect("the peer port is free everywhere"));
+
+    let log = host.dir.join("vault.log");
+    let out = std::fs::File::create(&log).unwrap();
+    let mut start = host.kvaultd();
+    start.env("KVAULTD_LISTEN_ADDR", "127.0.0.1/8").env("RUST_LOG", "info");
+    let mut child = start.stdout(out.try_clone().unwrap()).stderr(out).spawn().unwrap();
+    serving(&mut child, &log);
+    let there = std::net::UdpSocket::bind(("127.0.0.1", host.port));
+    let elsewhere = cfg!(target_os = "linux").then(|| std::net::UdpSocket::bind(("127.0.0.2", host.port)));
+    let _ = child.kill();
+    let _ = child.wait();
+    assert_eq!(there.unwrap_err().kind(), std::io::ErrorKind::AddrInUse);
+    assert!(elsewhere.is_none_or(|bound| bound.is_ok()), "it listens at another address too");
+}
+
 /// **`create` is refused while a vault serves on the state, and changes
 /// nothing** — the lock the serving vault holds for its whole life.
 #[test]

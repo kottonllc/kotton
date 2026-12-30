@@ -5,8 +5,10 @@
 use std::time::Duration;
 
 use kotton_ipc::{IpcClient, OsConnection, PeerUsers};
+use kotton_peer::home_network::HomeNetworkHere;
+use kotton_peer::local_door::RouterKey;
 use kotton_sys::ipc::IpcEndpoint;
-use kotton_wire::ipc::{SidecarInfo, UserResponse, VaultRequest};
+use kotton_wire::ipc::{HostNetwork, SidecarInfo, UserResponse, VaultRequest};
 use kotton_wire::line::InstanceLine;
 use kotton_wire::CompositorEvent;
 use serde_json::json;
@@ -145,6 +147,43 @@ async fn the_host_is_gone_once_the_daemon_stops() {
     assert_eq!(key_at(&door).await, None);
 }
 
+/// **On another network the host's process is gone and its port is free, and back on the home
+/// network it answers again under the same key**, at that network's address and no other. The
+/// network is handed in, and its address is one that every machine has.
+#[tokio::test]
+#[serial]
+async fn on_another_network_the_host_is_gone_and_back_home_it_answers_again() {
+    let network = |last| HomeNetworkHere {
+        router: Some(RouterKey::of_gateway_mac([2, 0, 0, 0, 0, last])),
+        on: Some("127.0.0.1/8".parse().unwrap()),
+    };
+    let (home, elsewhere) = (network(1), network(2));
+    let mut env = alice().await;
+    env.is_on_the_network(home).await;
+    let (made, door) = set_up(&mut env).await;
+    assert_eq!(key_at(&door).await, None, "no network was said to be home");
+    assert_eq!(env.client.host_home(USER, None).await.unwrap(), (made.clone(), HostNetwork::NotSaid));
+
+    let (line, said) = env.client.host_home(USER, Some(true)).await.expect("this is home");
+    assert_eq!(said, HostNetwork::Home);
+    answers(&door, &line).await;
+    let named = |line: &str| InstanceLine::parse(line).expect("a line");
+    assert_eq!(named(&line).key, named(&made).key);
+    let at: std::net::SocketAddr = named(&line).hint().parse().expect("its line names its address");
+    assert_eq!(at.ip(), std::net::IpAddr::from([127, 0, 0, 1]));
+    let pid = running(&mut env).await.pid.expect("it is a process");
+    assert_eq!(bound(pid), [format!("0100007F:{:04X}", at.port())]);
+
+    env.is_on_the_network(elsewhere).await;
+    assert!(!is_a_process(pid));
+    assert_eq!(key_at(&door).await, None);
+    drop(std::net::UdpSocket::bind(("0.0.0.0", at.port())).expect("its port is free at every address"));
+    assert_eq!(env.client.host_home(USER, None).await.unwrap(), (line.clone(), HostNetwork::Elsewhere));
+
+    env.is_on_the_network(home).await;
+    answers(&door, &line).await;
+}
+
 /// **A host that ends by itself is started again**, and the readout says why it ended.
 #[tokio::test]
 #[serial]
@@ -185,6 +224,19 @@ async fn a_second_setup_makes_no_second_host() {
     assert_eq!(names, ["this-computer"]);
     let rows = env.client.daemon_sidecars().await.expect("the readout");
     assert_eq!(rows.iter().filter(|row| row.name.starts_with("host")).count(), 1);
+    answers(&door, &line).await;
+}
+
+/// **A Kotton started for this computer alone reads no network**: its host stays as it was set up,
+/// and a yes marks nothing.
+#[tokio::test]
+#[serial]
+async fn a_same_machine_run_reads_no_network_and_keeps_the_host_up() {
+    let mut env = alice().await;
+    let (line, door) = set_up(&mut env).await;
+    let pid = running(&mut env).await.pid;
+    assert_eq!(env.client.host_home(USER, Some(true)).await.unwrap(), (line.clone(), HostNetwork::SameMachine));
+    assert_eq!(running(&mut env).await.pid, pid);
     answers(&door, &line).await;
 }
 
