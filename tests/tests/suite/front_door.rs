@@ -480,6 +480,25 @@ async fn a_session_opened_at_the_terminal_does_not_open_the_desk() {
     window.the_desk().await;
 }
 
+/// **The welcome is up only while the device holds nobody.** A person made at the terminal
+/// takes it down and is asked for in its place, and an answer to it makes no second one.
+#[tokio::test]
+#[serial_test::serial]
+async fn a_person_made_at_the_terminal_is_asked_for_in_place_of_the_welcome_that_is_up() {
+    let mut env = TestEnv::spawn().await;
+    let mut window = Window::open(&env.daemon).await;
+    let (welcome, asked) = window.asked().await;
+    assert_eq!(asked, json!({ "Welcome": { "refused": null } }));
+    env.client.create_user("ana", TEST_PASSPHRASE).await.expect("her own terminal makes her");
+    assert_eq!(window.next("PromptWithdraw").await["id"], welcome);
+    window.answer(welcome, new_identity("Bo", TEST_PASSPHRASE)).await;
+    let (id, asked) = window.asked().await;
+    assert_eq!(asked, json!({ "Unlock": { "name": "", "refused": null } }));
+    window.answer(id, typed(TEST_PASSPHRASE)).await;
+    assert_eq!(window.asked().await.1, json!("NoDesk"));
+    assert_eq!(people(&env), [("ana".to_owned(), None)]);
+}
+
 /// **With no desk beside the daemon, the window says so, and no program in the daemon's own
 /// directory is run in its place.** A desk put beside it is started for the next window.
 #[tokio::test]

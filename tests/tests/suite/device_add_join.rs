@@ -20,6 +20,7 @@ use kuserd::DeviceDaemon;
 use std::sync::Arc;
 use tokio::sync::oneshot;
 
+use crate::common::window::Window;
 use crate::common::{connect_when_ready, unique_ipc, wait_for_daemon};
 
 fn init_crypto() {
@@ -120,7 +121,10 @@ async fn device_add_join_streams_a_confirmed_six_digit_ceremony() {
     let _task_e = tokio::spawn(async move { std::sync::Arc::new(daemon_e).run().await });
     let daemon_n = std::sync::Arc::new(daemon_n);
     let runtime_n = daemon_n.runtime();
-    let _task_n = tokio::spawn(async move { daemon_n.run().await });
+    let _task_n = tokio::spawn({
+        let daemon_n = Arc::clone(&daemon_n);
+        async move { daemon_n.run().await }
+    });
     wait_for_daemon(&ipc_e, "daemon E").await;
     wait_for_daemon(&ipc_n, "daemon N").await;
 
@@ -129,6 +133,11 @@ async fn device_add_join_streams_a_confirmed_six_digit_ceremony() {
 
     // E creates the user (this authenticates client_e for the session-gated add).
     let (did_e, _fp) = client_e.create_user("alice", crate::common::TEST_PASSPHRASE).await.expect("create_user E");
+
+    // N's window is open before the join, and welcomes a person: the device holds nobody.
+    let mut window = Window::open(&daemon_n).await;
+    let (_, asked) = window.asked().await;
+    assert_eq!(asked, serde_json::json!({ "Welcome": { "refused": null } }));
 
     // ── Run the streamed ceremony: E adds, N joins, both confirm the SAS. ──────
     let (code_tx, code_rx) = oneshot::channel::<String>();
@@ -165,6 +174,15 @@ async fn device_add_join_streams_a_confirmed_six_digit_ceremony() {
         issuer_out.sas, joiner_out.sas
     );
     assert!(issuer_out.sas < 1_000_000, "SAS is six decimal digits");
+
+    // ── The window that was open across the join asks for her, with no restart (#1179),
+    //    and the passphrase the join sealed under is the one that opens. ──
+    let (id, asked) = window.asked().await;
+    assert_eq!(asked, serde_json::json!({ "Unlock": { "name": "", "refused": null } }), "the open window does not ask for who joined");
+    let typed = kotton_wire::PromptAnswer::Typed(kotton_wire::ipc::SecretText::new(crate::common::TEST_PASSPHRASE));
+    window.answer(id, typed).await;
+    let (_, asked) = window.asked().await;
+    assert_eq!(asked, "NoDesk", "she is in, and no desk is beside this daemon");
 
     // The issuer recorded the joiner; the joiner recorded the issuer.
     assert_eq!(issuer_out.node_id, "device-n");

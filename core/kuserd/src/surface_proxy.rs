@@ -742,6 +742,20 @@ impl SurfaceProxy {
         prompt: kotton_wire::PlatformPrompt,
         within: Option<std::time::Duration>,
     ) -> Result<Option<PromptAnswer>, String> {
+        match within {
+            None => self.ask_until(prompt, std::future::pending()).await,
+            Some(within) => self.ask_until(prompt, async { tokio::time::sleep(within).await }).await,
+        }
+    }
+
+    /// [`Self::ask`], for as long as the question holds: once `over` is done it is withdrawn, and
+    /// is `Ok(None)`. `over` is first polled once the question is up, and an answer that is here
+    /// by then is taken before it.
+    pub(crate) async fn ask_until(
+        &self,
+        prompt: kotton_wire::PlatformPrompt,
+        over: impl std::future::Future<Output = ()>,
+    ) -> Result<Option<PromptAnswer>, String> {
         let id = self
             .next_prompt
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
@@ -763,16 +777,14 @@ impl SurfaceProxy {
             }
             waiting
         };
-        let answered = match within {
-            None => rx.await,
-            Some(within) => match tokio::time::timeout(within, rx).await {
-                Ok(answered) => answered,
-                Err(_) => {
-                    waiting.lock().unwrap().prompts.remove(&id);
-                    let _ = self.send(KuidRequest::PromptWithdraw { id }).await;
-                    return Ok(None);
-                }
-            },
+        let answered = tokio::select! {
+            biased;
+            answered = rx => answered,
+            () = over => {
+                waiting.lock().unwrap().prompts.remove(&id);
+                let _ = self.send(KuidRequest::PromptWithdraw { id }).await;
+                return Ok(None);
+            }
         };
         // The reader dropped the slot: the channel closed with the question up.
         let answer = answered.map_err(|_| NO_DESK.to_string())?;
