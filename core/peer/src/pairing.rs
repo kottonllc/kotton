@@ -2168,7 +2168,7 @@ use kotton_common::time::now_secs;
 /// advertised nothing usable. A joiner applies it once, in the channel, to the
 /// issuer's label: the name its person confirms is this one (kottonllc/kotton#652). The name is cosmetic (a label in the node table),
 /// so this only needs to keep it sane — identity rests on the keys, not the name.
-fn clean_device_name(raw: &str) -> String {
+pub fn clean_device_name(raw: &str) -> String {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return "device".to_string();

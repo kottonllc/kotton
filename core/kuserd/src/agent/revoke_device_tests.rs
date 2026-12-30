@@ -177,3 +177,35 @@ async fn a_revoke_from_elsewhere_does_not_reach_a_member_with_no_row() {
         }
     }
 }
+
+/// **A revoke does not remove the device it runs on**: asked by its own DID or by the name its own
+/// entry carries, it is refused in words that say so, and the entry stands.
+#[tokio::test]
+async fn a_revoke_of_the_device_it_runs_on_is_refused() {
+    use kotton_peer::daemon::nodes::{node_named, Asked};
+    use kotton_peer::membership::Membership as _;
+    let temp = tempfile::tempdir().unwrap();
+    let daemon = alice_at(temp.path()).await;
+    let ctx = daemon.agent_context();
+    let set = daemon.users().get("alice").expect("alice is loaded");
+    kotton_device::users::own_entry::write_where_missing(&ctx.runtime, &set, &ctx.device_db, "alice").await;
+    let own = set.list_members().await.unwrap();
+    assert_eq!(own.len(), 1, "{own:?}");
+    let label = own[0].label.clone().expect("its name");
+    assert!(node_named(&ctx.db, "alice", &own[0].did, Asked::Locally.reach(set.as_ref())).await.unwrap().is_none());
+
+    for name in [own[0].did.clone(), label] {
+        for asked in [Asked::Locally, Asked::Remotely] {
+            let said = kotton_device::users::drive_devices::revoke(
+                &ctx.runtime, set.as_ref(), &ctx.db, "alice".into(), name.clone(), asked,
+            )
+            .await
+            .unwrap();
+            assert!(
+                matches!(&said, UserResponse::Error { message } if message.contains("is the device you are using")),
+                "{name}: {asked:?}: {said:?}"
+            );
+            assert_eq!(set.list_members().await.unwrap(), own, "{name}: {asked:?}");
+        }
+    }
+}

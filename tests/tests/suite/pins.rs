@@ -96,6 +96,8 @@ async fn alice_with_two_devices(
 ) -> (RunningDevice, kotton::KottonClient, RunningDevice, kotton::KottonClient, kotton_wire::peer::PairedNode) {
     let a = spawn_device("device A").await;
     let mut client_a = connect_when_ready(&a.ipc, "client A").await;
+    // A calls itself what it announces at the pairing, so its own entry and B's of it agree.
+    client_a.device_name(Some("device-a")).await.expect("A's name");
     client_a.create_user(USER, crate::common::TEST_PASSPHRASE).await.expect("create_user on A");
     let (client_a, _drive) = enrol_vault_from(client_a, "device-a", vault, USER, "vault").await;
     let b = spawn_device("device B").await;

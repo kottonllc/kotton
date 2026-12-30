@@ -260,6 +260,7 @@ async fn section(
     // person there is no key to keep. The rotation places the new key nowhere: it is held
     // with the other roots below, in memory custody alone, and the seal then takes them.
     let device_key = Arc::clone(&fetched.device_key);
+    let former = runtime.device_did_of(user_id);
     let retiring = runtime.secrets().get_secret(&kdf_labels::identity_signing_key(user_id));
     let retiring = retiring.map_err(|e| anyhow!("read the identity key being retired: {e}"))?.map(zeroize::Zeroizing::new);
     let retiring = retiring.as_deref().map(|text| key_being_retired(text)).transpose()?;
@@ -362,11 +363,14 @@ async fn section(
         .map_err(|e| rotated("this device's record of them could not be written", e, false))?;
     // Reloaded with its keys and installed as one act of the host's, under the person's
     // lock, which a recovery's door holds across this section and lends to it.
-    let first_drive = users
+    let crate::users::residency::Arrived { store, first_drive } = users
         .reload_and_install(runtime, user_id, Box::new(|| Ok(())))
         .await
-        .context("reopen the user's store with its keys")?
-        .first_drive;
+        .context("reopen the user's store with its keys")?;
+    // This device is named by the key made here from now on, and by its former one no more.
+    if let Some(former) = former {
+        crate::users::own_entry::remove_former(&store, &former).await;
+    }
 
     Ok(Section { did, rotation, sealed_copy_removed, words_retired, first_drive })
 }

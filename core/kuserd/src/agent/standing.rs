@@ -55,6 +55,18 @@ impl Stands {
         stood
     }
 
+    /// [`Self::stands`] at the end of a create or a recovery, which make this device one of the
+    /// person's with nobody admitting it: it is named in their set first. At a join the device
+    /// that admits it names it, and an unlock or a start names nothing.
+    pub(crate) async fn arrives(&self, user_id: &str) -> bool {
+        if let Some(ctx) = self.0.get().and_then(Weak::upgrade) {
+            if let Some(store) = ctx.users.get(user_id) {
+                kotton_device::users::own_entry::write_where_missing(&ctx.runtime, &store, &ctx.device_db, user_id).await;
+            }
+        }
+        self.stands(user_id).await
+    }
+
     /// [`stands`], through the context bound.
     pub(crate) async fn stands(&self, user_id: &str) -> bool {
         match self.0.get().and_then(Weak::upgrade) {
