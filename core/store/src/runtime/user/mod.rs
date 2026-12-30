@@ -290,8 +290,8 @@ impl UserStore {
         Ok((name, finished))
     }
 
-    /// The `did:key` this store writes its history under, where it writes any. For cases.
-    #[cfg(any(test, feature = "test-support"))]
+    /// The `did:key` this store writes its history under, where it writes any: the
+    /// person's device key on this device, as it read when the store was opened.
     pub fn history_writer(&self) -> Option<&str> {
         self.ctx.log_identity().map(|log| log.writer_did.as_str())
     }

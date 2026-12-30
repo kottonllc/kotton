@@ -324,6 +324,38 @@ mod enrollment_tests {
         );
     }
 
+    /// **A device never has a row for itself.** Its own entry in the set makes none, and a row
+    /// and a key an earlier build kept for it are gone after the projection.
+    #[tokio::test]
+    async fn the_projection_passes_over_the_device_it_runs_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = migrated_pool(&dir.path().join("agent.db")).await;
+        let base = tempfile::tempdir().unwrap();
+        let runtime = kotton_device::DeviceRuntime::new_with_secrets(
+            base.path().to_path_buf(),
+            kotton_device::config::RuntimeConfig::default(),
+            Arc::new(kotton_secret::MemorySecrets::new()),
+        )
+        .await
+        .unwrap();
+        let (_, store) = runtime.create_user("alice", TEST_PASSPHRASE).await.unwrap();
+        let key = runtime.device_public_key("alice").unwrap();
+        for kept_by_an_earlier_build in [false, true] {
+            let paired_keys = Arc::new(RwLock::new(HashSet::new()));
+            if kept_by_an_earlier_build {
+                network_db::insert_paired_node(&db, "this one", "alice", &key, "[]", 0, None).await.unwrap();
+                paired_keys.write().unwrap().insert(key);
+            }
+            let device_db = kotton_device::db::open_device_db(base.path(), &db).await.unwrap();
+            kotton_device::users::own_entry::write_where_missing(&runtime, &store, &device_db, "alice").await;
+            assert_eq!(store.list_members().await.unwrap().len(), 1, "the device's own entry");
+            let added = project_membership_into_allowlist(store.as_ref(), &db, &paired_keys, "alice").await;
+            assert_eq!(added, 0);
+            assert!(paired_keys.read().unwrap().is_empty(), "kept by an earlier build: {kept_by_an_earlier_build}");
+            assert!(network_db::list_paired_nodes(&db, "alice").await.unwrap().is_empty());
+        }
+    }
+
     /// The membership set projects into the live allowlist + paired_nodes cache,
     /// additively and idempotently — the path a sync-pulled member takes to become
     /// admitted + dialable (a view computed from the membership set).

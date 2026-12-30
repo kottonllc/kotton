@@ -148,7 +148,7 @@ async fn created_answer(
             gates.at(crate::agent::custody_window::holds::CREATE_INSTALLED, &user_id).await;
             // The store installed, the person stands under the device key the create made,
             // for the window their create opened.
-            stands.stands(&user_id).await;
+            stands.arrives(&user_id).await;
             let _ = device_users::register(base, &user_id, &result.did, copied.as_deref());
             let token = uuid::Uuid::new_v4().to_string();
             sessions::insert(sessions, token.clone(), user_id.clone());
@@ -688,7 +688,7 @@ pub(crate) async fn recover(
             let _ = crate::agent::custody_window::arm(&held, runtime, runtime.base_dir());
             // Then, under the same lock, the person stands under the device key the recovery
             // made: where they stood under another, that standing is replaced, and one is left.
-            stands.stands(&user_id).await;
+            stands.arrives(&user_id).await;
             // The device's record of the person beside the identity recovered, under
             // the same lock, so nothing naming them is written here once it is let go. A name this
             // device already calls them by stays: a sync may be long in bringing it back.

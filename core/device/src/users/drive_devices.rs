@@ -564,6 +564,14 @@ pub async fn revoke(
     asked: kotton_peer::daemon::nodes::Asked,
 ) -> std::io::Result<UserResponse> {
     use kotton_peer::daemon::nodes::{node_named, revoke_named, Named};
+    if is_the_device_here(runtime, member_store, db, &user_id, &node_id).await? {
+        return Ok(UserResponse::Error {
+            message: format!(
+                "not revoked: {} is the device you are using. Run `device revoke` on another of your devices to remove this one.",
+                kotton_wire::note::quoted(&node_id)
+            ),
+        });
+    }
     // Read before anything goes: the withdrawal names the device's key.
     // `node_id` is what the person named, within what the asker reaches
     // (`Asked::reach`). A label two rows carry is refused here, before the
@@ -644,6 +652,27 @@ pub async fn revoke(
         Named::Members(_) => Vec::new(),
     };
     Ok(UserResponse::Error { message: missed_answer(&node_id, &missed, &still_listed) })
+}
+
+/// Whether `named` names the device this runs on: its DID, or the name its own entry in the
+/// person's set carries where no row of theirs carries it.
+async fn is_the_device_here(
+    runtime: &DeviceRuntime,
+    member_store: &dyn kotton_peer::membership::MemberStore,
+    db: &Arc<SqlitePool>,
+    user_id: &str,
+    named: &str,
+) -> std::io::Result<bool> {
+    use kotton_peer::membership::Membership as _;
+    if runtime.device_did_of(user_id).is_some_and(|here| here == named) {
+        return Ok(true);
+    }
+    let rows = kotton_peer::daemon::db::list_paired_nodes(db, user_id).await?;
+    if rows.iter().any(|r| r.id == named || r.device_did.to_string() == named) {
+        return Ok(false);
+    }
+    let members = member_store.list_members().await.unwrap_or_default();
+    Ok(members.iter().any(|m| m.label.as_deref() == Some(named) && member_store.is_this_device(&m.public_key)))
 }
 
 /// A drive a revoke's withdrawal did not reach: its id, why, and whether the

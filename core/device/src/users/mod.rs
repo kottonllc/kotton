@@ -52,6 +52,8 @@ pub mod files;
 /// Installing a model: the manifest as a record, the weights as the sealed
 /// object it names.
 pub mod models;
+/// This device's own entry among the person's devices, at a create and a recovery (kotton #1243).
+pub mod own_entry;
 #[cfg(test)]
 mod asked_store;
 #[cfg(test)]

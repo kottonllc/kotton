@@ -150,12 +150,13 @@ async fn claims(env: &mut TestEnv) -> Vec<serde_json::Value> {
 }
 
 /// A first pass pushed `files` files, none of the folders a new identity starts with, which are in
-/// the device's own drive, and beside them exactly the history log
+/// the device's own drive, and beside them the entry this device wrote of itself among alice's
+/// devices, which is an object as a file is, and exactly the history log
 /// segment that carries this device's claim: one index pack, one superblock, no
 /// content pack; and alice's store holds that one claim.
 async fn assert_first_pass(env: &mut TestEnv, result: &kotton_wire::remote::SyncResult, files: usize) {
     let p = pushed(result);
-    assert_eq!(p.files, files, "the files pushed: {result:?}");
+    assert_eq!(p.files, files + 1, "the files pushed, and this device's own entry: {result:?}");
     assert_eq!(p.index_packs.len(), 1, "one index pack, the segment carrying the claim: {result:?}");
     assert_eq!(p.superblocks.len(), 1, "one superblock, the generation that committed it: {result:?}");
     assert_eq!(p.content_packs, 0, "no content pack: nothing packed the files: {result:?}");
@@ -176,9 +177,10 @@ async fn assert_first_pass(env: &mut TestEnv, result: &kotton_wire::remote::Sync
 /// 4. Push local → backup.
 /// 5. Verify the objects are readable from the "backup" mount (not yet
 ///    mounted, so we use the SDK write/read APIs against the raw path once
-///    synced). We verify the push moved the three files and, beside them, the
-///    history log segment carrying this device's whole-keeper claim (one index
-///    pack, one superblock) — five objects, named in [`assert_first_pass`].
+///    synced). We verify the push moved the three files and, beside them, this
+///    device's own entry and the history log segment carrying its whole-keeper
+///    claim (one index pack, one superblock) — six objects, named in
+///    [`assert_first_pass`].
 #[tokio::test]
 async fn sync_mount_push_to_local_remote() {
     let backup_dir = tempfile::tempdir().expect("backup tempdir");
@@ -226,8 +228,8 @@ async fn sync_mount_push_to_local_remote() {
 /// until it learned to recurse.
 ///
 /// The pass also pushes the history log segment carrying this device's
-/// whole-keeper claim ([`assert_first_pass`]), so five objects move: the three
-/// files, one index pack, one superblock.
+/// whole-keeper claim ([`assert_first_pass`]), so six objects move: the three
+/// files, this device's own entry, one index pack, one superblock.
 #[tokio::test]
 async fn sync_pushes_files_in_subdirectories() {
     let backup_dir = tempfile::tempdir().expect("backup tempdir");

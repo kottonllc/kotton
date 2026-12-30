@@ -139,7 +139,7 @@ impl RunningDevice {
     }
 
     /// Stop this device's daemon, and start another on its directory and store beneath custody.
-    async fn restarts(self, label: &str) -> RunningDevice {
+    pub(crate) async fn restarts(self, label: &str) -> RunningDevice {
         let RunningDevice { _base, secrets, daemon, _task, .. } = self;
         _task.abort();
         let _ = _task.await;
@@ -686,11 +686,21 @@ fn the_names_tree(device: &RunningDevice) -> std::collections::BTreeSet<String> 
 /// turns the pickup has had. It opens under her keys alone, and a recovery brings no record.
 /// Her `agent.db` is the same: the daemon's sync pass opens it at its own turn, and what lies beside
 /// it differs while it is being made, so it is asked for first too.
+///
+/// What is beneath `data` is sealed under names only her keys make, packed at a pass's own turn, so
+/// it is listed as her store names it, her device by its place: `data/network/members/this device`.
 async fn the_tree_with_her_records_open(device: &RunningDevice, owner: &mut kotton::KottonClient) -> std::collections::BTreeSet<String> {
     let records = owner.record_search("alice", None, None, None).await.expect("alice's record store opens under her keys");
     assert!(records.is_empty(), "a recovery that pulled nothing holds records: {records:?}");
     owner.app_list().await.expect("alice's own database opens under her keys");
-    the_names_tree(device)
+    let store = device.daemon.users().get("alice").expect("alice's store");
+    let here = device.daemon.runtime().device_did_of("alice").expect("alice's device key reads");
+    let held = store.list_daemon_objects("").await.expect("what her store holds");
+    let mut tree = the_names_tree(device);
+    tree.retain(|path| !path.starts_with("users/alice/data/"));
+    tree.extend(held.iter().map(|key| format!("data/{}", key.replace(&here, "this device"))));
+    assert!(tree.contains("data/network/members/this device"), "her device is not in her set: {tree:?}");
+    tree
 }
 
 /// A person with things and a vault, and every device of theirs lost.
