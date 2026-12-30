@@ -26,7 +26,8 @@
 //! second's loss left it.
 //!
 //! **A second person is made at the window**, whom no screen shows a name for, keeps a folder at
-//! a host of their own, loses the machine, and comes back from the words and the host's line.
+//! a host of their own, loses the machine, and comes back from the words and the host's line, at
+//! the window of one that held nothing.
 //! No recovery of the story types a name.
 //!
 //! **Nothing is left**, whatever ends this: [`Guard`].
@@ -267,22 +268,41 @@ impl Machine {
 
     /// [`Machine::new`], where Kotton's window comes up: `kuserd` copied to a folder of its own,
     /// with a program beside it under the window's name that runs [`window`], a desk that does
-    /// not start, and a display said to be there. Answers the words the window was shown too.
-    fn with_a_window(guard: &mut Guard, programs: &Programs, scratch: &Path, name: &'static str) -> Result<(Self, String), String> {
+    /// not start, and a display said to be there. Answers the words the window was shown too, or,
+    /// where it is given `lost`, somebody's words and their host's line, once it has them back.
+    fn with_a_window(
+        guard: &mut Guard,
+        programs: &Programs,
+        scratch: &Path,
+        name: &'static str,
+        lost: Option<(&str, &str)>,
+    ) -> Result<(Self, String), String> {
         let programs_dir = scratch.join(format!("{name}-programs"));
         let shown = programs_dir.join("words");
         let me = std::env::current_exe().map_err(|e| format!("cannot say where this program is: {e}"))?;
+        let paper = match lost {
+            Some((_, line)) => format!("'{}' '{line}'", shown.display()),
+            None => format!("'{}'", shown.display()),
+        };
         let kuid = programs_dir.join("kuid");
         let desk = programs_dir.join("desk");
         let laid = std::fs::create_dir_all(&desk)
             .and_then(|()| std::fs::copy(&programs.kuserd, programs_dir.join("kuserd")).map(drop))
-            .and_then(|()| std::fs::write(&kuid, format!("#!/bin/sh\nexec '{}' story-window '{}'\n", me.display(), shown.display())))
+            .and_then(|()| lost.map_or(Ok(()), |(words, _)| std::fs::write(&shown, words)))
+            .and_then(|()| std::fs::write(&kuid, format!("#!/bin/sh\nexec '{}' story-window {paper}\n", me.display())))
             .and_then(|()| std::fs::set_permissions(&kuid, std::fs::Permissions::from_mode(0o755)))
             .and_then(|()| ["app.wasm", "manifest.toml"].iter().try_for_each(|f| std::fs::write(desk.join(f), "stood in for\n")));
         laid.map_err(|e| format!("cannot lay out {}: {e}", programs_dir.display()))?;
         let mut command = Command::new(programs_dir.join("kuserd"));
         command.env("DISPLAY", ":stood-in-for");
         let machine = Self::started(guard, programs, scratch, name, command)?;
+        if let Some((words, _)) = lost {
+            let back = shown.with_extension("back");
+            return match until(|| back.exists()) {
+                true => Ok((machine, words.to_string())),
+                false => Err(format!("the window was not told that they are back\n{}", machine.log())),
+            };
+        }
         let mut words = None;
         until(|| {
             words = std::fs::read_to_string(&shown).ok().as_deref().and_then(words_on);
@@ -665,14 +685,20 @@ fn key_in(printed: &str, var: &str) -> Result<String, String> {
         .ok_or(format!("`kotton mint host` printed no {var}\n{printed}"))
 }
 
-/// `cargo xtask story-window <file>`: Kotton's window, stood in for. A `kuserd` starts it and
-/// speaks to it over its standard input and output. It answers the welcome with a person, asks
-/// for the recovery words now, writes the words it is shown to `file` as a hand would to paper,
-/// and leaves every other question up.
+/// `cargo xtask story-window <file> [<line>]`: Kotton's window, stood in for. A `kuserd` starts
+/// it and speaks to it over its standard input and output. It answers the welcome with a person,
+/// asks for the recovery words now, writes the words it is shown to `file` as a hand would to
+/// paper, and leaves every other question up. Given a host's line, it answers the welcome as
+/// somebody who has an identity already, with the words `file` holds, that line and a
+/// passphrase, and once it is told they are back it writes what it was told beside `file`.
 pub fn window(args: &[String]) {
-    let [paper] = args else {
-        eprintln!("usage: cargo xtask story-window <file>, which `cargo xtask story` runs");
-        std::process::exit(2);
+    let (paper, line) = match args {
+        [paper] => (Path::new(paper), None),
+        [paper, line] => (Path::new(paper), Some(line)),
+        _ => {
+            eprintln!("usage: cargo xtask story-window <file> [<line>], which `cargo xtask story` runs");
+            std::process::exit(2);
+        }
     };
     let (mut from, mut to) = (std::io::stdin().lock(), std::io::stdout().lock());
     let mut say = |frame: FromCompositor| {
@@ -690,7 +716,17 @@ pub fn window(args: &[String]) {
         let Ok(frame) = frame else { break };
         let raised = &frame["PromptRaise"];
         let prompt = &raised["prompt"];
-        let answer = if prompt.get("Welcome").is_some() {
+        let answer = if prompt.get("Welcome").is_some() && line.is_some() {
+            Some(PromptAnswer::AnotherWay)
+        } else if prompt.get("RecoverWords").is_some_and(|asked| asked["refused"].is_null()) {
+            std::fs::read_to_string(paper).ok().map(|words| PromptAnswer::Words(SecretText::new(words)))
+        } else if prompt.get("HostLine").is_some_and(|asked| asked["refused"].is_null()) {
+            line.cloned().map(PromptAnswer::Line)
+        } else if prompt.get("NewPassphrase").is_some_and(|asked| asked["refused"].is_null()) {
+            Some(PromptAnswer::Typed(SecretText::new(WINDOW_PASSPHRASE)))
+        } else if prompt.get("Recovered").is_some() {
+            std::fs::write(paper.with_extension("back"), prompt.to_string()).ok().map(|()| PromptAnswer::Seen)
+        } else if prompt.get("Welcome").is_some() {
             Some(PromptAnswer::NewIdentity { name: AT_THE_WINDOW.into(), passphrase: SecretText::new(WINDOW_PASSPHRASE) })
         } else if prompt == "RecoveryOffer" {
             Some(PromptAnswer::Now)
@@ -725,7 +761,7 @@ fn walk_the_window(
 ) -> Result<(), String> {
     begins("step 9: a person is made at the window, keeps a folder, and enrols a host of their own");
     println!("story:   stood in for: Kotton's window, which another repository draws; what stands in types a name and a passphrase, and copies down the words it is shown");
-    let (made, words) = Machine::with_a_window(guard, programs, scratch, "window")?;
+    let (made, words) = Machine::with_a_window(guard, programs, scratch, "window", None)?;
     let list = made.runs(&["id", "list"], &[])?;
     let id = listed_name(&list).ok_or(format!("`kotton id list` lists no one person\n{list}"))?;
     made.runs(&["id", "use", &id], &[])?;
@@ -745,11 +781,13 @@ fn walk_the_window(
     made.runs(&enrolled, &[]).map_err(|e| with_host(&host, e))?;
     made.runs(&["sync"], &[]).map_err(|e| with_host(&host, e))?;
 
-    begins("step 10: that machine is lost, and the words and the host's line alone bring back every file on one that held nothing");
+    begins("step 10: that machine is lost, and at the window of one that held nothing the words and the host's line alone bring back every file");
     made.lost(guard)?;
     let vaults = line.split_whitespace().last().unwrap_or_default();
-    let clean = Machine::new(guard, programs, scratch, "seventh")?;
-    clean.runs(&["id", "recover"], &[&words, vaults, ""]).map_err(|e| with_host(&host, e))?;
+    let back = Machine::with_a_window(guard, programs, scratch, "window-again", Some((&words, vaults)));
+    let (clean, _) = back.map_err(|e| with_host(&host, e))?;
+    clean.runs(&["id", "use", &id], &[])?;
+    clean.runs(&["id", "unlock", &id], &[WINDOW_PASSPHRASE])?;
     clean.holds(&files).map_err(|e| with_host(&host, e))?;
     clean.lost(guard)?;
     host.stops(guard)

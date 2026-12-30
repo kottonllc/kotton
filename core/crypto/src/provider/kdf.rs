@@ -90,6 +90,13 @@ pub fn try_mnemonic_to_seed32(phrase: &str) -> Result<[u8; 32], String> {
     Ok(out)
 }
 
+/// Which word of `phrase` is the first that is on no recovery phrase, counted from 1; `None`
+/// where every one is on the list phrases are made from. It says nothing of whether they are
+/// one phrase together, which [`try_mnemonic_to_seed32`] does.
+pub fn first_not_a_recovery_word(phrase: &str) -> Option<usize> {
+    phrase.split_whitespace().position(|word| Language::English.find_word(word).is_none()).map(|at| at + 1)
+}
+
 /// Extract a 32-byte seed from a BIP-39 mnemonic phrase.
 ///
 /// # Panics
@@ -421,6 +428,16 @@ mod tests {
             try_mnemonic_to_seed32(TEST_MNEMONIC).unwrap(),
             mnemonic_to_seed32(TEST_MNEMONIC)
         );
+    }
+
+    /// The first word on no phrase is counted from 1; words that are each on the list are not
+    /// one phrase for that.
+    #[test]
+    fn the_first_word_that_is_no_recovery_word_is_counted_from_one() {
+        assert_eq!(first_not_a_recovery_word(TEST_MNEMONIC), None);
+        assert_eq!(first_not_a_recovery_word("zebra  zebrra\nart qqq"), Some(2));
+        assert_eq!(first_not_a_recovery_word("abandon abandon"), None);
+        assert!(try_mnemonic_to_seed32("abandon abandon").is_err());
     }
 
     // ── Formal determinism proof test ─────────────────────────────────────────

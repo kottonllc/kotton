@@ -5,8 +5,9 @@
 //! ([`SurfaceProxy::ask`](crate::surface_proxy::SurfaceProxy::ask)), and no app is part of
 //! it: until a person is unlocked the daemon starts no runner. On a device that holds nobody
 //! it asks who they are, makes the one identity they answer with, and offers the words that
-//! recover it. On a device that holds somebody it asks for their passphrase. Then it starts
-//! the desk.
+//! recover it. On a device that holds somebody it asks for their passphrase. From either, a
+//! person with their words gets their identity back ([`get_it_back`](super::get_it_back)).
+//! Then it starts the desk.
 //!
 //! The front door is walked each time a compositor attaches. A person let in stays let in
 //! until their keys close or their session ends, so a compositor that starts again is drawn
@@ -33,12 +34,13 @@ use kotton_wire::ipc::{unasked, SecretText, UserResponse};
 use kotton_wire::{PlatformPrompt, PromptAnswer, UnlockRefusal, WelcomeRefusal};
 
 use super::custody_window::Asking;
+use super::get_it_back::Walked;
 use super::{device_operator, handlers, AgentContext, DeviceDaemon};
 use crate::device_users;
 
 /// How long after a question is declined it is asked again, so that a compositor that
 /// declines every question is not asked without pause.
-const ASKED_AGAIN_AFTER: Duration = Duration::from_millis(500);
+pub(super) const ASKED_AGAIN_AFTER: Duration = Duration::from_millis(500);
 
 /// How long after a question could not be asked the front door is walked again, while the
 /// compositor that was to ask it is still attached.
@@ -51,20 +53,23 @@ const DESK_STAYS: Duration = Duration::from_secs(10);
 
 /// The person the window let in.
 #[derive(Clone)]
-struct Seat {
-    user_id: String,
+pub(super) struct Seat {
+    pub(super) user_id: String,
     /// The session they were let in on. Once it ends, the window asks again.
-    token: String,
+    pub(super) token: String,
     /// How many times they had been closed when they were let in. Once they are closed again
     /// the window asks again, whoever has unlocked them since.
-    closes: u64,
+    pub(super) closes: u64,
     /// Whether the words are still to be offered: their identity was made here, and the
     /// offer has not been answered.
-    offer_words: bool,
+    pub(super) offer_words: bool,
+    /// How many other sets of their words stopped working, where they got their identity back
+    /// here and have not yet been told that they have.
+    pub(super) came_back: Option<u32>,
 }
 
 /// Why a walk of the front door stopped short of the desk.
-enum Stopped {
+pub(super) enum Stopped {
     /// A question could not be asked: no compositor is attached, the one attached could not
     /// raise it, or who to ask for could not be read.
     CannotAsk,
@@ -165,10 +170,17 @@ impl DeviceDaemon {
                     }
                 };
                 // An offer nobody answered is still to be made to the person it was for.
-                next.offer_words |= before.is_some_and(|b| b.offer_words && b.user_id == next.user_id);
+                if let Some(before) = before.filter(|before| before.user_id == next.user_id) {
+                    next.offer_words |= before.offer_words;
+                    next.came_back = next.came_back.or(before.came_back);
+                }
                 next
             }
         });
+        if let Some(words_retired) = seat.came_back {
+            self.bring_things_back(ctx, seat, words_retired).await?;
+            seat.came_back = None;
+        }
         if seat.offer_words {
             self.offer_the_words(ctx, seat).await?;
             seat.offer_words = false;
@@ -177,23 +189,22 @@ impl DeviceDaemon {
         Ok((seat.clone(), desk))
     }
 
-    async fn ask(&self, prompt: PlatformPrompt) -> Result<Option<PromptAnswer>, Stopped> {
+    pub(super) async fn ask(&self, prompt: PlatformPrompt) -> Result<Option<PromptAnswer>, Stopped> {
         self.surface_proxy.ask(prompt, None).await.map_err(|_| Stopped::CannotAsk)
     }
 
-    /// Welcome a person, for as long as this daemon has nobody loaded.
-    async fn ask_while_nobody_is_here(
+    /// Ask `prompt` for as long as this daemon has nobody loaded.
+    pub(super) async fn ask_while_nobody_is_here(
         &self,
         ctx: &AgentContext,
-        refused: Option<WelcomeRefusal>,
+        prompt: PlatformPrompt,
     ) -> Result<Option<PromptAnswer>, Stopped> {
-        let welcome = PlatformPrompt::Welcome { refused };
-        self.surface_proxy.ask_until(welcome, ctx.users.somebody()).await.map_err(|_| Stopped::CannotAsk)
+        self.surface_proxy.ask_until(prompt, ctx.users.somebody()).await.map_err(|_| Stopped::CannotAsk)
     }
 
     /// Ask the person let in, for as long as they are in. What is asked next takes the place
     /// of a question they left up.
-    async fn ask_them(
+    pub(super) async fn ask_them(
         &self,
         ctx: &AgentContext,
         seat: &Seat,
@@ -238,7 +249,14 @@ impl DeviceDaemon {
             };
             self.end_what_was_started_for_a_person(before.map(|b| b.user_id.as_str())).await;
             let let_in = match who {
-                None => match self.ask_while_nobody_is_here(ctx, unwelcome.take()).await? {
+                None => match self.ask_while_nobody_is_here(ctx, PlatformPrompt::Welcome { refused: unwelcome.take() }).await? {
+                    Some(PromptAnswer::AnotherWay) => match self.get_it_back(ctx, true).await? {
+                        Walked::In(seat) => Some(seat),
+                        Walked::Out(refused) => {
+                            shut = refused;
+                            continue;
+                        }
+                    },
                     Some(PromptAnswer::NewIdentity { name, passphrase }) => {
                         match welcome(ctx, &name, passphrase).await {
                             Ok(seat) => Some(seat),
@@ -257,7 +275,7 @@ impl DeviceDaemon {
                         Some(PromptAnswer::Typed(passphrase)) => {
                             let closes = closes_of(ctx, &user_id);
                             match unlock(ctx, &user_id, passphrase.expose()).await {
-                                Ok(token) => Some(Seat { user_id, token, closes, offer_words: false }),
+                                Ok(token) => Some(Seat { user_id, token, closes, offer_words: false, came_back: None }),
                                 Err((refusal, why)) => {
                                     tracing::warn!(%user_id, "kuserd: the window's unlock was refused: {why}");
                                     shut = Some(refusal);
@@ -265,6 +283,13 @@ impl DeviceDaemon {
                                 }
                             }
                         }
+                        Some(PromptAnswer::AnotherWay) => match self.get_it_back(ctx, false).await? {
+                            Walked::In(seat) => Some(seat),
+                            Walked::Out(refused) => {
+                                shut = refused;
+                                continue;
+                            }
+                        },
                         _ => None,
                     }
                 }
@@ -344,7 +369,7 @@ fn is_open(ctx: &AgentContext, seat: &Seat) -> bool {
 }
 
 /// How many times `user_id` has been closed in this daemon's life.
-fn closes_of(ctx: &AgentContext, user_id: &str) -> u64 {
+pub(super) fn closes_of(ctx: &AgentContext, user_id: &str) -> u64 {
     ctx.gates.closes().borrow().get(user_id).copied().unwrap_or_default()
 }
 
@@ -373,7 +398,7 @@ pub(super) fn who_is_here(ctx: &AgentContext) -> std::io::Result<Option<(String,
 ///
 /// The id is minted and the name is stored beside it: it is drawn at random, from neither
 /// the name nor the DID. Everything that can be refused is refused before anything is made.
-async fn welcome(
+pub(super) async fn welcome(
     ctx: &AgentContext,
     name: &str,
     passphrase: SecretText,
@@ -403,7 +428,7 @@ async fn welcome(
     .map_err(|e| failed(e.to_string()))?;
     let token = session_made(created)?;
     let closes = closes_of(ctx, &user_id);
-    Ok(Seat { user_id, token: token.expose().to_owned(), closes, offer_words: true })
+    Ok(Seat { user_id, token: token.expose().to_owned(), closes, offer_words: true, came_back: None })
 }
 
 /// The session a made identity is let in on. The daemon's `Error` is said as written, and an

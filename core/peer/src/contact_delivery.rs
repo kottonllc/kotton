@@ -137,7 +137,7 @@ async fn deliver_at(
                 }
                 Err(e) => last = Some(anyhow!("handing the message over failed: {e}")),
             },
-            Err(e) => last = Some(anyhow!("no mailbox answered: {e}")),
+            Err(e) => last = Some(anyhow!("no mailbox answered: {}", e.into_error())),
         }
     }
     Err(last.expect("attempts is never empty here"))

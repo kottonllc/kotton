@@ -27,7 +27,7 @@ use ed25519_dalek::SigningKey;
 use kotton_crypto::DidKeyMethod;
 use kotton_net::transport::Admission;
 use kotton_net::transport::relayed::{CircuitOffer, Door, RelayClient, FIRST_FRAME_WAIT};
-use kotton_net::transport::{rendezvous_dial, AwaitingAnswer, HeldKeys, MakesClaim, RecoveryClaim};
+use kotton_net::transport::{rendezvous_dial, AwaitingAnswer, DialEnded, HeldKeys, MakesClaim, RecoveryClaim};
 use kotton_wire::handshake::{RESPONDER_FRAME_LEN, TAG_LEN, THIRD_PAYLOAD_LEN};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -124,7 +124,7 @@ fn admitting(keys: &[[u8; 32]], admission: Admission) -> HeldKeys {
     )
 }
 
-/// A dial to `label` as `own`, to the door whose key is `door`.
+/// [`ended`], with the error alone where it ended.
 async fn dial(
     relay_url: &str,
     label: &str,
@@ -132,6 +132,17 @@ async fn dial(
     door: &SigningKey,
     offer: &CircuitOffer,
 ) -> Result<kotton_net::transport::RelayedDial, kotton_sys::net::TransportError> {
+    ended(relay_url, label, own, door, offer).await.map_err(DialEnded::into_error)
+}
+
+/// A dial to `label` as `own`, to the door whose key is `door`.
+async fn ended(
+    relay_url: &str,
+    label: &str,
+    own: &SigningKey,
+    door: &SigningKey,
+    offer: &CircuitOffer,
+) -> Result<kotton_net::transport::RelayedDial, DialEnded> {
     let label_key = random_key();
     RelayClient::new(relay_url, label_key)
         .dial(label, own, &pub_of(door), offer)
@@ -537,7 +548,8 @@ async fn a_relay_that_opens_a_circuit_itself_is_sent_nothing() {
 /// is asked for its events in the one form; whatever it answers with, none, an event that
 /// does not admit it or a claim by an authority the door holds no identity for, the circuit
 /// closes and it is sent nothing more: no event, no reason. Every refusal reads the same
-/// length, and no request reaches the handler.
+/// length, and no request reaches the handler. The dialer knows that the door answered, and
+/// where nobody holds the label, that none did.
 #[tokio::test]
 async fn a_key_the_door_does_not_admit_is_closed_on_without_a_word() {
     use kotton_crypto::kel_verify::{build_inception, build_mnemonic_rotation, kel_recovery_pubkey};
@@ -562,9 +574,12 @@ async fn a_key_the_door_does_not_admit_is_closed_on_without_a_word() {
         },
         claiming(&random_key()),
     ] {
-        let refused = dial(&relay_url, &label, &stranger, &b, &offer).await;
-        assert!(refused.is_err(), "{offer:?}: the stranger is not admitted");
+        let refused = ended(&relay_url, &label, &stranger, &b, &offer).await.err();
+        assert!(matches!(refused, Some(DialEnded::Answered(_))), "{offer:?}: the stranger is not admitted: {refused:?}");
     }
+    let nobodys = did_of(&pub_of(&random_key()));
+    let nobody = ended(&format!("http://{relay_addr}"), &nobodys, &stranger, &b, &CircuitOffer::default()).await.err();
+    assert!(matches!(nobody, Some(DialEnded::Unanswered(_))), "nobody holds the label: {nobody:?}");
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert_eq!(served.load(Ordering::SeqCst), 0, "no request reached the handler");
 

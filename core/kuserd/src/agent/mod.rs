@@ -38,6 +38,7 @@ mod dispatch;
 mod drives_told;
 mod file_host;
 mod front_door;
+mod get_it_back;
 #[cfg(test)]
 mod front_door_tests;
 mod peer_reach;

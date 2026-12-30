@@ -1349,7 +1349,8 @@ async fn answer_request(
                     passphrase.expose().to_owned(),
                     vault_line,
                 )
-                    .await?;
+                    .await
+                    .unwrap_or_else(|refused| UserResponse::Error { message: refused.said });
             // A recovery needs no session. Where this connection holds one of the
             // person recovered (opened on a locked claim, with no CEK), the recovery
             // is what put the keys back, so the connection stops being told it has

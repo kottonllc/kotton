@@ -159,6 +159,54 @@ async fn no_line_of_the_log_holds_a_passphrase_or_a_recovery_word_list() {
     }
 }
 
+/// **No line of the log holds a word or a passphrase typed to get an identity back**, right or
+/// wrong: words with one that is none, words that fit, and a passphrase refused and one
+/// accepted, for a host nothing answers as. The log says that nobody was got back.
+#[tokio::test]
+async fn no_line_of_the_log_holds_what_was_typed_to_get_an_identity_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = Log::default();
+    let _logging = log.subscribe();
+    let (_daemon, mut window) = Window::on(dir.path()).await;
+    let fit = format!("{}art", "abandon ".repeat(23));
+    let key = ed25519_dalek::SigningKey::from_bytes(&[9; 32]).verifying_key().to_bytes();
+    let line = kotton_wire::line::InstanceLine::new(kotton_wire::ipc::OperatedService::Vault, "127.0.0.1:9", key).unwrap();
+    for (question, answer) in [
+        ("Welcome", PromptAnswer::AnotherWay),
+        ("RecoverWords", PromptAnswer::Words(SecretText::new(fit.replacen("abandon", "zebrra", 1)))),
+        ("RecoverWords", PromptAnswer::Words(SecretText::new(fit.as_str()))),
+        ("HostLine", PromptAnswer::Line(line.to_text())),
+        ("NewPassphrase", PromptAnswer::Typed(SecretText::new("hunter2"))),
+        ("NewPassphrase", PromptAnswer::Typed(SecretText::new(PASSPHRASE))),
+    ] {
+        let (id, asked) = window.asked().await;
+        assert!(asked.get(question).is_some(), "{question} was not asked: {asked}");
+        window.answer(id, answer).await;
+    }
+    assert!(window.asked().await.1.get("Working").is_some());
+    assert_eq!(window.asked().await.1, serde_json::json!({ "RecoverStopped": { "why": "NotReached" } }));
+
+    let said = log.read();
+    assert!(said.contains("the window's recovery got nobody back"), "the log was not read: {said}");
+    for secret in ["zebrra", "abandon", "hunter2", PASSPHRASE] {
+        assert!(!said.contains(secret), "a line of the log holds {secret}");
+    }
+}
+
+/// **A person who comes by another door while the words are asked for is asked for in their
+/// place**, as at the welcome.
+#[tokio::test]
+async fn a_person_who_comes_by_another_door_takes_the_question_of_the_words_down() {
+    let dir = tempfile::tempdir().unwrap();
+    let (daemon, mut window) = Window::on(dir.path()).await;
+    let (id, _) = window.asked().await;
+    window.answer(id, PromptAnswer::AnotherWay).await;
+    assert!(window.asked().await.1.get("RecoverWords").is_some());
+    let ctx = daemon.agent_context();
+    front_door::welcome(&ctx, "Ana", SecretText::new(PASSPHRASE)).await.map(drop).map_err(|(_, why)| why).unwrap();
+    assert_eq!(window.asked().await.1, unlock_ana(serde_json::Value::Null));
+}
+
 /// **Words that could not be made are one line in the log, and the desk is started all the
 /// same.** Her key log is gone while the offer stands, so none can be made for her; the daemon
 /// goes on to the desk, which is not there here and is said to be missing.
