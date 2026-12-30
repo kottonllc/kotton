@@ -88,7 +88,9 @@
 //!    times out.
 //!
 //! In both paths a running-set prevents two concurrent passes for the same
-//! drive (the vault's key and the tenancy).
+//! drive (the vault's key and the tenancy). One asked for while another runs goes once that one has
+//! ended, and with it every other asked for meanwhile ([`SyncEngine::its_turn`]): what was there
+//! when a pass was asked for is synced when it ends, whoever had one running.
 //!
 //! **One drive, wherever it lives** (RFC 0002, *A drive is where things live
 //! and a device keeps what its person chose*; kotton #124). This device's tree
@@ -289,6 +291,8 @@ pub struct SyncEngine {
     jobs: Arc<Mutex<HashMap<String, JobEntry>>>,
     /// Currently-running (user_id, node_id) pairs — prevents double-dispatch.
     running: Arc<Mutex<HashSet<SyncTarget>>>,
+    /// How many passes of each drive have left [`Self::running`], said as each does.
+    passes_ended: watch::Sender<HashMap<SyncTarget, u64>>,
     /// Wakes the background loop (from non-async contexts such as the VFS watcher).
     notify: Arc<Notify>,
     /// When each user's mount was last maintained (monotonic, for the due test).
@@ -329,6 +333,7 @@ impl SyncEngine {
             semaphore: Arc::new(Semaphore::new(DEFAULT_MAX_PARALLEL)),
             jobs: Arc::new(Mutex::new(HashMap::new())),
             running: Arc::new(Mutex::new(HashSet::new())),
+            passes_ended: Default::default(),
             notify: Arc::new(Notify::new()),
             last_sync_at: Arc::new(RwLock::new(HashMap::new())),
             last_maintenance: Arc::new(Mutex::new(HashMap::new())),
@@ -569,8 +574,8 @@ impl SyncEngine {
     /// drive_count)`. Non-blocking: returns as soon as the worker task is
     /// spawned. The worker first tells each withdrawal still owed
     /// ([`Self::tell_owed`]), then syncs; the job ends only after both, so
-    /// `await_job` waits for the telling too, whatever the pass then syncs. A
-    /// drive already being synced is skipped (coalescing).
+    /// `await_job` waits for the telling too, whatever the pass then syncs, and for a drive
+    /// already being synced ([`Self::its_turn`]).
     pub async fn enqueue(self: &Arc<Self>, user_id: &str) -> (String, u32) {
         // 1. The drives, keyed for the running set.
         let chosen = self.drive_targets(user_id, false).await;
@@ -591,11 +596,11 @@ impl SyncEngine {
             },
         );
 
-        // 3. Filter out already-running targets (coalescing). What the pass
+        // 3. Claim each drive no other pass is syncing. What the pass
         // ends as, where it syncs nothing, is decided here and said once the
         // telling is done.
         let nothing = SyncOutcome { files: 0, pulled: 0, bytes: 0, conflicts_resolved: 0, duration_ms: 0 };
-        let (to_spawn, ends_as): (Vec<(SyncTarget, DriveTarget)>, Option<JobState>) = if let Some(why) = chosen.not_followed {
+        let (to_spawn, ends_as): (Vec<(bool, SyncTarget, DriveTarget)>, Option<JobState>) = if let Some(why) = chosen.not_followed {
             // Where the drive lives was not learned (module doc): nothing is
             // synced, and the pass does not say it followed.
             (Vec::new(), Some(JobState::Failed(why.said(user_id))))
@@ -604,10 +609,10 @@ impl SyncEngine {
             (Vec::new(), Some(JobState::Complete(nothing)))
         } else {
             let mut running = self.running.lock().unwrap();
-            let to_spawn: Vec<_> = targets.into_iter().filter(|(key, _)| running.insert(key.clone())).collect();
-            // All targets already running — complete with zero counts.
-            let ends_as = to_spawn.is_empty().then(|| JobState::Complete(nothing.clone()));
-            (to_spawn, ends_as)
+            let mut to_spawn: Vec<_> = targets.into_iter().map(|(key, target)| (running.insert(key.clone()), key, target)).collect();
+            // Those claimed first, so that a pass that waits for another holds none.
+            to_spawn.sort_by_key(|(claimed, ..)| !claimed);
+            (to_spawn, None)
         };
 
         // 4. Spawn aggregate worker task.
@@ -635,7 +640,10 @@ impl SyncEngine {
             };
             let mut first_error: Option<String> = None;
 
-            for (key, target) in &to_spawn {
+            for (claimed, key, target) in &to_spawn {
+                if !claimed && !engine.its_turn(key).await {
+                    continue;
+                }
                 let _permit = engine.semaphore.acquire().await.ok();
                 match sync_drive_with_outcome(&engine.db, &engine.runtime, &*engine.resources, &key.0, target)
                     .await
@@ -653,7 +661,7 @@ impl SyncEngine {
                         }
                     }
                 }
-                engine.running.lock().unwrap().remove(key);
+                engine.end_pass(key);
             }
 
             agg.duration_ms = start.elapsed().as_millis() as u64;
@@ -673,6 +681,30 @@ impl SyncEngine {
         });
 
         (job_id, target_count)
+    }
+
+    /// Wait for the pass that syncs the drive `key` to end, and claim the drive for another: `false`
+    /// where one that began since took it, and has ended too, which synced all that this would.
+    async fn its_turn(&self, key: &SyncTarget) -> bool {
+        let mut ended = self.passes_ended.subscribe();
+        let count = |ended: &mut watch::Receiver<HashMap<SyncTarget, u64>>| ended.borrow_and_update().get(key).copied().unwrap_or_default();
+        // The one that runs now, and one that began since.
+        let both = count(&mut ended) + 2;
+        loop {
+            if count(&mut ended) >= both {
+                return false;
+            }
+            if self.running.lock().unwrap().insert(key.clone()) {
+                return true;
+            }
+            // `self` holds the sender, so this waits for a pass to end.
+            let _ = ended.changed().await;
+        }
+    }
+
+    fn end_pass(&self, key: &SyncTarget) {
+        self.running.lock().unwrap().remove(key);
+        self.passes_ended.send_modify(|ended| *ended.entry(key.clone()).or_default() += 1);
     }
 
     /// Block until job `job_id` completes, fails, or `timeout` elapses.
@@ -1118,7 +1150,7 @@ impl SyncEngine {
                 }
                 Err(e) => tracing::warn!(error = %e, user_id, drive, "sync_engine: background pass failed"),
             }
-            self.running.lock().unwrap().remove(key);
+            self.end_pass(key);
         }
     }
 }
@@ -2186,6 +2218,32 @@ mod maintenance_tests {
         assert!(!engine.is_syncing("bob"));
     }
 
+    /// **A pass asked for while one runs goes once that one has ended**, and one pass goes for all that
+    /// were asked for meanwhile: each of them ends when it does, and none before.
+    #[tokio::test]
+    async fn a_pass_asked_for_while_one_runs_goes_after_it_and_once_for_all() {
+        let (_dir, _rt, engine, _resources) = engine().await;
+        let key = ("bob".to_string(), "aa/personal".to_string());
+        engine.running.lock().unwrap().insert(key.clone());
+        let mut asked = tokio::task::JoinSet::new();
+        for _ in 0..3 {
+            let (engine, key) = (Arc::clone(&engine), key.clone());
+            asked.spawn(async move { engine.its_turn(&key).await });
+        }
+        let a_moment = Duration::from_millis(100);
+        assert!(tokio::time::timeout(a_moment, asked.join_next()).await.is_err(), "one did not wait for the pass");
+        engine.end_pass(&key);
+        let next = tokio::time::timeout(Duration::from_secs(10), asked.join_next()).await.expect("one goes");
+        assert!(next.unwrap().unwrap());
+        assert!(tokio::time::timeout(a_moment, asked.join_next()).await.is_err(), "another ended before the one that goes for it");
+        engine.end_pass(&key);
+        for _ in 0..2 {
+            let went = tokio::time::timeout(Duration::from_secs(10), asked.join_next()).await.expect("they end");
+            assert!(!went.unwrap().unwrap(), "a second went");
+        }
+        assert!(!engine.is_syncing("bob"));
+    }
+
     /// **`SyncDrives` answers before the telling** (kottonllc/kotton#977). bob
     /// owes a withdrawal to a drive that is reached and never answers.
     /// `enqueue` answers before the drive is dialled; the pass's worker dials
@@ -3064,6 +3122,7 @@ mod drive_target_tests {
             tree: kotton_wire::ipc::MadeDrive([seed; 16]).tree(),
             name: kotton_wire::ipc::FIRST_DRIVE_NAME.into(),
             id: Some(kotton_wire::ipc::FIRST_DRIVE_ID.into()),
+            called: None,
             node: PairedNode {
                 id: label.into(),
                 device_did: kotton_wire::did::Did::parse("did:key:z6MkqQEvkQX8axm6AzW37ZT5bSEJwFnRS7PgYhbrvzKVc4B2").unwrap(),
@@ -3287,6 +3346,7 @@ mod drive_packs_tests {
             tree: kotton_wire::ipc::MadeDrive([1; 16]).tree(),
             name: kotton_wire::ipc::FIRST_DRIVE_NAME.into(),
             id: kotton_wire::ipc::FIRST_DRIVE_ID.into(),
+            called: None,
         };
         kotton_peer::daemon::drives::reconcile(&db, "alice", &vault_key, &[personal]).await.unwrap();
         let vault = Arc::new(APoolNotResident { asked: Mutex::new(0) });

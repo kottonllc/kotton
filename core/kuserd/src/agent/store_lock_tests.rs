@@ -31,7 +31,7 @@ fn a_base() -> tempfile::TempDir {
 }
 
 /// `people` created at `base`, the process gone, and a daemon booted over the same store.
-async fn created_then_booted(base: &Path, people: &[&str]) -> DeviceDaemon {
+pub(super) async fn created_then_booted(base: &Path, people: &[&str]) -> DeviceDaemon {
     let secrets: Arc<dyn SecretsStore> = Arc::new(kotton_secret::MemorySecrets::default());
     let runtime = DeviceRuntime::new_with_secrets(base.to_path_buf(), RuntimeConfig::default(), secrets.clone())
         .await

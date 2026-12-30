@@ -34,6 +34,7 @@ use kotton_wire::{
     Doing, LineRefusal, PassphraseRefusal, PlatformPrompt, PromptAnswer, RecoverStop, UnlockRefusal, WhyPassphrase, WordsRefusal,
 };
 
+use crate::surface_proxy::SurfaceProxy;
 use super::front_door::{closes_of, unlock, Seat, Stopped, ASKED_AGAIN_AFTER};
 use super::{handlers, AgentContext, DeviceDaemon};
 use crate::device_users;
@@ -89,7 +90,7 @@ impl DeviceDaemon {
                     let (theirs, given) = (self.agent_context(), (words.clone(), line.clone(), passphrase.clone()));
                     let named = whose.map(str::to_owned);
                     let recovering = async move { recover(&theirs, named, given).await };
-                    match self.working(Doing::AskingYourHost, recovering).await? {
+                    match working(&self.surface_proxy, Doing::AskingYourHost, || true, recovering).await? {
                         Some(Ok(seat)) => return Ok(Walked::In(seat)),
                         Some(Err(NotIn::Shut(refusal))) => return Ok(Walked::Out(Some(refusal))),
                         Some(Err(NotIn::Stopped(why))) => at = At::Stopped(why),
@@ -148,46 +149,49 @@ impl DeviceDaemon {
             let ended = engine.await_job(&job, THINGS_WITHIN).await;
             what_came(&user_id, ended, begun || engine.is_syncing(&user_id))
         };
-        let pulled = self.working(Doing::BringingThingsBack, syncing).await?.flatten();
+        let pulled = working(&self.surface_proxy, Doing::BringingThingsBack, || true, syncing).await?.flatten();
         let listed = device_users::load(&ctx.base).ok().and_then(|mut listed| listed.remove(&seat.user_id));
         let name = listed.and_then(|record| record.display_name).unwrap_or_default();
         let recovered =
             PlatformPrompt::Recovered { name, things: pulled.unwrap_or_default(), words_retired, still_coming: pulled.is_none() };
         self.ask_them(ctx, seat, recovered).await.map(drop)
     }
+}
 
-    /// Do `work`, the window saying that the daemon is `doing` it: it starts once that is up,
-    /// and runs to its end. `None` where it ended with no answer. Where the window went with it
-    /// going, this waits for its end too, so nothing is asked of the next one beside it.
-    async fn working<T: Send + 'static>(
-        &self,
-        doing: Doing,
-        work: impl Future<Output = T> + Send + 'static,
-    ) -> Result<Option<T>, Stopped> {
-        let (mut work, mut running) = (Some(work), None);
-        loop {
-            let mut done = None;
-            let asked = self.surface_proxy.ask_until(PlatformPrompt::Working { doing }, async {
-                if let Some(work) = work.take() {
-                    running = Some(tokio::spawn(work));
-                }
-                if let Some(running) = &mut running {
-                    done = Some(running.await);
-                }
-            });
-            let asked = asked.await;
-            if let Some(done) = done {
-                return Ok(done.ok());
+/// Do `work`, the window saying that the daemon is `doing` it: it starts once that is up,
+/// and runs to its end. `None` where it ended with no answer. Where the window went with it
+/// going, this waits for its end too, so nothing is asked of the next one beside it. It is said for
+/// as long as `is_said`: once that is no, the window is left to what took its place.
+pub(super) async fn working<T: Send + 'static>(
+    window: &SurfaceProxy,
+    doing: Doing,
+    is_said: impl Fn() -> bool,
+    work: impl Future<Output = T> + Send + 'static,
+) -> Result<Option<T>, Stopped> {
+    let (mut work, mut running) = (Some(work), None);
+    loop {
+        let mut done = None;
+        let asked = window.ask_until(PlatformPrompt::Working { doing }, async {
+            if let Some(work) = work.take() {
+                running = Some(tokio::spawn(work));
             }
-            if asked.is_err() {
-                if let Some(running) = running {
-                    let _ = running.await;
-                }
-                return Err(Stopped::CannotAsk);
+            if let Some(running) = &mut running {
+                done = Some(running.await);
             }
-            // Taken down by the window with the work still going: it is put up again.
-            tokio::time::sleep(ASKED_AGAIN_AFTER).await;
+        });
+        let asked = asked.await;
+        if let Some(done) = done {
+            return Ok(done.ok());
         }
+        if asked.is_err() || !is_said() {
+            let done = match running {
+                Some(running) => running.await.ok(),
+                None => None,
+            };
+            return asked.map(|_| done).map_err(|_| Stopped::CannotAsk);
+        }
+        // Taken down by the window with the work still going: it is put up again.
+        tokio::time::sleep(ASKED_AGAIN_AFTER).await;
     }
 }
 

@@ -4,11 +4,11 @@
 # It is not yet a required check while four `vault::` cases are red on this runner (#218, #1022);
 # it becomes one when it is green.
 #
-# The suite starts kuserd, kvaultd, kquicd, the CLI, both runners and the relay as
+# The suite starts kuserd, kvaultd, kquicd, ksyncd, the CLI, both runners and the relay as
 # processes, so it is the gate's slowest part and was run by hand before a pull request
 # opened. It runs here instead, split so the whole finishes well under an hour:
 #
-#   - `build`: one Linux job builds the six binaries the suite runs, the relay, the app the
+#   - `build`: one Linux job builds the seven binaries the suite runs, the relay, the app the
 #     suite installs (`tests/fixtures/files-probe`) and the suite's one test binary, once. It
 #     asks that binary for its own cases (`--list --format terse`)
 #     and `cargo xtask suite-shards` splits them into `SUITE_SHARDS` shards of whole modules,
@@ -151,7 +151,7 @@ jobs:
         if: ${{ steps.scope.outputs.long != 'false' }}
         run: |
           set -euo pipefail
-          cargo build --locked --bin kotton --bin kotton-mock-runner --bin kotton-runner --bin kuserd --bin kquicd --bin kvaultd
+          cargo build --locked --bin kotton --bin kotton-mock-runner --bin kotton-runner --bin kuserd --bin kquicd --bin kvaultd --bin ksyncd
           cargo build --locked --release --target wasm32-wasip2 --manifest-path tests/fixtures/files-probe/Cargo.toml
           cargo xtask build-relay --locked
           suite=$(cargo test --locked -p kotton-integration-tests --test suite --no-run --message-format=json \
@@ -178,7 +178,7 @@ jobs:
           tar -cf "$RUNNER_TEMP/suite.tar" \
             out/target/debug/kotton out/target/debug/kotton-mock-runner \
             out/target/debug/kotton-runner out/target/debug/kuserd out/target/debug/kquicd \
-            out/target/debug/kvaultd "$relay" out/xtask/debug/xtask \
+            out/target/debug/kvaultd out/target/debug/ksyncd "$relay" out/xtask/debug/xtask \
             out/target/wasm32-wasip2/release/kotton_files_probe.wasm \
             out/suite/suite out/suite/list.txt out/suite/shard-*.txt
 

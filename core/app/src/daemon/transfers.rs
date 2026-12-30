@@ -1162,6 +1162,18 @@ mod tests {
         async fn surface_withdraw_drive_card(&self, id: u64) {
             self.hand.take_down(id)
         }
+        async fn keepers(&self, _: &str) -> Vec<kotton_wire::DriveKeeper> {
+            self.hand.keepers.lock().unwrap().clone()
+        }
+
+        async fn check_drive_name(&self, _: &str, name: &str) -> Result<String, kotton_wire::DriveNameRefusal> {
+            self.hand.takes(name).map(|()| name.to_owned())
+        }
+
+        async fn keep_at_this_computer(&self, _: &str, name: &str) {
+            self.hand.keep_here(name);
+        }
+
         async fn make_drive(&self, _: &str, name: &str) -> Result<(), kotton_wire::DriveNameRefusal> {
             self.hand.make(name)
         }

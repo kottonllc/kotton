@@ -105,6 +105,10 @@ fn main() {
     let kvaultd = target_dir.join(&profile).join("kvaultd");
 
     println!("cargo:rustc-env=KVAULTD_BIN={}", kvaultd.display());
+
+    // And `ksyncd`, the sync helper, which `home_host` has a daemon start.
+    let ksyncd = target_dir.join(&profile).join(format!("ksyncd{}", std::env::consts::EXE_SUFFIX));
+    println!("cargo:rustc-env=KSYNCD_BIN={}", ksyncd.display());
 }
 
 /// The workspace's target directory, as `cargo metadata` reports it.

@@ -274,6 +274,8 @@ pub(super) struct AgentContext {
     pub(super) shipped_apps: PathBuf,
     /// The hosts kept on this computer. See [`DeviceDaemon::home_hosts`].
     pub(super) home_hosts: home_host::Keeper,
+    /// The sync helper's program, where a test says it. See [`DeviceDaemon::keep_level_with`].
+    pub(super) sync_helper: Arc<std::sync::OnceLock<PathBuf>>,
 }
 
 impl AgentContext {
@@ -290,6 +292,7 @@ impl AgentContext {
             db: &self.db,
             device_db: &self.device_db,
             hand_overs: self.sync_engine.hand_over_signal(),
+            home_hosts: &self.home_hosts,
         }
     }
 }
@@ -475,6 +478,8 @@ pub struct DeviceDaemon {
     /// says otherwise. The suite names another to a daemon it builds with
     /// `with_runner`, which is compiled for tests alone.
     runner: PathBuf,
+    /// The sync helper's program, where a test says it, in place of the one beside the daemon.
+    sync_helper: Arc<std::sync::OnceLock<PathBuf>>,
     /// The folder of the apps that ship with Kotton: `apps`, beside `desk` and the daemon's own
     /// executable, for the reason [`Self::runner`] is. It may not be there, and then none ships.
     shipped_apps: PathBuf,
@@ -538,6 +543,13 @@ impl DeviceDaemon {
     pub fn with_host_program(self, program: PathBuf) -> Self {
         self.home_hosts.run_with(program);
         self
+    }
+
+    /// Start this program as the sync helper instead of the one beside the daemon. For the reason, and
+    /// with the reach, of [`Self::with_runner`].
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn keep_level_with(&self, program: PathBuf) {
+        self.sync_helper.set(program).expect("it is said once");
     }
 
     /// Say that this computer is on the network `here`, in place of what it reads, for the keeper's
@@ -844,6 +856,7 @@ impl DeviceDaemon {
             infer_proxy: Arc::new(InferProxy::new()),
             window_registry: kotton_surface::InMemoryWindowRegistry::new(),
             runner,
+            sync_helper: Default::default(),
             shipped_apps,
             window,
             device_log_task: std::sync::Mutex::new(Some(device_log_task)),
@@ -1110,6 +1123,7 @@ impl DeviceDaemon {
             infer_proxy: Arc::new(InferProxy::new()),
             window_registry: kotton_surface::InMemoryWindowRegistry::new(),
             runner,
+            sync_helper: Default::default(),
             shipped_apps,
             window,
             device_log_task: std::sync::Mutex::new(Some(device_log_task)),
@@ -1422,30 +1436,9 @@ impl DeviceDaemon {
         {
             // The daemon's own user, not an arbitrary row from a machine-wide
             // table: under supervision exactly one user is loaded, and the
-            // sidecar acts for that principal only. And ksyncd earns its process
-            // only once a peer is paired.
-            let first_user = match this.sidecar_user() {
-                Some(user_id) => {
-                    // An error reads as "no peers": the sidecar simply does not
-                    // spawn until the next boot.
-                    let has_peers = kotton_peer::daemon::db::list_paired_nodes(&this.db, &user_id)
-                        .await
-                        .map(|nodes| !nodes.is_empty())
-                        .unwrap_or(false);
-                    has_peers.then_some(user_id)
-                }
-                None => None,
-            };
-
-            if let Some(user_id) = first_user {
-                let token =
-                    sidecar_token::SidecarToken::new(Arc::clone(&this.sessions), Arc::clone(&this.ipc_sessions), None, user_id);
-                let endpoint = this.endpoint.clone();
-                tokio::spawn(supervise_ksyncd(
-                    token,
-                    endpoint,
-                    Arc::clone(&this.sidecar_states),
-                ));
+            // sidecar acts for that principal only.
+            if let Some(user_id) = this.sidecar_user() {
+                ensure_ksyncd(&this.agent_context(), &user_id).await;
             }
         }
         // The hosts kept here, by the record alone: nobody has to be unlocked for theirs to serve.
@@ -1746,6 +1739,7 @@ impl DeviceDaemon {
             runner: this.runner.clone(),
             shipped_apps: this.shipped_apps.clone(),
             home_hosts: this.home_hosts.clone(),
+            sync_helper: Arc::clone(&this.sync_helper),
             pending_confirms: Arc::clone(&this.pending_confirms),
             browser_desks: Arc::clone(&this.browser_desks),
             browser_channels: Arc::clone(&this.browser_channels),
@@ -1904,10 +1898,12 @@ impl DeviceDaemon {
         }
     }
 
-    /// Bind [`Self::stands`] to this daemon's context, held for the daemon's life.
+    /// Bind [`Self::stands`] and the keeper of the hosts here to this daemon's context, held for
+    /// the daemon's life.
     fn bind_stands(&self) {
         let ctx = Arc::new(self.agent_context());
         self.stands.bind(&ctx);
+        self.home_hosts.bind(&ctx);
         let _ = self.standing_context.set(ctx);
     }
 }
@@ -3159,6 +3155,54 @@ const STDERR_REASON_MAX: usize = 512;
 const NO_RELAY_FOR_AN_INVITE: &str = "an invite meets at a relay and this device has none — \
      `relay set <its line>` first";
 
+/// Start the sync helper for `user_id`, once: where they are the one person loaded, since it acts
+/// for one and nobody else, and a node of theirs is paired for it to reach. It is asked for as the
+/// daemon starts and at the end of each ceremony that may pair one.
+async fn ensure_ksyncd(ctx: &AgentContext, user_id: &str) {
+    if ctx.users.the_one_loaded().as_deref() != Some(user_id) {
+        tracing::info!(loaded = ctx.users.count(), "the sync helper acts for the one person loaded, and starts for nobody now");
+        return;
+    }
+    // One that cannot be read is no node: the helper is asked for again as the daemon starts.
+    let nodes = kotton_peer::daemon::db::list_paired_nodes(&ctx.db, user_id).await.unwrap_or_default();
+    if nodes.is_empty() || !claim_ksyncd(&ctx.sidecar_states, user_id) {
+        return;
+    }
+    let token = sidecar_token::SidecarToken::new(Arc::clone(&ctx.sessions), Arc::clone(&ctx.ipc_sessions), None, user_id.to_owned());
+    let (endpoint, states) = (ctx.endpoint.clone(), Arc::clone(&ctx.sidecar_states));
+    let said = ctx.sync_helper.get().cloned();
+    tokio::spawn(async move {
+        // Beside the current process, unless a test said another.
+        if let Some(program) = said.or_else(|| sidecar_bin("ksyncd", &states)) {
+            supervise_ksyncd(program, token, endpoint, Arc::clone(&states)).await;
+        }
+        if let Some(state) = states.write().unwrap().get_mut("ksyncd") {
+            state.acts_for = None;
+        }
+    });
+}
+
+/// Claim the sync helper's supervision for `user_id`: `false` where it is supervised already.
+/// Taken under the write lock, so of two that ask at once one starts it.
+fn claim_ksyncd(sidecar_states: &RwLock<HashMap<String, SidecarState>>, user_id: &str) -> bool {
+    let mut states = sidecar_states.write().unwrap();
+    if states.get("ksyncd").is_some_and(|state| state.acts_for.is_some()) {
+        return false;
+    }
+    let claimed = SidecarState {
+        failed: None,
+        enabled: true,
+        running: false,
+        pid: None,
+        port: None,
+        restart_count: 0,
+        started_at: None,
+        acts_for: Some(user_id.to_owned()),
+    };
+    states.insert("ksyncd".to_string(), claimed);
+    true
+}
+
 /// Spawn and supervise the `ksyncd` sidecar process.
 ///
 /// If `ksyncd` exits unexpectedly it is restarted with exponential backoff
@@ -3166,15 +3210,11 @@ const NO_RELAY_FOR_AN_INVITE: &str = "an invite meets at a relay and this device
 /// intentional shutdown (e.g. when `kuserd` signals shutdown) and supervision
 /// stops.
 async fn supervise_ksyncd(
+    ksyncd_bin: PathBuf,
     token: Arc<sidecar_token::SidecarToken>,
     endpoint: IpcEndpoint,
     sidecar_states: Arc<RwLock<HashMap<String, SidecarState>>>,
 ) {
-    // Locate the `ksyncd` binary next to the current process.
-    let Some(ksyncd_bin) = sidecar_bin("ksyncd", &sidecar_states) else {
-        return;
-    };
-
     // A socket is passed as a socket and a name as a name: the sidecar resolves
     // `KUSERD_IPC_SOCKET` as a path and `KUSERD_IPC_NAME` through the guard that
     // refuses one (`kotton_common::kuserd_socket_from_env`).
@@ -3195,21 +3235,13 @@ async fn supervise_ksyncd(
                 .duration_since(UNIX_EPOCH)
                 .unwrap_or_default()
                 .as_secs() as i64;
-            let mut guard = sidecar_states.write().unwrap();
-            let entry = guard.entry("ksyncd".to_string()).or_insert(SidecarState {
-                enabled: true,
-                running: false,
-                pid: None,
-                port: None,
-                restart_count: 0,
-                started_at: None,
-                failed: None,
-                acts_for: None,
-            });
-            entry.running = true;
-            entry.pid = None;
-            entry.restart_count = restart_count;
-            entry.started_at = Some(now);
+            // Its row is there from the claim on ([`ensure_ksyncd`]).
+            if let Some(entry) = sidecar_states.write().unwrap().get_mut("ksyncd") {
+                entry.running = true;
+                entry.pid = None;
+                entry.restart_count = restart_count;
+                entry.started_at = Some(now);
+            }
         }
 
         // A token per start: the one before is bound to a pid that is gone.
@@ -4400,6 +4432,53 @@ mod what_the_daemon_starts {
 
         let here = std::env::current_exe().unwrap().canonicalize().unwrap();
         assert_eq!(beside_the_daemon("kotton-runner").unwrap(), here.parent().unwrap().join(file));
+    }
+
+    /// **The sync helper is started once, however often it is asked for**: not while its person has no
+    /// node, once when they have, and again only after it has ended.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_sync_helper_is_started_once_however_often_it_is_asked_for() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let base = tempfile::tempdir().unwrap();
+        let daemon = store_lock_tests::created_then_booted(base.path(), &["ana"]).await;
+        let (program, starts, ends) = (base.path().join("a-helper"), base.path().join("starts"), base.path().join("ends"));
+        let script = format!("#!/bin/sh\necho start >> '{}'\nwhile [ ! -e '{}' ]; do sleep 0.02; done\n", starts.display(), ends.display());
+        std::fs::write(&program, script).unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
+        daemon.keep_level_with(program);
+        let ctx = daemon.agent_context();
+        let started = || std::fs::read_to_string(&starts).unwrap_or_default().lines().count();
+        let asked_thrice = || async { tokio::join!(ensure_ksyncd(&ctx, "ana"), ensure_ksyncd(&ctx, "ana"), ensure_ksyncd(&ctx, "ana")) };
+        let comes = |what: &'static str, is: Box<dyn Fn() -> bool>| async move {
+            let waits = async {
+                while !is() {
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+            };
+            tokio::time::timeout(std::time::Duration::from_secs(30), waits).await.expect(what);
+        };
+        asked_thrice().await;
+        assert!(!ctx.sidecar_states.read().unwrap().contains_key("ksyncd"), "she has no node");
+
+        let key = kotton_crypto::ed25519::verifying_key(&ed25519_dalek::SigningKey::from_bytes(&[4; 32]));
+        kotton_peer::daemon::db::insert_paired_node(&daemon.db, "host", "ana", &key, "[]", 0, None).await.unwrap();
+        ensure_ksyncd(&ctx, "ben").await;
+        assert!(!ctx.sidecar_states.read().unwrap().contains_key("ksyncd"), "it acts for the one person loaded");
+        asked_thrice().await;
+        let at = starts.clone();
+        comes("it starts", Box::new(move || at.exists())).await;
+        asked_thrice().await;
+        assert_eq!(started(), 1);
+        assert!(ctx.sidecar_states.read().unwrap()["ksyncd"].running);
+
+        std::fs::write(&ends, "").unwrap();
+        let states = Arc::clone(&ctx.sidecar_states);
+        comes("it ends", Box::new(move || states.read().unwrap()["ksyncd"].acts_for.is_none())).await;
+        asked_thrice().await;
+        let states = Arc::clone(&ctx.sidecar_states);
+        comes("it ends again", Box::new(move || states.read().unwrap()["ksyncd"].acts_for.is_none())).await;
+        assert_eq!(started(), 2);
     }
 
     /// A daemon started through a symlink looks beside its own file, not beside

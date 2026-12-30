@@ -206,6 +206,9 @@ pub struct Drive {
     /// the vault's own row, and for a made drive recorded before ids existed
     /// until the next listing of its vault records it.
     pub id: Option<String>,
+    /// What its person called it where that is not [`Self::name`]: the name typed for a first drive
+    /// on Kotton's card, which is `personal` to everything keyed by a drive's name.
+    pub called: Option<String>,
     /// The paired node the drive is reached through.
     pub node: PairedNode,
 }
@@ -318,8 +321,8 @@ pub async fn reconcile(
             hex::encode(vault_key)
         )));
     };
-    let recorded: Vec<(String, String, Option<String>)> = sqlx::query_as(
-        "SELECT tree, name, drive_id FROM drives WHERE user_id = ? AND vault_key = ? AND tenancy = ? AND tree != ?",
+    let recorded: Vec<(String, String, Option<String>, Option<String>)> = sqlx::query_as(
+        "SELECT tree, name, drive_id, called FROM drives WHERE user_id = ? AND vault_key = ? AND tenancy = ? AND tree != ?",
     )
     .bind(user_id)
     .bind(vault_key.as_slice())
@@ -330,7 +333,7 @@ pub async fn reconcile(
     .map_err(db_err)?;
     let made: Vec<&Listed> = listed.iter().filter(|l| l.tree != TENANCY_TREE).collect();
     let mut changed = false;
-    for (tree, _, _) in recorded.iter().filter(|(tree, _, _)| !made.iter().any(|l| l.tree == *tree)) {
+    for (tree, ..) in recorded.iter().filter(|(tree, ..)| !made.iter().any(|l| l.tree == *tree)) {
         sqlx::query("DELETE FROM drives WHERE user_id = ? AND vault_key = ? AND tenancy = ? AND tree = ?")
             .bind(user_id)
             .bind(vault_key.as_slice())
@@ -341,15 +344,15 @@ pub async fn reconcile(
             .map_err(db_err)?;
         changed = true;
     }
-    for Listed { tree, name, id } in made {
-        if recorded.iter().any(|(t, n, i)| t == tree && n == name && i.as_deref() == Some(id.as_str())) {
+    for Listed { tree, name, id, called } in made {
+        if recorded.iter().any(|(t, n, i, c)| t == tree && n == name && i.as_ref() == Some(id) && c == called) {
             continue;
         }
         sqlx::query(
-            "INSERT INTO drives (user_id, vault_key, tenancy, tree, name, drive_id, node_id, recorded_at) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?) \
+            "INSERT INTO drives (user_id, vault_key, tenancy, tree, name, drive_id, called, node_id, recorded_at) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) \
              ON CONFLICT (user_id, vault_key, tenancy, tree) DO UPDATE SET name = excluded.name, \
-             drive_id = excluded.drive_id",
+             drive_id = excluded.drive_id, called = excluded.called",
         )
         .bind(user_id)
         .bind(vault_key.as_slice())
@@ -357,6 +360,7 @@ pub async fn reconcile(
         .bind(tree)
         .bind(name)
         .bind(id)
+        .bind(called)
         .bind(&node_id)
         .bind(kotton_common::time::now_secs())
         .execute(tx.conn())
@@ -376,6 +380,8 @@ pub struct Listed {
     pub tree: String,
     pub name: String,
     pub id: String,
+    /// [`Drive::called`].
+    pub called: Option<String>,
 }
 
 /// The tenancy a person has on a vault they keep a drive on: their name here,
@@ -545,7 +551,7 @@ pub async fn end_move(db: &Arc<SqlitePool>, user_id: &str) -> io::Result<()> {
 
 async fn read(db: &Arc<SqlitePool>, user_id: &str, vaults_only: bool) -> io::Result<Vec<Drive>> {
     let rows = sqlx::query(
-        "SELECT vault_key, tenancy, tree, name, drive_id FROM drives WHERE user_id = ? AND (? = 0 OR tree = ?) \
+        "SELECT vault_key, tenancy, tree, name, drive_id, called FROM drives WHERE user_id = ? AND (? = 0 OR tree = ?) \
          ORDER BY recorded_at, node_id, tenancy, tree != ?, tree",
     )
     .bind(user_id)
@@ -570,6 +576,7 @@ async fn read(db: &Arc<SqlitePool>, user_id: &str, vaults_only: bool) -> io::Res
             tree: row.get("tree"),
             name: row.get("name"),
             id: row.get("drive_id"),
+            called: row.get("called"),
             node,
         });
     }
@@ -844,7 +851,7 @@ mod tests {
         let (_dir, db) = machine_db().await;
         pair(&db, "vault", key(9), None).await;
         record(&db, "alice", &key(9)).await.unwrap();
-        let made = |tree: &str, name: &str| Listed { tree: tree.into(), name: name.into(), id: format!("id-of-{name}") };
+        let made = |tree: &str, name: &str| Listed { tree: tree.into(), name: name.into(), id: format!("id-of-{name}"), called: None };
 
         let changed = reconcile(&db, "alice", &key(9), &[made("local", "ignored"), made("drive-01", "photos"), made("drive-02", "work")])
             .await
@@ -852,7 +859,7 @@ mod tests {
         assert!(changed);
         let said = |drives: Vec<Drive>| -> Vec<(String, String)> { drives.into_iter().map(|d| (d.tree, d.name)).collect() };
         let made = |tree: &str, name: &str| (tree.to_string(), name.to_string());
-        let listed = |tree: &str, name: &str| Listed { tree: tree.into(), name: name.into(), id: format!("id-of-{name}") };
+        let listed = |tree: &str, name: &str| Listed { tree: tree.into(), name: name.into(), id: format!("id-of-{name}"), called: None };
         let ids: Vec<Option<String>> = all(&db, "alice").await.unwrap().into_iter().map(|d| d.id).collect();
         assert_eq!(
             ids,
@@ -892,7 +899,7 @@ mod tests {
     /// `personal` as a vault lists it once a device made it there: a made
     /// tree whose sealed name carries the first drive's id.
     fn personal_at(tree: &str) -> Listed {
-        Listed { tree: tree.into(), name: "personal".into(), id: FIRST_DRIVE_ID.into() }
+        Listed { tree: tree.into(), name: "personal".into(), id: FIRST_DRIVE_ID.into(), called: None }
     }
 
     /// One device's record, as each way of coming to the person writes it:
@@ -1007,7 +1014,7 @@ mod tests {
         .unwrap();
         let ids = |drives: Vec<Drive>| -> Vec<(String, Option<String>)> { drives.into_iter().map(|d| (d.tree, d.id)).collect() };
         assert_eq!(ids(all(&db, "alice").await.unwrap()), [("local".into(), None), ("drive-01".into(), None)]);
-        let listed = Listed { tree: "drive-01".into(), name: "photos".into(), id: "ab".repeat(16) };
+        let listed = Listed { tree: "drive-01".into(), name: "photos".into(), id: "ab".repeat(16), called: None };
         assert!(reconcile(&db, "alice", &key(9), &[listed]).await.unwrap(), "a listing that gave a drive its id changed nothing");
         assert_eq!(ids(all(&db, "alice").await.unwrap()), [("local".into(), None), ("drive-01".into(), Some("ab".repeat(16)))]);
     }
@@ -1055,7 +1062,7 @@ mod tests {
                 .await
                 .unwrap_or_else(|e| panic!("round {round}: pairing: {e}"));
             record(&db, "alice", &k).await.unwrap_or_else(|e| panic!("round {round}: recording: {e}"));
-            reconcile(&db, "alice", &k, &[Listed { tree: "drive-01".into(), name: "photos".into(), id: "x".into() }])
+            reconcile(&db, "alice", &k, &[Listed { tree: "drive-01".into(), name: "photos".into(), id: "x".into(), called: None }])
                 .await
                 .unwrap_or_else(|e| panic!("round {round}: following: {e}"));
             assert!(

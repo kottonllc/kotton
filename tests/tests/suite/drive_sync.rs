@@ -1378,8 +1378,8 @@ async fn two_makings_of_personal_at_once_on_one_device_make_one() {
     let store = a.daemon.users().get(USER).expect("alice is resident");
     let key: [u8; 32] = hex::decode(&first_id.pubkey_hex).unwrap().try_into().unwrap();
     let (one, two) = tokio::join!(
-        make_first(&runtime, &store, &db, USER, &key),
-        make_first(&runtime, &store, &db, USER, &key)
+        make_first(&runtime, &store, &db, USER, &key, None),
+        make_first(&runtime, &store, &db, USER, &key, None)
     );
     let mut said = [one.expect("the first making"), two.expect("the second making")];
     said.sort_by_key(|m| matches!(m, MadeFirst::Kept));

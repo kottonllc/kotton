@@ -23,17 +23,26 @@
 //! **It ends with its starter.** It serves until its standard input ends, and [`Keeper::stop`] and
 //! the end of this process both end that: so no host outlives the daemon that started it.
 //!
+//! **A person makes their first drive on it from the New drive card** ([`Keeper::share`]): one press
+//! sets the host up, asks whether this network is home where that is not said, admits the host by a
+//! ceremony on this computer alone ([`admit_host_here`]) and makes the drive. The key it is held to
+//! is that of the line kept here since it was set up, and a start under any other key is ended
+//! ([`Keeper::line`]). Nothing records how far a press came: the next reads what is there, and does
+//! the rest.
+//!
 //! What is kept of it here is a row of `device_config` ([`HOME_HOSTS_KEY`]), which is read before
 //! anyone is unlocked: a host serves the person's other devices while nobody sits here.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 use kotton_device::config::db as device_config_db;
+use kotton_device::users::drive_verbs::{finish_first, make_first, MadeFirst};
+use kotton_device::users::pairing::{admit_host_here, HostAtStart, NotAdmitted};
 use kotton_ipc::FrameRead;
 use kotton_net::transport::quic::OnLink;
 use kotton_peer::home_network::{home_network_here, HomeNetworkHere};
@@ -41,7 +50,7 @@ use kotton_peer::local_door::RouterKey;
 use kotton_sync::engine::HOME_HOST_DIR;
 use kotton_wire::ipc::{HostNetwork, HostStarterRequest, OperatedService, UserResponse, CREATED_ALREADY};
 use kotton_wire::line::InstanceLine;
-use kotton_wire::ClosingWhy;
+use kotton_wire::{ClosingWhy, Doing, HostStop, PlatformPrompt, PromptAnswer};
 use serde::{Deserialize, Serialize};
 use sqlx::SqlitePool;
 use tokio::io::{AsyncBufReadExt as _, AsyncRead, BufReader};
@@ -49,7 +58,7 @@ use tokio::process::{Child, Command};
 use tokio::sync::{broadcast, watch};
 use tokio::task::JoinHandle;
 
-use super::{give_up, liveness, note_failure, operator, SidecarState, SidecarStates};
+use super::{drives_told, get_it_back, give_up, liveness, note_failure, operator, AgentContext, SidecarState, SidecarStates};
 use crate::residency::UserRegistry;
 use crate::surface_proxy::SurfaceProxy;
 
@@ -124,6 +133,11 @@ impl Kept {
         Some(Self { user_id: user_id.to_owned(), port: PORTS.clone().find(free)?, line: None, home: None })
     }
 
+    /// The key of its line, or none where it has no line.
+    fn key(&self) -> Option<[u8; 32]> {
+        key_of(self.line.as_deref()?)
+    }
+
     /// Its state directory, under this daemon's `base`.
     fn dir(&self, base: &Path) -> PathBuf {
         base.join("users").join(&self.user_id).join(HOME_HOST_DIR)
@@ -189,6 +203,10 @@ struct Inner {
     /// What this computer is on, where a test says it instead of the network, and how often that
     /// was read.
     told: std::sync::Mutex<Option<(Here, usize)>>,
+    /// The daemon's context, bound once it is built and held weakly ([`Keeper::bind`]).
+    ctx: OnceLock<Weak<AgentContext>>,
+    /// Those whose first drive is being made on their host ([`Keeper::share`]).
+    sharing: std::sync::Mutex<HashSet<String>>,
     /// Set once, when the daemon stops: a setup under way ends, and none begins.
     stopping: watch::Sender<bool>,
     /// Those that run, by person. Held for the whole of a setup, a start and a stop, so there is
@@ -246,12 +264,8 @@ struct Channel {
     said: broadcast::Sender<UserResponse>,
 }
 
-impl Running {
-    /// Tell the host `request`, and hear what it says from then on. An error where none runs. What
-    /// ends a join is its last frame ([`HostStarterRequest::Join`]), and a refused request
-    /// gets an `Error` too, so no second join is told until the first has ended. A host that ends
-    /// says nothing.
-    #[cfg_attr(not(all(test, unix, not(target_os = "macos"))), expect(dead_code, reason = "the New drive card's *This computer* is its caller, and is not here yet"))]
+#[async_trait::async_trait]
+impl HostAtStart for Running {
     async fn tell(&self, request: &HostStarterRequest) -> std::io::Result<broadcast::Receiver<UserResponse>> {
         let mut input = self.channel.input.lock().await;
         let input = input.as_mut().ok_or(std::io::ErrorKind::NotConnected)?;
@@ -259,7 +273,38 @@ impl Running {
         kotton_ipc::write_frame_within(input, request, HostStarterRequest::MOST).await?;
         Ok(hears)
     }
+}
 
+/// Why something asked of a host did not come about: the word a card has for it, and the sentence
+/// the terminal prints.
+#[derive(Debug)]
+struct Stopped {
+    why: HostStop,
+    said: String,
+}
+
+impl Stopped {
+    fn new(why: HostStop, said: impl Into<String>) -> Self {
+        Self { why, said: said.into() }
+    }
+}
+
+/// What has no word of its own on a card.
+impl<T: Into<String>> From<T> for Stopped {
+    fn from(said: T) -> Self {
+        Self::new(HostStop::Failed, said)
+    }
+}
+
+/// How far a press on the New drive card came ([`Keeper::press`]).
+enum Pressed {
+    /// The host keeps the drive, and this is its line.
+    Made(String),
+    /// Whether this network is home is the person's to say.
+    Asks(Here),
+}
+
+impl Running {
     async fn stop(self) {
         self.stop.send_replace(true);
         let _ = self.supervised.await;
@@ -281,6 +326,8 @@ impl Keeper {
             states,
             window,
             told: Default::default(),
+            ctx: OnceLock::new(),
+            sharing: Default::default(),
             stopping: watch::Sender::new(false),
             running: Default::default(),
         }))
@@ -304,6 +351,14 @@ impl Keeper {
             Some((here, _)) => *here == Here::SameMachine,
             None => kotton_peer::local_only(),
         }
+    }
+
+    /// Record a host of `user_id`'s here under `key`, which runs nowhere.
+    #[cfg(test)]
+    pub(super) async fn keeps_a_host_for_a_case(&self, user_id: &str, key: &[u8; 32]) {
+        let line = InstanceLine::new(OperatedService::Vault, "", *key).unwrap().to_text();
+        let host = Kept { user_id: user_id.into(), port: *PORTS.start(), line: Some(line), home: None };
+        keep(&self.0.device_db, &[host]).await.unwrap();
     }
 
     /// What this computer is on now. Its address is read only on a router of one of `marks`, or on
@@ -393,9 +448,11 @@ impl Keeper {
     /// Say whether the network this computer is on is home to `user_id`'s host, or with none only
     /// how that stands, and bring the host level with it.
     pub(super) async fn home(&self, user_id: &str, home: Option<bool>) -> UserResponse {
-        match self.home_among(&mut *self.0.running.lock().await, user_id, home).await {
+        let mut running = self.0.running.lock().await;
+        let here = self.here(None).await;
+        match self.home_among(&mut running, user_id, home, here).await {
             Ok((line, network)) => UserResponse::HostHome { line, network },
-            Err(message) => UserResponse::Error { message },
+            Err(stopped) => UserResponse::Error { message: stopped.said },
         }
     }
 
@@ -404,14 +461,14 @@ impl Keeper {
         running: &mut HashMap<String, Running>,
         user_id: &str,
         home: Option<bool>,
-    ) -> Result<(String, HostNetwork), String> {
+        here: Here,
+    ) -> Result<(String, HostNetwork), Stopped> {
         if *self.0.stopping.borrow() {
             return Err("Kotton is closing, so nothing of the host was changed.".into());
         }
         let mut all = kept(&self.0.device_db).await.map_err(unkept)?;
         let at = all.iter().position(|host| host.user_id == user_id && host.line.is_some());
         let at = at.ok_or("You keep no host on this computer. `host here` sets one up.")?;
-        let here = self.here(None).await;
         if let (Some(is_home), Here::Network(HomeNetworkHere { router: Some(router), .. })) = (home, here) {
             // A no is said of this network alone: the mark of another stays.
             let this = Some(router.to_hex());
@@ -430,8 +487,9 @@ impl Keeper {
     }
 
     /// The line of the host `all[at]`: what it says where it runs, kept where that is new, and what
-    /// it last said where it does not.
-    async fn line(&self, running: &HashMap<String, Running>, all: &mut [Kept], at: usize) -> Result<String, String> {
+    /// it last said where it does not. **A start under another key than that line's is not taken**:
+    /// its process is ended, and the line kept stays.
+    async fn line(&self, running: &HashMap<String, Running>, all: &mut [Kept], at: usize) -> Result<String, Stopped> {
         if let Some(host) = running.get(&all[at].user_id) {
             let mut says = host.line.clone();
             let mut stopping = self.0.stopping.subscribe();
@@ -441,12 +499,17 @@ impl Keeper {
                 said = tokio::time::timeout(WITHIN, says.wait_for(Option::is_some)) => said,
             };
             let line = said.ok().and_then(Result::ok).and_then(|line| line.clone());
-            let line = line.ok_or("The host did not start. Kotton's log says why.")?;
+            let line = line.ok_or_else(|| Stopped::new(HostStop::NotStarted, "The host did not start. Kotton's log says why."))?;
+            if all[at].line.is_some() && (all[at].key().is_none() || all[at].key() != key_of(&line)) {
+                host.stop.send_replace(true);
+                give_up(&host.row, &self.0.states, "said another key than the host set up here has, so it was ended".into());
+                return Err(Stopped::new(HostStop::NotYourHost, "What started is not the host that was set up here, so it was ended."));
+            }
             if all[at].line.replace(line.clone()).as_ref() != Some(&line) {
                 keep(&self.0.device_db, all).await.map_err(unkept)?;
             }
         }
-        all[at].line.clone().ok_or_else(|| "The host was not started.".to_owned())
+        all[at].line.clone().ok_or_else(|| "The host was not started.".into())
     }
 
     /// Set up a host for `user_id`, and run it where it is up here, or answer the line of the one
@@ -459,7 +522,7 @@ impl Keeper {
         let mut running = self.0.running.lock().await;
         let set_up = tokio::select! {
             biased;
-            _ = stopping.wait_for(|stopping| *stopping) => Err("Kotton is closing, so no host was set up.".to_owned()),
+            _ = stopping.wait_for(|stopping| *stopping) => Err("Kotton is closing, so no host was set up.".into()),
             set_up = self.set_up_among(&mut running, users, user_id) => set_up,
         };
         drop(running);
@@ -470,7 +533,7 @@ impl Keeper {
                 }
                 UserResponse::HostKept { line, made }
             }
-            Err(message) => UserResponse::Error { message },
+            Err(stopped) => UserResponse::Error { message: stopped.said },
         }
     }
 
@@ -479,7 +542,7 @@ impl Keeper {
         running: &mut HashMap<String, Running>,
         users: &UserRegistry,
         user_id: &str,
-    ) -> Result<(String, bool), String> {
+    ) -> Result<(String, bool), Stopped> {
         let mut all = kept(&self.0.device_db).await.map_err(unkept)?;
         let at = all.iter().position(|host| host.user_id == user_id);
         if let Some((at, line)) = at.and_then(|at| Some((at, all[at].line.clone()?))) {
@@ -491,7 +554,8 @@ impl Keeper {
         let at = match at {
             Some(at) => at,
             None => {
-                let none_free = || format!("No port from {} to {} is free for a host.", PORTS.start(), PORTS.end());
+                let none_free =
+                    || Stopped::new(HostStop::NotStarted, format!("No port from {} to {} is free for a host.", PORTS.start(), PORTS.end()));
                 all.push(Kept::draw(user_id, &all).ok_or_else(none_free)?);
                 keep(&self.0.device_db, &all).await.map_err(unkept)?;
                 all.len() - 1
@@ -499,7 +563,7 @@ impl Keeper {
         };
         let made = self.create(&all[at], &operator).await.map_err(|e| {
             tracing::error!("a host was not made: {e}");
-            "The host was not made. Kotton's log says why.".to_owned()
+            Stopped::new(HostStop::NotStarted, "The host was not made. Kotton's log says why.")
         })?;
         if let (_, Some(listens)) = stands(all[at].home.as_deref(), self.here(None).await) {
             self.start(running, &all[at], listens);
@@ -508,14 +572,160 @@ impl Keeper {
                 self.end(running, user_id).await;
             }
             return line.map(|line| (line, true)).map_err(|e| {
-                tracing::error!("a host was made and is not kept: {e}");
-                "The host was made and did not start. Kotton's log says why.".to_owned()
+                tracing::error!("a host was made and is not kept: {}", e.said);
+                Stopped::new(e.why, "The host was made and did not start. Kotton's log says why.")
             });
         }
         let line = made.ok_or("The host was made and did not say its line, so it is not kept.")?;
         all[at].line = Some(line.clone());
         keep(&self.0.device_db, &all).await.map_err(unkept)?;
         Ok((line, true))
+    }
+
+    /// Bind the daemon's context, once: what a press reaches the person's store and drives by.
+    pub(super) fn bind(&self, ctx: &Arc<AgentContext>) {
+        let _ = self.0.ctx.set(Arc::downgrade(ctx));
+    }
+
+    /// The key of the host `user_id` keeps on this computer, if they keep one.
+    pub(super) async fn keeps_for(&self, user_id: &str) -> Option<[u8; 32]> {
+        kept(&self.0.device_db).await.ok()?.iter().find(|host| host.user_id == user_id)?.key()
+    }
+
+    /// Whether a drive of `user_id`'s is being made on their host now.
+    pub(super) fn is_sharing(&self, user_id: &str) -> bool {
+        self.0.sharing.lock().unwrap().contains(user_id)
+    }
+
+    /// Make `user_id`'s first drive, called `name`, on their host on this computer, on a task of its
+    /// own: what the window shows meanwhile are the cards about a host, and closing the app's
+    /// window ends nothing. One at a time for each person.
+    pub(super) fn share(&self, user_id: &str, name: &str) {
+        let Some(ctx) = self.0.ctx.get().and_then(Weak::upgrade) else { return };
+        if !self.0.sharing.lock().unwrap().insert(user_id.to_owned()) {
+            return;
+        }
+        let (keeper, user_id, name) = (self.clone(), user_id.to_owned(), name.to_owned());
+        tokio::spawn(async move {
+            keeper.show(&ctx, &user_id, &name).await;
+            keeper.0.sharing.lock().unwrap().remove(&user_id);
+        });
+    }
+
+    /// Press, and press again as the person answers, until the drive is made or they are told why
+    /// it is not. Nothing is asked or said once they have locked.
+    async fn show(&self, ctx: &Arc<AgentContext>, user_id: &str, name: &str) {
+        let is_in = || ctx.users.get(user_id).is_some_and(|store| store.sealing_keys().is_some());
+        let mut yes_to = None;
+        loop {
+            let press = {
+                let (keeper, ctx, user_id, name) = (self.clone(), Arc::clone(ctx), user_id.to_owned(), name.to_owned());
+                async move { keeper.press(&ctx, &user_id, &name, yes_to).await }
+            };
+            let Ok(pressed) = get_it_back::working(&self.0.window, Doing::SettingUpYourHost, is_in, press).await else { return };
+            if !is_in() {
+                return;
+            }
+            let why = match pressed.unwrap_or_else(|| Err("it ended with no answer".into())) {
+                Ok(Pressed::Made(line)) => {
+                    let _ = self.0.window.ask(PlatformPrompt::HostReady { line }, None).await;
+                    return;
+                }
+                Ok(Pressed::Asks(here)) => match self.0.window.ask(PlatformPrompt::HomeNetwork, None).await {
+                    Ok(Some(PromptAnswer::Yes)) => {
+                        yes_to = Some(here);
+                        continue;
+                    }
+                    // Closed is a no too, for this press.
+                    Ok(_) => HostStop::NotHome,
+                    Err(_) => return,
+                },
+                Err(stopped) => {
+                    tracing::warn!("no drive was made on the host on this computer: {}", stopped.said);
+                    stopped.why
+                }
+            };
+            if !is_in() || !matches!(self.0.window.ask(PlatformPrompt::HostStopped { why }, None).await, Ok(Some(PromptAnswer::Again))) {
+                return;
+            }
+        }
+    }
+
+    /// Do what is left of making `user_id`'s first drive, called `name`, on their host here. `yes_to`
+    /// is the network they said is home, which counts while this computer is on it still.
+    async fn press(&self, ctx: &AgentContext, user_id: &str, name: &str, yes_to: Option<Here>) -> Result<Pressed, Stopped> {
+        // Let go of at the end, when the apps are told and the sync helper is started.
+        let _ended = drives_told::at_the_end_of_a_ceremony(ctx, user_id).await;
+        let store = ctx.users.get(user_id).ok_or("they are not in")?;
+        let mut stopping = self.0.stopping.subscribe();
+        let line = {
+            let mut running = self.0.running.lock().await;
+            let admitted = tokio::select! {
+                biased;
+                _ = stopping.wait_for(|stopping| *stopping) => return Err("Kotton is closing".into()),
+                admitted = self.admitted(&mut running, ctx, &store, user_id, yes_to) => admitted?,
+            };
+            match admitted {
+                Pressed::Made(line) => line,
+                asks => return Ok(asks),
+            }
+        };
+        let key = key_of(&line).ok_or("the host's line does not read")?;
+        let not_reached = |why: String| Stopped::new(HostStop::NotReached, why);
+        match make_first(&ctx.runtime, &store, &ctx.db, user_id, &key, Some(name)).await.map_err(|e| not_reached(e.to_string()))? {
+            MadeFirst::Made => Ok(Pressed::Made(line)),
+            // Made by a press that was stopped before it said so, under the name of that one.
+            MadeFirst::Kept if finish_first(&ctx.db, user_id, &key).await.map_err(|e| e.to_string())? => Ok(Pressed::Made(line)),
+            MadeFirst::Kept => Err("another host keeps the first drive".into()),
+            MadeFirst::Unanswered(hosts) => Err(not_reached(format!("no answer from {}", hosts.join(", ")))),
+            MadeFirst::Making(why) => Err(why.into()),
+        }
+    }
+
+    /// Have `user_id`'s host up here and admitted, and answer its line; or what the person is to be
+    /// asked first. The lock is held throughout, and let go of before anyone is asked.
+    async fn admitted(
+        &self,
+        running: &mut HashMap<String, Running>,
+        ctx: &AgentContext,
+        store: &kotton_store::runtime::user::UserStore,
+        user_id: &str,
+        yes_to: Option<Here>,
+    ) -> Result<Pressed, Stopped> {
+        // One that was given up on is tried again.
+        if running.get(user_id).is_some_and(|host| host.supervised.is_finished()) {
+            self.end(running, user_id).await;
+        }
+        let (_, made) = self.set_up_among(running, &ctx.users, user_id).await?;
+        if made {
+            self.0.window.closing_asks(Some(ClosingWhy::KeepsAHost)).await;
+        }
+        let here = self.here(None).await;
+        let is_home = yes_to.filter(|asked| *asked == here).map(|_| true);
+        let (line, network) = self.home_among(running, user_id, is_home, here).await?;
+        match network {
+            HostNetwork::Home | HostNetwork::SameMachine => {}
+            HostNetwork::NotSaid => return Ok(Pressed::Asks(here)),
+            HostNetwork::Elsewhere => return Err(Stopped::new(HostStop::NotHome, "this is not their home network")),
+            HostNetwork::CannotTell => return Err(Stopped::new(HostStop::CannotTellNetwork, "which network this is cannot be told")),
+        }
+        let key = key_of(&line).ok_or("the host's line does not read")?;
+        let nodes = kotton_peer::daemon::db::list_paired_nodes(&ctx.db, user_id).await.map_err(|e| e.to_string())?;
+        if nodes.iter().any(|node| node.public_key == key) {
+            return Ok(Pressed::Made(line));
+        }
+        let host = running.get(user_id).ok_or("the host does not run")?;
+        let admits = ctx.runtime.set_for(user_id).unwrap_or_default();
+        if let Err(why) = admit_host_here(&ctx.runtime, store, &ctx.db, &ctx.device_db, &admits, user_id, key, host).await {
+            // Its join may be under way still, and ends with it. The next press starts it again.
+            self.end(running, user_id).await;
+            return Err(match why {
+                NotAdmitted::AnotherKey => Stopped::new(HostStop::NotYourHost, "the host proved another key"),
+                NotAdmitted::DigitsDiffer => Stopped::new(HostStop::DigitsDiffer, "the digits of the two ends differ"),
+                NotAdmitted::Failed(why) => why.into(),
+            });
+        }
+        Ok(Pressed::Made(line))
     }
 
     /// Have the host's program make `kept`'s state for `operator`, where an earlier setup did not.
@@ -767,6 +977,11 @@ fn a_hosts_line(text: &str) -> Result<String, &'static str> {
         Ok(line) if line.kind == OperatedService::Vault => Ok(text.trim().to_owned()),
         _ => Err("what it printed first is not a host's line, so it was not taken."),
     }
+}
+
+/// The key `line` names, where it is a line.
+fn key_of(line: &str) -> Option<[u8; 32]> {
+    InstanceLine::parse(line).ok().map(|line| line.key)
 }
 
 /// Put a host's log in this daemon's, line by line to its end, so that the host never waits on a
@@ -1062,7 +1277,7 @@ mod tests {
         assert_eq!(waiting(&users, "lee"), Vec::<String>::new());
     }
 
-    /// A program at `dir` that writes down each `create` it is asked, answers it with `status`, and
+    /// A program at `dir` that writes down each `create` it is asked, answers it with its line and `status`, and
     /// serves as a host does: it says a line, then reads its input to the end. Every start writes
     /// down what it was given as input, in `input`.
     #[cfg(all(unix, not(target_os = "macos")))]
@@ -1071,7 +1286,7 @@ mod tests {
         let (program, asked) = (dir.join("a-host"), dir.join("asked"));
         let line = InstanceLine::new(OperatedService::Vault, "", [9u8; 32]).unwrap().to_text();
         let script = format!(
-            "#!/bin/sh\nif [ \"$1\" = create ]; then echo \"$5\" >> '{}'; cat >> '{input}'; exit {status}; fi\n\
+            "#!/bin/sh\nif [ \"$1\" = create ]; then echo \"$5\" >> '{}'; cat >> '{input}'; echo '{line}'; exit {status}; fi\n\
              echo a word of its log >&2\necho '{line}'\nexec cat >> '{input}'\n",
             asked.display(),
             input = dir.join("input").display(),
@@ -1121,6 +1336,145 @@ mod tests {
         assert!(matches!(keeper.set_up(&users, "lee").await, UserResponse::Error { .. }));
         assert!(keeper.0.running.lock().await.is_empty());
         assert_eq!(kept(&keeper.0.device_db).await.unwrap()[0].line, None);
+    }
+
+    /// What the person's host says on a start at SameMachine, where its record says `kept_line`: what
+    /// `host home` answers them, and the record after.
+    #[cfg(all(unix, not(target_os = "macos")))]
+    async fn started_over(kept_line: String) -> (UserResponse, Vec<Kept>, Keeper, String, tempfile::TempDir) {
+        let base = tempfile::tempdir().unwrap();
+        let (keeper, _) = a_keeper(base.path(), &["lee"]).await;
+        let (program, _, line) = a_program_in(base.path(), 0);
+        keeper.run_with(program);
+        keep(&keeper.0.device_db, &[Kept { line: Some(kept_line), ..a_host_of("lee") }]).await.unwrap();
+        let said = keeper.home("lee", None).await;
+        let after = kept(&keeper.0.device_db).await.unwrap();
+        (said, after, keeper, line, base)
+    }
+
+    /// **A start under another key than the record's is not taken**: its process is ended and says why,
+    /// and the line kept stays.
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[tokio::test]
+    async fn a_start_under_another_key_is_not_taken_and_the_line_kept_stays() {
+        let hers = InstanceLine::new(OperatedService::Vault, "", [8u8; 32]).unwrap().to_text();
+        let (said, after, keeper, _, _base) = started_over(hers.clone()).await;
+        let UserResponse::Error { message } = said else { panic!("it was taken: {said:?}") };
+        assert_eq!(message, "What started is not the host that was set up here, so it was ended.");
+        assert_eq!(after, [Kept { line: Some(hers), ..a_host_of("lee") }]);
+        let running = keeper.0.running.lock().await.remove("lee").expect("its row stays, to say why");
+        tokio::time::timeout(WITHIN, running.supervised).await.expect("its process ends").unwrap();
+        let why = keeper.0.states.read().unwrap()["host"].failed.clone();
+        assert!(why.as_deref().is_some_and(|why| why.contains("another key")), "{why:?}");
+    }
+
+    /// **A new address under the same key replaces the line.**
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[tokio::test]
+    async fn a_new_address_under_the_same_key_replaces_the_line() {
+        let before = InstanceLine::new(OperatedService::Vault, "192.0.2.1:7710", [9u8; 32]).unwrap().to_text();
+        let (said, after, keeper, line, _base) = started_over(before.clone()).await;
+        assert_ne!(line, before);
+        assert!(matches!(said, UserResponse::HostHome { line: ref said, .. } if *said == line), "{said:?}");
+        assert_eq!(after, [Kept { line: Some(line), ..a_host_of("lee") }]);
+        keeper.stop().await;
+    }
+
+    /// A daemon that holds ana, open, and a host's program that never answers a request. What its
+    /// host was told is in `input` at the base.
+    #[cfg(all(unix, not(target_os = "macos")))]
+    async fn anas_daemon(base: &Path) -> crate::agent::DeviceDaemon {
+        use crate::agent::store_lock_tests::created_then_booted;
+        let daemon = created_then_booted(base, &["ana"]).await;
+        let (seat, passphrase) = (Default::default(), kotton_wire::ipc::SecretText::new("canyon-orbit-velvet-fish-hospital"));
+        let unlock = kotton_wire::ipc::UserRequest::UnlockWithPin { user_id: "ana".into(), pin: passphrase, repair: false };
+        let said = crate::agent::dispatch::handle_request(&daemon.agent_context(), unlock, kotton_ipc::Caller::anonymous(), seat).await;
+        assert!(matches!(said, Ok(UserResponse::UnlockOk { .. })), "{said:?}");
+        daemon.home_hosts.run_with(a_program_in(base, 0).0);
+        daemon.home_hosts.is_on(Here::SameMachine);
+        daemon
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    async fn presses(daemon: &crate::agent::DeviceDaemon, yes_to: Option<Here>) -> Result<Pressed, HostStop> {
+        let ctx = daemon.agent_context();
+        let store = ctx.users.get("ana").expect("she is in");
+        let mut running = daemon.home_hosts.0.running.lock().await;
+        daemon.home_hosts.admitted(&mut running, &ctx, &store, "ana", yes_to).await.map_err(|stopped| stopped.why)
+    }
+
+    /// **A host that is among the person's nodes already is not admitted again**: a press sets it up,
+    /// and tells it nothing.
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[tokio::test]
+    async fn a_host_admitted_already_is_not_admitted_again() {
+        let base = tempfile::tempdir().unwrap();
+        let daemon = anas_daemon(base.path()).await;
+        let key = kotton_crypto::ed25519::verifying_key(&ed25519_dalek::SigningKey::from_bytes(&[4; 32]));
+        let line = InstanceLine::new(OperatedService::Vault, "", *key.as_bytes()).unwrap().to_text();
+        let (program, _, was) = a_program_in(base.path(), 0);
+        std::fs::write(&program, std::fs::read_to_string(&program).unwrap().replace(&was, &line)).unwrap();
+        kotton_peer::daemon::db::insert_paired_node(&daemon.db, "host", "ana", &key, "[]", 0, Some("blind-storage")).await.unwrap();
+        assert!(matches!(presses(&daemon, None).await, Ok(Pressed::Made(said)) if said == line));
+        assert!(matches!(presses(&daemon, None).await, Ok(Pressed::Made(said)) if said == line));
+        daemon.home_hosts.stop().await;
+        assert_eq!(std::fs::read_to_string(base.path().join("input")).unwrap(), "", "the host was told something");
+    }
+
+    /// **Each network a press meets says its own word**: one nobody spoke of is asked about, and any
+    /// but home stops it, with no host up. A yes said of another network than this one is no yes.
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[tokio::test]
+    async fn each_network_says_its_stop() {
+        let base = tempfile::tempdir().unwrap();
+        let daemon = anas_daemon(base.path()).await;
+        let (here, other) = (network(1, Some("127.0.0.1/8")), network(2, Some("127.0.0.1/8")));
+        daemon.home_hosts.is_on(here);
+        for yes_to in [None, Some(other)] {
+            assert!(matches!(presses(&daemon, yes_to).await, Ok(Pressed::Asks(asked)) if asked == here));
+        }
+        assert_eq!(kept(&daemon.device_db).await.unwrap()[0].home, None);
+        let mut hers = kept(&daemon.device_db).await.unwrap();
+        hers[0].home = Some(router(1).to_hex());
+        keep(&daemon.device_db, &hers).await.unwrap();
+        for (on, word) in [
+            (other, HostStop::NotHome),
+            (network(1, None), HostStop::CannotTellNetwork),
+            (Here::Network(HomeNetworkHere::default()), HostStop::CannotTellNetwork),
+        ] {
+            daemon.home_hosts.is_on(on);
+            assert!(matches!(presses(&daemon, None).await, Err(why) if why == word), "{on:?}");
+            assert!(daemon.home_hosts.0.running.lock().await.is_empty(), "{on:?}");
+        }
+    }
+
+    /// **The question about the network is asked with the lock let go**: while one person reads it, the
+    /// look at the network goes on for every host. A no answers with why no drive was made, and marks
+    /// no network.
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[tokio::test]
+    async fn the_question_is_asked_with_the_lock_let_go() {
+        use crate::agent::front_door_tests::Window;
+        let base = tempfile::tempdir().unwrap();
+        let daemon = Arc::new(anas_daemon(base.path()).await);
+        daemon.start_compositor_events();
+        daemon.home_hosts.bind(&Arc::new(daemon.agent_context()));
+        daemon.home_hosts.is_on(network(1, Some("127.0.0.1/8")));
+        let mut window = Window::attached_to(&daemon).await;
+        // The keeper holds the context weakly, as the daemon's own is held for its life.
+        let ctx = Arc::new(daemon.agent_context());
+        let keeper = daemon.home_hosts.clone();
+        let shown = tokio::spawn(async move { keeper.show(&ctx, "ana", "Family").await });
+        let (question, asked) = window.asked_past_the_work().await;
+        assert_eq!(asked, "HomeNetwork");
+        tokio::time::timeout(WITHIN, daemon.home_hosts.look()).await.expect("the look waits on a card").unwrap();
+        window.answer(question, PromptAnswer::No).await;
+        let (stopped, said) = window.asked_past_the_work().await;
+        assert_eq!(said, serde_json::json!({ "HostStopped": { "why": "NotHome" } }));
+        window.answer(stopped, PromptAnswer::Seen).await;
+        shown.await.unwrap();
+        assert_eq!(kept(&daemon.device_db).await.unwrap()[0].home, None);
+        daemon.home_hosts.stop().await;
     }
 
     fn router(last: u8) -> RouterKey {

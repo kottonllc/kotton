@@ -41,13 +41,15 @@ pub enum Bin {
     Kquicd,
     /// The vault `headless` installs with the self-host adapter.
     Kvaultd,
+    /// The sync helper `home_host` has a daemon start.
+    Ksyncd,
     /// The relay — its own workspace, built into its own target directory.
     Relay,
 }
 
 /// Every binary the suite runs, in the order a failure lists them.
-pub const ALL: [Bin; 7] =
-    [Bin::Kotton, Bin::MockRunner, Bin::Runner, Bin::Kuserd, Bin::Kquicd, Bin::Kvaultd, Bin::Relay];
+pub const ALL: [Bin; 8] =
+    [Bin::Kotton, Bin::MockRunner, Bin::Runner, Bin::Kuserd, Bin::Kquicd, Bin::Kvaultd, Bin::Ksyncd, Bin::Relay];
 
 impl Bin {
     /// Cargo's name for it: what `--bin` takes.
@@ -59,6 +61,7 @@ impl Bin {
             Bin::Kuserd => "kuserd",
             Bin::Kquicd => "kquicd",
             Bin::Kvaultd => "kvaultd",
+            Bin::Ksyncd => "ksyncd",
             Bin::Relay => "kotton-relay",
         }
     }
@@ -86,6 +89,7 @@ impl Bin {
             Bin::Kuserd => PathBuf::from(env!("KUSERD_BIN")),
             Bin::Kquicd => PathBuf::from(env!("KQUICD_BIN")),
             Bin::Kvaultd => PathBuf::from(env!("KVAULTD_BIN")),
+            Bin::Ksyncd => PathBuf::from(env!("KSYNCD_BIN")),
             Bin::Relay => relay_built_at(),
         };
         (path, None)
@@ -213,7 +217,7 @@ mod tests {
             .collect();
         let report = missing_report(Bin::Kvaultd, &all);
         assert!(report.starts_with("kvaultd is not built"), "{report}");
-        assert!(report.contains("The suite runs 7 binaries as processes, and 3 of them are not built"), "{report}");
+        assert!(report.contains("The suite runs 8 binaries as processes, and 3 of them are not built"), "{report}");
         for name in ["kotton-mock-runner", "kuserd", "kvaultd"] {
             assert!(report.contains(&format!("/t/debug/{name}")), "{name} unlisted:\n{report}");
         }

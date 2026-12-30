@@ -458,6 +458,7 @@ impl TestEnv {
             tree: kotton_wire::ipc::MadeDrive([1; 16]).tree(),
             name: kotton_wire::ipc::FIRST_DRIVE_NAME.into(),
             id: kotton_wire::ipc::FIRST_DRIVE_ID.into(),
+            called: None,
         };
         drives::reconcile(&machine, user, key.as_bytes(), &[listed]).await.expect("it keeps this one");
     }
