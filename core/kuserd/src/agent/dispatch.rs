@@ -1928,7 +1928,7 @@ async fn answer_request(
             let Some(me) = runtime.device_public_key(&user_id) else {
                 return Ok(UserResponse::Error { message: kotton_device::users::NO_DEVICE_KEY.to_string() });
             };
-            match kotton_device::users::pins::set(&runtime.schema_registry, &records, &store, db, &user_id, &me, &scope, value).await? {
+            match kotton_device::users::pins::set(runtime, &records, &store, db, &user_id, &me, &scope, value).await? {
                 Ok(pins) => {
                     if value == Some(kotton_wire::ipc::PinValue::Whole) {
                         let (job_id, _) = sync_engine.enqueue(&user_id).await;
@@ -1947,7 +1947,7 @@ async fn answer_request(
             // A read: answered where no device key of theirs reads here, with this device named
             // by nothing; only what writes or signs under the key is refused.
             let me = runtime.device_public_key(&user_id);
-            let read = kotton_device::users::pins::Read::now(&runtime.schema_registry, &records, &store, db, &user_id, me.as_ref()).await?;
+            let read = kotton_device::users::pins::Read::now(runtime, &records, &store, db, &user_id, me.as_ref()).await?;
             Ok(UserResponse::Pins { pins: read.readout(db, &user_id).await? })
         }
         UserRequest::Status { user_id } => {
@@ -1958,7 +1958,7 @@ async fn answer_request(
             // A read: answered where no device key of theirs reads here, with this device named
             // by nothing; only what writes or signs under the key is refused.
             let me = runtime.device_public_key(&user_id);
-            let read = kotton_device::users::pins::Read::now(&runtime.schema_registry, &records, &store, db, &user_id, me.as_ref()).await?;
+            let read = kotton_device::users::pins::Read::now(runtime, &records, &store, db, &user_id, me.as_ref()).await?;
             let mut status = read.status(db, &user_id, sync_engine.last_sync_at(&user_id)).await?;
             // How many outbox entries this device could not read, counted as
             // the outbox is listed now; not said when it cannot be listed, and

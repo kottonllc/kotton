@@ -132,8 +132,9 @@
 
 use kotton_peer::daemon::drive_rules::DriveRule;
 use kotton_peer::daemon::drives::Drive;
-use kotton_device::users::pins;
-use kotton_wire::ipc::FIRST_DRIVE_NAME;
+use kotton_common::LOCAL_MOUNT;
+use kotton_device::users::{added, pins};
+use kotton_wire::ipc::{FIRST_DRIVE_ID, FIRST_DRIVE_NAME};
 use kotton_wire::ipc::{SyncDirection, SyncOutcome, VfsChangeKind};
 use kotton_wire::remote::{RemoteBackend, RemoteConfig};
 use kotton_store::runtime::user::sync::Outbound;
@@ -1349,8 +1350,9 @@ async fn sync_drive_with_outcome(
     // 3. The pass, in this device's direction for the drive. Packing toward a
     //    keyless vault is `sync_mount_with_records`'s, inside its mount lock.
     //    The transient remote is always cleaned up.
+    let (direction, id) = (target.direction.clone(), target.drive.id.as_deref());
     let file_result =
-        sync_mount_with_records(runtime, resources, user_id, "local", &remote_name, target.direction.clone()).await;
+        sync_mount_with_records(runtime, resources, user_id, LOCAL_MOUNT, &remote_name, direction, id).await;
     let _ = active_user(resources, user_id).and_then(|user_rt| user_rt.remove_remote(&remote_name));
     let r = file_result.map_err(|e| format!("sync_engine: file sync pass failed: {e}"))?;
     tracing::info!(
@@ -1437,6 +1439,9 @@ fn packs_brought(transfers: &[(SyncDirection, String, u64)]) -> u32 {
 /// **blind** peer too — the very reason the old plaintext push had to refuse them
 /// (RFC-0041 B3). The record steps are fail-soft: a record failure is logged but
 /// does not sink the object sync, whose result is what callers report.
+///
+/// `drive` is the id of the drive the pass is with, where the engine chose the drive and `remote`
+/// reaches the copy this device's tree syncs with; `None` where a caller named the remote itself.
 pub async fn sync_mount_with_records(
     runtime: &DeviceRuntime,
     resources: &dyn crate::SyncHost,
@@ -1444,6 +1449,7 @@ pub async fn sync_mount_with_records(
     mount: &str,
     remote: &str,
     direction: Option<kotton_wire::ipc::SyncDirection>,
+    drive: Option<&str>,
 ) -> anyhow::Result<kotton_wire::remote::SyncResult> {
     // Claim the mount for the whole pass — sealing records into the log, moving
     // the packs, and reconciling the manifest are one indivisible write.
@@ -1484,7 +1490,7 @@ pub async fn sync_mount_with_records(
     // this pass's log to the drive ([`pins::claim`]). Reading the settings
     // here withholds no index: the pass below pulls every index pack whatever
     // they say, and consults them only for content packs.
-    let keep = keep_for(runtime, resources, &store, user_rt.as_ref(), user_id, mount, remote).await;
+    let keep = keep_for(runtime, resources, &store, user_rt.as_ref(), user_id, (mount, remote), drive).await;
 
     let outbound = match user_rt.peer_of(remote) {
         Some(peer_did) => {
@@ -1588,35 +1594,45 @@ async fn access_log_pin(
 }
 
 /// What a pass keeps of the drive `remote` reaches, for `mount` (kotton #55):
-/// `None` — every byte, as before pins — for any mount but `local`, the tree a
-/// device keeps of the person's first drive and the one pins are over today,
-/// and for a pass whose settings cannot be read. Else the settings resolved
-/// for this device, within the budget its mount for that drive records.
+/// `None` — every byte, as before pins — for a pass whose settings cannot be
+/// read, and for one with no `drive` over a mount that is no drive's tree.
+/// Else the settings resolved for this device, within the budget its mount for
+/// that drive records.
+///
+/// Of a drive not added here ([`added`]), whatever the settings say and whether or not they read,
+/// the index alone ([`pins::keep_the_index`]). What the drive holds is let go of only in a pass with
+/// the drive itself: a remote a caller named is not where a read would fetch it again. A tree that no
+/// host is recorded as keeping is no drive to answer for, and a remote a caller named for it is
+/// kept as the settings say.
 async fn keep_for(
     runtime: &DeviceRuntime,
     resources: &dyn crate::SyncHost,
     records: &kotton_record::SqliteRecordStore,
     user_rt: &kotton_store::runtime::user::UserStore,
     user_id: &str,
-    mount: &str,
-    remote: &str,
+    (mount, remote): (&str, &str),
+    drive: Option<&str>,
 ) -> Option<kotton_store::runtime::user::sync::Keep> {
-    if mount != "local" {
-        return None;
-    }
+    let id = drive.or((mount == LOCAL_MOUNT).then_some(FIRST_DRIVE_ID))?;
+    let added = added::all(runtime, user_id);
+    let kept_by_none = match resources.machine_db() {
+        Some(db) if drive.is_none() => kotton_peer::daemon::drives::firsts(&db, user_id).await.is_ok_and(|at| at.is_empty()),
+        _ => false,
+    };
+    let index_alone = || (!added.contains(id) && !kept_by_none).then(|| pins::keep_the_index(drive.is_some()));
     // This device, among the person's, by their device key here; a person with none that
     // reads has no name here to keep or claim under, and the pass keeps everything.
     let Some(me) = runtime.device_did_of(user_id) else {
         tracing::warn!(
             user_id,
             "sync: this device holds no device key of this person's that reads, so it is named among \
-             their devices by nothing; this pass keeps everything and claims nothing"
+             their devices by nothing; this pass keeps all of a drive added here, and claims nothing"
         );
-        return None;
+        return index_alone();
     };
     let Some(machine_db) = resources.machine_db() else {
-        tracing::warn!(user_id, "sync: this device's database is not open, so its pin settings do not read; this pass keeps everything");
-        return None;
+        tracing::warn!(user_id, "sync: this device's database is not open, so its pin settings do not read; this pass keeps all of a drive added here");
+        return index_alone();
     };
     if let Err(e) = pins::migrate(&runtime.schema_registry, records, &machine_db, user_id, &me).await {
         tracing::warn!(user_id, error = %e, "sync: this device's settings in the drive were not moved into its own database");
@@ -1624,12 +1640,15 @@ async fn keep_for(
     let all = match pins::settings(&machine_db, user_id).await {
         Ok(all) => all,
         Err(e) => {
-            tracing::warn!(user_id, error = %e, "sync: the pin settings do not read; this pass keeps everything");
-            return None;
+            tracing::warn!(user_id, error = %e, "sync: the pin settings do not read; this pass keeps all of a drive added here");
+            return index_alone();
         }
     };
-    if let Err(e) = pins::claim(&runtime.schema_registry, records, &all, &me).await {
+    if let Err(e) = pins::claim(&runtime.schema_registry, records, &all, &added, &me).await {
         tracing::warn!(user_id, error = %e, "sync: this device's whole-keeper claims were not made to say what it keeps");
+    }
+    if let Some(index) = index_alone() {
+        return Some(index);
     }
     let budget = match (resources.machine_db(), user_rt.peer_of(remote)) {
         (Some(db), Some(peer_did)) => {

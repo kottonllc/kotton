@@ -32,6 +32,7 @@
 //! name a user's store; it may not enumerate or resolve one.** Residency — the
 //! `user_id -> Arc<UserStore>` map — stays in the daemon.
 
+pub mod added;
 pub mod admission;
 pub mod commands;
 pub use commands::remove_person_secrets;

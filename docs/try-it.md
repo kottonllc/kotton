@@ -32,16 +32,16 @@ kotton enrol <the line the host printed>
 
 # After the host, since a device learns your vault as it joins. Prints a code and
 # waits. On the other device, after installing: kotton id join alice <code>
-# That device shows six digits; type them here. Your things arrive there on
-# demand, when you run kotton sync on it.
+# That device shows six digits; type them here. After kotton sync there you can read
+# your things on it one at a time; kotton pin personal whole there keeps them all.
 kotton device add
 
 # Prints twenty-four words and one line, once. Write both on paper.
 kotton id add-recovery alice
 
 # On a new machine: asks for the words, the line and a passphrase for this
-# machine, fetches your identity and your things from the vault, and
-# this machine is yours again.
+# machine, fetches your identity and the names of your things from the vault, and
+# this machine is yours again. kotton pin personal whole there keeps them all.
 kotton id recover
 ```
 

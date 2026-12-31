@@ -7,11 +7,15 @@
 //! The protocol's storage model (kotton-protocol's *A drive is where things live
 //! and a device keeps what its person chose*; kotton-protocol #26), on
 //! what a person's devices keep: every device of the person's sees every
-//! drive; each device has one default for the drives it has not been told
-//! about, and a drive or a folder is set the other way on that device; the
-//! nearest setting wins, a folder's over its drive's over the device's
-//! default, and `default` at any level means follow the one above. The first
-//! device's default is whole and a device paired later defaults to on demand.
+//! drive; a device holds a drive a host keeps as its person answered there, by
+//! `pin <drive> whole` or `pin <drive> on-demand`, and until then keeps its
+//! index and none of the person's files ([`super::added`], [`keep_the_index`]);
+//! each device has one default for the drives it has added whose own setting
+//! is `default`, which adds none, and a drive or a folder is set the other way
+//! on that device; the nearest setting wins, a folder's over its drive's over
+//! the device's default, and `default` at any level means follow the one
+//! above. The first device's default is whole and a device paired later
+//! defaults to on demand.
 //! The device that creates a drive keeps it whole until told otherwise. When
 //! no device keeps a drive whole the person is told; when a device that keeps
 //! a drive whole runs short of room it says so and names the setting that
@@ -113,6 +117,8 @@
 //! the pins say, because a device needs them to run offline; they are named by
 //! no setting, so they are never the setting a short-of-room notice names.
 
+use super::added;
+use crate::DeviceRuntime;
 use kotton_crypto::ed25519::VerifyingKey;
 use kotton_record::{registry::SchemaRegistry, record_cmds::Record, SqliteRecordStore};
 use kotton_schemas::membership::{Posture, Role};
@@ -141,7 +147,8 @@ const PERSON_TREE: &str = kotton_store::runtime::user::files::PERSON_TREE_ROOT;
 pub const UNSTATED: PinValue = PinValue::Whole;
 
 /// What a device that joins the person keeps by default (the protocol's
-/// storage model: a device paired later defaults to on demand).
+/// storage model: a device paired later defaults to on demand), of a drive it
+/// has added whose own setting is `default`.
 pub const JOINED: PinValue = PinValue::OnDemand;
 
 /// What this device is called where it names itself among the person's devices.
@@ -335,6 +342,20 @@ pub fn keeps_whole(all: &[PinSetting], drive: &str) -> bool {
             .any(|s| s.value == PinValue::OnDemand && matches!(&s.scope, PinScope::Folder { drive: d, .. } if d == drive))
 }
 
+/// The person's path a store key names, or `None` for one of the daemon's own objects.
+fn persons_path(key: &str) -> Option<&str> {
+    key.strip_prefix(PERSON_TREE).filter(|rest| rest.starts_with('/'))
+}
+
+/// What a pass keeps of a drive this device has not added ([`super::added`]):
+/// the index, as every pass does, and the daemon's own objects, with none of
+/// the person's files fetched. With `lets_go`, those here already, by a read
+/// at a terminal or a write not yet sent, go too, each once the drive the pass
+/// is with holds it. No room bounds it, so it is never short of any.
+pub fn keep_the_index(lets_go: bool) -> Keep {
+    Keep { whole: Box::new(|key: &str| persons_path(key).is_none().then(String::new)), budget: None, lets_go }
+}
+
 /// What a pass keeps of the person's first drive on this device (the one
 /// drive a device keeps a tree of), within `budget`: each path the store
 /// names, read as the person's path, resolved; the daemon's own objects kept
@@ -342,17 +363,17 @@ pub fn keeps_whole(all: &[PinSetting], drive: &str) -> bool {
 pub fn keep(all: Vec<PinSetting>, budget: Option<u64>) -> Keep {
     Keep {
         whole: Box::new(move |key: &str| {
-            let Some(rest) = key.strip_prefix(PERSON_TREE).and_then(|r| r.strip_prefix('/')) else {
+            let Some(path) = persons_path(key) else {
                 return Some(String::new());
             };
-            let path = format!("/{rest}");
-            let (value, scope) = resolve(&all, FIRST_DRIVE_NAME, Some(&path));
+            let (value, scope) = resolve(&all, FIRST_DRIVE_NAME, Some(path));
             (value == PinValue::Whole).then(|| match scope {
                 PinScope::Default => "default".to_string(),
                 other => other.said(),
             })
         }),
         budget,
+        lets_go: false,
     }
 }
 
@@ -404,14 +425,20 @@ pub async fn claims(registry: &RwLock<SchemaRegistry>, records: &SqliteRecordSto
 const KEPT_TREES: &[(&str, &str)] = &[(FIRST_DRIVE_ID, FIRST_DRIVE_NAME)];
 
 /// **This device's claims, made to say what its settings keep** (module doc):
-/// a claim for each drive it keeps a tree of and keeps whole, and none for
-/// any other. Only `me`'s claims are read or written; a claim already there
+/// a claim for each drive it keeps a tree of, has added (`added`, by id) and
+/// keeps whole, and none for any other. Only `me`'s claims are read or written; a claim already there
 /// is not written again, and one no longer true is deleted. Returns whether
 /// it changed any.
-pub async fn claim(registry: &RwLock<SchemaRegistry>, records: &SqliteRecordStore, all: &[PinSetting], me: &str) -> io::Result<bool> {
+pub async fn claim(
+    registry: &RwLock<SchemaRegistry>,
+    records: &SqliteRecordStore,
+    all: &[PinSetting],
+    added: &BTreeSet<String>,
+    me: &str,
+) -> io::Result<bool> {
     let wanted: Vec<Claim> = KEPT_TREES
         .iter()
-        .filter(|(_, name)| keeps_whole(all, name))
+        .filter(|(id, name)| added.contains(*id) && keeps_whole(all, name))
         .map(|(id, _)| Claim { device: me.to_string(), drive: id.to_string() })
         .collect();
     let mine: Vec<Claim> = claims(registry, records)
@@ -643,10 +670,11 @@ pub async fn budget(db: &SqlitePool, user_id: &str, node_id: &str) -> io::Result
 }
 
 /// Everything a reader of this device's pins needs, read once: this device's
-/// settings, every claim it has read, and the devices whose claims count, by
-/// key ([`devices`]).
+/// settings, the drives it has added by id, every claim it has read, and the devices whose claims
+/// count, by key ([`devices`]).
 pub struct Read {
     pub settings: Vec<PinSetting>,
+    pub added: BTreeSet<String>,
     pub claims: Vec<Claim>,
     pub devices: Vec<([u8; 32], String)>,
 }
@@ -665,17 +693,23 @@ impl Read {
     /// same: this device's own settings, every claim, and the set's devices, with no row for
     /// this device and nothing moved, since a move writes under this device's name.
     pub async fn now(
-        registry: &RwLock<SchemaRegistry>,
+        runtime: &DeviceRuntime,
         records: &SqliteRecordStore,
         store: &UserStore,
         db: &SqlitePool,
         user_id: &str,
         me: Option<&VerifyingKey>,
     ) -> io::Result<Self> {
+        let registry = &runtime.schema_registry;
         if let Some(me) = me {
             migrate(registry, records, db, user_id, &did_of(me)).await?;
         }
-        Ok(Self { settings: settings(db, user_id).await?, claims: claims(registry, records).await?, devices: devices(store, me).await })
+        Ok(Self {
+            settings: settings(db, user_id).await?,
+            added: added::all(runtime, user_id),
+            claims: claims(registry, records).await?,
+            devices: devices(store, me).await,
+        })
     }
 
     /// The names of the devices that claim the drive whose id is `drive` whole.
@@ -720,7 +754,7 @@ impl Read {
                 .cloned()
                 .collect();
             drives.push(DriveHeld {
-                keeps: (name == FIRST_DRIVE_NAME).then(|| resolve(&self.settings, &name, None).0),
+                keeps: (name == FIRST_DRIVE_NAME && self.added.contains(FIRST_DRIVE_ID)).then(|| resolve(&self.settings, &name, None).0),
                 pinned_whole,
                 vaults: vaults.into_iter().collect(),
                 folders,
@@ -757,9 +791,14 @@ fn no_such_drive(drive: &str, names: &[String], has_vault: bool) -> String {
 /// does not have, else written to this device's own database, this device's
 /// claims made to say what it now keeps ([`claim`]), and answered with what
 /// this device keeps after.
+///
+/// **`whole` or `on-demand` for a drive adds it here** ([`super::added`]): it
+/// is the person's answer to how this device holds it. No other scope adds
+/// one, and `default` for a drive neither adds it nor is taken where this
+/// device has no default to follow.
 #[allow(clippy::too_many_arguments)]
 pub async fn set(
-    registry: &RwLock<SchemaRegistry>,
+    runtime: &DeviceRuntime,
     records: &SqliteRecordStore,
     store: &UserStore,
     db: &Arc<SqlitePool>,
@@ -805,13 +844,25 @@ pub async fn set(
             )));
         }
     }
-    let me_did = did_of(me);
+    let (me_did, registry) = (did_of(me), &runtime.schema_registry);
     migrate(registry, records, db, user_id, &me_did).await?;
+    if let (PinScope::Drive { drive }, None) = (scope, value) {
+        if stated_default(&settings(db, user_id).await?).is_none() {
+            return Ok(Err(format!(
+                "this device has no default for '{drive}' to follow; `pin default whole` or `pin default on-demand` gives it one"
+            )));
+        }
+    }
     if let Err(e) = write(db, user_id, scope, value).await {
         return Ok(Err(e.to_string()));
     }
-    claim(registry, records, &settings(db, user_id).await?, &me_did).await?;
-    Ok(Ok(Read::now(registry, records, store, db, user_id, Some(me)).await?.readout(db, user_id).await?))
+    if let (PinScope::Drive { drive }, Some(_)) = (scope, value) {
+        for (id, _) in KEPT_TREES.iter().filter(|(_, name)| name == drive) {
+            added::add(runtime, db, user_id, id).await?;
+        }
+    }
+    claim(registry, records, &settings(db, user_id).await?, &added::all(runtime, user_id), &me_did).await?;
+    Ok(Ok(Read::now(runtime, records, store, db, user_id, Some(me)).await?.readout(db, user_id).await?))
 }
 
 #[cfg(test)]
@@ -1010,8 +1061,8 @@ mod tests {
         assert_eq!(devices_among(none_under_its_did_key, Some(&me))[1].1, "not did:example:laptop", "with none under its did:key, the first listed");
 
         Record::new(&f.rt.schema_registry, &f.records).insert(CLAIM_NSID, claims[0].to_record()).await.unwrap();
-        claim(&f.rt.schema_registry, &f.records, &[], &did_of(&me)).await.unwrap();
-        let status = Read::now(&f.rt.schema_registry, &f.records, &f.store, &f.db, "alice", Some(&me)).await.unwrap().status(&f.db, "alice", None).await.unwrap();
+        claim(&f.rt.schema_registry, &f.records, &[], &first_added(), &did_of(&me)).await.unwrap();
+        let status = Read::now(&f.rt, &f.records, &f.store, &f.db, "alice", Some(&me)).await.unwrap().status(&f.db, "alice", None).await.unwrap();
         let personal = status.drives.iter().find(|d| d.name == FIRST_DRIVE_NAME).expect("personal is not in the status");
         let mut whole = personal.pinned_whole.clone();
         whole.sort();
@@ -1048,6 +1099,78 @@ mod tests {
         Fixture { _temp: temp, rt, store, records, db }
     }
 
+    /// The ids of the drives added, where the first drive is the one.
+    fn first_added() -> BTreeSet<String> {
+        [FIRST_DRIVE_ID.to_owned()].into()
+    }
+
+    /// **`pin <drive> whole` and `pin <drive> on-demand` each add the drive
+    /// here**, and nothing else `pin` sets does: not this device's default,
+    /// not a folder's setting, and not `default` for the drive, which is
+    /// refused where this device has no default, saying how to give it one.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn pin_for_a_drive_adds_it() {
+        let me = &key(1);
+        let drive = || PinScope::Drive { drive: FIRST_DRIVE_NAME.into() };
+        for value in [PinValue::Whole, PinValue::OnDemand] {
+            let f = fixture().await;
+            let set = |scope: PinScope, value: Option<PinValue>| {
+                let f = &f;
+                async move { super::set(&f.rt, &f.records, &f.store, &f.db, "alice", me, &scope, value).await.unwrap() }
+            };
+            let is_added = || added::is_added(&f.rt, "alice", FIRST_DRIVE_ID);
+            let refused = set(drive(), None).await.unwrap_err();
+            assert!(refused.contains("'personal'") && refused.contains("`pin default "), "{refused}");
+            set(PinScope::Default, Some(PinValue::Whole)).await.unwrap();
+            set(folder("/photos"), Some(PinValue::Whole)).await.unwrap();
+            set(drive(), None).await.expect("it follows the default there is");
+            assert!(!is_added(), "a setting that is no answer for the drive added it");
+            set(drive(), Some(value)).await.unwrap();
+            assert!(is_added(), "`pin personal {}` did not add it", value.said());
+            set(drive(), None).await.unwrap();
+            assert!(is_added(), "`default` took the answer back");
+        }
+    }
+
+    /// **A drive not added is claimed by nothing and said to be kept by nothing**, though every
+    /// setting would keep it whole; a claim there was is withdrawn. Another drive added says
+    /// nothing of it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_drive_not_added_is_claimed_by_nothing() {
+        let f = fixture().await;
+        let me = key(1);
+        let whole = [at(PinScope::Drive { drive: FIRST_DRIVE_NAME.into() }, PinValue::Whole)];
+        let claims_of = |added: BTreeSet<String>| {
+            let (f, whole) = (&f, &whole);
+            async move {
+                claim(&f.rt.schema_registry, &f.records, whole, &added, &did_of(&me)).await.unwrap();
+                claims(&f.rt.schema_registry, &f.records).await.unwrap().len()
+            }
+        };
+        let kept = || async {
+            let read = Read::now(&f.rt, &f.records, &f.store, &f.db, "alice", Some(&me)).await.unwrap();
+            read.status(&f.db, "alice", None).await.unwrap().drives.remove(0).keeps
+        };
+        assert_eq!(claims_of(["another".to_owned()].into()).await, 0);
+        assert_eq!(kept().await, None);
+        assert_eq!(claims_of(first_added()).await, 1);
+        added::add(&f.rt, &f.db, "alice", FIRST_DRIVE_ID).await.unwrap();
+        assert_eq!(kept().await, Some(PinValue::Whole));
+        assert_eq!(claims_of(BTreeSet::new()).await, 0, "the claim was not withdrawn");
+    }
+
+    /// **The index alone is what a pass keeps of a drive not added**: none of the person's files,
+    /// and each of the daemon's own objects, by no setting and with no bound.
+    #[test]
+    fn the_index_and_the_daemons_own_objects_are_kept_of_a_drive_not_added() {
+        for lets_go in [true, false] {
+            let keep = keep_the_index(lets_go);
+            assert_eq!((keep.whole)("files/photos/a.jpg"), None);
+            assert_eq!((keep.whole)("network/members/did"), Some(String::new()));
+            assert_eq!((keep.budget, keep.lets_go), (None, lets_go));
+        }
+    }
+
     /// `personal` as a vault lists it: a made tree sealed with the first
     /// drive's id.
     fn personal_at(tree: u8) -> kotton_peer::daemon::drives::Listed {
@@ -1082,7 +1205,7 @@ mod tests {
         let me = &key(1);
         let set = |scope: PinScope, value: Option<PinValue>| {
             let f = &f;
-            async move { super::set(&f.rt.schema_registry, &f.records, &f.store, &f.db, "alice", me, &scope, value).await.unwrap().unwrap() }
+            async move { super::set(&f.rt, &f.records, &f.store, &f.db, "alice", me, &scope, value).await.unwrap().unwrap() }
         };
         set(PinScope::Default, Some(PinValue::OnDemand)).await;
         set(PinScope::Drive { drive: FIRST_DRIVE_NAME.into() }, Some(PinValue::Whole)).await;
@@ -1115,14 +1238,14 @@ mod tests {
         let personal = PinScope::Drive { drive: FIRST_DRIVE_NAME.into() };
         let set = |value: PinValue| {
             let (f, personal) = (&f, personal.clone());
-            async move { super::set(&f.rt.schema_registry, &f.records, &f.store, &f.db, "alice", me_key, &personal, Some(value)).await.unwrap().unwrap() }
+            async move { super::set(&f.rt, &f.records, &f.store, &f.db, "alice", me_key, &personal, Some(value)).await.unwrap().unwrap() }
         };
 
         set(PinValue::Whole).await;
         let written = f.version(&mine.record_id()).await.expect("`pin personal whole` wrote no claim");
         assert!(!written.1);
         let all = settings(&f.db, "alice").await.unwrap();
-        assert!(!claim(&f.rt.schema_registry, &f.records, &all, me).await.unwrap(), "a claim already there was written again");
+        assert!(!claim(&f.rt.schema_registry, &f.records, &all, &first_added(), me).await.unwrap(), "a claim already there was written again");
         assert_eq!(f.version(&mine.record_id()).await, Some(written), "a claim already there was written again");
 
         set(PinValue::OnDemand).await;
@@ -1150,14 +1273,14 @@ mod tests {
     async fn two_withdrawals_at_once_both_succeed_and_leave_one_tombstone() {
         let f = fixture().await;
         let me = "did:key:z6Mkme";
-        let (registry, records) = (&f.rt.schema_registry, &f.records);
+        let (registry, records, added) = (&f.rt.schema_registry, &f.records, first_added());
         let mine = claimed(me, FIRST_DRIVE_ID);
         let whole = [at(PinScope::Default, PinValue::Whole)];
         let on_demand = [at(PinScope::Default, PinValue::OnDemand)];
         for round in 0..20 {
-            assert!(claim(registry, records, &whole, me).await.unwrap(), "round {round}: no claim was made");
+            assert!(claim(registry, records, &whole, &added, me).await.unwrap(), "round {round}: no claim was made");
             let made = f.version(&mine.record_id()).await.unwrap();
-            let (one, two) = tokio::join!(claim(registry, records, &on_demand, me), claim(registry, records, &on_demand, me));
+            let (one, two) = tokio::join!(claim(registry, records, &on_demand, &added, me), claim(registry, records, &on_demand, &added, me));
             assert!(one.is_ok() && two.is_ok(), "round {round}: a withdrawal at once failed: {one:?} {two:?}");
             let left = f.version(&mine.record_id()).await.unwrap();
             assert!(left.1 && left.0 > made.0, "round {round}: no tombstone above {made:?}: {left:?}");
@@ -1230,7 +1353,7 @@ mod tests {
         let folder = |p: &str| PinScope::Folder { drive: FIRST_DRIVE_NAME.into(), folder: p.into() };
         let set = |scope: PinScope| {
             let f = &f;
-            async move { super::set(&f.rt.schema_registry, &f.records, &f.store, &f.db, "alice", me, &scope, Some(PinValue::Whole)).await.unwrap() }
+            async move { super::set(&f.rt, &f.records, &f.store, &f.db, "alice", me, &scope, Some(PinValue::Whole)).await.unwrap() }
         };
         set(PinScope::Default).await.unwrap();
         write(&f.db, "alice", &PinScope::Default, Some(PinValue::OnDemand)).await.unwrap();

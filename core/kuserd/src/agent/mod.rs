@@ -1866,7 +1866,7 @@ impl DeviceDaemon {
         let Some(store) = self.users.get(user_id) else {
             return Err(io::Error::other(format!("'{user_id}' is not resident")));
         };
-        store.kept_here(path).await.map_err(|e| io::Error::other(format!("{e:#}")))
+        store.kept_here(kotton_common::LOCAL_MOUNT, path).await.map_err(|e| io::Error::other(format!("{e:#}")))
     }
 
     /// The user ids this daemon holds an agent-database slot for
@@ -2381,7 +2381,9 @@ async fn machine_runtime(
     db: &Arc<SqlitePool>,
 ) -> io::Result<DeviceRuntime> {
     let asks = Arc::new(MachineRows(Arc::clone(db)));
-    DeviceRuntime::new_asking(base, config, asks).await.map_err(|e| io::Error::other(e.to_string()))
+    let runtime = DeviceRuntime::new_asking(base, config, asks).await.map_err(|e| io::Error::other(e.to_string()))?;
+    kotton_device::users::added::read(&runtime, db).await?;
+    Ok(runtime)
 }
 
 /// [`machine_runtime`] over a store a case hands in.
@@ -2393,7 +2395,10 @@ async fn machine_runtime_over(
     db: &Arc<SqlitePool>,
 ) -> io::Result<DeviceRuntime> {
     let asks = Arc::new(MachineRows(Arc::clone(db)));
-    DeviceRuntime::new_with_secrets_asking(base, config, secrets, asks).await.map_err(|e| io::Error::other(e.to_string()))
+    let runtime = DeviceRuntime::new_with_secrets_asking(base, config, secrets, asks).await;
+    let runtime = runtime.map_err(|e| io::Error::other(e.to_string()))?;
+    kotton_device::users::added::read(&runtime, db).await?;
+    Ok(runtime)
 }
 
 /// `KOTTON_SECRETS`, as this daemon answers it: not read, and refused by name where set to

@@ -839,8 +839,9 @@ pub enum UserRequest {
         from: Option<String>,
     },
     /// `pin default|<drive>[:/<folder>] whole|on-demand|default`: what this
-    /// device keeps — its default for every drive it has not been told about,
-    /// or a drive or a folder set the other way (kotton #55). `value` `None`
+    /// device keeps — its default, for a drive added here whose own setting is
+    /// `default`, or a drive or a folder set the other way (kotton #55). `whole`
+    /// or `on-demand` for a drive adds it on this device. `value` `None`
     /// is `default`: the drive or folder follows the setting above it, and the
     /// device's own default has nothing above it, so it is refused there. The
     /// setting is this device's own, kept in its own database (`PinSetting`;

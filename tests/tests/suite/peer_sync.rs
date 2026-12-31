@@ -165,6 +165,15 @@ async fn assert_first_pass(env: &mut TestEnv, result: &kotton_wire::remote::Sync
     assert_eq!(claims.len(), 1, "the pass wrote this device's one claim: {claims:?}");
 }
 
+/// A device of alice's that has added the drive, as the one that made it has: it claims what it keeps.
+async fn alice_with_the_drive_added() -> TestEnv {
+    let mut env = TestEnv::spawn().await;
+    env.client.create_user("alice", crate::common::TEST_PASSPHRASE).await.expect("create_user");
+    let first = kotton_wire::ipc::FIRST_DRIVE_ID;
+    kotton_device::users::added::add(&env.runtime, &env.daemon.machine_db(), "alice", first).await.expect("it is added");
+    env
+}
+
 // ── SyncMount over a local remote ─────────────────────────────────────────────
 
 /// Validate `SyncMount` end-to-end using a local-directory remote so the test
@@ -186,8 +195,7 @@ async fn sync_mount_push_to_local_remote() {
     let backup_dir = tempfile::tempdir().expect("backup tempdir");
     let backup_path: PathBuf = backup_dir.path().to_owned();
 
-    let mut env = TestEnv::spawn().await;
-    env.client.create_user("alice", crate::common::TEST_PASSPHRASE).await.expect("create_user");
+    let mut env = alice_with_the_drive_added().await;
 
     // Write three objects to the default "local" mount.
     for i in 1..=3u8 {
@@ -235,8 +243,7 @@ async fn sync_pushes_files_in_subdirectories() {
     let backup_dir = tempfile::tempdir().expect("backup tempdir");
     let backup_path: PathBuf = backup_dir.path().to_owned();
 
-    let mut env = TestEnv::spawn().await;
-    env.client.create_user("alice", crate::common::TEST_PASSPHRASE).await.expect("create_user");
+    let mut env = alice_with_the_drive_added().await;
 
     // A root file and two nested ones, at different depths.
     let files = [
@@ -309,8 +316,7 @@ async fn sync_mount_push_is_repeatable() {
     let backup_dir = tempfile::tempdir().expect("backup tempdir");
     let backup_path: PathBuf = backup_dir.path().to_owned();
 
-    let mut env = TestEnv::spawn().await;
-    env.client.create_user("alice", crate::common::TEST_PASSPHRASE).await.expect("create_user");
+    let mut env = alice_with_the_drive_added().await;
 
     env.client
         .write_file("alice", "file.txt", b"hello")
@@ -361,8 +367,7 @@ async fn sync_lww_local_newer_wins() {
     let backup_dir = tempfile::tempdir().expect("backup tempdir");
     let backup_path: PathBuf = backup_dir.path().to_owned();
 
-    let mut env = TestEnv::spawn().await;
-    env.client.create_user("alice", crate::common::TEST_PASSPHRASE).await.expect("create_user");
+    let mut env = alice_with_the_drive_added().await;
 
     // Add backup remote first so we can write to it via the SDK.
     env.client
@@ -430,8 +435,7 @@ async fn sync_lww_remote_newer_wins() {
     let backup_dir = tempfile::tempdir().expect("backup tempdir");
     let backup_path: PathBuf = backup_dir.path().to_owned();
 
-    let mut env = TestEnv::spawn().await;
-    env.client.create_user("alice", crate::common::TEST_PASSPHRASE).await.expect("create_user");
+    let mut env = alice_with_the_drive_added().await;
 
     env.client
         .remote_add(

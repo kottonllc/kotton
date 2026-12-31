@@ -2669,7 +2669,7 @@ mod tests {
                 }
             }
             store.lend_pack_source(Arc::clone(&drive) as Arc<dyn kotton_store::fetch::PackSource>);
-            assert!(!store.kept_here("/fetched.txt").await.unwrap(), "the premise: the file is not kept here");
+            assert!(!store.kept_here("local", "/fetched.txt").await.unwrap(), "the premise: the file is not kept here");
             let read = UserRequest::ReadFile { user_id: "alice".into(), path: "/fetched.txt".into(), offset: 0, length: 4096 };
             assert!(dispatch::kind_of(&read).answer_follows_its_session(), "the premise: a read whose answer follows its session");
 
@@ -2682,7 +2682,7 @@ mod tests {
 
             assert!(matches!(answered, UserResponse::NoActiveSession), "the read was answered on an ended session: {answered:?}");
             assert_eq!(drive.asked.load(std::sync::atomic::Ordering::SeqCst), 1, "the read did not run to its end: nothing was fetched");
-            assert!(store.kept_here("/fetched.txt").await.unwrap(), "the read did not run to its end: what it fetched is not kept");
+            assert!(store.kept_here("local", "/fetched.txt").await.unwrap(), "the read did not run to its end: what it fetched is not kept");
         }
 
         /// **When a recovery returns, the sealed copy, the key log and custody name

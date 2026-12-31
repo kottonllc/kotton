@@ -446,8 +446,8 @@ async fn connected(endpoint: &IpcEndpoint) -> KottonClient {
 }
 
 impl TestEnv {
-    /// Record a storage as keeping `user`'s shared tree, `personal`, so that it is one of the drives
-    /// their apps can be given: at a storage called `attic`, which nothing here dials.
+    /// Record a storage as keeping `user`'s shared tree, `personal`, and it as added here, so that
+    /// it is one of the drives their apps can be given: at a storage called `attic`, which nothing here dials.
     pub async fn a_storage_keeps_personal(&self, user: &str) {
         use kotton_peer::daemon::{db, drives};
         let key = kotton_crypto::ed25519::verifying_key(&ed25519_dalek::SigningKey::from_bytes(&[9; 32]));
@@ -461,6 +461,7 @@ impl TestEnv {
             called: None,
         };
         drives::reconcile(&machine, user, key.as_bytes(), &[listed]).await.expect("it keeps this one");
+        kotton_device::users::added::add(&self.runtime, &machine, user, kotton_wire::ipc::FIRST_DRIVE_ID).await.expect("it is added");
     }
 
     /// Quit the daemon, and start another on its directory and on the store beneath its custody, in the

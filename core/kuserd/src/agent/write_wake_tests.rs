@@ -73,8 +73,8 @@ async fn a_record_written_at_the_daemon_wakes_its_engine_by_schema() {
 }
 
 /// **A pass's own write leaves no pass pending**: the whole-keeper claim a pass makes
-/// (`pins::claim`, which with no setting stated claims the first drive whole) written through
-/// the handle a pass writes through (`kotton_sync::engine::records_for_a_pass`), on the
+/// (`pins::claim`, which with no setting stated claims the first drive, once added, whole) written
+/// through the handle a pass writes through (`kotton_sync::engine::records_for_a_pass`), on the
 /// daemon's own host. The claim is written, and the engine is not woken for it.
 #[tokio::test]
 async fn a_pass_s_own_claim_wakes_no_pass() {
@@ -84,7 +84,8 @@ async fn a_pass_s_own_claim_wakes_no_pass() {
     let _ = next(&ctx.sync_engine);
     let me = ctx.runtime.machine_did();
     let store = kotton_sync::engine::records_for_a_pass(&*ctx.sync_resources, "alice").expect("alice's records");
-    let wrote = kotton_device::users::pins::claim(&ctx.runtime.schema_registry, &store, &[], &me)
+    let added = [kotton_wire::ipc::FIRST_DRIVE_ID.to_owned()].into();
+    let wrote = kotton_device::users::pins::claim(&ctx.runtime.schema_registry, &store, &[], &added, &me)
         .await
         .expect("the claim");
     assert!(wrote, "no claim was written, so the case was not held");

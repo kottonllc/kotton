@@ -969,7 +969,7 @@ What this device keeps of your drives — default, a drive or folder, list — t
 pin — what this device keeps of your drives
 
 USAGE:
-  pin default whole|on-demand                       this device's default, for every drive it has not been told about
+  pin default whole|on-demand                       this device's default, for a drive added here and set to `default`
   pin <drive>[:/<folder>] whole|on-demand|default   set a drive or a folder the other way on this device
   pin list [--json]                                 this device's default and exceptions, and the notices
 
@@ -983,6 +983,12 @@ over its drive's over this device's default. Your first device starts at
 whole; a device paired later at on demand. Pins hold for `personal` today: a
 device keeps no tree of a drive made with `drive create` yet, so its vault
 alone holds it, and `status` says so.
+
+A device that joins, or that you recover on, waits for your answer: it keeps
+the drive's index and none of its files, and no app there is given the drive,
+until `pin <drive> whole` or `pin <drive> on-demand` says how this device holds
+it. A file opened at a terminal meanwhile is fetched, and not kept. This
+device's default answers for no drive, and nor does a folder's setting.
 
 `pin <drive> whole` collects: this device fetches what it lacks of the drive
 now. A pinned file brings the pack it was written in: whatever else was written
