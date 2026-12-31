@@ -67,8 +67,9 @@
 //!   frame to being admitted.
 //! - *Once admitted*, at the peer listener ([`Openings::bounding_admitted`]) and at no other
 //!   door: the listener holds [`MAX_ADMITTED`] connections, of which one key holds
-//!   [`MAX_KEY_ADMITTED`]; it reads and serves [`MAX_AT_ONCE`] requests at once; and a request
-//!   has [`REQUEST_FRAME_WAIT`] for each frame and [`REQUEST_WAIT`] in all to arrive.
+//!   [`MAX_KEY_ADMITTED`]; it reads and serves [`MAX_AT_ONCE`] requests at once, of which one
+//!   key's are [`MAX_KEY_AT_ONCE`]; and a request has [`REQUEST_FRAME_WAIT`] for each frame and
+//!   [`REQUEST_WAIT`] in all to arrive.
 
 use std::collections::HashMap;
 use std::hash::Hash;
@@ -138,11 +139,15 @@ pub const MAX_ADMITTED: usize = 256;
 
 /// The most of a peer listener's admitted connections one key holds, or the claimants of one
 /// identity do. One past it is closed on once its key is known, written nothing after.
-pub const MAX_KEY_ADMITTED: usize = 8;
+pub const MAX_KEY_ADMITTED: usize = 16;
 
 /// The most requests a peer listener reads and serves at once, over all its connections. One
 /// past it waits its turn with its first byte read and no more of it.
 pub const MAX_AT_ONCE: usize = 8;
+
+/// The most of those turns one key holds: each key holds a share of the turns. A request past
+/// its key's share waits as one past [`MAX_AT_ONCE`] does.
+pub const MAX_KEY_AT_ONCE: usize = 2;
 
 /// How long each frame of a request may take to arrive at a peer listener, once the request
 /// has its turn, and how long each frame of the answer may take to be written.
@@ -154,7 +159,7 @@ pub const REQUEST_FRAME_WAIT: Duration = ADMIT_WAIT;
 /// a second.
 pub const REQUEST_WAIT: Duration = Duration::from_secs(600);
 
-const _: () = assert!(MAX_KEY_ADMITTED < MAX_ADMITTED);
+const _: () = assert!(MAX_KEY_ADMITTED < MAX_ADMITTED && MAX_KEY_AT_ONCE < MAX_AT_ONCE);
 
 /// The most connections a QUIC gateway carries at once, each from the place it is given at
 /// arrival to its one close, whatever its link is doing; and the most links one carrier's
@@ -385,8 +390,19 @@ pub struct Openings {
 }
 
 /// How many places each holder has now: an address, by [`counted_as`], or an admitted [`Peer`].
-/// In memory alone, written and logged nowhere; one that holds none has no entry.
-type Counts<K> = Arc<std::sync::Mutex<HashMap<K, usize>>>;
+/// In memory alone, written and logged nowhere; one that holds none has no entry. Beside the
+/// count is what the holder's places share, if anything.
+type Counts<K, V = ()> = Arc<std::sync::Mutex<HashMap<K, (usize, V)>>>;
+
+/// The turns one key's requests share.
+#[derive(Clone)]
+struct KeyTurns(Arc<Semaphore>);
+
+impl Default for KeyTurns {
+    fn default() -> Self {
+        Self(Arc::new(Semaphore::new(MAX_KEY_AT_ONCE)))
+    }
+}
 
 /// What an address is counted as: an IPv4 address as itself, in either form it arrives in, and
 /// an IPv6 address as its /64, which is what one network is given.
@@ -398,28 +414,30 @@ fn counted_as(from: IpAddr) -> IpAddr {
 }
 
 /// One place in its holder's share, given back when dropped.
-struct Share<K: Eq + Hash> {
-    of: Counts<K>,
+struct Share<K: Eq + Hash, V = ()> {
+    of: Counts<K, V>,
     from: K,
+    /// What the holder's places share.
+    shared: V,
 }
 
-impl<K: Eq + Hash + Clone> Share<K> {
+impl<K: Eq + Hash + Clone, V: Clone + Default> Share<K, V> {
     /// One more place for `from`, or `None` where it holds `most`.
-    fn take(of: &Counts<K>, from: K, most: usize) -> Option<Self> {
+    fn take(of: &Counts<K, V>, from: K, most: usize) -> Option<Self> {
         let mut held = of.lock().unwrap();
-        let places = held.entry(from.clone()).or_insert(0);
+        let (places, shared) = held.entry(from.clone()).or_default();
         if *places >= most {
             return None;
         }
         *places += 1;
-        Some(Self { of: Arc::clone(of), from })
+        Some(Self { of: Arc::clone(of), from, shared: shared.clone() })
     }
 }
 
-impl<K: Eq + Hash> Drop for Share<K> {
+impl<K: Eq + Hash, V> Drop for Share<K, V> {
     fn drop(&mut self) {
         let mut held = self.of.lock().unwrap();
-        if let Some(places) = held.get_mut(&self.from) {
+        if let Some((places, _)) = held.get_mut(&self.from) {
             *places -= 1;
             if *places == 0 {
                 held.remove(&self.from);
@@ -429,18 +447,19 @@ impl<K: Eq + Hash> Drop for Share<K> {
 }
 
 /// What a peer listener holds for the connections it has admitted: [`MAX_ADMITTED`] places,
-/// how many each key has of them, and the turns of [`MAX_AT_ONCE`] requests.
+/// how many each key has of them, and the turns of [`MAX_AT_ONCE`] requests, of which each key
+/// holds a share.
 #[derive(Clone)]
 pub(crate) struct AdmittedPlaces {
     places: Arc<Semaphore>,
-    by_peer: Counts<Peer>,
+    by_peer: Counts<Peer, KeyTurns>,
     turns: Arc<Semaphore>,
 }
 
 /// One admitted connection's place, held as long as the connection is.
 pub(crate) struct AdmittedPlace {
     _place: OwnedSemaphorePermit,
-    _share: Share<Peer>,
+    share: Share<Peer, KeyTurns>,
     turns: Arc<Semaphore>,
 }
 
@@ -449,10 +468,19 @@ impl AdmittedPlaces {
     /// `peer` holds its [`MAX_KEY_ADMITTED`].
     pub(crate) fn admit(&self, peer: &Peer) -> Option<AdmittedPlace> {
         Some(AdmittedPlace {
-            _share: Share::take(&self.by_peer, peer.clone(), MAX_KEY_ADMITTED)?,
+            share: Share::take(&self.by_peer, peer.clone(), MAX_KEY_ADMITTED)?,
             _place: Arc::clone(&self.places).try_acquire_owned().ok()?,
             turns: Arc::clone(&self.turns),
         })
+    }
+}
+
+impl AdmittedPlace {
+    /// A turn for one request, once its key and then the listener has one free: a request that
+    /// waits for its key's holds none of the listener's. Given back when dropped.
+    async fn turn(&self) -> Result<(OwnedSemaphorePermit, OwnedSemaphorePermit), TransportError> {
+        let own = Arc::clone(&self.share.shared.0).acquire_owned().await.map_err(|_| closed())?;
+        Ok((own, Arc::clone(&self.turns).acquire_owned().await.map_err(|_| closed())?))
     }
 }
 
@@ -487,8 +515,8 @@ impl Openings {
 
     /// These places, bounding the connections once admitted too: [`MAX_ADMITTED`] at once, of
     /// which one key holds [`MAX_KEY_ADMITTED`]; [`MAX_AT_ONCE`] of their requests read and
-    /// served at once; and [`REQUEST_FRAME_WAIT`] and [`REQUEST_WAIT`] for one to arrive. For
-    /// the peer listener.
+    /// served at once, of which one key's are [`MAX_KEY_AT_ONCE`]; and [`REQUEST_FRAME_WAIT`]
+    /// and [`REQUEST_WAIT`] for one to arrive. For the peer listener.
     pub fn bounding_admitted(self) -> Self {
         let admitted = AdmittedPlaces {
             places: Arc::new(Semaphore::new(MAX_ADMITTED)),
@@ -530,7 +558,7 @@ impl Openings {
     /// [`Self::has_room`] for a connection from `from`: whether its address's share has a place
     /// free too, where the places are shared by address.
     pub(crate) fn has_room_for(&self, from: IpAddr) -> bool {
-        let held = |by: &Counts<IpAddr>| by.lock().unwrap().get(&counted_as(from)).copied().unwrap_or(0);
+        let held = |by: &Counts<IpAddr>| by.lock().unwrap().get(&counted_as(from)).map_or(0, |(places, _)| *places);
         self.has_room() && self.by_address.as_ref().is_none_or(|by| held(by) < MAX_ADDRESS_OPENING)
     }
 }
@@ -955,8 +983,9 @@ where
     /// where the peer closed. A request read is always handed to `handler` whole first.
     ///
     /// On a connection that holds a place at a peer listener ([`Openings::bounding_admitted`]),
-    /// a request takes one of [`MAX_AT_ONCE`] turns once its first byte is read and before any
-    /// more of it is, and keeps it until its answer is written or this future is dropped. From
+    /// a request takes one of [`MAX_AT_ONCE`] turns, of which its key holds at most
+    /// [`MAX_KEY_AT_ONCE`], once its first byte is read and before any more of it is, and keeps
+    /// it until its answer is written or this future is dropped. From
     /// its turn, one that does not arrive within [`REQUEST_FRAME_WAIT`] a frame and
     /// [`REQUEST_WAIT`] in all ends the link, as does an answer not written within them.
     pub async fn serve_one_request_or_end<F, Fut>(&self, handler: F) -> Result<bool, TransportError>
@@ -975,7 +1004,7 @@ where
             if carried.stream()?.read(&mut byte).await.map_err(io_err)? == 0 {
                 return Ok(false);
             }
-            turn = Some(Arc::clone(&held.turns).acquire_owned().await.map_err(|_| closed())?);
+            turn = Some(held.turn().await?);
             (first, each, whole) = (Some(byte[0]), Some(REQUEST_FRAME_WAIT), Some(REQUEST_WAIT));
         }
         let read = within(whole, carried.read_message(first, each)).await;
@@ -2858,7 +2887,7 @@ mod tests {
         room: usize,
     ) -> Result<(RelayedConnection<tokio::io::DuplexStream>, RelayedConnection<tokio::io::DuplexStream>), TransportError> {
         let door_key = key(1);
-        let door = door_admitting(&door_key, &[pub_of(&key(2)), pub_of(&key(3))], Admission::default());
+        let door = door_admitting(&door_key, &[2, 3, 4, 5, 6].map(|n| pub_of(&key(n))), Admission::default());
         let (door_io, dial_io) = tokio::io::duplex(room);
         let (responder, offer) = (pub_of(&door_key), CircuitOffer::default());
         let (door_side, dial_side) = tokio::join!(
@@ -2938,7 +2967,8 @@ mod tests {
         };
         let (mut serving, mut asking) = (Vec::new(), Vec::new());
         for n in 0..MAX_AT_ONCE + 2 {
-            let (door, conn) = admitted_in(&openings, &key(2 + (n % 2) as u8), 4096).await.expect("admitted");
+            // Each key makes as many as its share, so all that is waited for is the listener's.
+            let (door, conn) = admitted_in(&openings, &key((2 + n / MAX_KEY_AT_ONCE) as u8), 4096).await.expect("admitted");
             let (counted, release) = (Arc::clone(&entered), Arc::clone(&release));
             serving.push(tokio::spawn(async move {
                 let answer = |req: Vec<u8>| async move {
@@ -2970,6 +3000,45 @@ mod tests {
             let _ = task.await;
         }
         assert_eq!(left(&openings), (0, MAX_ADMITTED, MAX_AT_ONCE), "a place or a turn was not given back");
+    }
+
+    /// **Each key holds a share of the turns**: with one key's share held by requests being
+    /// served and more of its requests waiting, another key's request is served meanwhile; and
+    /// the ones that wait are each answered once their key's turns come free.
+    #[tokio::test]
+    async fn a_key_holds_a_share_of_the_turns_and_another_is_served_meanwhile() {
+        let openings = Openings::for_listener().bounding_admitted();
+        let entered = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let release = Arc::new(Semaphore::new(0));
+        let mut asking = Vec::new();
+        for n in 0..MAX_AT_ONCE {
+            let (door, conn) = admitted_in(&openings, &key(2), 4096).await.expect("admitted");
+            let (counted, release) = (Arc::clone(&entered), Arc::clone(&release));
+            tokio::spawn(async move {
+                let answer = |req: Vec<u8>| async move {
+                    counted.fetch_add(1, Ordering::SeqCst);
+                    release.acquire().await.unwrap().forget();
+                    req
+                };
+                door.serve_one_request(answer).await
+            });
+            asking.push(tokio::spawn(async move { conn.request(&[n as u8; 8192]).await }));
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(entered.load(Ordering::SeqCst), MAX_KEY_AT_ONCE, "one key's requests served at once");
+
+        let (door, conn) = admitted_in(&openings, &key(3), 4096).await.expect("admitted");
+        let served = tokio::spawn(async move { echo(&door).await });
+        let answer = tokio::time::timeout(Duration::from_secs(5), conn.request(b"meanwhile")).await;
+        assert_eq!(answer.expect("another key's request waited").unwrap(), b"echo:meanwhile");
+        assert!(served.await.unwrap());
+        assert_eq!(entered.load(Ordering::SeqCst), MAX_KEY_AT_ONCE);
+
+        release.add_permits(MAX_AT_ONCE);
+        for (n, asked) in asking.into_iter().enumerate() {
+            let answer = tokio::time::timeout(Duration::from_secs(5), asked).await.expect("a request that waited was not served");
+            assert_eq!(answer.unwrap().expect("a request that waited failed"), [n as u8; 8192]);
+        }
     }
 
     /// Send a request of `frames` full frames and one more on `conn`, waiting `each` before

@@ -51,9 +51,10 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 // **Once admitted.** The peer listener ([`QuicDoorListener::bind`],
 // [`QuicDoorListener::bind_on_link`]) holds at most [`MAX_ADMITTED`] admitted connections, and
 // while it holds them a connection that arrives is ignored, as one past the opening bound is.
-// One key holds at most [`MAX_KEY_ADMITTED`] of them; one more is closed on as soon as the
-// handshake names its key, and is written nothing after that. Of the requests on all of them it
-// reads and serves at most [`MAX_AT_ONCE`] at once: the rest wait their turn, each read no
+// One key holds at most [`MAX_KEY_ADMITTED`] of them, sixteen; one more is closed on as soon as
+// the handshake names its key, and is written nothing after that. Of the requests on all of them
+// it reads and serves at most [`MAX_AT_ONCE`] at once, and each key holds a share of those
+// turns, [`MAX_KEY_AT_ONCE`], two: the rest wait, and none fails for waiting, each read no
 // further than its first byte, with what QUIC's own window lets the far side send ahead. From
 // its turn a request has [`REQUEST_FRAME_WAIT`] for each frame and [`REQUEST_WAIT`] in all to
 // arrive, and its answer the same to be written, or its connection is closed; how long it is
