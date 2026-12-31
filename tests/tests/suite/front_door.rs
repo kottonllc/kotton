@@ -714,6 +714,58 @@ async fn a_person_who_lost_their_device_gets_their_identity_back_at_another_wind
     }
 }
 
+/// **After a recovery the window asks how the drive is held, and nothing answers for the person**: the
+/// card that adds it is raised over the desk with no app asking. Closed, the drive waits, and it is
+/// asked again when they are next in; answered, it is added, and asked no more.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial]
+async fn after_a_recovery_the_window_asks_how_the_drive_is_held_until_it_is_answered() {
+    use kotton_wire::{DriveCardAnswer, DriveHolds};
+    crate::common::init_crypto();
+    let host = crate::vault::spawn_vault("vault").await;
+    let (hers, ana, line) = {
+        let device = crate::vault::spawn_device("the device she loses").await;
+        let mut window = Window::open(&device.daemon).await;
+        ana_with_a_host(&device, &mut window, &host).await
+    };
+    let mut env = TestEnv::spawn().await;
+    put_a_desk_at(&env.desk);
+    let mut window = Window::open(&env.daemon).await;
+    let (id, _) = window.asked().await;
+    let id = then(&mut window, id, PromptAnswer::AnotherWay, empty_words()).await;
+    all_three(&mut window, id, &hers, &line).await;
+    came_back(&mut window, "Ana", true, false).await;
+
+    let keeps = |status: kotton_wire::ipc::DeviceStatus| status.drives.into_iter().find(|d| d.name == "personal").expect("it is listed").keeps;
+    for answer in [DriveCardAnswer::Closed, DriveCardAnswer::Add(DriveHolds::All)] {
+        let desk = window.the_desk().await;
+        let raised = window.next("DriveCardRaise").await;
+        let card = json!({ "Add": { "name": "personal", "kept_by": "vault", "keeps_unsent": false, "after_recovery": true } });
+        assert_eq!(raised, json!({ "id": raised["id"], "handle": desk, "card": card }));
+        let id = raised["id"].as_u64().unwrap();
+        let adds = answer != DriveCardAnswer::Closed;
+        window.say(kotton_wire::CompositorEvent::DriveCardAnswered { id, answer }).await;
+        env.client.unlock_with_pin(&ana, NEW_PASSPHRASE).await.expect("her own terminal unlocks");
+        match adds {
+            true => {
+                let holds = async {
+                    while keeps(env.client.status(&ana).await.expect("status")) != Some(kotton_wire::ipc::PinValue::Whole) {
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    }
+                };
+                tokio::time::timeout(Duration::from_secs(60), holds).await.expect("it is added");
+            }
+            false => assert_eq!(keeps(env.client.status(&ana).await.expect("status")), None),
+        }
+        env.client.lock_custody(&ana).await.expect("she locks");
+        let (id, asked) = window.asked().await;
+        assert!(asked.get("Unlock").is_some(), "{asked}");
+        window.answer(id, typed(NEW_PASSPHRASE)).await;
+    }
+    window.the_desk().await;
+    assert!(window.next_within("DriveCardRaise", Duration::from_secs(2)).await.is_none(), "it is asked once answered");
+}
+
 /// **An address nothing answers at is said as a host not reached**, and *again* asks it once
 /// more with what was given. *Back* goes to the line, then the words, still filled in, then the
 /// welcome. Nobody was made.

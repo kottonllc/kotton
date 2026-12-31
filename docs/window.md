@@ -434,7 +434,7 @@ is sent `kotton:drives-changed` after, as every app that holds the drive is. Thi
 
 **An ask is taken in answer to a click, a pointer release, or Enter or Space**, once in a call. A new
 drive may be asked for by an app that writes every drive, and a drive's settings by one that writes the
-whole of a drive this device keeps alone. The daemon holds each from what it knows itself, and any
+whole of that drive. The daemon holds each from what it knows itself, and any
 other ask draws nothing.
 
 **The card is raised, said again and withdrawn by its id** (`DriveCardRaise`, `DriveCardNow`,
@@ -482,6 +482,60 @@ of it shown in its place. It is the person's and not the app's: the app may clos
   call it still.
 
 A setup that stopped part way is finished by the next press: what is done already is not done again.
+
+## The cards that add a drive and eject it
+
+**A drive a host keeps is added on this device, from the window, on Kotton's card and nowhere
+else.** An app that writes every drive asks `available-drives` which of its person's drives are not
+added here, with no press, and is told each one's name and who keeps it, by a number of its own. Any
+other app is told of none. `ask-add-drive` with that number asks for the card, in answer to a press
+as `ask-new-drive` is. The app gives nothing and learns only that its drives changed.
+
+```json
+{"Add":{"name":"Letters","kept_by":"Study","keeps_unsent":false,"after_recovery":false}}
+{"Add":"All"}
+{"Add":"WhenNeeded"}
+```
+
+The first is the card and the others its two answers. Nothing on it is chosen beforehand: `All`
+keeps all of the drive here, and `WhenNeeded` fetches each file when it is opened. Either adds it as
+`kotton pin <drive> whole` or `on-demand` does, takes the card down, and has the drive among the
+app's directories at once, before any of its files has arrived. `keeps_unsent` says that this device
+still keeps something of the drive that its host has not shown it holds, as after an eject with the
+host away.
+
+**After a recovery Kotton asks this itself.** The card is raised over the desk, with no app asking
+and `after_recovery` true, and *Keep all of it* is the choice marked. Until the person answers
+nothing is added; closed, it is asked again when their desk next starts. `kotton id recover` asks
+the same as its last question, where Enter keeps all of it. With nobody at a terminal it asks
+nothing, and says how to add the drive.
+
+**`ask-drive-settings` of a drive a host keeps raises its own card**, from which it is ejected.
+
+```json
+{"Shared":{"name":"Letters","kept_by":"Study","on_now":true,"holds":"All","copies":2,
+           "can_eject":true,"unsent":false}}
+"Eject"
+```
+
+`on_now` is whether this device holds a channel to that host now, or is the computer the host is on;
+it is false where the channel is set off. `copies` is how many places hold all of it. An `Eject`
+takes the card down and the drive is no longer added here: it leaves every app's directories at
+once, whether its host is reached or not, and its pins on this device are removed. **Ejecting lets
+go of nothing.** The next pass sends what this device has not sent, and lets go of each thing once
+the host has shown it holds it; with the host away all of it stays. Where `unsent` is true the card
+says so when Eject is pressed: *Some changes in <drive> haven't reached your host yet. This computer
+keeps them until they do.* It is true while the last pass kept something back, from a change here
+until a pass that began after it has sent it, and until the first pass after an unlock, before which
+it is not known. Added again, the drive is as it was. This holds the clause *a device keeps what its
+person chose*.
+
+**On the computer whose host keeps the drive there is no eject**: `can_eject` is false, and an
+`Eject` sent all the same changes nothing. A name on either card, or one card's answer to the other,
+does nothing, and closing either does nothing. No verb of the terminal ejects a drive.
+
+A compositor that does not know the two cards answers that it could not show one, and nothing
+changes.
 
 ## Closing
 
@@ -606,10 +660,10 @@ told of it, `kotton drive list` does not say it, and a grant that names it reach
 
 **A drive a storage keeps waits on each device until it is added there.** The device that makes
 `personal` adds it. One that joins, or is recovered on, lists it for its person, keeps its index and
-none of its files, and gives it to no app: a grant that names it, or every drive, reaches nothing of it,
-until `kotton pin personal whole` or `kotton pin personal on-demand` there says how that device holds
-it. Nothing in the window says it yet. The answer is that device's own, by the drive's id, and is
-sent nowhere.
+none of its files, and gives it to no app: a grant that names it, or every drive, reaches nothing of
+it, until its person says how that device holds it: on Kotton's card (*The cards that add a drive
+and eject it*, above), or with `kotton pin personal whole` or `kotton pin personal on-demand` there.
+The answer is that device's own, by the drive's id, and is sent nowhere. The card takes it back.
 
 The device makes its own first drive when a person's identity comes to it: made, joined, recovered, or
 logged in with recovery words that open their keys. It asks nothing. The drive is called "My PC" on
@@ -639,7 +693,9 @@ what the host and this device hold of it is one place. A directory on less answe
 drive an app reaches is made or removed on this device, or one it holds the whole of is renamed or its
 facts change here, by something the person asked of this device, the app is sent
 `{"kind":"kotton:drives-changed","body":null}`, always those bytes, and asks for its directories again. It is
-sent when what was asked has ended: a drive made or moved, a storage or a device admitted, a sync. What a sync
+sent when what was asked has ended: a drive made or moved, added or ejected, a storage or a device
+admitted, a sync. So it is after the pass a host's word of a change begins. An app that writes every
+drive is sent it too when a drive comes to wait here or no longer does. What any other sync
 nobody asked for wrote or learnt is answered when the app next asks. A file an
 app is opened on is of `personal`: a launch names no drive, and where no storage keeps `personal` nothing
 is handed over and the log says why.
@@ -805,7 +861,11 @@ that ends once the person has locked says nothing and asks nothing.
   `OutsideRaise` without a place, `Open` and `OutsideStart` before the two open a file together.
 - A drive is made and renamed on a card an app asks for, through a real daemon and the real runner, with
   a test playing the compositor. The two cards are not drawn yet: `kotton-compositor` has to follow
-  `DriveCardRaise`, `DriveCardNow` and `DriveCardWithdraw`. No card is there for a drive a host keeps.
+  `DriveCardRaise`, `DriveCardNow` and `DriveCardWithdraw`.
+- A drive a host keeps is added and ejected on its cards, through two real daemons, the host's real
+  program and the real runner, with a test playing the compositor. The two cards are not drawn yet:
+  `kotton-compositor` has to follow `Shared` and `Add`, and draw the line that says something is
+  unsent.
 - A drive is made on the host on this computer from the New drive card, through a real daemon, the
   real runner and the host's real program, with a test playing the compositor: a network said to be
   home and one said not to be, a host under another key, a setup that stopped part way, and a sync

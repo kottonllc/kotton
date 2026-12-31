@@ -1219,14 +1219,15 @@ async fn create_holding(
     // its id.
     let id = if name == FIRST_DRIVE_NAME { FIRST_DRIVE_ID.to_string() } else { mint_id() };
     let sealed_name = SealedName { name: name.clone(), id, called: None }.seal(store, &tree, true)?;
-    if name == FIRST_DRIVE_NAME {
-        // Before the host is asked, as in [`make_first_holding`].
-        super::added::add(runtime, db, user_id, FIRST_DRIVE_ID).await?;
-    }
+    // Before the host is asked, as in [`make_first_holding`].
+    let added = name == FIRST_DRIVE_NAME && super::added::add(runtime, db, user_id, FIRST_DRIVE_ID).await?;
     match ask(&client, VaultPeerRequest::TenantDriveMake { user_id: user_id.to_string(), drive, sealed_name }).await? {
         // The new tree's lease, which nothing here holds it under: let go.
         UserResponse::DriveHold { lease, .. } => holds.keep(&Leased::holding(client.clone(), &device_names(runtime, store, user_id).await, user_id, Holding::Drive(drive), lease)),
-        UserResponse::Error { message } | UserResponse::NotPairedAs { message, .. } => return refused(format!("drive create: the storage '{}' refused: {}", vault.node.id, quoted_cut(&message))),
+        UserResponse::Error { message } | UserResponse::NotPairedAs { message, .. } => {
+            not_made(runtime, db, user_id, added).await?;
+            return refused(format!("drive create: the storage '{}' refused: {}", vault.node.id, quoted_cut(&message)));
+        }
         other => return refused(format!("drive create: the storage answered {}", unasked(&other))),
     }
     let copies = follow(store, db, user_id, &vault.vault_key, &client).await?;
@@ -1330,10 +1331,13 @@ async fn make_first_holding(
     let sealed_name = name.seal(store, &tree, true)?;
     // The device that makes a drive has it added before any pass can run with it: a pass finds the
     // drive by the host's listing, and holds another lock than this does.
-    super::added::add(runtime, db, user_id, FIRST_DRIVE_ID).await?;
+    let added = super::added::add(runtime, db, user_id, FIRST_DRIVE_ID).await?;
     match ask(&client, VaultPeerRequest::TenantDriveMake { user_id: user_id.to_string(), drive, sealed_name }).await? {
         UserResponse::DriveHold { lease, .. } => holds.keep(&Leased::holding(client.clone(), &device_names(runtime, store, user_id).await, user_id, Holding::Drive(drive), lease)),
-        UserResponse::Error { message } | UserResponse::NotPairedAs { message, .. } => return Err(io::Error::other(format!("the storage '{}' refused it: {}", vault.node.id, quoted_cut(&message)))),
+        UserResponse::Error { message } | UserResponse::NotPairedAs { message, .. } => {
+            not_made(runtime, db, user_id, added).await?;
+            return Err(io::Error::other(format!("the storage '{}' refused it: {}", vault.node.id, quoted_cut(&message))));
+        }
         other => return Err(io::Error::other(format!("the storage '{}' answered {}", vault.node.id, unasked(&other)))),
     }
     follow(store, db, user_id, vault_key, &client).await?;
@@ -1345,6 +1349,15 @@ async fn make_first_holding(
     made_here(runtime, db, user_id, &made).await?;
     tracing::info!(user_id, vault = %vault.node.id, "made the first drive at the first storage");
     Ok(MadeFirst::Made)
+}
+
+/// The host said it made no first drive: where the ask `added` it here, it is no longer added. A host
+/// that did not answer may have made it, and is not taken for one that refused.
+async fn not_made(runtime: &DeviceRuntime, db: &Arc<SqlitePool>, user_id: &str, added: bool) -> io::Result<()> {
+    if added {
+        super::added::remove(runtime, db, user_id, FIRST_DRIVE_ID).await?;
+    }
+    Ok(())
 }
 
 /// Finish a first drive that was made at the host `vault_key` by a setup that stopped before it

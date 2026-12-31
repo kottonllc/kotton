@@ -5,7 +5,9 @@
 //! device's own records, and the apps are told of what differs. So no verb says what it changed,
 //! and one that changed nothing tells nobody. A verb whose work goes on after its answer is read
 //! again when that work ends: a pass the person asked for, and a ceremony that admits a device or a
-//! storage. A pass nobody asked for tells no app; an app learns what it changed the next time it asks.
+//! storage. So is a pass a host's word of a change began ([`super::held_channel`]), which is where a
+//! drive made on another of the person's devices is learned of. Any other pass nobody asked for tells
+//! no app; an app learns what it changed the next time it asks.
 //!
 //! Nothing here reaches a storage or a peer: it is a word between this daemon and the apps it runs.
 
@@ -79,7 +81,7 @@ pub(super) fn pass_begun_by(answered: &std::io::Result<UserResponse>) -> Option<
 /// drives is told, their sync helper is started if it now has a node to reach, and a channel is held
 /// to a storage it added: it is answered as a stream, and may go on after the stream is left.
 pub(super) async fn at_the_end_of_a_ceremony(ctx: &AgentContext, person: &str) -> CeremonyEnded {
-    let before = Before(vec![(person.to_owned(), drives_now(&ctx.app_host(), person).await)]);
+    let before = Before::of(ctx, person).await;
     let (held, ended) = tokio::sync::oneshot::channel();
     let (ctx, person) = (ctx.clone(), person.to_owned());
     tokio::spawn(async move {
@@ -93,6 +95,11 @@ pub(super) async fn at_the_end_of_a_ceremony(ctx: &AgentContext, person: &str) -
 }
 
 impl Before {
+    /// `person`'s drives as they are now.
+    pub(super) async fn of(ctx: &AgentContext, person: &str) -> Self {
+        Self(vec![(person.to_owned(), drives_now(&ctx.app_host(), person).await)])
+    }
+
     /// Tell the apps, once `pass` has ended where there is one, on a task of its own: an app may be
     /// long about its answer, and the verb's answer does not wait for it.
     pub(super) fn tell(self, ctx: AgentContext, pass: Option<String>) {

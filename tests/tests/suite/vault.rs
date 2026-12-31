@@ -48,7 +48,7 @@ impl RunningVault {
     }
 
     /// Stop this vault as [`Self::stop`] does, its disk and its keys kept, to start again.
-    async fn goes_off(self) -> VaultOff {
+    pub(crate) async fn goes_off(self) -> VaultOff {
         let RunningVault { task, vault, _base, op_port, secrets, shelves, creator, .. } = self;
         task.abort();
         let _ = task.await;
@@ -58,7 +58,7 @@ impl RunningVault {
 }
 
 /// A vault that is not running: its directory, its keys, and the port it answered at.
-struct VaultOff {
+pub(crate) struct VaultOff {
     base: tempfile::TempDir,
     op_port: u16,
     secrets: Arc<dyn SecretsStore + Send + Sync>,
@@ -69,7 +69,7 @@ struct VaultOff {
 impl VaultOff {
     /// Start it on its directory and under its keys, answering at its port, or at a free one
     /// where that is 0.
-    async fn starts(self, label: &str) -> RunningVault {
+    pub(crate) async fn starts(self, label: &str) -> RunningVault {
         let VaultOff { base, op_port, secrets, shelves, creator } = self;
         let ipc = unique_ipc();
         let vault = Arc::new(

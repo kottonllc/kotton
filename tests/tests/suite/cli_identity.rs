@@ -16,7 +16,7 @@
 use crate::common::cli::{said, Cli};
 use crate::common::{TestEnv, TEST_PASSPHRASE};
 use kotton_device::users::drive_verbs::STARTING_NAME;
-use kotton_wire::ipc::{FIRST_DRIVE_ID, FIRST_DRIVE_NAME};
+use kotton_wire::ipc::{PinValue, FIRST_DRIVE_ID, FIRST_DRIVE_NAME};
 
 const USER: &str = "alice";
 
@@ -497,6 +497,7 @@ async fn recover_from_the_card(someone_else: Option<&str>, door: Door) {
         assert!(out.status.success(), "`kotton id use {other}` failed.\n{}", said(&out));
     }
 
+    let mut holds = PinValue::Whole;
     match door {
         Door::OneShot => {
             // Words that prove nothing are refused, and the machine holds nothing of
@@ -538,9 +539,10 @@ async fn recover_from_the_card(someone_else: Option<&str>, door: Door) {
             std::fs::write(&line_file, format!("\n{line}\n")).expect("write the line's file");
             let line_file = line_file.to_str().expect("a test's path is text");
             let (args, answers): (Vec<&str>, Vec<&str>) = match someone_else {
-                None => (vec!["id", "recover"], vec![phrase, line, NEW_PASSPHRASE, NEW_PASSPHRASE]),
-                Some(_) => (vec!["id", "recover", name], vec![phrase, line_file, NEW_PASSPHRASE, NEW_PASSPHRASE]),
+                None => (vec!["id", "recover"], vec![phrase, line, NEW_PASSPHRASE, NEW_PASSPHRASE, ""]),
+                Some(_) => (vec!["id", "recover", name], vec![phrase, line_file, NEW_PASSPHRASE, NEW_PASSPHRASE, "when needed"]),
             };
+            holds = if someone_else.is_none() { PinValue::Whole } else { PinValue::OnDemand };
             let recovered = new_cli.run_on_a_terminal(&args, &answers);
             assert!(recovered.ok, "recovery failed on a device given only the printout.\n{recovered}");
             assert!(
@@ -607,7 +609,7 @@ async fn recover_from_the_card(someone_else: Option<&str>, door: Door) {
             // The words: the vault, already paired, becomes the person's drive.
             let recovered = new_cli.run_on_a_terminal(
                 &["id", "recover", &name],
-                &[&phrase, &line, NEW_PASSPHRASE, NEW_PASSPHRASE],
+                &[&phrase, &line, NEW_PASSPHRASE, NEW_PASSPHRASE, ""],
             );
             assert!(recovered.ok, "recovery failed on a device that added its vault by hand.\n{recovered}");
             // The vault paired by hand is the person's vault, and the recovery's pass
@@ -639,7 +641,7 @@ async fn recover_from_the_card(someone_else: Option<&str>, door: Door) {
             let typed = "id recover".to_string();
             let session = new_cli.run_on_a_terminal(
                 &[],
-                &[&typed, &phrase, &line, NEW_PASSPHRASE, NEW_PASSPHRASE, "sync", "cat notes.txt", "exit"],
+                &[&typed, &phrase, &line, NEW_PASSPHRASE, NEW_PASSPHRASE, "", "sync", "cat notes.txt", "exit"],
             );
             assert!(session.ok, "the REPL did not exit cleanly.\n{session}");
             // The vault the line names is the person's vault here, as the one-shot
@@ -688,6 +690,10 @@ async fn recover_from_the_card(someone_else: Option<&str>, door: Door) {
         .expect("the recovery cached a session on the recovered device");
     let mut cold = connect_when_ready(&fresh.endpoint, "the recovered device").await;
     cold.authenticate(token.trim()).await.expect("present that session");
+    // The last question was how this device holds the drive, and the answer is what it says it does.
+    let drives = cold.status(&name).await.expect("status").drives;
+    let personal = drives.iter().find(|drive| drive.name == FIRST_DRIVE_NAME).expect("the drive is listed");
+    assert_eq!(personal.keeps, Some(holds));
     let got = cold.read_file(&name, "notes.txt").await.expect("read the file back");
     assert_eq!(got.as_slice(), NOTE, "the file came back changed");
 
@@ -909,8 +915,18 @@ impl Machine {
         }
     }
 
-    /// `kotton id recover`, at a terminal, given `words` and their line.
+    /// `kotton id recover`, at a terminal, given `words` and their line, and Enter at its last
+    /// question: this device keeps all of the drive.
     fn recovers_with(&self, words: &Words) -> crate::common::cli::Session {
+        self.cli.run_on_a_terminal(
+            &["id", "recover"],
+            &[&words.phrase, &words.line, NEW_PASSPHRASE, NEW_PASSPHRASE, ""],
+        )
+    }
+
+    /// [`Self::recovers_with`], where how the device holds the drive is not asked: words that are
+    /// refused, and a device the drive is added on.
+    fn is_given(&self, words: &Words) -> crate::common::cli::Session {
         self.cli.run_on_a_terminal(
             &["id", "recover"],
             &[&words.phrase, &words.line, NEW_PASSPHRASE, NEW_PASSPHRASE],
@@ -982,7 +998,7 @@ async fn each_set_alone_recovers(made: usize) {
 
         // What it says is so: a set it retired is refused after it.
         let retired = &sets[(tried + 1) % made];
-        let refused = Machine::clean().await.recovers_with(retired);
+        let refused = Machine::clean().await.is_given(retired);
         assert!(!refused.ok, "{case}: a set the recovery retired still recovers.\n{refused}");
     }
 }
@@ -1055,7 +1071,7 @@ const NOT_IN_FORCE: (bool, bool) = (false, false);
 /// A clean machine given `words` that are not in force is refused by the vault itself: it is
 /// served no key history to hold the words against.
 async fn is_served_nothing(case: &str, words: &Words) {
-    let refused = Machine::clean().await.recovers_with(words);
+    let refused = Machine::clean().await.is_given(words);
     assert!(!refused.ok, "{case}: words that are not in force recovered.\n{refused}");
     assert!(
         !refused.transcript.contains("is not an authority for the identity"),
@@ -1358,7 +1374,7 @@ async fn the_terminal_says_the_drive_it_made() {
 }
 
 /// **An app that ships opens on a device her words recovered**, in the real runner: it is given
-/// what it asks by one grant recorded there, and reads her files once she has added the drive there.
+/// what it asks by one grant recorded there, and reads her files: the drive was added there by her answer at the end of the recovery.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_app_that_ships_opens_on_a_recovered_device_and_reads_her_files() {
     const SHIPS: &str = "sh.kotton.test-files-probe";
@@ -1375,8 +1391,6 @@ async fn an_app_that_ships_opens_on_a_recovered_device_and_reads_her_files() {
     std::fs::write(ships.join("app.wasm"), wasm).unwrap();
     let recovered = clean.recovers_with(&words);
     assert!(recovered.ok, "the words did not recover.\n{recovered}");
-    let added = clean.cli.run(&["pin", "--user", USER, "personal", "whole"]);
-    assert!(added.status.success(), "{}", said(&added));
 
     let mut alice = clean.reads_her_things("a recovery").await;
     alice.write_file(USER, "/Notebook/today.txt", b"a note").await.expect("she keeps a file");
@@ -1522,7 +1536,7 @@ async fn a_device_that_holds_a_copy_ahead_of_the_vaults_log_recovers_and_syncs()
     let (held, served) = (log(&hers.env.base_dir), log(&vault.base_path));
     assert!(held.len() > served.len() && held.starts_with(&served), "the premise: the device is ahead");
 
-    let recovered = hers.recovers_with(&a);
+    let recovered = hers.is_given(&a);
     assert!(recovered.ok, "the device did not recover.\n{recovered}");
     let stands = log(&hers.env.base_dir);
     assert!(stands.starts_with(&held) && stands.len() == held.len() + 1, "the log it held and one rotation");
@@ -1568,7 +1582,7 @@ async fn a_refused_recovery_on_a_joined_device_changes_nothing_and_names_the_hos
         if case == "the vault is off" {
             vault.take().unwrap().stop().await;
         }
-        let refused = joined.recovers_with(&Words { phrase: phrase.to_string(), line });
+        let refused = joined.is_given(&Words { phrase: phrase.to_string(), line });
         assert!(!refused.ok, "{case}: recovered.\n{refused}");
         for says in names.iter().map(String::as_str).chain(["nothing was changed"]) {
             assert!(refused.transcript.contains(says), "{case}: the refusal does not say `{says}`.\n{refused}");

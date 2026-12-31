@@ -65,6 +65,8 @@ const EMPTY: &str = "unwritten-verse.txt";
 const NESTED: &str = "drafts-in-pencil/second-chorus.txt";
 const FROM_SECOND: &str = "verse-from-the-second-device.txt";
 const AFTER_THE_LOSS: &str = "bridge-written-after-the-loss.txt";
+/// Enter, at the last question of a recovery: how the device holds the drive.
+const KEEP_ALL: &str = "";
 
 /// How long one command, or one thing waited for, may take.
 const PATIENCE: Duration = Duration::from_secs(90);
@@ -891,7 +893,7 @@ fn walk(workspace_root: &Path, programs: &Programs, step: &mut String) -> Result
     host.starts(guard)?;
     let vaults = line.split_whitespace().last().unwrap_or_default();
     InstanceLine::vault(vaults).map_err(|e| format!("the host's line ends on no vault's: {e}: {vaults}"))?;
-    second.runs(&["id", "recover"], &[&sets[0], vaults, ""]).map_err(|e| with_host(&host, e))?;
+    second.runs(&["id", "recover"], &[&sets[0], vaults, "", KEEP_ALL]).map_err(|e| with_host(&host, e))?;
     second.holds(&files)?;
     let card = second.runs(&["id", "add-recovery", PERSON], &[]).map_err(|e| with_host(&host, e))?;
     sets.push(words_on(&card).ok_or(format!("`kotton id add-recovery` printed no twenty-four words\n{card}"))?);
@@ -927,7 +929,7 @@ fn walk(workspace_root: &Path, programs: &Programs, step: &mut String) -> Result
         copy_whole(at_loss, &host.root)?;
         host.starts(guard)?;
         let clean = Machine::new(guard, programs, &scratch, name)?;
-        clean.runs(&["id", "recover"], &[words, vaults, ""]).map_err(|e| with_host(&host, e))?;
+        clean.runs(&["id", "recover"], &[words, vaults, "", KEEP_ALL]).map_err(|e| with_host(&host, e))?;
         clean.holds(files).map_err(|e| with_host(&host, e))?;
         clean.lost(guard)?;
         host.stops(guard)?;

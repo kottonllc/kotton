@@ -1183,6 +1183,18 @@ mod tests {
         async fn drive_space(&self, _: &str, _: &str) -> Option<u64> {
             self.hand.space().await
         }
+        async fn waiting_drives(&self, _: &str) -> Vec<crate::daemon::apps::WaitingDrive> {
+            self.hand.waiting.lock().unwrap().clone()
+        }
+        async fn shared_drive_card(&self, _: &str, drive: &str) -> Option<kotton_wire::DriveCard> {
+            self.hand.shared(drive)
+        }
+        async fn add_drive(&self, _: &str, drive: &str, holds: kotton_wire::DriveHolds) -> bool {
+            self.hand.add(drive, holds)
+        }
+        async fn eject_drive(&self, _: &str, drive: &str) -> bool {
+            self.hand.eject(drive)
+        }
         fn keys_loaded(&self, _: &str) -> bool {
             !self.hand.locked.load(std::sync::atomic::Ordering::Relaxed)
         }

@@ -435,6 +435,10 @@ pub enum RunnerInstanceVerb {
     /// The drives a grant of the instance's reaches now, and what of each, answered by
     /// [`RunnerHostReply::FileDrives`].
     Drives,
+    /// The person's drives that are not added on this device, answered by
+    /// [`RunnerHostReply::FileAvailable`]: none for an instance whose grant does not write every
+    /// drive.
+    AvailableDrives,
     /// How this instance's transfer stands. It names no path and is answered from memory, by
     /// [`RunnerHostReply::FileTransfer`]. `told` is whether the app is told the answer: a transfer
     /// that was cut short is recorded until it has been.
@@ -566,6 +570,9 @@ pub enum RunnerDriveCardAsk {
     NewDrive,
     /// The one of this drive. The daemon holds it to a grant that writes the whole of it.
     Settings { drive: u32 },
+    /// The one that adds this drive, of those [`RunnerInstanceVerb::AvailableDrives`] named. The
+    /// daemon holds it to a grant that writes every drive.
+    Add { drive: u32 },
 }
 
 /// How a file asked to be opened outside stands: `files.outside-state` on the wire.
@@ -690,6 +697,17 @@ pub struct RunnerDriveFacts {
     /// What this device's last pass with it kept back. An app is not told of it.
     #[serde(default, skip_serializing_if = "crate::ipc::KeptBack::is_none")]
     pub kept_back: crate::ipc::KeptBack,
+}
+
+/// A drive that waits to be added on this device: `files.available-drive` on the wire. Its id is
+/// not here.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RunnerAvailableDrive {
+    /// As [`RunnerDrive::number`]: the number stays the drive's once it is added.
+    pub number: u32,
+    pub name: String,
+    pub kept_by: RunnerKeeperKind,
+    pub keeper: Option<String>,
 }
 
 /// One file to put back: `files.put-back-ask` on the wire.
@@ -1564,6 +1582,9 @@ pub enum RunnerHostReply {
     /// The drives this instance reaches, in the order each came to this device, answering
     /// [`RunnerInstanceVerb::Drives`].
     FileDrives { drives: Vec<RunnerDrive> },
+    /// The drives that wait to be added on this device, answering
+    /// [`RunnerInstanceVerb::AvailableDrives`].
+    FileAvailable { drives: Vec<RunnerAvailableDrive> },
     /// What a drive is, answering [`RunnerFileVerb::Drive`].
     FileDrive { facts: RunnerDriveFacts },
     /// A `files` verb was refused or failed; the message is shown to the guest.
@@ -1627,7 +1648,7 @@ variant_names!(RunnerHostReply {
     AuthIdentityRead, AuthDisplayNameSet,
     AuthFailed, Devices, Browsers, DeviceFailed, NetworkRelay, NetworkVaults, NetworkDevice,
     NetworkOperatedRelays, NetworkFailed, FileContent, FileDone, FileEntries, FileDeleted, FilesLeft, FileKind,
-    FileTransfer, FilesOutside, FilesOutsideCutShort, FileDrives, FileDrive, FileFailed, SurfaceCreated, SurfaceReleased, SurfaceResized, SurfaceTitled, SurfaceFailed,
+    FileTransfer, FilesOutside, FilesOutsideCutShort, FileDrives, FileAvailable, FileDrive, FileFailed, SurfaceCreated, SurfaceReleased, SurfaceResized, SurfaceTitled, SurfaceFailed,
     SurfaceWindows, SurfaceRaised,
 });
 
@@ -1833,12 +1854,29 @@ mod outside_tests {
         }
     }
 
+    #[test]
+    fn the_ask_for_what_waits_and_its_reply_are_these_bytes() {
+        let ask = RunnerInstanceVerb::AvailableDrives;
+        assert_eq!(serde_json::to_value(&ask).unwrap(), json!({ "verb": "available_drives" }));
+        assert_eq!(serde_json::from_value::<RunnerInstanceVerb>(json!({ "verb": "available_drives" })).unwrap(), ask);
+        let drive = RunnerAvailableDrive { number: 3, name: "personal".into(), kept_by: RunnerKeeperKind::OwnComputer, keeper: Some("Study".into()) };
+        let wire = json!({ "number": 3, "name": "personal", "kept_by": "own_computer", "keeper": "Study" });
+        let reply = serde_json::to_value(RunnerHostReply::FileAvailable { drives: vec![drive.clone()] }).unwrap();
+        assert_eq!(reply["drives"], json!([wire]), "{reply}");
+        let RunnerHostReply::FileAvailable { drives } = serde_json::from_value(reply).unwrap() else { panic!("the reply did not arrive as itself") };
+        assert_eq!(drives, [drive]);
+    }
+
     /// **The frame of an ask for a card about a drive holds which card and at most a drive's number**:
     /// one with any text beside is read without it.
     #[test]
     fn a_card_ask_holds_a_kind_and_a_number_and_no_text() {
-        use RunnerDriveCardAsk::{NewDrive, Settings};
-        for (ask, wire) in [(NewDrive, json!({ "card": "new_drive" })), (Settings { drive: 3 }, json!({ "card": "settings", "drive": 3 }))] {
+        use RunnerDriveCardAsk::{Add, NewDrive, Settings};
+        for (ask, wire) in [
+            (NewDrive, json!({ "card": "new_drive" })),
+            (Settings { drive: 3 }, json!({ "card": "settings", "drive": 3 })),
+            (Add { drive: 3 }, json!({ "card": "add", "drive": 3 })),
+        ] {
             let answer = RunnerOutput::InputHandled { patches: vec![], launches: vec![], raises: vec![], transfer: None, outside: None, drive_card: Some(ask) };
             assert_eq!(serde_json::to_value(answer).unwrap()["drive_card"], wire);
             let mut named = wire;

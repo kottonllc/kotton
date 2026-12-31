@@ -7,7 +7,7 @@
 use std::sync::Arc;
 
 use kotton_wire::runner::{
-    RunnerDeletedEntry, RunnerDirEntry, RunnerDrive, RunnerDriveFacts, RunnerFileVerb,
+    RunnerAvailableDrive, RunnerDeletedEntry, RunnerDirEntry, RunnerDrive, RunnerDriveFacts, RunnerFileVerb,
     RunnerHostCall, RunnerHostReply, RunnerInstanceVerb, RunnerOutsideFile, RunnerPathKind,
     RunnerPutBackAsk, RunnerTransfer,
 };
@@ -39,6 +39,8 @@ pub struct DeletedPage {
 pub trait FilePort: Send + Sync {
     /// The drives this instance reaches now and what of each, in the order each came to the device.
     async fn drives(&self) -> Result<Vec<RunnerDrive>, String>;
+    /// The person's drives that wait to be added on this device.
+    async fn available(&self) -> Result<Vec<RunnerAvailableDrive>, String>;
     /// What a drive is, asked for one that is held whole.
     async fn facts(&self, drive: u32) -> Result<RunnerDriveFacts, String>;
     /// At most `length` bytes of a file from `offset`, and none at or past its end.
@@ -130,6 +132,13 @@ where
         match self.ask_of_the_instance(RunnerInstanceVerb::Drives).await? {
             RunnerHostReply::FileDrives { drives } => Ok(drives),
             other => Err(unrelated_reply("files.preopens", &other)),
+        }
+    }
+
+    async fn available(&self) -> Result<Vec<RunnerAvailableDrive>, String> {
+        match self.ask_of_the_instance(RunnerInstanceVerb::AvailableDrives).await? {
+            RunnerHostReply::FileAvailable { drives } => Ok(drives),
+            other => Err(unrelated_reply("files.available-drives", &other)),
         }
     }
 

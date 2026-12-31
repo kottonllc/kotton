@@ -40,7 +40,10 @@
 //! transfer to stop and report what that answered, as `stopped`.
 //!
 //! One named `new-drive` asks for the card a drive is made on and one named `settings` for the card of
-//! the directory's drive, with those above.
+//! the directory's drive, with those above. One named `add` asks for the card that adds the drive
+//! `available-drives` tells by that name, or the drive numbered 99 where it tells none, and is
+//! asked with nothing beside it: an app may ask it that holds no directory. One named `available`
+//! has the report say, under `available`, what `available-drives` answers.
 
 wit_bindgen::generate!({
     path: "../../../core/wasm/wit/kotton-app.wit",
@@ -50,7 +53,7 @@ wit_bindgen::generate!({
 use std::cell::RefCell;
 
 use kotton::app::files::{
-    ask_new_drive, preopens, stop_transfer, transfer_status, Directory, KeeperKind, PutBackAsk, TransferDirection, TransferState,
+    ask_add_drive, ask_new_drive, available_drives, preopens, stop_transfer, transfer_status, Directory, KeeperKind, PutBackAsk, TransferDirection, TransferState,
 };
 
 /// The arguments that change something, and `deleted`, which lists what was. `put-back` and
@@ -181,12 +184,29 @@ fn or_null(words: Option<String>) -> String {
 /// What `drive` of `directory` answers.
 fn drive(directory: &Directory) -> String {
     let Some(facts) = directory.drive() else { return "null".to_string() };
-    let kept_by = match facts.kept_by {
+    let kept_by = keeper_kind(facts.kept_by);
+    format!(r#"{{"name":{:?},"kept-by":{kept_by:?},"keeper":{},"copies":{}}}"#, facts.name, or_null(facts.keeper), facts.copies)
+}
+
+fn keeper_kind(kind: KeeperKind) -> &'static str {
+    match kind {
         KeeperKind::ThisDevice => "this-device",
         KeeperKind::OwnComputer => "own-computer",
         KeeperKind::Host => "host",
-    };
-    format!(r#"{{"name":{:?},"kept-by":{kept_by:?},"keeper":{},"copies":{}}}"#, facts.name, or_null(facts.keeper), facts.copies)
+    }
+}
+
+/// What `available-drives` answers.
+fn available() -> String {
+    let said = available_drives().into_iter().map(|drive| {
+        format!(r#"{{"name":{:?},"kept-by":{:?},"keeper":{}}}"#, drive.name, keeper_kind(drive.kept_by), or_null(drive.keeper))
+    });
+    format!(r#","available":[{}]"#, said.collect::<Vec<_>>().join(","))
+}
+
+/// Ask for the card that adds the drive called `name`.
+fn add(name: &str) -> Result<(), String> {
+    ask_add_drive(available_drives().into_iter().find(|drive| drive.name == name).map_or(99, |drive| drive.drive))
 }
 
 /// The directory on the whole of the drive called `name`.
@@ -212,6 +232,9 @@ fn across(first: &Directory, directories: &[Directory], names: &str, moves: bool
 
 /// Ask for what each `export`, `import`, `copy-to`, `move-to`, `open` and `close` of `args` names, and say what each answered.
 fn asked(args: &[(String, String)], directories: &[Directory]) -> Option<String> {
+    if let Some((_, name)) = args.iter().find(|(asked, _)| asked == "add") {
+        return Some(format!(r#","asked":[{}]"#, or_null(add(name).err())));
+    }
     let first = asked_of(args, directories)?;
     let ask = |(asked, names): &(String, String)| {
         let answer = match asked.as_str() {
@@ -300,8 +323,9 @@ fn report(
         acts => format!(r#","acts":[{acts}]"#),
     };
     let drives: Vec<String> = directories.iter().map(drive).collect();
+    let available = if args.iter().any(|(key, _)| key == "available") { available() } else { String::new() };
     let report =
-        format!(r#"{{"directories":{},"drives":[{}],"reads":[{reads}]{lists}{acts}{asked}}}"#, directories.len(), drives.join(","));
+        format!(r#"{{"directories":{},"drives":[{}],"reads":[{reads}]{lists}{acts}{asked}{available}}}"#, directories.len(), drives.join(","));
     commit(surface, &report)
 }
 

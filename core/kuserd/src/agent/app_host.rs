@@ -14,7 +14,7 @@
 //! verbs return nothing, so a caller cannot mistake delivery for a guarantee.
 
 use crate::surface_proxy::SurfaceProxy;
-use kotton_app::daemon::apps::{first_drive, AppHost, MAX_FILE_PATH};
+use kotton_app::daemon::apps::{first_drive, AppHost, WaitingDrive, MAX_FILE_PATH};
 use kotton_app::daemon::transfers::{drive_card, NotShown, Picked};
 use kotton_device::users::added;
 use kotton_device::users::drive_verbs::{self, NotNamed};
@@ -23,7 +23,8 @@ use kotton_diag::service::EventBus;
 use kotton_schemas::FIRST_DRIVE_ID;
 use kotton_store::runtime::failure_in_a_log;
 use kotton_wire::runner::{RootsUnread, RunnerDriveFacts, RunnerKeeperKind, RunnerRoot};
-use kotton_wire::{DriveCard, DriveKeeper, DriveNameRefusal, GrantEnvelope};
+use kotton_wire::ipc::SecretText;
+use kotton_wire::{DriveCard, DriveHolds, DriveKeeper, DriveNameRefusal, GrantEnvelope};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -62,15 +63,34 @@ pub struct DaemonAppHost<'a> {
     ///
     /// [`HandOverSignal`]: kotton_sync::engine::HandOverSignal
     pub hand_overs: kotton_sync::engine::HandOverSignal,
+    /// What a pass is asked of, for a drive that was added or ejected on its card.
+    pub engine: &'a Arc<kotton_sync::engine::SyncEngine>,
     /// The hosts kept on this computer, one of which may keep a person's first drive.
     pub(super) home_hosts: &'a super::home_host::Keeper,
+    /// The channels held open to hosts, which say which are reached now.
+    pub(super) holding: &'a super::held_channel::Holding,
+}
+
+/// The host that keeps a person's first drive, out of this device's own records.
+struct Kept {
+    /// The host's key.
+    at: [u8; 32],
+    /// What this device calls the drive.
+    name: String,
+    by: RunnerKeeperKind,
+    keeper: Option<String>,
+    copies: u32,
+    /// The host is on this computer.
+    is_here: bool,
+    /// This device is set to keep all of it.
+    whole_here: bool,
 }
 
 /// The drives a grant can name for `user_id`, whose open store is `store`: the tree in `data` where
 /// this device records that a storage keeps it and its person has added it here ([`added`]), by what
 /// its person called it if they did, then this device's own in the order they were made.
 /// Empty where the first is not so and there are none of the device's own, no store is open, or
-/// neither could be read.
+/// neither could be read. One that is not added is among [`AppHost::waiting_drives`].
 async fn drives_of(
     runtime: &kotton_device::DeviceRuntime,
     db: &Arc<sqlx::SqlitePool>,
@@ -315,19 +335,15 @@ impl AppHost for DaemonAppHost<'_> {
         let store = self.users.get(user_id)?;
         let named = drives_of(self.runtime, self.db, user_id, Some(&store)).await.into_iter().find(|named| named.id == drive)?;
         let (kept_by, keeper, copies) = match named.id.as_str() {
-            FIRST_DRIVE_ID => match self.first_drive_is_kept(user_id, &store).await {
-                Ok(kept) => kept?,
-                Err(why) => {
-                    tracing::warn!(%user_id, "who keeps a drive could not be read here, so an app that asked was not told: {why}");
-                    return None;
-                }
-            },
+            FIRST_DRIVE_ID => {
+                let kept = self.the_first_drives_host(user_id, &store).await?;
+                (kept.by, kept.keeper, kept.copies)
+            }
             _ => {
                 let name = kotton_device::config::ops::resolve_device_name(self.device_db).await;
                 (RunnerKeeperKind::ThisDevice, Some(name), kotton_store::runtime::user::own_drives::OwnDrive::COPIES)
             }
         };
-        let keeper = keeper.filter(|name| !name.trim().is_empty());
         let kept_back = match kotton_device::users::pins::kept_back(self.db, user_id, drive).await {
             Ok(kept) => kept,
             Err(why) => {
@@ -335,11 +351,117 @@ impl AppHost for DaemonAppHost<'_> {
                 Default::default()
             }
         };
+        let keeper = keeper.filter(|name| !name.trim().is_empty());
         Some(RunnerDriveFacts { name: named.name, kept_by, keeper, copies, kept_back })
+    }
+
+    async fn waiting_drives(&self, user_id: &str) -> Vec<WaitingDrive> {
+        let id = FIRST_DRIVE_ID;
+        let Some(store) = self.users.get(user_id) else { return Vec::new() };
+        if added::is_added(self.runtime, user_id, id) {
+            return Vec::new();
+        }
+        let Some(kept) = self.the_first_drives_host(user_id, &store).await else { return Vec::new() };
+        let after_recovery = added::is_marked_recovered(self.db, user_id, id).await.unwrap_or_else(|why| {
+            tracing::warn!(%user_id, "whether a drive was recovered from could not be read, so it is not said: {why}");
+            false
+        });
+        let keeps_unsent = self.keeps_unsent(user_id, &store, id).await.unwrap_or(false);
+        vec![WaitingDrive { id: id.into(), name: kept.name, kept_by: kept.by, keeper: kept.keeper, keeps_unsent, after_recovery }]
+    }
+
+    async fn shared_drive_card(&self, user_id: &str, drive: &str) -> Option<DriveCard> {
+        let store = self.users.get(user_id).filter(|_| drive == FIRST_DRIVE_ID && added::is_added(self.runtime, user_id, drive))?;
+        let kept = self.the_first_drives_host(user_id, &store).await?;
+        Some(DriveCard::Shared {
+            name: SecretText::new(kept.name),
+            kept_by: kept.keeper,
+            on_now: kept.is_here || self.holding.is_held(user_id, &kept.at),
+            holds: if kept.whole_here { DriveHolds::All } else { DriveHolds::WhenNeeded },
+            copies: kept.copies,
+            can_eject: !kept.is_here,
+            // Where no pass has sent anything since the store was opened, it is not known to be sent.
+            unsent: self.keeps_unsent(user_id, &store, drive).await.unwrap_or(true),
+        })
+    }
+
+    async fn add_drive(&self, user_id: &str, drive: &str, holds: DriveHolds) -> bool {
+        self.did(user_id, "added", self.add(user_id, drive, holds).await)
+    }
+
+    async fn eject_drive(&self, user_id: &str, drive: &str) -> bool {
+        self.did(user_id, "ejected", self.eject(user_id, drive).await)
     }
 }
 
 impl DaemonAppHost<'_> {
+    /// Whether a drive was `act`, for the log, and a pass asked for where it was.
+    fn did(&self, user_id: &str, act: &str, done: Result<(), String>) -> bool {
+        match done {
+            Ok(()) => {
+                // Not waited for: which drives a pass is with may be asked of a host.
+                let (engine, person) = (Arc::clone(self.engine), user_id.to_owned());
+                tokio::spawn(async move { engine.enqueue(&person).await });
+                true
+            }
+            Err(why) => {
+                tracing::warn!(%user_id, "a drive was not {act} on its card: {why}");
+                false
+            }
+        }
+    }
+
+    /// Add `drive` as `pin <drive>` does ([`kotton_device::users::pins::set`]).
+    async fn add(&self, user_id: &str, drive: &str, holds: DriveHolds) -> Result<(), String> {
+        use kotton_device::users::pins;
+        let name = pins::drive_named(drive).ok_or("this device can keep no tree of it")?;
+        let (store, records) = super::dispatch::resident_with_records(self.runtime, self.users, self.record_stores, user_id)?;
+        let me = self.runtime.device_public_key(user_id).ok_or(kotton_device::users::NO_DEVICE_KEY)?;
+        let value = match holds {
+            DriveHolds::All => kotton_wire::ipc::PinValue::Whole,
+            DriveHolds::WhenNeeded => kotton_wire::ipc::PinValue::OnDemand,
+        };
+        let scope = kotton_wire::ipc::PinScope::Drive { drive: name.into() };
+        let set = pins::set(self.runtime, &records, &store, self.db, user_id, &me, &scope, Some(value)).await;
+        set.map_err(|e| e.to_string())?.map(drop)
+    }
+
+    /// Take back that `drive` is added here, and its settings with it. Not on the computer whose host
+    /// keeps it, which is where all of it is.
+    async fn eject(&self, user_id: &str, drive: &str) -> Result<(), String> {
+        let store = self.users.get(user_id).filter(|_| drive == FIRST_DRIVE_ID).ok_or("it is no drive a host keeps")?;
+        let kept = self.the_first_drives_host(user_id, &store).await.ok_or("which host keeps it was not read")?;
+        if kept.is_here {
+            return Err("the host on this computer keeps it".into());
+        }
+        added::remove(self.runtime, self.db, user_id, drive).await.map_err(|e| e.to_string())?;
+        kotton_device::users::pins::clear(self.db, user_id, drive).await.map_err(|e| e.to_string())
+    }
+
+    /// Whether this device holds something of `drive` its host has not shown it holds: what the last
+    /// pass kept back, or a change made since one last sent. `None` where neither says and no pass
+    /// has sent anything since the store was opened.
+    async fn keeps_unsent(&self, user_id: &str, store: &kotton_store::runtime::user::UserStore, drive: &str) -> Option<bool> {
+        match kotton_device::users::pins::kept_back(self.db, user_id, drive).await {
+            Ok(kept) if kept.is_none() => {}
+            Ok(_) => return Some(true),
+            Err(why) => {
+                tracing::warn!(%user_id, "what the last pass with a drive kept back could not be read: {why}");
+                return Some(true);
+            }
+        }
+        store.get_remote(kotton_common::LOCAL_MOUNT)?.changes()?.is_any_unsent()
+    }
+
+    /// The host that keeps this person's first drive ([`Self::first_drive_is_kept`]), or `None` where
+    /// none does, and where it could not be read, which the log says.
+    async fn the_first_drives_host(&self, user_id: &str, store: &kotton_store::runtime::user::UserStore) -> Option<Kept> {
+        self.first_drive_is_kept(user_id, store).await.unwrap_or_else(|why| {
+            tracing::warn!(%user_id, "who keeps a drive could not be read here, so it is not said: {why}");
+            None
+        })
+    }
+
     /// The storage that keeps this person's first drive, whose it is and what it is called, and how
     /// many places hold all of the drive: it, and each device that keeps the drive whole. The
     /// host on this computer is this computer, and what the two hold is one place. `None`
@@ -348,7 +470,7 @@ impl DaemonAppHost<'_> {
         &self,
         user_id: &str,
         store: &kotton_store::runtime::user::UserStore,
-    ) -> Result<Option<(RunnerKeeperKind, Option<String>, u32)>, String> {
+    ) -> Result<Option<Kept>, String> {
         let firsts = kotton_peer::daemon::drives::firsts(self.db, user_id).await.map_err(|e| e.to_string())?;
         if firsts.is_empty() {
             return Ok(None);
@@ -361,20 +483,27 @@ impl DaemonAppHost<'_> {
         let read = kotton_device::users::pins::Read::now(self.runtime, &records, store, self.db, user_id, me.as_ref());
         let mut whole = read.await.map_err(|e| e.to_string())?.whole_on(at.id.as_deref());
         let is_here = self.home_hosts.keeps_for(user_id).await == Some(at.vault_key);
+        // What its person set, which this device claims in the drive at its next pass.
+        let settings = kotton_device::users::pins::settings(self.db, user_id).await.map_err(|e| e.to_string())?;
+        let whole_here = kotton_device::users::pins::keeps_whole(&settings, kotton_wire::ipc::FIRST_DRIVE_NAME);
         whole.retain(|device| !is_here || device != kotton_device::users::pins::THIS_DEVICE);
         let copies = u32::try_from(whole.len()).unwrap_or(u32::MAX).saturating_add(1);
+        let name = firsts.into_iter().find_map(|first| first.called).unwrap_or(first_drive().name);
+        let kept = |by, keeper: String| {
+            let keeper = Some(keeper).filter(|keeper| !keeper.trim().is_empty());
+            Ok(Some(Kept { at: at.vault_key, name, by, keeper, copies, is_here, whole_here }))
+        };
         if is_here {
-            let name = kotton_device::config::ops::resolve_device_name(self.device_db).await;
-            return Ok(Some((RunnerKeeperKind::OwnComputer, Some(name), copies)));
+            return kept(RunnerKeeperKind::OwnComputer, kotton_device::config::ops::resolve_device_name(self.device_db).await);
         }
         let theirs = super::operator::held(store).map_err(|e| format!("{e:#}"))?.into_iter().find_map(|kept| match kept.operates {
             kotton_peer::operator::Operates::Vault { vault, .. } if vault == at.vault_key => Some(kept.name),
             _ => None,
         });
-        Ok(Some(match theirs {
-            Some(name) => (RunnerKeeperKind::OwnComputer, Some(name), copies),
-            None => (RunnerKeeperKind::Host, Some(at.node.id), copies),
-        }))
+        match theirs {
+            Some(name) => kept(RunnerKeeperKind::OwnComputer, name),
+            None => kept(RunnerKeeperKind::Host, at.node.id.clone()),
+        }
     }
 }
 
@@ -1804,6 +1933,7 @@ mod tests {
         surface: std::sync::Arc<crate::surface_proxy::SurfaceProxy>,
         engine: std::sync::Arc<kotton_sync::engine::SyncEngine>,
         home_hosts: super::super::home_host::Keeper,
+        holding: super::super::held_channel::Holding,
     }
 
     /// The key of the storage in these cases.
@@ -1836,7 +1966,7 @@ mod tests {
                 Default::default(),
                 Arc::clone(&surface),
             );
-            Self { dir, runtime, store, users, record_stores, db, device_db, surface, engine, home_hosts }
+            Self { dir, runtime, store, users, record_stores, db, device_db, surface, engine, home_hosts, holding: Default::default() }
         }
 
         fn host(&self) -> super::DaemonAppHost<'_> {
@@ -1851,7 +1981,9 @@ mod tests {
                 db: &self.db,
                 device_db: &self.device_db,
                 hand_overs: self.engine.hand_over_signal(),
+                engine: &self.engine,
                 home_hosts: &self.home_hosts,
+                holding: &self.holding,
             }
         }
 

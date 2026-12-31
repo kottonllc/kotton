@@ -72,7 +72,8 @@ pub enum IdCommand {
     /// you under, makes this
     /// machine's key yours, seals your keys here under the passphrase, records the
     /// vault as one of yours, makes the identity the one this machine acts as, and
-    /// syncs your things back. Words that
+    /// syncs your things back. Last, it asks how this machine holds the drive it recovered
+    /// from: Enter keeps all of it here. Words that
     /// do not prove the identity are refused: a machine that held nothing of the name
     /// holds nothing of it after, unless the refusal names lines to run, in order, to
     /// remove what it could not take back; and one that held it keeps it.

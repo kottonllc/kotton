@@ -22,6 +22,8 @@
 //! doors ([`DeviceRuntime::until_person_leaves`]) or as their unlock's time passes, and drops each
 //! connection with it. A dial reads their key as it is made, so none is made while they are locked.
 
+use super::drives_told::Before;
+use super::AgentContext;
 use kotton_device::DeviceRuntime;
 use kotton_peer::channel::PeerChannel;
 use kotton_peer::daemon::drives;
@@ -31,7 +33,7 @@ use sqlx::{Row, SqlitePool};
 use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 use tokio::task::{AbortHandle, JoinSet};
 use tokio::time::Instant;
@@ -79,16 +81,17 @@ impl Drop for Waits<'_> {
 impl Holding {
     /// Hold `person`'s channels from now, an unlock of theirs, until it ends. What was held for
     /// them under an earlier one is let go.
-    pub(super) fn begin(&self, runtime: &Arc<DeviceRuntime>, db: &Arc<SqlitePool>, engine: &Arc<SyncEngine>, person: &str) {
-        let Some(leaves) = runtime.until_person_leaves(person) else { return };
-        let (held, runtime, db, engine, name) =
-            (self.clone(), Arc::clone(runtime), Arc::clone(db), Arc::clone(engine), person.to_string());
+    pub(super) fn begin(&self, ctx: &Arc<AgentContext>, person: &str) {
+        let Some(leaves) = ctx.runtime.until_person_leaves(person) else { return };
+        // What a pass is told apps through goes with the daemon, whatever is held here.
+        let (held, told) = (self.clone(), Arc::downgrade(ctx));
+        let (runtime, db, engine, name) = (Arc::clone(&ctx.runtime), Arc::clone(&ctx.db), Arc::clone(&ctx.sync_engine), person.to_string());
         // Boxed: a stand is made deep inside a verb's own future.
         let task: Pin<Box<dyn Future<Output = ()> + Send>> = Box::pin(async move {
             tokio::select! {
                 _ = leaves => {}
                 _ = until_their_time(&runtime, &name) => {}
-                _ = held.each_storage(&runtime, &db, &engine, &name) => {}
+                _ = held.each_storage(&told, &runtime, &db, &engine, &name) => {}
             }
         });
         if let Some(earlier) = self.0.people.lock().unwrap().insert(person.to_string(), tokio::spawn(task).abort_handle()) {
@@ -101,6 +104,11 @@ impl Holding {
         self.0.look.send_replace(());
     }
 
+    /// Whether a channel of `person`'s is held to `storage` now: this device reaches it.
+    pub(super) fn is_held(&self, person: &str, storage: &Storage) -> bool {
+        self.0.waiting.lock().unwrap().iter().any(|(whose, at)| whose == person && at == storage)
+    }
+
     /// The labels of the storages a channel of `person`'s is held to now.
     pub(super) async fn labels(&self, db: &Arc<SqlitePool>, person: &str) -> std::io::Result<Vec<String>> {
         let to: Vec<Storage> = self.0.waiting.lock().unwrap().iter().filter(|w| w.0 == person).map(|w| w.1).collect();
@@ -108,7 +116,7 @@ impl Holding {
     }
 
     /// One [`hold`] for each storage the person's setting holds one to, until this is dropped.
-    async fn each_storage(&self, runtime: &Arc<DeviceRuntime>, db: &Arc<SqlitePool>, engine: &Arc<SyncEngine>, person: &str) {
+    async fn each_storage(&self, told: &Weak<AgentContext>, runtime: &Arc<DeviceRuntime>, db: &Arc<SqlitePool>, engine: &Arc<SyncEngine>, person: &str) {
         let mut look = self.0.look.subscribe();
         let mut tasks = JoinSet::new();
         let mut held: HashMap<Storage, AbortHandle> = HashMap::new();
@@ -126,12 +134,12 @@ impl Holding {
                     });
                     for storage in wanted {
                         held.entry(storage).or_insert_with(|| {
-                            let (this, runtime, db, engine, person) =
-                                (self.clone(), Arc::clone(runtime), Arc::clone(db), Arc::clone(engine), person.to_string());
+                            let (this, told, runtime, db, engine, person) =
+                                (self.clone(), Weak::clone(told), Arc::clone(runtime), Arc::clone(db), Arc::clone(engine), person.to_string());
                             tasks.spawn(async move {
                                 hold(
                                     || dial(&runtime, &db, &person, storage),
-                                    || pass(&engine, &db, &person),
+                                    || pass(&told, &engine, &db, &person),
                                     || this.waits(&person, storage),
                                 )
                                 .await
@@ -171,15 +179,23 @@ async fn dial(runtime: &DeviceRuntime, db: &Arc<SqlitePool>, person: &str, stora
 }
 
 /// One ordinary pass, as the one every 300 seconds: whether anything was found changed, by it or by
-/// another that ran beside it ([`SyncEngine::finds`]), or in the drives there are.
-async fn pass(engine: &Arc<SyncEngine>, db: &Arc<SqlitePool>, person: &str) -> bool {
+/// another that ran beside it ([`SyncEngine::finds`]), or in the drives there are. The apps are told
+/// where the person's drives, or those that wait to be added, are not as they were.
+async fn pass(told: &Weak<AgentContext>, engine: &Arc<SyncEngine>, db: &Arc<SqlitePool>, person: &str) -> bool {
     let there_are = || async {
         let all = drives::all(db, person).await.unwrap_or_default();
         all.into_iter().map(|d| (d.vault_key, d.tree, d.name)).collect::<Vec<_>>()
     };
     let before = (engine.finds(person), there_are().await);
+    let drives = match told.upgrade() {
+        Some(ctx) => Some(Before::of(&ctx, person).await),
+        None => None,
+    };
     let (job, _) = engine.enqueue(person).await;
     while matches!(engine.await_job(&job, LOOK).await, AwaitResult::Timeout) {}
+    if let (Some(drives), Some(ctx)) = (drives, told.upgrade()) {
+        drives.tell(AgentContext::clone(&ctx), None);
+    }
     before != (engine.finds(person), there_are().await)
 }
 

@@ -10,7 +10,7 @@ use std::sync::Mutex;
 
 use kotton_schemas::{CapabilityGrant, CapabilityKind, CapabilityTarget, GrantDrive};
 use kotton_wire::runner::{
-    RootsUnread, RunnerAdmittedBrowser, RunnerDeletedEntry, RunnerDirEntry, RunnerDrive, RunnerDriveFacts,
+    RootsUnread, RunnerAdmittedBrowser, RunnerAvailableDrive, RunnerDeletedEntry, RunnerDirEntry, RunnerDrive, RunnerDriveFacts,
     RunnerGrantedPath, RunnerHostReply, RunnerIdentity, RunnerKeeperKind, RunnerLaunches,
     RunnerKeeping, RunnerOperatedRelay, RunnerPairedDevice, RunnerPathKind, RunnerPutBackAsk, RunnerRelay,
     RunnerLeftOut, RunnerOutsideAsk, RunnerOutsideFile, RunnerOutsideState, RunnerResidency, RunnerRoot, RunnerRootMember, RunnerRootTarget, RunnerThisDevice,
@@ -307,6 +307,8 @@ async fn an_app_built_before_a_files_call_was_added_loads() {
         "drive",
         "ask-new-drive",
         "ask-drive-settings",
+        "available-drives",
+        "ask-add-drive",
     ];
     let mut grants = both("/notes");
     grants.push(launch_grant());
@@ -413,6 +415,10 @@ impl Tree {
 impl FilePort for Tree {
     async fn drives(&self) -> Result<Vec<RunnerDrive>, String> {
         Ok(self.drives.lock().unwrap().clone())
+    }
+    async fn available(&self) -> Result<Vec<RunnerAvailableDrive>, String> {
+        let kept_by = self.kept_by.ok_or("not known now")?;
+        Ok(vec![RunnerAvailableDrive { number: 9, name: "drive 9".into(), kept_by, keeper: Some("laptop".into()) }])
     }
     async fn facts(&self, drive: u32) -> Result<RunnerDriveFacts, String> {
         self.asked.lock().unwrap().push(format!("drive #{drive}"));
@@ -1008,17 +1014,17 @@ async fn a_file_left_out_is_named_as_the_app_named_it() {
 }
 
 /// **An app asks for a card about a drive in answer to the person and at no other time, once in a
-/// call**, whichever of the two it is, and for a drive's own through a handle that writes the whole of
+/// call**, whichever of the three it is, and for a drive's own through a handle that writes the whole of
 /// it. An ask that is refused queues nothing. An app that asks is told no more than that it was taken.
 #[tokio::test]
 async fn a_card_is_asked_for_in_answer_to_the_person_and_once_in_a_call() {
-    use kotton_wire::runner::RunnerDriveCardAsk::{NewDrive, Settings};
+    use kotton_wire::runner::RunnerDriveCardAsk::{Add, NewDrive, Settings};
     let tree = notes_and_secrets();
     let mut state = over(&tree, "", approved(both("/")));
     let dir = the_one(&mut state).await;
     // What may ask for a copy is no word for a card.
     state.copies.may_be_asked_for = true;
-    for refused in [state.ask_new_drive().await, state.ask_drive_settings(lent(&dir)).await] {
+    for refused in [state.ask_new_drive().await, state.ask_add_drive(9).await, state.ask_drive_settings(lent(&dir)).await] {
         let refused = refused.unwrap_err();
         assert!(refused.starts_with("permission denied: "), "{refused}");
     }
@@ -1032,6 +1038,9 @@ async fn a_card_is_asked_for_in_answer_to_the_person_and_once_in_a_call() {
     state.ask_drive_settings(lent(&dir)).await.unwrap();
     state.ask_new_drive().await.unwrap_err();
     assert_eq!(state.drive_cards.asked.take(), Some(Settings { drive: DRIVE }));
+    state.ask_add_drive(9).await.unwrap();
+    state.ask_new_drive().await.unwrap_err();
+    assert_eq!(state.drive_cards.asked.take(), Some(Add { drive: 9 }));
 
     let reads = vec![CapabilityGrant::vfs(CapabilityKind::Read, GrantDrive::first(), "/")];
     for grants in [both("/notes"), reads] {
@@ -1042,6 +1051,19 @@ async fn a_card_is_asked_for_in_answer_to_the_person_and_once_in_a_call() {
         assert!(refused.starts_with("permission denied: "), "{refused}");
         assert_eq!(state.drive_cards.asked, None);
     }
+}
+
+/// What the daemon says waits is told as it said it, in answer to no press; one that says nothing
+/// is told as none.
+#[tokio::test]
+async fn an_app_is_told_which_drives_wait_with_no_press() {
+    let silent = notes_and_secrets();
+    assert!(over(&silent, "", approved(both("/"))).available_drives().await.is_empty());
+    let tree = Arc::new(Tree { kept_by: Some(RunnerKeeperKind::Host), ..Tree::default() });
+    let told = over(&tree, "", approved(both("/"))).available_drives().await;
+    let [one] = &told[..] else { panic!("{} drives", told.len()) };
+    assert_eq!((one.drive, one.name.as_str(), one.keeper.as_deref()), (9, "drive 9", Some("laptop")));
+    assert!(matches!(one.kept_by, KeeperKind::Host));
 }
 
 /// A file open outside at `path`, as the daemon tells of it.

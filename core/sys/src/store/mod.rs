@@ -20,6 +20,7 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use std::ops::Bound;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use thiserror::Error;
 
@@ -1112,6 +1113,43 @@ pub trait SealedObjectAccess: ObjectStorage {
     /// Default: `None` — a store that cannot say what it names.
     async fn packs_named(&self) -> ObjectStorageResult<Option<BTreeSet<StorageKey>>> {
         Ok(None)
+    }
+
+    /// Whether the person's files here changed since a pass sent them. Default: `None`, a store that
+    /// does not count.
+    fn changes(&self) -> Option<&Changes> {
+        None
+    }
+}
+
+/// The changes made here to the person's files since the store was opened, and how many of them a
+/// pass has sent. In memory alone: a store opened again has sent nothing it knows of.
+#[derive(Default)]
+pub struct Changes {
+    made: AtomicU64,
+    /// One more than the changes a pass sent, and 0 before the first has.
+    sent: AtomicU64,
+}
+
+impl Changes {
+    /// One more was made. Said once it rests.
+    pub fn one_more(&self) {
+        self.made.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// How many were made, read as a pass begins.
+    pub fn made(&self) -> u64 {
+        self.made.load(Ordering::SeqCst)
+    }
+
+    /// A pass sent the first `made`.
+    pub fn sent(&self, made: u64) {
+        self.sent.fetch_max(made + 1, Ordering::SeqCst);
+    }
+
+    /// Whether any was made since the last pass that sent them began; `None` where none has yet.
+    pub fn is_any_unsent(&self) -> Option<bool> {
+        self.sent.load(Ordering::SeqCst).checked_sub(1).map(|sent| sent < self.made())
     }
 }
 

@@ -231,6 +231,19 @@ pub async fn write(db: &SqlitePool, user_id: &str, scope: &PinScope, value: Opti
     Ok(())
 }
 
+/// The name a setting has the drive whose id is `drive` by, where this device keeps a tree of it.
+pub fn drive_named(drive: &str) -> Option<&'static str> {
+    KEPT_TREES.iter().find(|(id, _)| *id == drive).map(|(_, name)| *name)
+}
+
+/// Remove this device's settings of the drive whose id is `drive` and of its folders, as where it is
+/// ejected. The device's default stays, and nothing is written to any drive.
+pub async fn clear(db: &SqlitePool, user_id: &str, drive: &str) -> io::Result<()> {
+    let settings = sqlx::query("DELETE FROM pin_settings WHERE user_id = ? AND scope IN ('drive', 'folder') AND drive = ?");
+    settings.bind(user_id).bind(drive_named(drive)).execute(db).await.map_err(err)?;
+    Ok(())
+}
+
 /// A setting as kotton #155 wrote it, a `pin` record: the device
 /// it was about, and the setting.
 fn from_pin_record(body: &Value) -> Option<(String, PinSetting)> {
