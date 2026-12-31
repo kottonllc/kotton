@@ -128,6 +128,8 @@ const DOMAINS: &[(&str, &[&str])] = &[
             // one, at a vault (kotton #143).
             "TenantDriveHold",
             "TenantDriveLetGo",
+            // Being told, late, that another of the person's devices changed something there.
+            "BeTold",
             "DriveCreate",
             "DriveRename",
             "DriveList",

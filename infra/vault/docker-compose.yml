@@ -106,6 +106,9 @@ services:
       KVAULTD_FREE_FLOOR_BYTES: "${KVAULTD_FREE_FLOOR_BYTES:-1073741824}"
       # The bytes held in memory for files still arriving. 0 is no number.
       KVAULTD_INFLIGHT_BYTES: "${KVAULTD_INFLIGHT_BYTES:-536870912}"
+      # The requests to be told of a change held waiting, for one person and in all.
+      KVAULTD_HELD_PER_PERSON: "${KVAULTD_HELD_PER_PERSON:-8}"
+      KVAULTD_HELD: "${KVAULTD_HELD:-64}"
       # Where the pools rest: `local` (the volume below) or `s3` (a bucket,
       # named by the KVAULTD_S3_* variables — see the README).
       KVAULTD_SHELF: "${KVAULTD_SHELF:-local}"

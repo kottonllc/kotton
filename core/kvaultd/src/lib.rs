@@ -31,6 +31,7 @@ pub mod residency;
 pub mod settings;
 pub mod shelf;
 mod starter;
+pub mod telling;
 pub mod tenancy;
 
 use kotton_device::users::files::InFlight;
@@ -230,10 +231,14 @@ impl Vault {
             db,
             meter,
             reassembly: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
-            in_flight: InFlight::new(meter::bytes_set("KVAULTD_INFLIGHT_BYTES", InFlight::DEFAULT)),
+            in_flight: InFlight::new(meter::number_set("KVAULTD_INFLIGHT_BYTES", InFlight::DEFAULT)),
             tenancy: tokio::sync::RwLock::new(()),
             drops: tokio::sync::Mutex::new(()),
             trees: Default::default(),
+            waiting: telling::Waiting::new(
+                meter::number_set("KVAULTD_HELD_PER_PERSON", 8),
+                meter::number_set("KVAULTD_HELD", 64),
+            ),
         });
         // The doors held for the people this vault keeps for (`DEC-0056`),
         // reloaded so a restart answers the same doors it did before.
@@ -342,15 +347,25 @@ impl Vault {
     /// A peer's bytes decode as `VaultPeerRequest` and as nothing else: a verb
     /// that is not the vault's — a plaintext read, a record insert — is an
     /// unknown variant here, answered before any standing is read (`peer`).
+    ///
+    /// The request to be told waits (`telling`) where it has a turn to give back while it does:
+    /// on a connection to the peer listener, and on none that a relay carries.
     fn peer_handler(&self) -> kotton_peer::PeerHandler {
         let ctx = Arc::clone(&self.control);
-        kotton_peer::door::PeerDoor::<kotton_wire::ipc::VaultPeerRequest, kotton_wire::ipc::UserResponse>::serving(
-            move |from, request| {
+        kotton_peer::door::PeerDoor::<kotton_wire::ipc::VaultPeerRequest, kotton_wire::ipc::UserResponse>::serving_in_turn(
+            move |from, request, turn| {
                 let ctx = Arc::clone(&ctx);
-                async move { peer::handle(&ctx, &from, request).await }
+                async move {
+                    match (request, turn) {
+                        (kotton_wire::ipc::VaultPeerRequest::BeTold, Some(turn)) => {
+                            telling::be_told(&ctx.peer, &from, || turn.give_back()).await
+                        }
+                        (request, _) => Some(peer::handle(&ctx, &from, request).await),
+                    }
+                }
             },
             |e| kotton_wire::ipc::UserResponse::Error {
-                message: format!("invalid peer request: {e}"),
+                message: format!("{}: {e}", kotton_wire::ipc::NOT_KNOWN),
             },
         )
     }

@@ -63,11 +63,11 @@ impl DeviceRuntime {
                             Serving::Handler(handler) => Some(handler.clone()),
                         };
                         match conn
-                            .serve_one_request_or_end(move |req| {
+                            .serve_one_request_in_turn(move |req, turn| {
                                 let handler = handler_now();
                                 async move {
                                     match handler {
-                                        Some(h) => Some(h.serve(peer, req).await),
+                                        Some(h) => h.serve_in_turn(peer, req, turn).await,
                                         None => None,
                                     }
                                 }

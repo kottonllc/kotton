@@ -23,6 +23,10 @@ pub struct SealedListEntry {
 /// than `RecoveryMaterial`'s `user_id` answers it to a fetch that names nobody.
 pub const CLAIM_REFUSAL: &str = "a device admitted on a recovery claim may only fetch the identity it claimed";
 
+/// How the `Error` of a door that does not know a request begins, an older host's among them. A
+/// device that reads it makes the request of that node no more until its person next unlocks.
+pub const NOT_KNOWN: &str = "invalid peer request";
+
 /// How a vault's `Error` begins when its disk is at the floor it keeps free, or
 /// does not say how much is free: nothing new is taken from anyone. A device
 /// handing it more reads this and stops until its next pass.
@@ -707,6 +711,12 @@ pub enum UserResponse {
     DriveHeld {
         device_did: String,
         for_secs: u32,
+    },
+    /// Answer to [`crate::UserRequest::BeTold`], which waits for it: whether something the vault
+    /// keeps for the person was changed by another device of theirs since the request arrived.
+    /// It says that and nothing else: no drive, no object and no count.
+    Told {
+        changed: bool,
     },
     /// Answer to `DriveCreate`, `DriveRename`, `DriveList` and `DriveShow`:
     /// the drives the verb is about, each as its descriptor.
@@ -1552,7 +1562,7 @@ variant_names!(UserResponse {
     SealedNotFound, SealedDomainMismatch, SealedList, RemoteAdded, RemoteList, Ok, Error,
     SyncComplete, NodePaired, NodeList, NodeRelayResult, OperatorMinted, OperatorMints,
     HostKept, HostHome, OperatorHeld, OperatorForgotten, OperatorEnrolled, OperatorEnrolledLines, RelayRule,
-    RelayInvite, Introduced, VaultCapacityResult, TenantDrivesResult, DriveHold, DriveHeld, Drives,
+    RelayInvite, Introduced, VaultCapacityResult, TenantDrivesResult, DriveHold, DriveHeld, Told, Drives,
     DriveMoved, Pins, Status, VaultFull, VaultKeepsAlready, NotPairedAs, VaultTenants, InviteDigits,
     TenantDropped, NodeRevoked, PairingComplete, PairAdvertising, PairConnecting, PairConnected,
     PairShowCode, PairAwaitingPeer, PairTransferring, PairFailed, PairConfirmAck, DeviceNameInfo,

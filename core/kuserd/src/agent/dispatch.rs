@@ -865,6 +865,7 @@ kinds! {
     TenantDriveRetire => WritesNothing,
     TenantDriveHold => WritesNothing,
     TenantDriveLetGo => WritesNothing,
+    BeTold => WritesNothing,
     DriveCreate => RunsToItsEnd("holds the drive's mount across its writes and lets it go at the end"),
     DriveRename => RunsToItsEnd("writes the record of this device's own drives beside its name, then renames it over it"),
     DriveList => ReadRunsToItsEnd("asks each vault the drives it holds and keeps what it answered, and may move this device's pin settings first"),
@@ -3496,7 +3497,8 @@ async fn answer_request(
         | UserRequest::TenantDriveName { .. }
         | UserRequest::TenantDriveRetire { .. }
         | UserRequest::TenantDriveHold { .. }
-        | UserRequest::TenantDriveLetGo { .. } => Ok(UserResponse::Error {
+        | UserRequest::TenantDriveLetGo { .. }
+        | UserRequest::BeTold => Ok(UserResponse::Error {
             message: format!("{request_name} is a vault's verb, served only over a peer connection"),
         }),
         // The browsers a person admitted, and the revoke that un-admits one

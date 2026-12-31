@@ -37,6 +37,8 @@ the files beside it.
 | `KVAULTD_QUOTA_BYTES` | `0` | the number a person starts with when their invite set none; `0` or unset is none. A person with their own number is not moved by a change here |
 | `KVAULTD_FREE_FLOOR_BYTES` | `1073741824` (1 GiB) | the free space left on the disk `KOTTON_BASE_DIR` is on, whichever shelf the pools rest on; unset is the same 1 GiB, `0` is no floor. A file, a delivery or a message to carry that would leave less is refused, for everyone: a file and a message to carry with a sentence that says so, a delivery in the words a full host uses. Reads, pickups and recovery are answered all the same |
 | `KVAULTD_INFLIGHT_BYTES` | `536870912` (512 MiB) | the bytes held in memory at once for files still arriving, for every device together; unset is the same 512 MiB, `0` is no number for them together. One person's devices together have at most half of them, but never less than 256 MiB, or this number where it is smaller. One device has at most 256 MiB of them, or this number where it is smaller. See **The memory a host needs** below |
+| `KVAULTD_HELD_PER_PERSON` | `8` | how many requests to be told of a change this host holds waiting for one person, on channels their devices hold open to it; unset is the same 8, `0` holds none. One more is refused, and its device asks again later |
+| `KVAULTD_HELD` | `64` | the same, for everyone together; unset is the same 64, `0` holds none |
 | `KVAULTD_SHELF` | `local` | where pools rest: `local` (`KOTTON_BASE_DIR`) or `s3` |
 | `KVAULTD_S3_ENDPOINT`, `_BUCKET`, `_REGION`, `_PREFIX` | empty; region `us-east-1` | an S3-compatible bucket — MinIO, Garage, Ceph, AWS. Path-style requests; the bucket must exist; pools live under `<prefix>/<person>/local/` |
 | `KVAULTD_S3_ACCESS_KEY`, `_SECRET_KEY` | empty | a secret, which is why the file is 0640 and no one's but root's and the vault's user's. `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` are read when these are absent |
@@ -171,6 +173,14 @@ person's own device is, so its database has that device's tables too, and it wri
 `imported_grant_envelopes`, `mount_configs`, `org_identities`, `org_members`, `personal_move`,
 `pin_room`, `pin_settings`, `removed_devices`, `revocation_list`, `schema_grants`, `sync_rules`,
 `trusted_issuers`, `withdrawals_owed`.
+
+**What a held channel shows you.** A device can hold a channel open to a host it connects to itself,
+to be told when a drive here changes. For as long as it does, the host is shown that the device is
+connected and its person unlocked, from the second the channel opens to the second it closes, and
+the address the device connects from. The host keeps none of it: no table and no file has it, no
+line of the journal at the level shipped names it, and it is gone from the host's memory when the
+channel closes. The answer the device gets says changed or not changed and nothing else. A request
+that came through a relay is not held.
 
 **The journal is a record too.** At the level shipped, `RUST_LOG=info`, a line that says what the
 host did names no person, no device of theirs and no drive. A warning or an error that says

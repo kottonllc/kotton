@@ -3952,6 +3952,10 @@ async fn the_operator_dials_their_own_vault_relayed_at_their_own_relay_under_onl
         .await
         .expect("the relayed connection carries a request");
     assert!(matches!(answer, UserResponse::NodeRelayResult { .. }), "{answer:?}");
+    // On the same connection, which the relay carries, the request to be told is one the host
+    // does not know, answered at once.
+    let answer = within("the vault answers the request to be told", conn.send_to_vault(&VaultPeerRequest::BeTold)).await.expect("an answer");
+    assert!(matches!(&answer, UserResponse::Error { message } if message.starts_with(kotton_wire::ipc::NOT_KNOWN)), "{answer:?}");
 
     // As the operator: the credential's key, for no pool — `say`'s dial — kept in lee's store,
     // which presents the key lee keeps as the relay's operator.
