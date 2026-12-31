@@ -89,6 +89,12 @@ impl Waiting {
         drop(self.take(|w| w.person == person && key.is_none_or(|key| w.key == *key)));
     }
 
+    /// How many requests wait, for a case ([`Vault::requests_waiting`](crate::Vault::requests_waiting)).
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn waiting(&self) -> usize {
+        self.held.lock().unwrap().len()
+    }
+
     fn take(&self, which: impl Fn(&Waiter) -> bool) -> Vec<Waiter> {
         self.held.lock().unwrap().extract_if(.., |w| which(w)).collect()
     }
@@ -214,7 +220,7 @@ mod tests {
     }
 
     fn waiting(host: &Vault) -> usize {
-        host.peer.waiting.held.lock().unwrap().len()
+        host.requests_waiting()
     }
 
     async fn until(host: &Vault, n: usize) {

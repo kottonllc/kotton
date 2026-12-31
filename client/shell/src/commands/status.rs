@@ -26,16 +26,16 @@ impl Command for StatusCommand {
     }
 
     fn help_text(&self) -> &'static str {
-        "status — when this device last synced, what it keeps of each drive, how many entries waiting to be sent it could not read (when some could not), and the notices: a drive no device of yours keeps whole, and this device short of room\n\nUSAGE:\n  status"
+        "status — when this device last synced, which hosts it holds a channel open to, what it keeps of each drive, how many entries waiting to be sent it could not read (when some could not), and the notices: a drive no device of yours keeps whole, and this device short of room\n\nUSAGE:\n  status"
     }
 }
 
 /// What `status` says, in order: first what the person must know of
 /// `personal` (kotton-protocol's storage model; kotton #124) — that it is not found, or found twice,
 /// or that no device keeps it whole, so losing the one vault it lives on loses
-/// it — then when this device last synced, what it keeps of each drive, how
-/// many entries waiting to be sent this device could not read (said only when
-/// some could not, and naming none), and every other notice.
+/// it — then when this device last synced, which hosts it holds a channel open to, what it
+/// keeps of each drive, how many entries waiting to be sent this device could not read (said
+/// only when some could not, and naming none), and every other notice.
 fn said(status: &kotton_wire::ipc::DeviceStatus) -> Vec<Out> {
     use kotton_wire::ipc::{PinNotice, FIRST_DRIVE_NAME};
     let first = |n: &PinNotice| match n {
@@ -50,6 +50,7 @@ fn said(status: &kotton_wire::ipc::DeviceStatus) -> Vec<Out> {
         out.push(Out::Record(vec![
             ("last synced".into(), synced),
             ("keeps by default".into(), status.default.said().to_string()),
+            ("holds a channel to".into(), if status.held.is_empty() { "no host".into() } else { status.held.join(", ") }),
         ]));
         out.push(Out::Table {
             columns: vec!["drive".into(), "on".into(), "this device keeps".into(), "kept whole on".into()],
@@ -107,11 +108,30 @@ mod tests {
                 PinNotice::NoWholeDevice { drive: "personal".into() },
             ],
             outbox_skipped: None,
+            held: Vec::new(),
         };
         let out = said(&status);
         assert!(matches!(&out[0], Out::Warn { what, .. } if what == "no device keeps 'personal' whole"), "{out:?}");
         assert!(matches!(&out[1], Out::Record(_)), "{out:?}");
         assert!(matches!(out.last(), Some(Out::Warn { what, .. }) if what == "no device keeps 'photos' whole"), "{out:?}");
+    }
+
+    /// **`status` says which hosts a channel is held open to**, and that there is none.
+    #[test]
+    fn status_says_which_hosts_a_channel_is_held_to() {
+        for (held, line) in [(vec![], "no host"), (vec!["home".to_string(), "away".to_string()], "home, away")] {
+            let status = DeviceStatus {
+                last_sync_at: None,
+                default: PinValue::Whole,
+                drives: Vec::new(),
+                notices: Vec::new(),
+                outbox_skipped: None,
+                held,
+            };
+            let out = said(&status);
+            let Out::Record(rows) = &out[0] else { panic!("{out:?}") };
+            assert!(rows.contains(&("holds a channel to".to_string(), line.to_string())), "{rows:?}");
+        }
     }
 
     /// **`status` says how many entries waiting to be sent did not read, and
@@ -128,6 +148,7 @@ mod tests {
             drives: Vec::new(),
             notices: vec![PinNotice::NoWholeDevice { drive: "photos".into() }],
             outbox_skipped,
+            held: Vec::new(),
         };
         let line = |out: &[Out]| -> Vec<String> {
             out.iter()

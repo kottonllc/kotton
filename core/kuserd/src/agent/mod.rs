@@ -44,6 +44,7 @@ mod home_host;
 mod front_door_tests;
 mod peer_reach;
 mod handlers;
+mod held_channel;
 mod liveness;
 mod mailbox;
 mod message_host;
@@ -274,6 +275,8 @@ pub(super) struct AgentContext {
     pub(super) shipped_apps: PathBuf,
     /// The hosts kept on this computer. See [`DeviceDaemon::home_hosts`].
     pub(super) home_hosts: home_host::Keeper,
+    /// The channels held open to storages, to be told of a change ([`held_channel`]).
+    pub(super) holding: held_channel::Holding,
     /// The sync helper's program, where a test says it. See [`DeviceDaemon::keep_level_with`].
     pub(super) sync_helper: Arc<std::sync::OnceLock<PathBuf>>,
 }
@@ -448,6 +451,8 @@ pub struct DeviceDaemon {
     sidecar_states: Arc<RwLock<HashMap<String, SidecarState>>>,
     /// The hosts people keep on this computer, which run for as long as this daemon does.
     home_hosts: home_host::Keeper,
+    /// The channels held open to storages. See [`AgentContext::holding`].
+    holding: held_channel::Holding,
     /// Live IPC session records, keyed by session token.
     ///
     /// Inserted on successful `Authenticate`; removed on `LockSession` or connection drop.
@@ -850,6 +855,7 @@ impl DeviceDaemon {
             revoked_sessions,
             sidecar_states,
             home_hosts,
+            holding: held_channel::Holding::default(),
             ipc_sessions: Arc::new(RwLock::new(HashMap::new())),
             connected_peers,
             surface_proxy,
@@ -1117,6 +1123,7 @@ impl DeviceDaemon {
             revoked_sessions,
             sidecar_states,
             home_hosts,
+            holding: held_channel::Holding::default(),
             ipc_sessions: Arc::new(RwLock::new(HashMap::new())),
             connected_peers,
             surface_proxy,
@@ -1739,6 +1746,7 @@ impl DeviceDaemon {
             runner: this.runner.clone(),
             shipped_apps: this.shipped_apps.clone(),
             home_hosts: this.home_hosts.clone(),
+            holding: this.holding.clone(),
             sync_helper: Arc::clone(&this.sync_helper),
             pending_confirms: Arc::clone(&this.pending_confirms),
             browser_desks: Arc::clone(&this.browser_desks),

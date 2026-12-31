@@ -7,7 +7,7 @@
 
 use crate::common::cli::{said, Cli};
 use crate::common::{connect_when_ready, enroll_streamed_as, init_crypto, TestEnv};
-use crate::drive_sync::{personal_tree, sealed_in};
+use crate::drive_sync::{personal_tree, sealed_in, told_of_nothing};
 use crate::records_drive::the_vault_keeping_it_reads_none_of;
 use crate::vault::{enrol_vault_from, spawn_device, spawn_vault};
 use kotton_schemas::membership::Posture;
@@ -68,8 +68,9 @@ async fn a_secret_set_on_one_device_is_read_on_another_and_the_vault_reads_none_
     let (client_a, first) = enrol_vault_from(client_a, "device-a", &vault, USER, "vault").await;
     let b = spawn_device("device B").await;
     let client_b = connect_when_ready(&b.ipc, "client B").await;
-    let (client_a, client_b, _node_b) =
+    let (mut client_a, mut client_b, _node_b) =
         enroll_streamed_as(client_a, client_b, USER, "device-a", "device-b", Posture::Full).await;
+    told_of_nothing([&mut client_a, &mut client_b]).await;
     let token_a = client_a.session_token.clone().expect("A's session");
     let token_b = client_b.session_token.clone().expect("B's session");
     let on_a = |words: &'static [&'static str], answers: &'static [&'static str]| {
@@ -139,6 +140,7 @@ async fn of_two_devices_setting_one_label_get_prints_the_value_written_last() {
     let client_b = connect_when_ready(&b.ipc, "client B").await;
     let (mut client_a, mut client_b, _node_b) =
         enroll_streamed_as(client_a, client_b, USER, "device-a", "device-b", Posture::Full).await;
+    told_of_nothing([&mut client_a, &mut client_b]).await;
     let token_a = client_a.session_token.clone().expect("A's session");
     let token_b = client_b.session_token.clone().expect("B's session");
     let on = |device: &'static str, words: &'static [&'static str], answers: &'static [&'static str]| {

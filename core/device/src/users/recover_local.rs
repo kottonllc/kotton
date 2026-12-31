@@ -47,7 +47,8 @@ use std::sync::Arc;
 /// are held in memory custody; the recovery copy is written anew under the words used, beside
 /// the copies under words the key log still answers and no others; the copy sealed under the
 /// old passphrase is removed and the roots sealed under the
-/// new one; the policy is recorded; the person is recorded with their DID; the store is reloaded and
+/// new one; the policy is recorded; the person is recorded with their DID; the key this
+/// device had for them is recorded as removed; the store is reloaded and
 /// installed in `users`, which installs under the lock its door holds; and the line's vault is
 /// recorded as the person's drive. It arms nothing and stands nobody.
 ///
@@ -260,7 +261,7 @@ async fn section(
     // person there is no key to keep. The rotation places the new key nowhere: it is held
     // with the other roots below, in memory custody alone, and the seal then takes them.
     let device_key = Arc::clone(&fetched.device_key);
-    let former = runtime.device_did_of(user_id);
+    let former = runtime.device_public_key(user_id);
     let retiring = runtime.secrets().get_secret(&kdf_labels::identity_signing_key(user_id));
     let retiring = retiring.map_err(|e| anyhow!("read the identity key being retired: {e}"))?.map(zeroize::Zeroizing::new);
     let retiring = retiring.as_deref().map(|text| key_being_retired(text)).transpose()?;
@@ -361,6 +362,14 @@ async fn section(
 
     record_the_person(runtime, user_id, &did)
         .map_err(|e| rotated("this device's record of them could not be written", e, false))?;
+    // The key it replaces is recorded as removed before the store under the new one is installed.
+    // Where that is not written, the entry's removal below stands alone, and the next projection
+    // of the set after it finds no entry under that key.
+    if let Some(former) = &former {
+        if let Err(e) = kotton_peer::daemon::db::record_removed(db, user_id, former.as_bytes()).await {
+            tracing::warn!(user_id, "this device's former key was not recorded as removed: {e}");
+        }
+    }
     // Reloaded with its keys and installed as one act of the host's, under the person's
     // lock, which a recovery's door holds across this section and lends to it.
     let crate::users::residency::Arrived { store, first_drive } = users
@@ -369,6 +378,7 @@ async fn section(
         .context("reopen the user's store with its keys")?;
     // This device is named by the key made here from now on, and by its former one no more.
     if let Some(former) = former {
+        let former = kotton_crypto::DidKeyMethod::from_public_key(&former).to_string();
         crate::users::own_entry::remove_former(&store, &former).await;
     }
 
@@ -399,6 +409,7 @@ mod tests {
     use crate::users::recover::{admit, fetch};
     use crate::users::residency::{NoClaims, NoSessions};
     use kotton_identity::provisioning::{open_vault_under, VAULT_FILE};
+    use kotton_store::runtime::user::UserStore;
 
     /// **A recovery's local section reaches no node.** With every kind of a recovery's dial
     /// held for alice, `install` returns for a device that holds her key log, and no dial came
@@ -424,6 +435,56 @@ mod tests {
         }
         held[1].release();
         let _ = admitting.await;
+    }
+
+    /// A host that projects the set into the person's rows as it installs the store.
+    struct ProjectsAsItInstalls<'a>(&'a Arc<SqlitePool>);
+
+    #[async_trait::async_trait]
+    impl Residency for ProjectsAsItInstalls<'_> {
+        async fn install(&self, _: &str, _: Arc<UserStore>) -> std::io::Result<()> {
+            Ok(())
+        }
+        async fn reload_and_install(
+            &self,
+            runtime: &DeviceRuntime,
+            user_id: &str,
+            first: crate::users::residency::First<'_>,
+        ) -> std::io::Result<crate::users::residency::Arrived> {
+            let arrived = NobodyResident.reload_and_install(runtime, user_id, first).await?;
+            let store = arrived.store.as_ref();
+            kotton_peer::daemon::nodes::project_membership_into_allowlist(store, self.0, &Default::default(), user_id).await;
+            Ok(arrived)
+        }
+        fn get(&self, _: &str) -> Option<Arc<UserStore>> {
+            None
+        }
+    }
+
+    /// **A recovery records the key it replaces as removed before its store is installed.**
+    /// Alice's set names this device under that key, and is projected into her rows as her store
+    /// is installed: the key is among those removed by then, the one row under her name is the
+    /// line's vault, and her set names the key no more.
+    #[tokio::test]
+    async fn a_recovery_records_the_key_it_replaces_as_removed_before_its_store_is_installed() {
+        use crate::users::DeviceUsers as _;
+        use kotton_peer::membership::Membership as _;
+        let temp = tempfile::tempdir().unwrap();
+        let (rt, phrase) = a_device_that_kept_its_sealed_copy(&temp).await;
+        let pool = agent_db().await;
+        let former = rt.device_did_of("alice").expect("the premise: her device key is held");
+        let store = rt.reload_user_runtime("alice").await.unwrap();
+        crate::users::own_entry::write_where_missing(&rt, &store, &pool, "alice").await;
+        let named = |found: Vec<kotton_peer::membership::Found>| found.iter().any(|f| f.member.did == former);
+        assert!(named(store.list_found().await.unwrap()), "the premise: her set names this device");
+        drop(store);
+
+        let fetched = fetch(&rt, &pool, "alice", &phrase, NEW_PASSPHRASE, &line_of(key(9), ADDR)).await.unwrap();
+        install(&rt, &ProjectsAsItInstalls(&pool), &NoSessions, &NoClaims, &pool, fetched).await.map(drop).expect("the recovery installs");
+        assert_ne!(rt.device_did_of("alice").as_ref(), Some(&former), "the premise: her device key is another");
+        let paired: Vec<_> = rows(&pool).await.into_iter().map(|n| n.public_key).collect();
+        assert_eq!(paired, [key(9)], "the rows under her name");
+        assert!(!named(rt.reload_user_runtime("alice").await.unwrap().list_found().await.unwrap()), "her set names the former key");
     }
 
     /// **A recovery asks no store for a key of the person's**: alice's identity is recovered

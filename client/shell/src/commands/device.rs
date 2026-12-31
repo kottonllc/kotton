@@ -68,7 +68,7 @@ pub struct DeviceCommand;
 /// any session. An arm in `execute` with no entry here is therefore unreachable, and an
 /// entry with no arm falls to the usage line, so a mismatch shows as a refusal rather than
 /// as two lists quietly disagreeing.
-const KNOWN_VERBS: &[&str] = &["add", "admit", "join", "name", "list", "revoke", "reset"];
+const KNOWN_VERBS: &[&str] = &["add", "admit", "join", "name", "list", "revoke", "reset", "hold"];
 
 /// Whether `word` is a `device` verb.
 fn known_verb(word: &str) -> bool {
@@ -187,6 +187,7 @@ pub fn device_grammar() -> Vec<String> {
         "revoke <id>".to_owned(),
         format!("revoke {BROWSER_WORD} <name>"),
         "name [NAME]".to_owned(),
+        HOLD_GRAMMAR.to_owned(),
     ]);
     lines
 }
@@ -238,10 +239,10 @@ impl Command for DeviceCommand {
                 })
                 .collect();
             format!(
-                "device add|join|list|name|revoke — pair another of your machines to this \
+                "device add|join|list|name|revoke|hold — pair another of your machines to this \
                  identity (six-digit confirmation); `{BROWSER_WORD}` admits a phone's browser\
                  {valued}. A vault's invite is `drive enrol \
-                 <invite>`. \
+                 <invite>`. {HOLD_SAID} \
                  `kotton device reset` starts this whole device fresh and is the CLI's, not this \
                  shell's — it deletes the directory this runtime is using"
             )
@@ -269,6 +270,10 @@ impl Command for DeviceCommand {
             Some("name") => self.name(&args[1..], state).await,
             Some("list") => self.list(state).await,
             Some("revoke") => self.revoke(&args[1..], state).await,
+            Some("hold") => match parse_hold(&args[1..]) {
+                Ok((on, storage)) => self.hold(on, storage, state).await,
+                Err(usage) => Ok(usage),
+            },
             // Not a gap. `reset` deletes the base directory this runtime is
             // running out of, so it cannot be one of this runtime's verbs — it
             // is `kotton device reset`, and it refuses while a daemon is up.
@@ -307,6 +312,7 @@ impl Command for DeviceCommand {
             // A known verb whose words do not parse is the same refusal, before any
             // session: `parse_add` is the one reader of `add`'s words, here and in `execute`.
             Some("add") => return parse_add(&args[1..]).err().map(Ok),
+            Some("hold") => return parse_hold(&args[1..]).err().map(Ok),
             _ => return None,
         }
         let Some(user) = named else {
@@ -421,6 +427,19 @@ impl DeviceCommand {
         Ok(CommandOutput::success())
     }
 
+    /// `device hold on|off [<host>]` — whether this device holds a channel open to a host.
+    async fn hold(&self, on: bool, storage: Option<&str>, state: &mut ShellState) -> Result<CommandOutput> {
+        let user_id = state.user_id.clone();
+        let mut client = state.client.lock().await;
+        client.device_hold(&user_id, on, storage).await.map_err(|e| anyhow::anyhow!("device hold: {e}"))?;
+        let action = match on {
+            true => "while you are unlocked, this device holds a channel open where it connects directly, and is told of a change in seconds",
+            false => "this device holds no channel open; a change made elsewhere shows here within a few minutes",
+        };
+        let subject = storage.map_or_else(|| "every host".to_string(), str::to_string);
+        Ok(CommandOutput::shapes(vec![Out::Confirm { action: action.into(), subject }]))
+    }
+
     /// `device list` — the machines on this identity (`*` isn't marked here; the
     /// prompt already shows which one you're on).
     async fn list(&self, state: &mut ShellState) -> Result<CommandOutput> {
@@ -482,6 +501,30 @@ impl DeviceCommand {
             action: format!("revoked browser '{name}'"),
             subject: String::new(),
         }]))
+    }
+}
+
+/// `device hold`'s line of the grammar.
+const HOLD_GRAMMAR: &str = "hold on|off [<host>]";
+
+/// What `device`'s help says of `hold`.
+const HOLD_SAID: &str = "`hold off` stops this device holding a channel open to your host, or to the \
+                         one named, while you are unlocked: with it a change on another device shows here \
+                         in seconds, and the host is shown for how long you are unlocked, and from what \
+                         address; without it you lose only speed.";
+
+/// The words after `device hold`: on or off, and the host named, if one is.
+fn parse_hold(args: &[String]) -> std::result::Result<(bool, Option<&str>), CommandOutput> {
+    let words: Vec<&str> = args.iter().map(String::as_str).collect();
+    let (on, storage) = match words.as_slice() {
+        [word] => (*word, None),
+        [word, storage] => (*word, Some(*storage)),
+        _ => ("", None),
+    };
+    match on {
+        "on" => Ok((true, storage)),
+        "off" => Ok((false, storage)),
+        _ => Err(CommandOutput::usage(format!("usage: device {HOLD_GRAMMAR}"), None)),
     }
 }
 
@@ -1589,6 +1632,21 @@ mod tests {
         words.iter().map(|w| w.to_string()).collect()
     }
 
+    /// `device hold` reads on or off and, after it, one host's name; anything else is its usage
+    /// line, exit 2, before any session.
+    #[tokio::test]
+    async fn hold_is_on_or_off_for_every_host_or_for_one() {
+        assert_eq!(super::parse_hold(&args(&["off"])).unwrap(), (false, None));
+        assert_eq!(super::parse_hold(&args(&["on"])).unwrap(), (true, None));
+        assert_eq!(super::parse_hold(&args(&["off", "home"])).unwrap(), (false, Some("home")));
+        for line in [&["hold"][..], &["hold", "home"], &["hold", "off", "home", "away"]] {
+            let refused = DeviceCommand.execute_without_session(&args(line), None).await.expect("before any session").unwrap();
+            assert_eq!(refused.exit_code, ExitCode::Code(2), "{line:?}");
+        }
+        assert!(DeviceCommand.execute_without_session(&args(&["hold", "off"]), None).await.is_none());
+        assert!(DeviceCommand.help_text().contains("`hold off`"));
+    }
+
     /// An unknown verb is the usage refusal, exit 2, before any session; a known verb is
     /// left to its session (`None`).
     #[tokio::test]
@@ -1679,8 +1737,8 @@ mod tests {
     }
 
     /// The usage line assembled from the vocabulary is the line it printed when it was written
-    /// by hand, byte for byte: the bracket's flags sorted, and the word with a value after
-    /// `--browser`.
+    /// by hand, byte for byte, and `device hold` after it: the bracket's flags sorted, and the word
+    /// with a value after `--browser`.
     #[test]
     fn the_assembled_usage_line_is_the_one_printed_before() {
         let printed = super::usage();
@@ -1692,7 +1750,7 @@ mod tests {
             "usage: device add [--as NAME] [--blind] | device add --browser | \
              device add --gateway <code> | device join [code] [--as NAME] | device list | \
              device revoke <id> | device revoke --browser <name> | \
-             device name [NAME]   (`kotton device reset` starts this device fresh)"
+             device name [NAME] | device hold on|off [<host>]   (`kotton device reset` starts this device fresh)"
         );
     }
 

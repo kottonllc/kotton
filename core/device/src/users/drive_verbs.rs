@@ -859,7 +859,7 @@ async fn unfinished_described(db: &Arc<SqlitePool>, user_id: &str, seen: &Seen) 
 /// The vault `named` names among those `user_id` keeps drives on: its label
 /// while one carries it, its DID, or its key in hex; or, named by nothing, the
 /// one vault there is. `Err` is the sentence the person reads.
-async fn vault_named(db: &Arc<SqlitePool>, user_id: &str, named: Option<&str>, flag: &str) -> io::Result<Result<Drive, String>> {
+pub async fn vault_named(db: &Arc<SqlitePool>, user_id: &str, named: Option<&str>, flag: &str) -> io::Result<Result<Drive, String>> {
     let vaults = record::list(db, user_id).await?;
     let Some(named) = named else {
         return Ok(match vaults.as_slice() {

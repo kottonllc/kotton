@@ -99,10 +99,15 @@ pub(super) async fn stands(ctx: &Arc<AgentContext>, user_id: &str) -> bool {
     ctx.gates.at(super::custody_window::holds::STAND_SEEDING, user_id).await;
     seed(ctx, user_id).await;
     if runtime.person_is_served(user_id) {
+        ctx.holding.begin(runtime, &ctx.db, &ctx.sync_engine, user_id);
         return true;
     }
     match handler_for(ctx, user_id) {
-        Some(handler) => runtime.person_served(user_id, handler),
+        Some(handler) => {
+            let served = runtime.person_served(user_id, handler);
+            ctx.holding.begin(runtime, &ctx.db, &ctx.sync_engine, user_id);
+            served
+        }
         None => {
             // Registered and served nothing would hold their doors and reservations for no
             // one: the standing is withdrawn, and they stand on nothing.
