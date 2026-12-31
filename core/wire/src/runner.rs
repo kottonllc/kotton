@@ -687,6 +687,9 @@ pub struct RunnerDriveFacts {
     pub kept_by: RunnerKeeperKind,
     pub keeper: Option<String>,
     pub copies: u32,
+    /// What this device's last pass with it kept back. An app is not told of it.
+    #[serde(default, skip_serializing_if = "crate::ipc::KeptBack::is_none")]
+    pub kept_back: crate::ipc::KeptBack,
 }
 
 /// One file to put back: `files.put-back-ask` on the wire.

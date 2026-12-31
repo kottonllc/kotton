@@ -417,7 +417,7 @@ impl FilePort for Tree {
     async fn facts(&self, drive: u32) -> Result<RunnerDriveFacts, String> {
         self.asked.lock().unwrap().push(format!("drive #{drive}"));
         let kept_by = self.kept_by.ok_or("not known now")?;
-        Ok(RunnerDriveFacts { name: format!("drive {drive}"), kept_by, keeper: Some("laptop".into()), copies: 2 })
+        Ok(RunnerDriveFacts { name: format!("drive {drive}"), kept_by, keeper: Some("laptop".into()), copies: 2, kept_back: Default::default() })
     }
     async fn read(&self, drive: u32, path: String, offset: u64, length: u32) -> Result<Vec<u8>, String> {
         let path = self.at("read", drive, &path);

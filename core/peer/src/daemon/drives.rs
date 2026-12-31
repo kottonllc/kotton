@@ -333,12 +333,19 @@ pub async fn reconcile(
     .map_err(db_err)?;
     let made: Vec<&Listed> = listed.iter().filter(|l| l.tree != TENANCY_TREE).collect();
     let mut changed = false;
-    for (tree, ..) in recorded.iter().filter(|(tree, ..)| !made.iter().any(|l| l.tree == *tree)) {
+    for (tree, _, id, _) in recorded.iter().filter(|(tree, ..)| !made.iter().any(|l| l.tree == *tree)) {
         sqlx::query("DELETE FROM drives WHERE user_id = ? AND vault_key = ? AND tenancy = ? AND tree = ?")
             .bind(user_id)
             .bind(vault_key.as_slice())
             .bind(tenancy)
             .bind(tree)
+            .execute(tx.conn())
+            .await
+            .map_err(db_err)?;
+        // Nor what a pass with it kept back, once no storage lists it.
+        sqlx::query("DELETE FROM kept_back WHERE user_id = ?1 AND drive_id = ?2 AND NOT EXISTS (SELECT 1 FROM drives WHERE user_id = ?1 AND drive_id = ?2)")
+            .bind(user_id)
+            .bind(id)
             .execute(tx.conn())
             .await
             .map_err(db_err)?;
@@ -875,9 +882,16 @@ mod tests {
         assert_eq!(nodes(&db, "alice").await.unwrap().len(), 1);
         assert!(!reconcile(&db, "alice", &key(9), &[listed("drive-01", "photos"), listed("drive-02", "work")]).await.unwrap(), "the same listing changed the record");
 
-        // "work" moved away: the vault lists it no longer.
+        // "work" moved away: the vault lists it no longer, and what a pass with it kept back goes too.
+        sqlx::query("INSERT INTO kept_back VALUES ('alice', 'id-of-photos', 1, 0), ('alice', 'id-of-work', 1, 0), ('bob', 'id-of-work', 1, 0)")
+            .execute(db.as_ref())
+            .await
+            .unwrap();
         assert!(reconcile(&db, "alice", &key(9), &[listed("drive-01", "photos")]).await.unwrap());
         assert_eq!(said(all(&db, "alice").await.unwrap()), [made("local", ""), made("drive-01", "photos")]);
+        let noted: Vec<(String, String)> =
+            sqlx::query_as("SELECT user_id, drive_id FROM kept_back ORDER BY user_id").fetch_all(db.as_ref()).await.unwrap();
+        assert_eq!(noted, [made("alice", "id-of-photos"), made("bob", "id-of-work")]);
         // A listing with nothing in it leaves the vault's row.
         reconcile(&db, "alice", &key(9), &[]).await.unwrap();
         assert_eq!(said(all(&db, "alice").await.unwrap()), [made("local", "")]);

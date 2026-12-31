@@ -26,7 +26,7 @@ impl Command for StatusCommand {
     }
 
     fn help_text(&self) -> &'static str {
-        "status — when this device last synced, which hosts it holds a channel open to, what it keeps of each drive, how many entries waiting to be sent it could not read (when some could not), and the notices: a drive no device of yours keeps whole, and this device short of room\n\nUSAGE:\n  status"
+        "status — when this device last synced, which hosts it holds a channel open to, what it keeps of each drive, what it keeps until your host has it (when there is any), how many entries waiting to be sent it could not read (when some could not), and the notices: a drive no device of yours keeps whole, and this device short of room\n\nUSAGE:\n  status"
     }
 }
 
@@ -34,7 +34,8 @@ impl Command for StatusCommand {
 /// `personal` (kotton-protocol's storage model; kotton #124) — that it is not found, or found twice,
 /// or that no device keeps it whole, so losing the one vault it lives on loses
 /// it — then when this device last synced, which hosts it holds a channel open to, what it
-/// keeps of each drive, how many entries waiting to be sent this device could not read (said
+/// keeps of each drive, what the last pass with a drive kept back for its host (said only when it
+/// did), how many entries waiting to be sent this device could not read (said
 /// only when some could not, and naming none), and every other notice.
 fn said(status: &kotton_wire::ipc::DeviceStatus) -> Vec<Out> {
     use kotton_wire::ipc::{PinNotice, FIRST_DRIVE_NAME};
@@ -73,6 +74,7 @@ fn said(status: &kotton_wire::ipc::DeviceStatus) -> Vec<Out> {
                 })
                 .collect(),
         });
+        out.extend(status.drives.iter().flat_map(|d| d.kept_back.said(&d.name)).map(Out::Note));
         if let Some(n) = status.outbox_skipped.filter(|n| *n > 0) {
             out.push(Out::Note(outbox_skipped(n)));
         }
@@ -132,6 +134,41 @@ mod tests {
             let Out::Record(rows) = &out[0] else { panic!("{out:?}") };
             assert!(rows.contains(&("holds a channel to".to_string(), line.to_string())), "{rows:?}");
         }
+    }
+
+    /// **`status` says of each drive what its last pass kept back**, by the drive's name, each line
+    /// after the readout, and says nothing of a drive that kept nothing back.
+    #[test]
+    fn status_says_what_a_pass_kept_back_by_the_drives_name() {
+        use kotton_wire::ipc::{DriveHeld, KeptBack};
+        let drive = |name: &str, not_at_host, not_shown| DriveHeld {
+            name: name.into(),
+            vaults: vec!["home".into()],
+            keeps: None,
+            folders: Vec::new(),
+            pinned_whole: Vec::new(),
+            kept_back: KeptBack { not_at_host, not_shown },
+        };
+        let lines = |drives| -> Vec<String> {
+            let status = DeviceStatus {
+                last_sync_at: None,
+                default: PinValue::Whole,
+                drives,
+                notices: Vec::new(),
+                outbox_skipped: None,
+                held: Vec::new(),
+            };
+            let after = said(&status).into_iter().skip_while(|o| !matches!(o, Out::Table { .. })).skip(1);
+            after.map(|o| if let Out::Note(line) = o { line } else { panic!("{o:?}") }).collect()
+        };
+        assert_eq!(
+            lines(vec![drive("personal", 2, 0), drive("photos", 0, 0), drive("work", 0, 1)]),
+            [
+                "Some changes in personal haven't reached your host yet. This computer keeps them until they do.",
+                "Your host could not show that it holds everything in work. This computer keeps what it could not show.",
+            ]
+        );
+        assert!(lines(vec![drive("personal", 0, 0)]).is_empty());
     }
 
     /// **`status` says how many entries waiting to be sent did not read, and
