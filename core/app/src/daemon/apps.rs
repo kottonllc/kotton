@@ -4103,12 +4103,13 @@ pub enum DriveChange {
 pub type Drives = Vec<(String, Option<RunnerDriveFacts>)>;
 
 /// The drives of `person` as they are now, to be compared after an act that may change one
-/// ([`tell_drives_changed`]).
+/// ([`tell_drives_changed`]). What a pass kept back is left out: no app is told it, so none is told
+/// that it changed.
 pub async fn drives_now(host: &dyn AppHost, person: &str) -> Drives {
     let mut drives = Vec::new();
     for drive in host.drives(person).await {
         let facts = host.drive_facts(person, &drive.id).await;
-        drives.push((drive.id, facts));
+        drives.push((drive.id, facts.map(|facts| RunnerDriveFacts { kept_back: Default::default(), ..facts })));
     }
     drives
 }
@@ -8449,7 +8450,7 @@ desc    = "The folder this editor reads and saves files in."
     #[test]
     fn what_differs_is_what_is_told() {
         let desk = |name: &str, copies: u32| {
-            Some(RunnerDriveFacts { name: name.into(), kept_by: kotton_wire::runner::RunnerKeeperKind::ThisDevice, keeper: None, copies })
+            Some(RunnerDriveFacts { name: name.into(), kept_by: kotton_wire::runner::RunnerKeeperKind::ThisDevice, keeper: None, copies, kept_back: Default::default() })
         };
         let before = vec![("first".to_owned(), desk("personal", 1)), ("a".to_owned(), desk("Desk", 1)), ("b".to_owned(), None)];
         assert_eq!(changes(&before, &before), []);
@@ -9314,7 +9315,7 @@ mod files_call_tests {
         }
         async fn facts(&self, _: &str, drive: &str) -> Option<RunnerDriveFacts> {
             let name = if drive == OWN { "Desk" } else { "personal" };
-            Some(RunnerDriveFacts { name: name.into(), kept_by: kotton_wire::runner::RunnerKeeperKind::ThisDevice, keeper: None, copies: 1 })
+            Some(RunnerDriveFacts { name: name.into(), kept_by: kotton_wire::runner::RunnerKeeperKind::ThisDevice, keeper: None, copies: 1, kept_back: Default::default() })
         }
         fn done_outside(&self, _: &str, _: &str) -> bool {
             false

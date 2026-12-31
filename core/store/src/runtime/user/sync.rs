@@ -43,7 +43,7 @@ use super::UserStore;
 use crate::StorageKey;
 use anyhow::{anyhow, Result};
 use kotton_sys::store::{ObjectMetadata, ObjectStorageError, SyncableStore};
-use kotton_wire::ipc::SyncDirection;
+use kotton_wire::ipc::{KeptBack, SyncDirection};
 pub use kotton_wire::remote::SyncResult;
 use std::collections::{BTreeMap, BTreeSet};
 use std::hash::{Hash as _, Hasher as _};
@@ -141,7 +141,7 @@ pub struct KeepReport {
     pub evicted: u32,
     /// Content packs this pass would have let go of and kept, because the drive has not shown it
     /// holds them. The room they take is no setting's, and puts none in [`Self::short`].
-    pub kept_back: u32,
+    pub kept_back: KeptBack,
 }
 
 impl UserStore {
@@ -505,12 +505,14 @@ async fn keep_whole(
             if bytes(&held) <= room {
                 break;
             }
-            let listed = on_remote.get(&key).is_some_and(|size| crate::packed::has_its_fixed_size(key.as_str(), *size));
+            let size = on_remote.get(&key);
+            let listed = size.is_some_and(|size| crate::packed::has_its_fixed_size(key.as_str(), *size));
             let shown = if listed && answers { shown(local, remote, &key).await } else { Some(false) };
             answers &= shown.is_some();
             if shown != Some(true) {
                 kept_back += held[&key];
-                report.kept_back += 1;
+                let KeptBack { not_at_host, not_shown } = &mut report.kept_back;
+                *(if size.is_none() { not_at_host } else { not_shown }) += 1;
                 continue;
             }
             local.delete_sealed(key.as_path()).await?;
@@ -519,8 +521,8 @@ async fn keep_whole(
         }
     }
     report.held = bytes(&held);
-    if report.kept_back > 0 {
-        tracing::warn!(from = local_mount, packs = report.kept_back, "sync: kept what the drive has not shown it holds");
+    if !report.kept_back.is_none() {
+        tracing::warn!(from = local_mount, packs = ?report.kept_back, "sync: kept what the drive has not shown it holds");
         // Without what was kept back everything the pins keep would fit.
         if keep.budget.is_some_and(|b| report.held - kept_back + unfetched <= b) {
             short.clear();
@@ -1855,7 +1857,7 @@ mod keep_tests {
         let pass = |direction| rt.sync_mount_keeping("local", "drive", direction, Outbound::PacksOnly, Some(&nothing));
         let kept = pass(Some(SyncDirection::Pull)).await.unwrap().1.unwrap();
         assert!(kept.held > 0 && on_the_host().await == 0, "the premise: over its room, and its host holds none of it");
-        assert_eq!(kept.evicted, 0, "{kept:?}");
+        assert_eq!((kept.evicted, kept.kept_back), (0, KeptBack { not_at_host: 1, not_shown: 0 }), "{kept:?}");
         // No source is lent, so nothing is read from the host.
         assert_eq!(rt.read_file("/moved/a.bin").await.unwrap(), moved);
 
@@ -1895,10 +1897,11 @@ mod keep_tests {
 
         let read = pass(Some(SyncDirection::Pull)).await.unwrap().1.unwrap();
         assert_eq!((read.evicted, read.short.len()), (1, 0), "{read:?}");
+        assert_eq!(read.kept_back, KeptBack { not_at_host: 1, not_shown: 0 }, "the note not sent is not at the host: {read:?}");
         assert!(!here("/notes/b.md").await.unwrap());
         assert!(here("/notes/c.md").await.unwrap(), "what the host does not hold was let go");
         let sent = pass(None).await.unwrap().1.unwrap();
-        assert_eq!(sent.evicted, 1, "{sent:?}");
+        assert_eq!((sent.evicted, sent.kept_back), (1, KeptBack::default()), "{sent:?}");
         assert!(!here("/notes/c.md").await.unwrap() && here("/photos/a.jpg").await.unwrap());
         assert_eq!(b.read_file("/notes/c.md").await.unwrap(), b"written here", "the host holds what was let go");
     }
@@ -1924,6 +1927,10 @@ mod keep_tests {
         }
     }
 
+    fn not_shown(packs: u32) -> KeptBack {
+        KeptBack { not_at_host: 0, not_shown: packs }
+    }
+
     const NOTES: [&str; 2] = ["/notes/a.md", "/notes/b.md"];
 
     fn lets_go() -> Keep {
@@ -1946,10 +1953,10 @@ mod keep_tests {
         let there = Listing::new().await;
         there.a_packs(&NOTES).await;
         let kept = there.pass(&there.a, &lets_go(), Some(first)).await;
-        assert_eq!((kept.kept_back, kept.evicted, there.asked()), (1, 1, 2), "{first:?}: {kept:?}");
+        assert_eq!((kept.kept_back, kept.evicted, there.asked()), (not_shown(1), 1, 2), "{first:?}: {kept:?}");
         assert_eq!(a_holds(&there).await, 1, "{first:?}");
         let next = there.pass(&there.a, &lets_go(), None).await;
-        assert_eq!((next.kept_back, next.evicted, there.asked()), (0, 1, 1), "{first:?}: {next:?}");
+        assert_eq!((next.kept_back, next.evicted, there.asked()), (KeptBack::default(), 1, 1), "{first:?}: {next:?}");
         assert_eq!(a_holds(&there).await, 0, "{first:?}");
     }
 
@@ -1984,7 +1991,7 @@ mod keep_tests {
         let there = Listing::new().await;
         there.a_packs(&NOTES).await;
         let kept = there.pass(&there.a, &lets_go(), Some(Answer::Nothing)).await;
-        assert_eq!((kept.kept_back, kept.evicted, there.asked()), (2, 0, 1), "{kept:?}");
+        assert_eq!((kept.kept_back, kept.evicted, there.asked()), (not_shown(2), 0, 1), "{kept:?}");
         assert_eq!(a_holds(&there).await, 2);
     }
 
@@ -1995,7 +2002,7 @@ mod keep_tests {
         let there = Listing::new().await;
         there.a_packs(&NOTES).await;
         let kept = there.pass(&there.a, &lets_go(), None).await;
-        assert_eq!((kept.kept_back, kept.evicted), (0, 2), "{kept:?}");
+        assert_eq!((kept.kept_back, kept.evicted), (KeptBack::default(), 2), "{kept:?}");
         assert_eq!(a_holds(&there).await, 0);
         let ranges = there.drive.ranges.lock().unwrap().clone();
         let packs: BTreeSet<&String> = ranges.iter().map(|(key, ..)| key).collect();
@@ -2018,7 +2025,7 @@ mod keep_tests {
         let file = std::fs::File::options().write(true).open(content.expect("the premise: the host holds it")).unwrap();
         file.set_len(crate::pack::PACK_SIZE as u64 - 1).unwrap();
         let kept = there.pass(&there.a, &lets_go(), None).await;
-        assert_eq!((kept.kept_back, kept.evicted, there.asked()), (1, 0, 0), "{kept:?}");
+        assert_eq!((kept.kept_back, kept.evicted, there.asked()), (not_shown(1), 0, 0), "{kept:?}");
         assert!(there.a.kept_here("local", NOTES[0]).await.unwrap());
     }
 
@@ -2034,10 +2041,10 @@ mod keep_tests {
         let room = photos_whole(Some(index + pack));
 
         let here = there.pass(&there.a, &room, Some(Answer::NotFound)).await;
-        assert_eq!((here.kept_back, here.evicted, here.held), (1, 1, index + 2 * pack), "{here:?}");
+        assert_eq!((here.kept_back, here.evicted, here.held), (not_shown(1), 1, index + 2 * pack), "{here:?}");
         assert!(here.short.is_empty(), "{here:?}");
         let none = there.pass(&there.a, &photos_whole(Some(index)), Some(Answer::NotFound)).await;
-        assert_eq!((none.kept_back, &none.short[..]), (1, &["personal:/photos".to_string()][..]), "{none:?}");
+        assert_eq!((none.kept_back, &none.short[..]), (not_shown(1), &["personal:/photos".to_string()][..]), "{none:?}");
 
         // B holds both notes, by a read of each, and not the photo.
         there.pass(&there.b, &Keep { whole: Box::new(|_: &str| None), budget: None, lets_go: false }, None).await;
@@ -2046,7 +2053,7 @@ mod keep_tests {
             there.b.read_file(path).await.unwrap();
         }
         let away = there.pass(&there.b, &room, Some(Answer::NotFound)).await;
-        assert_eq!((away.kept_back, away.evicted, away.fetched), (1, 1, 0), "{away:?}");
+        assert_eq!((away.kept_back, away.evicted, away.fetched), (not_shown(1), 1, 0), "{away:?}");
         assert!(away.short.is_empty(), "{away:?}");
     }
 }

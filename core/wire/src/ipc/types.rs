@@ -1291,6 +1291,37 @@ pub struct PinReadout {
     pub notices: Vec<PinNotice>,
 }
 
+/// How many packs of a drive this device's last pass would have let go of and kept, because the
+/// host has not shown it holds them. None where it kept nothing back.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KeptBack {
+    /// Packs not sent to the host, or not listed by it.
+    pub not_at_host: u32,
+    /// Packs the host lists and could not show: another size, other bytes, an error, or no answer.
+    pub not_shown: u32,
+}
+
+impl KeptBack {
+    pub fn is_none(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// What the person is told of it, for the drive they call `drive`: a line for each of the two
+    /// there is any of, and nothing for none.
+    pub fn said(&self, drive: &str) -> Vec<String> {
+        let mut said = Vec::new();
+        if self.not_at_host > 0 {
+            said.push(format!("Some changes in {drive} haven't reached your host yet. This computer keeps them until they do."));
+        }
+        if self.not_shown > 0 {
+            said.push(format!(
+                "Your host could not show that it holds everything in {drive}. This computer keeps what it could not show."
+            ));
+        }
+        said
+    }
+}
+
 /// One drive, as `status` says what this device keeps of it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DriveHeld {
@@ -1306,6 +1337,9 @@ pub struct DriveHeld {
     pub folders: Vec<PinSetting>,
     /// The person's devices that keep it whole ([`DriveDescriptor::pinned_whole`]).
     pub pinned_whole: Vec<String>,
+    /// What this device's last pass with it kept back.
+    #[serde(default, skip_serializing_if = "KeptBack::is_none")]
+    pub kept_back: KeptBack,
 }
 
 /// What `status` answers: when this device last synced, what it keeps of each
@@ -1390,6 +1424,24 @@ mod pin_tests {
 #[cfg(test)]
 mod device_status_tests {
     use super::*;
+
+    /// **What a pass kept back is a line for each of its two numbers there is any of**, naming the
+    /// drive, and nothing for none. A drive's answer that says neither reads as none kept back, and
+    /// none is not written out.
+    #[test]
+    fn what_a_pass_kept_back_is_said_by_which_of_the_two_it_is() {
+        let away = "Some changes in Photos haven't reached your host yet. This computer keeps them until they do.";
+        let unshown = "Your host could not show that it holds everything in Photos. This computer keeps what it could not show.";
+        for (not_at_host, not_shown, lines) in [(0, 0, vec![]), (3, 0, vec![away]), (0, 1, vec![unshown]), (1, 2, vec![away, unshown])] {
+            let kept_back = KeptBack { not_at_host, not_shown };
+            assert_eq!(kept_back.said("Photos"), lines);
+            let old: DriveHeld = serde_json::from_str(r#"{"name":"Photos","vaults":[],"keeps":null,"folders":[],"pinned_whole":[]}"#).unwrap();
+            assert!(old.kept_back.is_none());
+            let written = serde_json::to_string(&DriveHeld { kept_back, ..old }).unwrap();
+            assert_eq!(written.contains("kept_back"), !lines.is_empty(), "{written}");
+            assert_eq!(serde_json::from_str::<DriveHeld>(&written).unwrap().kept_back, kept_back);
+        }
+    }
 
     /// **How many outbox entries did not read is said or not said, never
     /// assumed.** An answer from a daemon that does not count reads as not

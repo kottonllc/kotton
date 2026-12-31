@@ -328,7 +328,14 @@ impl AppHost for DaemonAppHost<'_> {
             }
         };
         let keeper = keeper.filter(|name| !name.trim().is_empty());
-        Some(RunnerDriveFacts { name: named.name, kept_by, keeper, copies })
+        let kept_back = match kotton_device::users::pins::kept_back(self.db, user_id, drive).await {
+            Ok(kept) => kept,
+            Err(why) => {
+                tracing::warn!(%user_id, "what the last pass with a drive kept back could not be read, so an app that asked was not told of the drive: {why}");
+                return None;
+            }
+        };
+        Some(RunnerDriveFacts { name: named.name, kept_by, keeper, copies, kept_back })
     }
 }
 
@@ -2013,6 +2020,22 @@ mod tests {
         crate::agent::operator::keep_credentials(&alice.store, &[credential]).unwrap();
         assert_eq!(said(alice.of(first).await), Some(("personal".to_owned(), OwnComputer, Some("shed".to_owned()), 1)));
         assert_eq!(said(alice.of(&desk).await), own);
+    }
+
+    /// **The facts of a drive say what this device's last pass with it kept back**, by the drive's id:
+    /// of the one it kept packs of, and not of another.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_facts_say_what_the_last_pass_kept_back() {
+        use kotton_wire::ipc::KeptBack;
+        let alice = Facts::of_alice().await;
+        let (own, _) = alice.first_of_her_own().await;
+        alice.a_storage_keeps_the_first("attic").await;
+        let first = kotton_schemas::FIRST_DRIVE_ID;
+        assert_eq!(alice.of(first).await.unwrap().kept_back, KeptBack::default());
+        let kept = KeptBack { not_at_host: 1, not_shown: 2 };
+        kotton_device::users::pins::note_kept_back(&alice.db, "alice", first, kept).await.unwrap();
+        assert_eq!(alice.of(first).await.unwrap().kept_back, kept);
+        assert_eq!(alice.of(&own).await.unwrap().kept_back, KeptBack::default());
     }
 
     /// **A drive that this computer's host keeps is kept by this computer, and is one copy**, though

@@ -1560,6 +1560,12 @@ pub async fn sync_mount_with_records(
         if let Err(e) = pins::note_room(&db, user_id, FIRST_DRIVE_NAME, &report).await {
             tracing::warn!(user_id, error = %e, "sync: what this pass found of the room was not kept");
         }
+        // A remote a caller named is not the drive's host, and says nothing of what that holds.
+        if let Some(drive) = drive {
+            if let Err(e) = pins::note_kept_back(&db, user_id, drive, report.kept_back).await {
+                tracing::warn!(user_id, error = %e, "sync: what this pass kept back was not noted");
+            }
+        }
     }
 
     match kotton_record::replication::apply_record_segments(

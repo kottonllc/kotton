@@ -125,7 +125,7 @@ use kotton_schemas::membership::{Posture, Role};
 use kotton_store::runtime::user::sync::{Keep, KeepReport};
 use kotton_store::runtime::user::UserStore;
 use kotton_wire::ipc::{
-    DeviceStatus, DriveHeld, PinNotice, PinReadout, PinScope, PinSetting, PinValue, FIRST_DRIVE_ID, FIRST_DRIVE_NAME,
+    DeviceStatus, DriveHeld, KeptBack, PinNotice, PinReadout, PinScope, PinSetting, PinValue, FIRST_DRIVE_ID, FIRST_DRIVE_NAME,
 };
 use serde_json::{json, Value};
 use sqlx::SqlitePool;
@@ -651,6 +651,34 @@ pub async fn note_room(db: &SqlitePool, user_id: &str, drive: &str, report: &Kee
     Ok(())
 }
 
+/// Keep what a pass of `drive`, by its id, kept back: a row while it kept a pack, and none once it
+/// kept nothing back.
+pub async fn note_kept_back(db: &SqlitePool, user_id: &str, drive: &str, kept: KeptBack) -> io::Result<()> {
+    let noted = if kept.is_none() {
+        sqlx::query("DELETE FROM kept_back WHERE user_id = ? AND drive_id = ?").bind(user_id).bind(drive)
+    } else {
+        sqlx::query("INSERT OR REPLACE INTO kept_back (user_id, drive_id, not_at_host, not_shown) VALUES (?, ?, ?, ?)")
+            .bind(user_id)
+            .bind(drive)
+            .bind(kept.not_at_host)
+            .bind(kept.not_shown)
+    };
+    noted.execute(db).await.map_err(err)?;
+    Ok(())
+}
+
+/// What this device's last pass with `drive`, by its id, kept back ([`note_kept_back`]).
+pub async fn kept_back(db: &SqlitePool, user_id: &str, drive: &str) -> io::Result<KeptBack> {
+    let row: Option<(u32, u32)> =
+        sqlx::query_as("SELECT not_at_host, not_shown FROM kept_back WHERE user_id = ? AND drive_id = ?")
+            .bind(user_id)
+            .bind(drive)
+            .fetch_optional(db)
+            .await
+            .map_err(err)?;
+    Ok(row.map(|(not_at_host, not_shown)| KeptBack { not_at_host, not_shown }).unwrap_or_default())
+}
+
 /// The room this device gives the drive reached through the node `node_id`:
 /// the cache budget the person's mount for that node records (`mount_configs`
 /// in their own database, as `peer mount add <node> … --budget <bytes>` sets
@@ -753,7 +781,12 @@ impl Read {
                 .filter(|s| matches!(&s.scope, PinScope::Folder { drive, .. } if *drive == name))
                 .cloned()
                 .collect();
+            let kept_back = match copies.iter().find_map(|d| d.id.as_deref()) {
+                Some(id) => kept_back(db, user_id, id).await?,
+                None => KeptBack::default(),
+            };
             drives.push(DriveHeld {
+                kept_back,
                 keeps: (name == FIRST_DRIVE_NAME && self.added.contains(FIRST_DRIVE_ID)).then(|| resolve(&self.settings, &name, None).0),
                 pinned_whole,
                 vaults: vaults.into_iter().collect(),
@@ -1439,6 +1472,35 @@ mod tests {
             [PinNotice::Twice { drive: FIRST_DRIVE_NAME.into(), vaults, synced: Some("office".into()), moving: Some("office".into()) }]
         );
         assert!(told[0].said().contains("`drive move personal --to office` on this device finishes the move"), "{}", told[0].said());
+    }
+
+    /// **`status` says of a drive what the last pass with it kept back**, found by the drive's id and
+    /// for its person alone; the next pass's numbers stand in place of the last's, and a pass that kept
+    /// nothing back leaves nothing to say.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn status_says_what_the_last_pass_with_a_drive_kept_back() {
+        use kotton_peer::daemon::drives as record;
+        let f = fixture().await;
+        let home = ed25519_dalek::SigningKey::from_bytes(&[9; 32]).verifying_key().to_bytes();
+        let photos = record::Listed { tree: kotton_wire::ipc::MadeDrive([2; 16]).tree(), name: "photos".into(), id: "ab".repeat(16), called: None };
+        record::reconcile(&f.db, "alice", &home, &[photos.clone(), personal_at(1)]).await.unwrap();
+        let said = || async {
+            let read = Read::now(&f.rt, &f.records, &f.store, &f.db, "alice", Some(&key(1))).await.unwrap();
+            let drives = read.status(&f.db, "alice", None).await.unwrap().drives;
+            let of = |name: &str| drives.iter().find(|d| d.name == name).unwrap().kept_back;
+            (of(FIRST_DRIVE_NAME), of("photos"))
+        };
+        let none = KeptBack::default();
+        let (away, unshown) = (KeptBack { not_at_host: 2, not_shown: 0 }, KeptBack { not_at_host: 1, not_shown: 3 });
+        note_kept_back(&f.db, "bob", FIRST_DRIVE_ID, away).await.unwrap();
+        assert_eq!(said().await, (none, none), "another person's");
+        note_kept_back(&f.db, "alice", FIRST_DRIVE_ID, away).await.unwrap();
+        assert_eq!(said().await, (away, none));
+        note_kept_back(&f.db, "alice", &photos.id, unshown).await.unwrap();
+        note_kept_back(&f.db, "alice", FIRST_DRIVE_ID, unshown).await.unwrap();
+        assert_eq!(said().await, (unshown, unshown));
+        note_kept_back(&f.db, "alice", FIRST_DRIVE_ID, none).await.unwrap();
+        assert_eq!(said().await, (none, unshown));
     }
 
     /// The record is the claim, field for field — the device and the drive

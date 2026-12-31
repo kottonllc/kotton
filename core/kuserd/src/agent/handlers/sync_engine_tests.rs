@@ -228,4 +228,38 @@ mod b3_tests {
         sync_mount_with_records(&runtime, &*resources, "alice", "local", "peer", None, None).await.expect("a pass");
         assert!(store.kept_here("local", "/notes/a.md").await.unwrap(), "a file no host is known to keep was not fetched");
     }
+
+    /// **A pass with a drive notes what it kept back until one keeps nothing back**: files this device
+    /// has not sent are not at the host, and a pass that only reads says so by the drive's id. A pass
+    /// with a remote her caller named says nothing of the drive's host, and the pass that sends them
+    /// leaves nothing noted.
+    #[tokio::test]
+    async fn a_pass_notes_what_it_kept_back_until_one_keeps_nothing_back() {
+        use kotton_device::users::pins::kept_back;
+        use kotton_wire::ipc::{KeptBack, SyncDirection::Pull};
+        let (dir, runtime, resources) = env().await;
+        let store = resources.user_store("alice").expect("user runtime");
+        let db = Arc::new(kotton_device::db::open_machine_db(dir.path().join("agent.db")).await.unwrap());
+        let users = crate::residency::UserRegistry::new();
+        users.install_for_a_case("alice".to_string(), Arc::clone(&store));
+        let (dbs, stores) = (Arc::new(RwLock::new(HashMap::new())), crate::residency::RecordStores::new());
+        let resources = crate::residency::DaemonUserResources::new(users, stores, dbs, Arc::clone(&runtime), Some(Arc::clone(&db)));
+        a_plain_mount_and_a_peer(&store, "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK");
+        store.write_file("/notes/a.md", b"a note").await.unwrap();
+        kotton_store::runtime::maintenance::pack_mount(&*store.get_remote("local").unwrap(), "local").await.unwrap().expect("a pack");
+
+        // The drive is not added here, so a pass with it lets go of all its host holds.
+        let first = kotton_wire::ipc::FIRST_DRIVE_ID;
+        let noted = |direction, drive| {
+            let (runtime, resources, db) = (&runtime, &resources, &db);
+            async move {
+                sync_mount_with_records(runtime, &**resources, "alice", "local", "peer", direction, drive).await.expect("a pass");
+                kept_back(db, "alice", first).await.unwrap()
+            }
+        };
+        let away = KeptBack { not_at_host: 1, not_shown: 0 };
+        assert_eq!(noted(Some(Pull), Some(first)).await, away);
+        assert_eq!(noted(Some(Pull), None).await, away);
+        assert_eq!(noted(None, Some(first)).await, KeptBack::default());
+    }
 }

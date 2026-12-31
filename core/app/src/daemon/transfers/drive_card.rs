@@ -300,7 +300,7 @@ pub(super) mod tests {
     }
 
     fn facts(name: &str, kept_by: RunnerKeeperKind) -> RunnerDriveFacts {
-        RunnerDriveFacts { name: name.into(), kept_by, keeper: None, copies: 1 }
+        RunnerDriveFacts { name: name.into(), kept_by, keeper: None, copies: 1, kept_back: Default::default() }
     }
 
     /// Ana's two drives: one a host keeps, and one this device does.
@@ -308,6 +308,19 @@ pub(super) mod tests {
         let drives = [(FIRST_DRIVE_ID, facts("personal", RunnerKeeperKind::Host)), (OWN, facts("Letters", RunnerKeeperKind::ThisDevice))];
         *hand.drives.lock().unwrap() = drives.map(|(id, facts)| (id.to_owned(), facts)).to_vec();
         Desk { hand, ..Default::default() }
+    }
+
+    /// **No app is told that what a pass kept back changed**, since none is told what it is: the drives
+    /// a verb is compared by do not say it.
+    #[tokio::test]
+    async fn what_a_pass_kept_back_is_no_change_an_app_is_told_of() {
+        let desk = at_her_desk(Hand::default());
+        let before = drives_now(&desk, "ana").await;
+        desk.hand.drives.lock().unwrap()[0].1.kept_back.not_shown = 2;
+        assert_eq!(desk.hand.facts(FIRST_DRIVE_ID).unwrap().kept_back.not_shown, 2);
+        assert_eq!(drives_now(&desk, "ana").await, before);
+        desk.hand.drives.lock().unwrap()[0].1.copies = 2;
+        assert_ne!(drives_now(&desk, "ana").await, before, "the premise: what an app is told is compared");
     }
 
     fn holds(kind: CapabilityKind, drive: GrantDrive, path: &str) -> CapabilityGrant {
