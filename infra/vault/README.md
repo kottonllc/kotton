@@ -138,6 +138,7 @@ ones a host makes.
 | Their name here, the identity their key history proves, and when they were admitted | `system/users.json` |
 | Their key history: public keys, and which followed which | `users/<person>/identity/kel.json` |
 | Their sealed recovery copy, which their words open and you cannot | `users/<person>/recovery.json` |
+| A file per person that says how their folder is laid out and where their pool rests | `users/<person>/config.toml` |
 | Their files, sealed, in packs, one tree a drive: how many packs, how large, and when each was written | `users/<person>/data` and `users/<person>/drives`, or `<prefix>/<person>/` in the bucket |
 | For each tree, a mark of the key its files are sealed under, which is not the key | `system/secrets.json` |
 | Each drive's name, sealed, and when it was made | `tenant_drives` |
@@ -145,8 +146,8 @@ ones a host makes.
 | Each device of theirs you admit: its public key, its kind and when it was admitted; for the one that took the invite, the name it gave itself. Where a device is reached is not kept: no address, no relay | `paired_nodes` |
 | The public key of each device introduced or withdrawn after the first, and when that was last said. A withdrawn device's stays | `tenant_device_changes` |
 | The doors held for them: the hour each is for, and the keys that stand at it and admit to it | `held_doors` |
-| Each sealed message held for them: the door it came to, its length, when it came, and whether it was handed out | `held_deliveries` |
-| Each sealed message carried for them: the doors it is tried at, its length, when it was handed to you, how often it was tried, when it is tried next, and until which hour | `carried_messages` |
+| Each sealed message held for them: the door it came to, the one-time public key it was sealed with, its length in bytes, when it came, and whether it was handed out | `held_deliveries` |
+| Each sealed message carried for them: the doors it is tried at, the one-time public key it was sealed with, its length in bytes, when it was handed to you, how often it was tried, when it is tried next, and until which hour | `carried_messages` |
 | Each act said from an operator's desktop: which operator key, which act, the person's name, when, and whether it was done. Dropping the person does not remove it | `operator_acts` |
 
 The rest is yours and names nobody you keep for: your operators' keys (`operator_key`), where this
@@ -160,9 +161,11 @@ person's own device is, so its database has that device's tables too, and it wri
 `trusted_issuers`, `withdrawals_owed`.
 
 **The journal is a record too.** At the level shipped, `RUST_LOG=info`, a line that says what the
-host did names no person, no device of theirs and no drive. A warning that something failed can
-name the person it failed for. At `RUST_LOG=debug` each admission, drive and drop is written with
-the person's name, and whoever raises the level keeps that for as long as the journal is kept.
+host did names no person, no device of theirs and no drive. A warning or an error that says
+something failed, from the host's own program or from code it shares with a person's device, can
+carry a person's name inside its text. At `RUST_LOG=debug` each admission, drive and drop is
+written with the person's name, and whoever raises the level keeps that for as long as the journal
+is kept.
 
 A warrant to you yields that list and nothing that opens what is sealed. A person who leaves
 admits a host elsewhere, and you are not asked
