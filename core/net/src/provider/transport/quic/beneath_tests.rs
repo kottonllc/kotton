@@ -265,7 +265,9 @@ fn two_certificates_differ_in_their_key_and_what_follows_from_it() {
         let key = &cert.public_key().subject_public_key.data;
         let mut serial = sha2::Sha256::digest(key.as_ref())[..20].to_vec();
         serial[0] &= 0x7f;
-        assert_eq!(cert.raw_serial(), serial.as_slice(), "the serial number follows from the key");
+        // The encoding of a number drops its leading zero bytes, so both are read without them.
+        let bare = |bytes: &[u8]| -> Vec<u8> { bytes.iter().copied().skip_while(|byte| *byte == 0).collect() };
+        assert_eq!(bare(cert.raw_serial()), bare(&serial), "the serial number follows from the key");
         assert!(cert.extensions().is_empty(), "an extension: {:?}", cert.extensions());
         assert!(cert.subject_alternative_name().unwrap().is_none(), "an alternative name");
         // The constants, read off the certificate: one common name and nothing else in the
