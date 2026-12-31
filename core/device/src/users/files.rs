@@ -269,11 +269,87 @@ pub type SealedReassembly =
 /// `(user_id, mount, path, content_hash, sender)`: see [`SealedReassembly`].
 type TransferKey = (String, String, String, String, Option<String>);
 
+/// The key of the transfer in which `sender` sends one sealed object. A first
+/// chunk under it starts the object over.
+///
+/// Slot 2 namespaces the reassembly so a VFS write and a sealed write to the
+/// same path and hash cannot share a buffer. Sealed writes still address a
+/// store, so theirs carries the mount; VFS writes name none and use a marker no
+/// `sealed:` key can equal.
+pub fn sealed_transfer(user_id: &str, mount: &str, path: &str, content_hash: &str, sender: &str) -> TransferKey {
+    (user_id.into(), format!("sealed:{mount}"), path.into(), content_hash.into(), Some(sender.into()))
+}
+
+/// The declared bytes of the transfers in progress for `user_id`. One whose
+/// writer has gone quiet past the TTL is dropped here and not counted.
+pub async fn open_bytes(map: &SealedReassembly, user_id: &str) -> u64 {
+    let mut guard = map.lock().await;
+    reap_stale(&mut guard);
+    guard.iter().filter(|(key, _)| key.0 == user_id).map(|(_, open)| open.total_size).sum()
+}
+
 /// One in-progress reassembly.
 pub struct ReassemblyBuf {
     body: ReassemblyBody,
     total_size: u64,
     last_touch: Instant,
+    held: Option<Held>,
+}
+
+/// The bytes a host holds in its memory for transfers in progress: one number
+/// for all devices together, and for each device at most one object of the
+/// largest size, or the host's number where that is smaller.
+///
+/// A transfer is counted at its declared size from its first chunk until its
+/// object is written, refused or abandoned.
+pub struct InFlight {
+    host: u64,
+    each: u64,
+    held: std::sync::Mutex<HashMap<String, u64>>,
+}
+
+impl InFlight {
+    /// The host's number where it is not told one: 512 MiB.
+    pub const DEFAULT: u64 = 512 * 1024 * 1024;
+
+    /// `host` bytes for all devices together; `0` is no number for them
+    /// together, and each device is still held to its share.
+    pub fn new(host: u64) -> Arc<Self> {
+        let host = if host == 0 { u64::MAX } else { host };
+        Arc::new(Self { host, each: host.min(MAX_SEALED_OBJECT_BYTES), held: Default::default() })
+    }
+
+    fn take(self: &Arc<Self>, sender: &str, bytes: u64) -> Result<Held, &'static str> {
+        let mut held = self.held.lock().unwrap();
+        let theirs = held.get(sender).copied().unwrap_or(0);
+        if theirs.saturating_add(bytes) > self.each {
+            return Err("this device has as many bytes in progress here as this host allows one; try again");
+        }
+        if held.values().sum::<u64>().saturating_add(bytes) > self.host {
+            return Err("this host has as many bytes in progress as it allows; try again");
+        }
+        held.insert(sender.to_string(), theirs + bytes);
+        Ok(Held { of: Arc::clone(self), sender: sender.to_string(), bytes })
+    }
+}
+
+/// One transfer's bytes in an [`InFlight`], given back when this is dropped.
+pub(super) struct Held {
+    of: Arc<InFlight>,
+    sender: String,
+    bytes: u64,
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        let mut held = self.of.held.lock().unwrap();
+        if let Some(theirs) = held.get_mut(&self.sender) {
+            *theirs -= self.bytes;
+            if *theirs == 0 {
+                held.remove(&self.sender);
+            }
+        }
+    }
 }
 
 /// Where a transfer's bytes are going while it is in flight.
@@ -336,7 +412,8 @@ const MAX_TRANSFERS_PER_PEER: usize = 16;
 /// hash before it is written.
 ///
 /// `reassembly` is `Some` on the peer path (chunks accumulate in the shared map,
-/// under the peer they came from: its `did:key`, as the transport admitted it)
+/// under the peer they came from: its `did:key`, as the transport admitted it;
+/// a host passes the [`InFlight`] they are held to, and a device's own daemon none)
 /// and `None` on the local path, which admits only a single complete chunk —
 /// there is no local chunked-write caller. See [`read_sealed`] for the
 /// caller-narrowing gap that applies here too.
@@ -351,7 +428,7 @@ pub async fn write_sealed(
     offset: u64,
     total_size: u64,
     content_hash: String,
-    reassembly: Option<(&SealedReassembly, &str)>,
+    reassembly: Option<(&SealedReassembly, &str, Option<&Arc<InFlight>>)>,
 ) -> io::Result<UserResponse> {
     let Some(user_store) = host.user_store(&user_id) else {
         return Ok(UserResponse::Error {
@@ -392,8 +469,9 @@ pub async fn write_sealed(
         }
     }
 
-    // Assemble the whole object.
-    let full: Vec<u8> = match reassembly {
+    // Assemble the whole object. What a host counts for it stays counted until
+    // this returns, the object written or refused.
+    let (full, _held): (Vec<u8>, Option<Held>) = match reassembly {
         // Local path: a single complete chunk, or nothing (no local chunked
         // caller exists, so refuse rather than half-store).
         None => {
@@ -403,32 +481,21 @@ pub async fn write_sealed(
                         .into(),
                 });
             }
-            blob
+            (blob, None)
         }
         // Peer path: accumulate into the shared buffer for this transfer.
-        Some((map, sender)) => {
-            // Slot 2 namespaces the reassembly so a VFS write and a sealed
-            // write to the same path and hash cannot share a buffer. Sealed
-            // writes still address a store, so theirs carries the mount; VFS
-            // writes name none and use a marker no
-            // `sealed:` key can equal.
-            let key = (
-                user_id.clone(),
-                format!("sealed:{mount}"),
-                path.clone(),
-                content_hash.clone(),
-                Some(sender.to_string()),
-            );
+        Some((map, sender, in_flight)) => {
+            let key = sealed_transfer(&user_id, &mount, &path, &content_hash, sender);
             // `None`: the sealed peer path stays whole-buffer, bounded by
             // MAX_SEALED_OBJECT_BYTES above. Streaming here would need the
             // sealed view rather than the file view, and nothing asks for it
             // yet — a sealed object is a peer's replication unit, not a model.
-            match accept_chunk(map, &key, &blob, offset, total_size, None).await {
+            match accept_chunk(map, &key, &blob, offset, total_size, None, in_flight).await {
                 ChunkOutcome::NeedMore => return Ok(UserResponse::Ok),
                 ChunkOutcome::Reject(m) => {
                     return Ok(UserResponse::Error { message: m.into() })
                 }
-                ChunkOutcome::Complete(full) => full,
+                ChunkOutcome::Complete(full, held) => (full, held),
                 ChunkOutcome::CompleteStreamed { .. } => {
                     return Ok(UserResponse::Error {
                         message: "sealed writes do not stream".into(),
@@ -468,8 +535,9 @@ fn reap_stale(map: &mut HashMap<TransferKey, ReassemblyBuf>) {
 pub(super) enum ChunkOutcome {
     /// The buffer is not yet full; the caller acknowledges and awaits more.
     NeedMore,
-    /// The buffer is complete; here are the assembled bytes (still unverified).
-    Complete(Vec<u8>),
+    /// The buffer is complete; here are the assembled bytes (still unverified),
+    /// and what a host counts for them until they are dropped.
+    Complete(Vec<u8>, Option<Held>),
     /// A streamed transfer received its last byte. The sink is **not yet
     /// committed** and `hash` is what actually arrived: the caller compares it
     /// to what was declared and commits only on a match, so bytes whose hash is
@@ -486,7 +554,8 @@ pub(super) enum ChunkOutcome {
 /// Append one chunk at `offset` into the reassembly buffer for `key`, in order,
 /// and report whether the object is now complete. The caller verifies the
 /// content hash on `Complete` — this only assembles. Shared by chunked sealed
-/// and plaintext writes, so the two cannot drift.
+/// and plaintext writes, so the two cannot drift. `in_flight` is a host's bound on
+/// its sealed writes; a plaintext write passes none.
 pub(super) async fn accept_chunk(
     map: &SealedReassembly,
     key: &TransferKey,
@@ -494,6 +563,7 @@ pub(super) async fn accept_chunk(
     offset: u64,
     total_size: u64,
     new_sink: Option<Box<dyn kotton_sys::store::ObjectSink>>,
+    in_flight: Option<&Arc<InFlight>>,
 ) -> ChunkOutcome {
     let mut guard = map.lock().await;
     reap_stale(&mut guard);
@@ -509,13 +579,22 @@ pub(super) async fn accept_chunk(
         {
             return ChunkOutcome::Reject("too many transfers in progress from this device");
         }
+        // The same transfers, held to the host's bytes.
+        let held = match (in_flight, &key.4) {
+            (Some(in_flight), Some(sender)) if (chunk.len() as u64) < total_size => match in_flight.take(sender, total_size) {
+                Ok(held) => Some(held),
+                Err(why) => return ChunkOutcome::Reject(why),
+            },
+            _ => None,
+        };
         let body = match new_sink {
             Some(sink) => ReassemblyBody::Streamed {
                 sink,
                 hasher: Box::new(blake3::Hasher::new()),
                 received: 0,
             },
-            None => ReassemblyBody::Buffered(Vec::new()),
+            // Sized once where it is counted, so growing it holds no more.
+            None => ReassemblyBody::Buffered(Vec::with_capacity(held.as_ref().map_or(0, |h| h.bytes as usize))),
         };
         guard.insert(
             key.clone(),
@@ -523,6 +602,7 @@ pub(super) async fn accept_chunk(
                 body,
                 total_size,
                 last_touch: Instant::now(),
+                held,
             },
         );
     }
@@ -569,9 +649,9 @@ pub(super) async fn accept_chunk(
     if buf.body.received() < total_size {
         return ChunkOutcome::NeedMore;
     }
-    match guard.remove(key).map(|b| b.body) {
-        Some(ReassemblyBody::Buffered(data)) => ChunkOutcome::Complete(data),
-        Some(ReassemblyBody::Streamed { sink, hasher, .. }) => ChunkOutcome::CompleteStreamed {
+    match guard.remove(key).map(|b| (b.body, b.held)) {
+        Some((ReassemblyBody::Buffered(data), held)) => ChunkOutcome::Complete(data, held),
+        Some((ReassemblyBody::Streamed { sink, hasher, .. }, _)) => ChunkOutcome::CompleteStreamed {
             sink,
             hash: hasher.finalize().to_hex().to_string(),
         },
@@ -710,12 +790,12 @@ pub async fn write_file(
                 content_hash.clone(),
                 sender.map(str::to_string),
             );
-            match accept_chunk(map, &key, &data, offset, total_size, new_sink).await {
+            match accept_chunk(map, &key, &data, offset, total_size, new_sink, None).await {
                 ChunkOutcome::NeedMore => return Ok(UserResponse::Ok),
                 ChunkOutcome::Reject(m) => {
                     return Ok(UserResponse::Error { message: m.into() })
                 }
-                ChunkOutcome::Complete(full) => full,
+                ChunkOutcome::Complete(full, _) => full,
                 // The streamed path ends here rather than falling through: the
                 // bytes are already down, so there is nothing to hand to
                 // `write_file` and the only remaining question is whether they
@@ -1402,5 +1482,85 @@ mod tests {
                 other => panic!("{prefix:?} was answered: {other:?}"),
             }
         }
+    }
+
+    const MIB: u64 = 1024 * 1024;
+
+    fn transfers() -> SealedReassembly {
+        Arc::default()
+    }
+
+    /// `sender`'s chunk of `object` at `offset`, held to `in_flight`.
+    async fn send(map: &SealedReassembly, in_flight: &Arc<InFlight>, sender: &str, object: &str, chunk: &[u8], offset: u64, total: u64) -> ChunkOutcome {
+        let key = sealed_transfer("alice", "local", object, "hash", sender);
+        accept_chunk(map, &key, chunk, offset, total, None, Some(in_flight)).await
+    }
+
+    fn refused(outcome: ChunkOutcome, why: &str) {
+        match outcome {
+            ChunkOutcome::Reject(said) => assert!(said.starts_with(why), "{said}"),
+            ChunkOutcome::NeedMore => panic!("a transfer past {why:?} was begun"),
+            _ => panic!("the transfer completed"),
+        }
+    }
+
+    const DEVICE_FULL: &str = "this device has as many bytes in progress";
+    const HOST_FULL: &str = "this host has as many bytes in progress";
+
+    /// **A device whose transfers in progress reach its share is refused one
+    /// more, and another device is not.** An object that arrives whole is taken
+    /// from the first all the same, what it has in progress goes on, and a
+    /// transfer it begins again is counted once.
+    #[tokio::test]
+    async fn a_device_at_its_share_of_the_hosts_memory_is_refused_one_more_transfer_and_another_device_is_not() {
+        let (map, held) = (transfers(), InFlight::new(InFlight::DEFAULT));
+        for object in ["a", "b", "b"] {
+            assert!(matches!(send(&map, &held, "laptop", object, b"x", 0, 128 * MIB).await, ChunkOutcome::NeedMore), "{object}");
+        }
+        refused(send(&map, &held, "laptop", "c", b"x", 0, 2).await, DEVICE_FULL);
+        assert!(matches!(send(&map, &held, "phone", "c", b"x", 0, 2).await, ChunkOutcome::NeedMore), "another device");
+        assert!(matches!(send(&map, &held, "laptop", "c", b"xy", 0, 2).await, ChunkOutcome::Complete(..)), "whole in one chunk");
+        assert!(matches!(send(&map, &held, "laptop", "a", b"y", 1, 128 * MIB).await, ChunkOutcome::NeedMore), "what is in progress");
+    }
+
+    /// **All devices together are held to the host's number**, and an object
+    /// counts until it is let go, past its last chunk. A host with no number
+    /// still holds each device to its share.
+    #[tokio::test]
+    async fn every_device_together_is_held_to_the_hosts_number() {
+        let (map, held) = (transfers(), InFlight::new(10));
+        assert!(matches!(send(&map, &held, "laptop", "a", b"abc", 0, 6).await, ChunkOutcome::NeedMore));
+        assert!(matches!(send(&map, &held, "phone", "a", b"x", 0, 4).await, ChunkOutcome::NeedMore));
+        refused(send(&map, &held, "tablet", "a", b"x", 0, 2).await, HOST_FULL);
+        let landing = send(&map, &held, "laptop", "a", b"def", 3, 6).await;
+        assert!(matches!(landing, ChunkOutcome::Complete(..)));
+        refused(send(&map, &held, "tablet", "a", b"x", 0, 2).await, HOST_FULL);
+        drop(landing);
+        assert!(matches!(send(&map, &held, "tablet", "a", b"x", 0, 6).await, ChunkOutcome::NeedMore), "its bytes came back");
+
+        let (map, none) = (transfers(), InFlight::new(0));
+        for device in ["laptop", "phone", "tablet"] {
+            assert!(matches!(send(&map, &none, device, "a", b"x", 0, MAX_SEALED_OBJECT_BYTES).await, ChunkOutcome::NeedMore));
+        }
+        refused(send(&map, &none, "laptop", "b", b"x", 0, 2).await, DEVICE_FULL);
+    }
+
+    /// **A transfer abandoned for the reaping time gives its bytes back**, to
+    /// the host's memory and to the person's room; one still being sent keeps
+    /// them.
+    #[tokio::test]
+    async fn an_abandoned_transfer_gives_its_bytes_back() {
+        let (map, held) = (transfers(), InFlight::new(10));
+        assert!(matches!(send(&map, &held, "laptop", "a", b"x", 0, 6).await, ChunkOutcome::NeedMore));
+        assert!(matches!(send(&map, &held, "phone", "a", b"x", 0, 4).await, ChunkOutcome::NeedMore));
+        assert_eq!((open_bytes(&map, "alice").await, open_bytes(&map, "bob").await), (10, 0));
+        for (key, open) in map.lock().await.iter_mut() {
+            if key.4.as_deref() == Some("laptop") {
+                open.last_touch = Instant::now().checked_sub(REASSEMBLY_TTL).expect("a clock older than the reaping time");
+            }
+        }
+        assert_eq!(open_bytes(&map, "alice").await, 4);
+        assert!(matches!(send(&map, &held, "tablet", "a", b"x", 0, 6).await, ChunkOutcome::NeedMore), "the bytes given back");
+        refused(send(&map, &held, "laptop", "b", b"x", 0, 2).await, HOST_FULL);
     }
 }

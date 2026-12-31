@@ -256,7 +256,7 @@ pub async fn model_weights(
              nothing was installed"
         ),
     };
-    match accept_chunk(reassembly, &buffer_key, &data, offset, total_size, new_sink).await {
+    match accept_chunk(reassembly, &buffer_key, &data, offset, total_size, new_sink, None).await {
         ChunkOutcome::NeedMore => Ok(UserResponse::Ok),
         ChunkOutcome::Reject(why) => Ok(UserResponse::Error {
             message: why.to_string(),
@@ -273,7 +273,7 @@ pub async fn model_weights(
                 }),
             }
         }
-        ChunkOutcome::Complete(full) => {
+        ChunkOutcome::Complete(full, _) => {
             let got = blake3::hash(&full).to_hex().to_string();
             if got != content_hash {
                 return Ok(mismatch(&got));

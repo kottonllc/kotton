@@ -36,6 +36,7 @@ the files beside it.
 | `KOTTON_PEER_LISTEN_PORT` | `7710` | UDP, where devices reach it — the [port table](../README.md)'s |
 | `KVAULTD_QUOTA_BYTES` | `0` | the number a person starts with when their invite set none; `0` or unset is none. A person with their own number is not moved by a change here |
 | `KVAULTD_FREE_FLOOR_BYTES` | `1073741824` (1 GiB) | the free space left on the disk `KOTTON_BASE_DIR` is on, whichever shelf the pools rest on; unset is the same 1 GiB, `0` is no floor. A file, a delivery or a message to carry that would leave less is refused, for everyone: a file and a message to carry with a sentence that says so, a delivery in the words a full host uses. Reads, pickups and recovery are answered all the same |
+| `KVAULTD_INFLIGHT_BYTES` | `536870912` (512 MiB) | the bytes held in memory at once for files still arriving, for every device together; unset is the same 512 MiB, `0` is no number for them together. One device has at most 256 MiB of them, or this number where it is smaller. See **The memory a host needs** below |
 | `KVAULTD_SHELF` | `local` | where pools rest: `local` (`KOTTON_BASE_DIR`) or `s3` |
 | `KVAULTD_S3_ENDPOINT`, `_BUCKET`, `_REGION`, `_PREFIX` | empty; region `us-east-1` | an S3-compatible bucket — MinIO, Garage, Ceph, AWS. Path-style requests; the bucket must exist; pools live under `<prefix>/<person>/local/` |
 | `KVAULTD_S3_ACCESS_KEY`, `_SECRET_KEY` | empty | a secret, which is why the file is 0640 and no one's but root's and the vault's user's. `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` are read when these are absent |
@@ -71,12 +72,31 @@ identity chain and sealed recovery copy, and who is paired. A person's device is
 of bytes, the same whichever shelf is beneath.
 
 **What a person's number covers.** Their sealed files on every drive they keep here, the sealed
-messages held for their devices until one takes them, and the sealed messages carried for them
-until they are signed for: one number, which `capacity` and `tenants` print and their own device
-is told. At their number they are refused one more of any of the three, and nothing kept is
-changed; a delivery refused stays in its sender's outbox. A pickup gives back the room of what it
-clears. Beside the number, one person has at most 4,096 messages held, 1,024 carried and 43,520
-doors: a week of doors for each of 256 people they know.
+messages held for their devices until one takes them, and the sealed messages carried for them until
+they are signed for: one number, which `capacity` and `tenants` print and their own device is told.
+At their number they are refused one more of any of the three, and nothing kept is changed; a
+delivery refused stays in its sender's outbox. A pickup gives back the room of what it clears. The
+host keeps each message's length beside it, written when the message is kept, and adds the lengths
+up to answer, so it reads no message to count one; a host that already holds messages gives each its
+length when it starts. Beside the number, one person has at most 4,096 messages held, 1,024 carried
+and 43,520 doors: a week of doors for each of 256 people they know.
+A file still arriving counts toward the number at its whole size from its first part, though the
+number printed is what has landed.
+
+**The memory a host needs.** A file larger than one request arrives in parts and is held in memory
+until it is whole and written, counted at its whole size from its first part. `KVAULTD_INFLIGHT_BYTES`
+is the most a host holds that way: past it, or past one device's share, a new file is refused, the
+ones arriving go on, and the refused one is sent again at its device's next pass. A file left
+unfinished for two minutes gives its bytes back, and a file that arrives in one request is never
+refused for this. A host needs up to twice that much memory while files land, beside what it uses to
+run and to answer requests: a server with 1 GB of memory sets `KVAULTD_INFLIGHT_BYTES=268435456` in
+place of the 512 MiB a host starts with. At that setting one file of the largest size arriving is
+the whole number, and large files from the rest wait for it. Below 256 MiB, a file larger than the
+number is taken only in one request.
+
+Keep it smaller than `KVAULTD_FREE_FLOOR_BYTES`. The floor is asked when a file starts to arrive, so
+the files already arriving when the disk reaches it still land, and take at most this number from
+the space the floor keeps: 512 MiB of 1 GiB as shipped.
 
 ## The verbs at the door
 

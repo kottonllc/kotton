@@ -2913,7 +2913,7 @@ async fn handle_peer_request(
                 offset,
                 total_size,
                 content_hash,
-                Some((sealed_reassembly, peer_did)),
+                Some((sealed_reassembly, peer_did, None)),
             )
             .await
         }
