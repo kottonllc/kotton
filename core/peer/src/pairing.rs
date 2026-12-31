@@ -1837,7 +1837,7 @@ async fn dial_pairing_listener(ceremony: Ceremony, peer_addrs: &[SocketAddr]) ->
         return Err(anyhow!("no pairing address to dial"));
     }
     let client_config = beneath::ceremony_dial_config(ceremony).map_err(|e| anyhow!("pairing's dial: {e}"))?;
-    tracing::info!(candidates = ?peer_addrs, "pairing: dialing discovered addresses in order");
+    tracing::debug!(candidates = ?peer_addrs, "pairing: dialing discovered addresses in order");
     // One line per attempt, folded into the final error so a failed join names
     // every address it tried and why each dropped — the difference between "no
     // IPv4 was advertised" and "IPv4 was tried and timed out" is diagnostic gold.
@@ -1859,7 +1859,7 @@ async fn dial_pairing_listener(ceremony: Ceremony, peer_addrs: &[SocketAddr]) ->
             Ok(connecting) => match tokio::time::timeout(PAIR_DIAL_ATTEMPT_TIMEOUT, connecting).await
             {
                 Ok(Ok(conn)) => {
-                    tracing::info!(%addr, "pairing: bootstrap connected");
+                    tracing::debug!(%addr, "pairing: bootstrap connected");
                     return Ok(conn);
                 }
                 Ok(Err(e)) => attempts.push(format!("{addr}: handshake {e}")),

@@ -65,7 +65,8 @@ use sqlx::{Row as _, SqlitePool};
 use std::io;
 use std::sync::Arc;
 
-/// The table that orders a tenant's changes to one key.
+/// The table that orders a tenant's changes to one key; and no row of a device's keeps an
+/// address or a relay here, one an earlier build wrote included: a vault dials no device by it.
 pub async fn init(db: &SqlitePool) -> io::Result<()> {
     sqlx::query(
         "CREATE TABLE IF NOT EXISTS tenant_device_changes (
@@ -78,6 +79,10 @@ pub async fn init(db: &SqlitePool) -> io::Result<()> {
     .execute(db)
     .await
     .map_err(io::Error::other)?;
+    sqlx::query("UPDATE paired_nodes SET addresses = '[]', relay_url = NULL WHERE addresses <> '[]' OR relay_url IS NOT NULL")
+        .execute(db)
+        .await
+        .map_err(io::Error::other)?;
     Ok(())
 }
 
@@ -103,7 +108,7 @@ pub async fn change(ctx: &PeerContext, user_id: &str, change: TenantDeviceChange
             .collect();
         kotton_peer::daemon::nodes::reproject_allowlist(&stores, &ctx.db, &ctx.runtime.node_set()).await;
     }
-    tracing::info!(user_id, device = %change.device_did, act = ?change.act, "took a change to a tenant's devices");
+    tracing::debug!(user_id, device = %change.device_did, act = ?change.act, "took a change to a tenant's devices");
     UserResponse::Ok
 }
 
@@ -418,6 +423,25 @@ mod tests {
 
     async fn paired(db: &Arc<SqlitePool>, user: &str, key: &[u8; 32]) -> bool {
         kotton_peer::daemon::db::is_pubkey_paired_to_user(db, key, user).await.unwrap()
+    }
+
+    /// A row with an address and a relay in it has neither once the vault has started on it, and
+    /// is otherwise as it was.
+    #[tokio::test]
+    async fn a_start_leaves_no_address_in_a_row() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Arc::new(kotton_device::db::open_machine_db(dir.path().join("agent.db")).await.unwrap());
+        let key = kotton_crypto::ed25519::VerifyingKey::from_bytes(
+            &ed25519_dalek::SigningKey::from_bytes(&[7; 32]).verifying_key().to_bytes(),
+        )
+        .unwrap();
+        let addresses = r#"["127.0.0.1:7"]"#;
+        let mut row = kotton_peer::daemon::db::insert_paired_node(&db, "laptop", "alice", &key, addresses, 5, None).await.unwrap();
+        kotton_peer::daemon::db::update_paired_node_relay(&db, "alice", &row.device_did.to_string(), Some("https://relay.test")).await.unwrap();
+        init(&db).await.unwrap();
+        (row.addresses, row.relay_url) = (Vec::new(), None);
+        let kept = kotton_peer::daemon::db::list_paired_nodes(&db, "alice").await.unwrap();
+        assert_eq!(serde_json::to_value(kept).unwrap(), serde_json::json!([row]));
     }
 
     /// An admit writes the tenant's row and admits the key at the handshake; a

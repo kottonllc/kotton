@@ -127,7 +127,41 @@ A payload carrying a key is refused before anything is written, so `device add` 
 
 ## What you keep, stated plainly
 
-The tenant is on the lease: you hold their identity chain, a byte count, and the times it
-changes. A warrant to you yields those three things and nothing that can be read. A person who
-leaves admits a vault elsewhere, and you are not asked
-(`a_person_moves_vaults_and_the_first_landlord_is_never_asked`, `tests/tests/suite/vault.rs`).
+The tenant is on the lease. This is everything a host holds about a person, all of it under
+`KOTTON_BASE_DIR` but the files a bucket holds. `cargo test` holds the tables named here to the
+ones a host makes.
+
+| What you hold | Where |
+| --- | --- |
+| Their name here, the identity their key history proves, and when they were admitted | `system/users.json` |
+| Their key history: public keys, and which followed which | `users/<person>/identity/kel.json` |
+| Their sealed recovery copy, which their words open and you cannot | `users/<person>/recovery.json` |
+| Their files, sealed, in packs, one tree a drive: how many packs, how large, and when each was written | `users/<person>/data` and `users/<person>/drives`, or `<prefix>/<person>/` in the bucket |
+| For each tree, a mark of the key its files are sealed under, which is not the key | `system/secrets.json` |
+| Each drive's name, sealed, and when it was made | `tenant_drives` |
+| Their number, where one was set for them alone. The bytes held are counted from what is here | `pool_quotas` |
+| Each device of theirs you admit: its public key, its kind and when it was admitted; for the one that took the invite, the name it gave itself. Where a device is reached is not kept: no address, no relay | `paired_nodes` |
+| The public key of each device introduced or withdrawn after the first, and when that was last said. A withdrawn device's stays | `tenant_device_changes` |
+| The doors held for them: the hour each is for, and the keys that stand at it and admit to it | `held_doors` |
+| Each sealed message held for them: the door it came to, its length, when it came, and whether it was handed out | `held_deliveries` |
+| Each sealed message carried for them: the doors it is tried at, its length, when it was handed to you, how often it was tried, when it is tried next, and until which hour | `carried_messages` |
+| Each act said from an operator's desktop: which operator key, which act, the person's name, when, and whether it was done. Dropping the person does not remove it | `operator_acts` |
+
+The rest is yours and names nobody you keep for: your operators' keys (`operator_key`), where this
+host stands (`reach_set`) and its own settings (`device_config`). A host is built from the parts a
+person's own device is, so its database has that device's tables too, and it writes nothing in them:
+`access_log_pin`, `app_grant_envelopes`, `app_registry`, `app_roles`, `app_schemas`, `drives`,
+`ephemeral_sessions`, `events`, `extension_registry`, `frost_key_packages`, `frost_orgs`,
+`frost_signing_contributions`, `frost_signing_sessions`, `handler_registry`,
+`imported_grant_envelopes`, `mount_configs`, `org_identities`, `org_members`, `personal_move`,
+`pin_room`, `pin_settings`, `removed_devices`, `revocation_list`, `schema_grants`, `sync_rules`,
+`trusted_issuers`, `withdrawals_owed`.
+
+**The journal is a record too.** At the level shipped, `RUST_LOG=info`, a line that says what the
+host did names no person, no device of theirs and no drive. A warning that something failed can
+name the person it failed for. At `RUST_LOG=debug` each admission, drive and drop is written with
+the person's name, and whoever raises the level keeps that for as long as the journal is kept.
+
+A warrant to you yields that list and nothing that opens what is sealed. A person who leaves
+admits a host elsewhere, and you are not asked
+(`vault::a_person_moves_vaults_and_the_first_landlord_is_never_asked`, `tests/tests/suite/vault.rs`).

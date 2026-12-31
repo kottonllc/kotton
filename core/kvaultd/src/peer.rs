@@ -380,7 +380,7 @@ pub async fn handle(control: &ControlContext, from: &Peer, request: VaultPeerReq
                 &bundle,
             ) {
                 Ok(()) => {
-                    tracing::info!(peer_did = %peer_did, user_id = %user_id, "kept a delivered recovery copy");
+                    tracing::debug!(peer_did = %peer_did, user_id = %user_id, "kept a delivered recovery copy");
                     Ok(UserResponse::Ok)
                 }
                 Err(e) => Ok(UserResponse::Error {

@@ -348,7 +348,7 @@ pub async fn drop_tenant(
         let cleared = clear_shelf(shelf.as_ref()).await?;
         objects += cleared.removed;
         keys_refused += cleared.refused.len();
-        shelves.push((mount, shelf));
+        shelves.push(shelf);
         let _ = ctx
             .runtime
             .secrets()
@@ -374,13 +374,13 @@ pub async fn drop_tenant(
     // What the walk refused went with the directory; on a bucket nothing
     // removes it, and the vault says so rather than keeping it silently.
     if keys_refused > 0 {
-        for (mount, shelf) in &shelves {
+        for shelf in &shelves {
             if left_on(shelf.as_ref()).await {
-                tracing::warn!(user_id, mount = %mount, "a dropped tenant's shelf still holds objects whose keys are not storage keys; nothing at the shelf seam removes them by prefix");
+                tracing::warn!("a dropped tenant's shelf still holds objects whose keys are not storage keys; nothing at the shelf seam removes them by prefix");
             }
         }
     }
-    tracing::info!(
+    tracing::debug!(
         user_id,
         objects,
         keys_refused,

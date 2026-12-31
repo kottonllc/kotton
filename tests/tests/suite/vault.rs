@@ -5380,12 +5380,12 @@ async fn an_invite_admits_a_vault_through_the_relay_with_nothing_listening() {
 
 /// The vault's side of one relayed admit: mint an invite for `pool` and
 /// confirm on sight, as `kvaultd invite <pool>` does. Returns the invite, the
-/// task that completes the vault's half, and the digits its `sas=` line prints
+/// task that completes the vault's half with the node it admitted, and the digits its `sas=` line prints
 /// once the device dials — what the landlord reads to the person.
 async fn an_invite_for(
     vault: &RunningVault,
     pool: &str,
-) -> (String, tokio::task::JoinHandle<()>, tokio::sync::watch::Receiver<Option<u32>>) {
+) -> (String, tokio::task::JoinHandle<kotton_wire::peer::PairedNode>, tokio::sync::watch::Receiver<Option<u32>>) {
     let door = connect_when_ready(&vault.ipc, "vault door").await;
     let mut rx_v = door
         .device_invite_stream(pool, 120, Some("vault"), None)
@@ -5407,7 +5407,7 @@ async fn an_invite_for(
                     let confirm = connect_when_ready(&vault_ipc, "vault confirm").await;
                     confirm.pair_confirm_code(&pool, token.expose(), true).await.expect("vault confirm");
                 }
-                UserResponse::PairingComplete { .. } => return,
+                UserResponse::PairingComplete { node, .. } => return node,
                 UserResponse::PairFailed { reason } => panic!("the vault's ceremony failed: {reason}"),
                 _ => {}
             }
@@ -5431,6 +5431,53 @@ fn the_invite_naming(invite: &str, vault_key: Option<[u8; 32]>, relay_key: Optio
         }
         .to_text(),
         other => panic!("a vault's invite, not {other:?}"),
+    }
+}
+
+/// **A device admitted by invite leaves no address at the host.** The device listens for its
+/// peers and stands at a relay, and says both in the ceremony: the vault's last frame has them.
+/// The vault's row for the device has neither, as a device introduced later has none, and the
+/// device is served all the same.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_device_admitted_by_invite_leaves_no_address_at_the_host() {
+    init_crypto();
+    let (_relay, relay_addr) = crate::common::relay::spawn().await;
+    let vault = spawn_vault_at(&relay_addr, "vault").await;
+    let relay_url = format!("http://{relay_addr}");
+    let relay = kotton_device::config::db::RelayChoice::Line(relay_url.clone(), crate::common::relay::key_in_its_line(&relay_addr).await);
+    let device = spawn_device_at("device E", relay).await;
+    device.daemon.start_peer_listener_background(0).await.expect("the device listens");
+    let mut client = connect_when_ready(&device.ipc, "client E").await;
+    a_person_with_things(&mut client, "alice", NOTE).await;
+
+    let (invite, vault_side, shown) = an_invite_for(&vault, "alice").await;
+    let said = the_admit_as(&mut client, "alice", &invite, Shown::AtTheHost(shown)).await;
+    let announced = within("the vault's half", vault_side).await.expect("vault task");
+    let UserResponse::PairingComplete { node, .. } = said else { panic!("the admit completes: {said:?}") };
+    assert!(!announced.addresses.is_empty(), "the premise: the device announced an address: {announced:?}");
+    assert_eq!(announced.relay_url.as_deref(), Some(relay_url.as_str()), "the premise: and its relay");
+
+    let db = Arc::new(kotton_device::db::open_machine_db(kvaultd::instance::machine_db(&vault.base_path)).await.expect("the vault's database"));
+    let rows = kotton_peer::daemon::db::list_paired_nodes(&db, "alice").await.expect("the vault's rows");
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].public_key, announced.public_key, "the row is the device's");
+    assert_eq!((rows[0].addresses.as_slice(), rows[0].relay_url.as_deref()), (&[][..], None), "the vault kept where the device is");
+
+    let backend = RemoteBackend::Kotton { peer_did: node.device_did.to_string(), label: "vault".to_string() };
+    client.remote_add("alice", "vault", backend).await.expect("remote_add vault");
+    a_push_to_the_vault(&mut client, "alice").await;
+
+    // What the README says a host writes nothing in, read after it admitted and kept for someone.
+    let pages = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../infra/vault");
+    let pages = std::fs::read_dir(pages).expect("the host's pages").map(|page| page.expect("a page").path());
+    let readme: String =
+        pages.filter(|page| page.extension().is_some_and(|e| e == "md")).map(|page| std::fs::read_to_string(page).expect("a page")).collect();
+    let (_, unwritten) = readme.split_once("writes nothing in them:").expect("the README names the tables a host leaves empty");
+    let unwritten: Vec<&str> = unwritten.split("**").next().unwrap().split('`').skip(1).step_by(2).collect();
+    assert!(unwritten.contains(&"drives"), "the premise: {unwritten:?}");
+    for table in unwritten {
+        let rows: i64 = sqlx::query_scalar(&format!("SELECT COUNT(*) FROM {table}")).fetch_one(db.as_ref()).await.expect(table);
+        assert_eq!(rows, 0, "the host wrote in `{table}`");
     }
 }
 
