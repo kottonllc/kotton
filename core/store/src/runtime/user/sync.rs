@@ -1989,7 +1989,7 @@ mod keep_tests {
     }
 
     /// **Every pack goes after one request each**, those sent in the same pass included: 64 KiB,
-    /// inside the pack, and nothing of a pack read whole.
+    /// inside the pack, and the pass asks for no pack whole.
     #[tokio::test]
     async fn every_pack_goes_after_one_request_each() {
         let there = Listing::new().await;
