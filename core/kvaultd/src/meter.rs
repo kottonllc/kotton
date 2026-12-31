@@ -18,9 +18,12 @@
 //! The files' part, `held`, is a cached count: measured by walking the pool's shelves — one per
 //! drive the tenant keeps here (`crate::drives`) — when the pool is loaded,
 //! moved by each object that lands, by what the shelf then holds of it over
-//! what it held before ([`Meter::landing`]), and re-measured before any
-//! refusal — so a write is never refused on a stale number, and the walk is
-//! paid only at the boundary rather than on every write. An object written
+//! what it held before ([`Meter::landing`]), and measured again before a
+//! refusal, unless a measure at most [`RECENT`] old still stands: a full room
+//! refuses many times on one walk. What the person writes ends that measure's
+//! standing, so a count is wrong for a refusal for that long at most, and only
+//! where bytes left the shelf by another way. Nothing is taken on a measure's
+//! age: what is taken fits beside the count as it is moved. An object written
 //! again is counted once, and a transfer that does not land is not counted.
 //! The count is not stored anywhere: the shelf *is* the record of what is held.
 //! The messages' part is not cached either: each message's row says its length,
@@ -65,6 +68,8 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock, Weak};
+use std::time::Duration;
+use tokio::time::Instant;
 
 /// Why a write was refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -95,6 +100,10 @@ impl From<NotTaken> for UserResponse {
 /// The free space left on the disk when `KVAULTD_FREE_FLOOR_BYTES` sets none:
 /// 1 GiB.
 pub const FREE_FLOOR: u64 = 1 << 30;
+
+/// How long a measure of a person's files answers a refusal before they are
+/// measured again.
+pub(crate) const RECENT: Duration = Duration::from_secs(60);
 
 // A transfer is asked of the floor at its first chunk, so what is in progress
 // may land below it: less than the floor, or the disk could fill.
@@ -204,6 +213,9 @@ struct Count {
     /// How many times a measure has set `bytes`, so a landing can tell whether
     /// one did since it began.
     measures: u64,
+    /// When [`Meter::admits`] last measured `bytes`, `None` once an object has
+    /// landed since: what a refusal may be answered from for [`RECENT`].
+    walked: Option<Instant>,
 }
 
 /// One object about to land on a shelf: what the shelf held under its key
@@ -437,6 +449,7 @@ impl Meter {
         let count = map.entry(user_id.to_string()).or_default();
         count.bytes = held;
         count.measures += 1;
+        count.walked = None;
     }
 
     /// Bytes this vault believes it holds for a pool, `None` for a pool it has
@@ -493,6 +506,7 @@ impl Meter {
     pub fn landed(&self, landing: Landing, now: u64) {
         let mut map = self.held.write().unwrap();
         let count = map.entry(landing.user_id).or_default();
+        count.walked = None;
         if now >= landing.was {
             count.bytes = count.bytes.saturating_add(now - landing.was);
         } else if count.measures == landing.measures {
@@ -529,8 +543,10 @@ impl Meter {
     /// person ([`Room::messages`])? What brings the pool to exactly its quota
     /// lands; one byte past it is refused —
     /// `files + messages + incoming <= quota`. The pool's shelves — every drive it keeps — are
-    /// walked only when the cached count says no, so the answer at the
-    /// boundary is exact and the walk is not paid on every write.
+    /// walked only when the cached count says no and no walk in the last
+    /// [`RECENT`] stands behind it, so a full room is walked once a minute
+    /// however much is refused. The messages are counted each time, so a pickup
+    /// gives its room back at once.
     pub async fn admits(
         &self,
         user_id: &str,
@@ -545,8 +561,20 @@ impl Meter {
         if cached.saturating_add(messages).saturating_add(incoming) <= quota {
             return Ok(());
         }
+        let now = Instant::now();
+        let (measures, walked) = self.held.read().unwrap().get(user_id).map_or((0, None), |count| (count.measures, count.walked));
+        if walked.is_some_and(|at| now.duration_since(at) < RECENT) {
+            return Err(Full { held: cached.saturating_add(messages), quota });
+        }
         let measured = Self::measure_all(shelves).await;
-        self.set(user_id, measured);
+        // A drive retired while this walked has set a newer count, and a dropped
+        // person has none: this one is then older, and is not kept.
+        let mut map = self.held.write().unwrap();
+        if map.get(user_id).map_or(0, |count| count.measures) == measures {
+            let count = map.entry(user_id.to_string()).or_default();
+            *count = Count { bytes: measured, measures: measures + 1, walked: Some(now) };
+        }
+        drop(map);
         let held = measured.saturating_add(messages);
         if held.saturating_add(incoming) <= quota {
             Ok(())
@@ -787,6 +815,8 @@ pub(crate) mod tests {
     struct Asked {
         asked: std::sync::Mutex<Vec<String>>,
         listing: Vec<(&'static str, Vec<ObjectMetadata>)>,
+        /// What happens while it is being listed.
+        meanwhile: Box<dyn Fn() + Send + Sync>,
     }
 
     fn dir(key: &str) -> ObjectMetadata {
@@ -830,6 +860,7 @@ pub(crate) mod tests {
         async fn list_sealed(&self, prefix: &Path) -> ObjectStorageResult<Vec<ObjectMetadata>> {
             let prefix = prefix.to_string_lossy().into_owned();
             self.asked.lock().unwrap().push(prefix.clone());
+            (self.meanwhile)();
             Ok(self.listing.iter().find(|(p, _)| *p == prefix).map(|(_, l)| l.clone()).unwrap_or_default())
         }
     }
@@ -851,6 +882,7 @@ pub(crate) mod tests {
                 ("a", vec![leaf("a/b", 5)]),
                 ("../x", vec![leaf("../x/served", 6)]),
             ],
+            meanwhile: Box::new(|| ()),
         };
         let total = Meter::measure(&shelf).await;
 
@@ -858,6 +890,26 @@ pub(crate) mod tests {
         asked.sort();
         assert_eq!(asked, ["", "a"], "the store was asked under a directory key that is not canonical");
         assert_eq!(total, 8);
+    }
+
+    /// **A walk that a newer count overtakes is not kept**: a drive retired while
+    /// the shelves are walked sets what is left, and that count stands, with no
+    /// refusal answered from the older walk.
+    #[tokio::test]
+    async fn a_walk_overtaken_by_a_newer_count_is_not_kept() {
+        let m = Arc::new(Meter::new(Some(100)));
+        m.set("a", 150);
+        let retires = Arc::clone(&m);
+        let shelf = Asked {
+            asked: Default::default(),
+            listing: vec![("", vec![leaf("top", 150)])],
+            meanwhile: Box::new(move || retires.set("a", 40)),
+        };
+        assert_eq!(m.admits("a", &[&shelf], 0, 1).await, Err(Full { held: 150, quota: 100 }));
+        assert_eq!(m.held("a"), Some(40), "the older walk replaced the newer count");
+        assert_eq!(m.admits("a", &[&shelf], 0, 60).await, Ok(()), "what fits beside the newer count");
+        assert!(m.admits("a", &[&shelf], 0, 61).await.is_err());
+        assert_eq!(shelf.asked.lock().unwrap().len(), 2, "a refusal was answered from the older walk");
     }
 
     #[tokio::test]

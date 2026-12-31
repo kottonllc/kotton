@@ -86,7 +86,7 @@ pub struct PeerContext {
     /// accumulate here until complete.
     pub reassembly: SealedReassembly,
     /// The bytes those transfers may hold: `KVAULTD_INFLIGHT_BYTES`, and each
-    /// device's share of it.
+    /// person's and each device's share of it.
     pub in_flight: Arc<InFlight>,
     /// Held for reading by every request that touches a pool, and for writing
     /// by the landlord's drop of a tenant while it takes their standing away
@@ -666,7 +666,7 @@ mod tests {
     use kotton_store::fetch::Bytes;
     use kotton_sys::store::{ObjectMetadata, ObjectStorage, ObjectStorageError, ObjectStorageResult, SealedObjectAccess};
     use std::path::Path;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     /// One of each verb a tenant's device says to its pool — the eighteen.
     fn tenant_verbs() -> Vec<VaultPeerRequest> {
@@ -866,26 +866,33 @@ mod tests {
         )
         .await
         .expect("a vault");
+        let mut devices = keep_a_pool(&vault, base, "alice", &[("laptop", 7), ("phone", 8)]).await;
+        let second = devices.pop().unwrap();
+        (vault, devices.pop().unwrap(), second)
+    }
+
+    /// Make `vault` keep a pool for `user_id`, with `devices` paired there, each
+    /// by the key of its seed.
+    async fn keep_a_pool(vault: &crate::Vault, base: &std::path::Path, user_id: &str, devices: &[(&str, u8)]) -> Vec<Peer> {
         let ctx = &vault.control.peer;
         let pool = kotton_store::runtime::user::UserStore::create(
-            "alice",
-            "did:key:zalice",
-            base.join("users").join("alice"),
+            user_id,
+            &format!("did:key:z{user_id}"),
+            base.join("users").join(user_id),
             kotton_store::runtime::UserKeys::keyless(),
             ctx.runtime.shelves(),
         )
-        .expect("alice's pool");
-        ctx.pools.insert("alice".into(), Arc::new(pool));
-        let mut devices = Vec::new();
-        for (name, seed) in [("laptop", 7u8), ("phone", 8u8)] {
-            let key = kotton_crypto::ed25519::verifying_key(&ed25519_dalek::SigningKey::from_bytes(&[seed; 32]));
-            kotton_peer::daemon::db::insert_paired_node(&ctx.db, name, "alice", &key, "[]", 0, Some("full"))
+        .expect("a pool");
+        ctx.pools.insert(user_id.into(), Arc::new(pool));
+        let mut peers = Vec::new();
+        for (name, seed) in devices {
+            let key = kotton_crypto::ed25519::verifying_key(&ed25519_dalek::SigningKey::from_bytes(&[*seed; 32]));
+            kotton_peer::daemon::db::insert_paired_node(&ctx.db, name, user_id, &key, "[]", 0, Some("full"))
                 .await
-                .expect("alice's device paired");
-            devices.push(Peer::Key(kotton_crypto::DidKeyMethod::from_public_key(&key).to_string()));
+                .expect("a device paired");
+            peers.push(Peer::Key(kotton_crypto::DidKeyMethod::from_public_key(&key).to_string()));
         }
-        let second = devices.pop().unwrap();
-        (vault, devices.pop().unwrap(), second)
+        peers
     }
 
     /// The chunk of `body` at `offset`, four bytes of it, as a device sends it.
@@ -1073,6 +1080,8 @@ mod tests {
         inner: Arc<kotton_store::MemoryObjectStorage>,
         loses_answers: Arc<AtomicBool>,
         out: Arc<AtomicBool>,
+        /// How many times it was listed from its root, which is one measure.
+        measures: Arc<AtomicUsize>,
     }
 
     impl AnswersAnError {
@@ -1110,6 +1119,9 @@ mod tests {
         }
         async fn list(&self, prefix: &Path) -> ObjectStorageResult<Vec<ObjectMetadata>> {
             self.answers()?;
+            if prefix.as_os_str().is_empty() {
+                self.measures.fetch_add(1, Ordering::SeqCst);
+            }
             self.inner.list(prefix).await
         }
         async fn metadata(&self, key: &Path) -> ObjectStorageResult<ObjectMetadata> {
@@ -1474,28 +1486,105 @@ mod tests {
         assert!(matches!(deliver("m5").await, ContactResponse::Refused { .. }), "the room is full");
     }
 
-    /// **A host holds each device to its share of the bytes in progress**: with
-    /// one object of the largest size begun, a device is refused another, in a
-    /// sentence that is not its room's, and the person's other device is not.
+    /// **Many deliveries to a full room measure the person's files once a
+    /// minute**, and are refused; one that fits after a pickup is taken at once,
+    /// on no new measure. Bytes that left the shelf by another way are found
+    /// within the minute, and a write that lands has the next refusal measure.
     #[tokio::test]
-    async fn a_host_holds_each_device_to_its_share_of_what_is_in_progress() {
+    async fn many_deliveries_to_a_full_room_measure_it_once_a_minute() {
+        use kotton_wire::ipc::{ContactResponse, HeldDoor, SealedDm};
+        let base = crate::instance::tests::a_state_dir();
+        let shelf = AnswersAnError::default();
+        let (vault, from, _) = a_vault_on(base.path(), Arc::new(shelf.clone())).await;
+        let ctx = &vault.control.peer;
+        ctx.meter.set_floor(0);
+        let epoch = kotton_crypto::epoch_at(kotton_peer::rendezvous::unix_now());
+        let doors = vec![HeldDoor { epoch, seed: B64.encode([5; 32]), admit: B64.encode([6; 32]) }];
+        assert!(matches!(handle(&vault.control, &from, VaultPeerRequest::HoldDoors { user_id: "alice".into(), doors }).await, UserResponse::DoorsHeld { held: 1, .. }));
+        for path in ["_pack/i-1", "_superblock/1"] {
+            assert!(matches!(send_at_once(&vault, &from, path, &[1; 200]).await, UserResponse::Ok));
+        }
+        let sealed = |n: usize| SealedDm { ephemeral_pub: format!("m{n:03}"), nonce: "n".into(), body: "b".into() };
+        let len = serde_json::to_string(&sealed(0)).unwrap().len() as u64;
+        assert!(len < 200, "a file is longer than a message");
+        let room = ctx.room();
+        let taken = |n: usize| {
+            let (room, message) = (&room, sealed(n));
+            async move { matches!(crate::doors::keep_at(room, "alice", "did:key:door", message, 1).await, ContactResponse::Delivered { stored: true, .. }) }
+        };
+        let measured = || shelf.measures.load(Ordering::SeqCst);
+        let later = |by: std::time::Duration| async move {
+            tokio::time::pause();
+            tokio::time::advance(by).await;
+            tokio::time::resume();
+        };
+
+        ctx.meter.set_default_quota(Some(400 + len));
+        let before = measured();
+        assert!(taken(0).await, "what brings alice to her number");
+        assert_eq!(measured(), before, "a delivery that fits measured the shelf");
+        for n in 1..50 {
+            assert!(!taken(n).await, "a delivery past the room");
+        }
+        assert_eq!(measured(), before + 1, "measures for many refusals");
+        later(crate::meter::RECENT).await;
+        for n in 1..50 {
+            assert!(!taken(n).await, "a delivery past the room");
+        }
+        assert_eq!(measured(), before + 2, "measures for many refusals, a minute later");
+
+        let pickup = |ack: Vec<String>| handle(&vault.control, &from, VaultPeerRequest::TakeDeliveries { user_id: "alice".into(), ack });
+        pickup(vec!["m000".into()]).await;
+        assert!(taken(1).await, "a delivery that fits after a pickup");
+        assert!(!taken(2).await);
+        assert_eq!(measured(), before + 2, "a pickup measured the shelf");
+
+        shelf.inner.delete(Path::new("_pack/i-1")).await.unwrap();
+        assert!(!taken(2).await, "answered from the measure of this minute");
+        later(crate::meter::RECENT).await;
+        assert!(taken(2).await, "room found once the minute is over");
+        assert_eq!(measured(), before + 3);
+
+        // A write that errors while the shelf is out is counted beside what it
+        // replaced, so the count stands above what is held.
+        ctx.meter.set_default_quota(Some(200 + 3 * len));
+        shelf.out.store(true, Ordering::SeqCst);
+        assert!(matches!(send_at_once(&vault, &from, "_superblock/1", &[2; 4]).await, UserResponse::Error { .. }));
+        shelf.out.store(false, Ordering::SeqCst);
+        assert!(taken(3).await, "refused on a measure from before the write");
+        assert_eq!(measured(), before + 4, "a write that landed since the measure");
+    }
+
+    /// **A host holds each device and each person to a share of the bytes in
+    /// progress**: with one object of the largest size begun, a device is
+    /// refused another and so is the person's second device, each in a sentence
+    /// that is not their room's; another person's device is not.
+    #[tokio::test]
+    async fn a_host_holds_each_device_and_each_person_to_a_share_of_what_is_in_progress() {
         let base = crate::instance::tests::a_state_dir();
         let (vault, first, second) = a_vault_with_two_of_alices_devices(base.path()).await;
+        let bobs = keep_a_pool(&vault, base.path(), "bob", &[("tablet", 9)]).await.remove(0);
         vault.control.peer.meter.set_floor(0);
-        let begin = |from: &Peer, path: &str, declared: u64| {
+        let begin_for = |who: &str, from: &Peer, path: &str, declared: u64| {
             let mut request = chunk(path, &[1; 8], 0);
-            if let VaultPeerRequest::WriteSealed { total_size, .. } = &mut request {
+            if let VaultPeerRequest::WriteSealed { user_id, total_size, .. } = &mut request {
+                *user_id = who.into();
                 *total_size = declared;
             }
             let (vault, from) = (&vault, from.clone());
             async move { handle(&vault.control, &from, request).await }
         };
+        let begin = |from: &Peer, path: &str, declared: u64| begin_for("alice", from, path, declared);
         assert!(matches!(begin(&first, "_pack/i-1", 256 * 1024 * 1024).await, UserResponse::Ok));
         match begin(&first, "_pack/i-2", 8).await {
             UserResponse::Error { message } => assert!(message.starts_with("this device has as many bytes in progress"), "{message}"),
             other => panic!("a transfer past the device's share: {other:?}"),
         }
-        assert!(matches!(begin(&second, "_pack/i-2", 8).await, UserResponse::Ok), "the other device");
+        match begin(&second, "_pack/i-2", 8).await {
+            UserResponse::Error { message } => assert!(message.starts_with("this person's devices have as many bytes in progress"), "{message}"),
+            other => panic!("a transfer past the person's share: {other:?}"),
+        }
+        assert!(matches!(begin_for("bob", &bobs, "_pack/i-2", 256 * 1024 * 1024).await, UserResponse::Ok), "another person's device");
         assert!(matches!(send_at_once(&vault, &first, "_pack/i-3", b"whole").await, UserResponse::Ok), "an object whole in one chunk");
     }
 
