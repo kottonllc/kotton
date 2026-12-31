@@ -9,7 +9,8 @@ use sqlx::SqlitePool;
 use std::collections::HashMap;
 use std::io;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use tokio::time::Instant;
 
 use kotton_wire::ipc::UserResponse;
 use kotton_sys::store::ObjectStorageError;
@@ -281,7 +282,8 @@ pub fn sealed_transfer(user_id: &str, mount: &str, path: &str, content_hash: &st
 }
 
 /// The declared bytes of the transfers in progress for `user_id`. One whose
-/// writer has gone quiet past the TTL is dropped here and not counted.
+/// writer has gone quiet past the TTL, or that is past [`TRANSFER_TTL`], is
+/// dropped here and not counted.
 pub async fn open_bytes(map: &SealedReassembly, user_id: &str) -> u64 {
     let mut guard = map.lock().await;
     reap_stale(&mut guard);
@@ -297,56 +299,73 @@ pub struct ReassemblyBuf {
 }
 
 /// The bytes a host holds in its memory for transfers in progress: one number
-/// for all devices together, and for each device at most one object of the
-/// largest size, or the host's number where that is smaller.
+/// for everyone together; for one person's devices together half of it, or all
+/// of it where half is less than one object of the largest size; and for each
+/// device at most one object of that size, or the host's number where that is
+/// smaller.
 ///
 /// A transfer is counted at its declared size from its first chunk until its
 /// object is written, refused or abandoned.
 pub struct InFlight {
     host: u64,
+    person: u64,
     each: u64,
-    held: std::sync::Mutex<HashMap<String, u64>>,
+    held: std::sync::Mutex<HashMap<Holder, u64>>,
 }
+
+/// Whose bytes in an [`InFlight`]: the person a write is for, and the device
+/// that sends it.
+type Holder = (String, String);
 
 impl InFlight {
     /// The host's number where it is not told one: 512 MiB.
     pub const DEFAULT: u64 = 512 * 1024 * 1024;
 
-    /// `host` bytes for all devices together; `0` is no number for them
-    /// together, and each device is still held to its share.
+    /// `host` bytes for everyone together; `0` is no number for them together,
+    /// so none for one person, and each device is still held to its share.
     pub fn new(host: u64) -> Arc<Self> {
         let host = if host == 0 { u64::MAX } else { host };
-        Arc::new(Self { host, each: host.min(MAX_SEALED_OBJECT_BYTES), held: Default::default() })
+        let person = if host / 2 < MAX_SEALED_OBJECT_BYTES { host } else { host / 2 };
+        Arc::new(Self { host, person, each: host.min(MAX_SEALED_OBJECT_BYTES), held: Default::default() })
     }
 
-    fn take(self: &Arc<Self>, sender: &str, bytes: u64) -> Result<Held, &'static str> {
+    fn take(self: &Arc<Self>, user_id: &str, sender: &str, bytes: u64) -> Result<Held, &'static str> {
         let mut held = self.held.lock().unwrap();
-        let theirs = held.get(sender).copied().unwrap_or(0);
-        if theirs.saturating_add(bytes) > self.each {
+        let past = |most: u64, counts: &dyn Fn(&Holder) -> bool| {
+            let already: u64 = held.iter().filter(|(holder, _)| counts(holder)).map(|(_, bytes)| bytes).sum();
+            already.saturating_add(bytes) > most
+        };
+        if past(self.each, &|holder| holder.1 == sender) {
             return Err("this device has as many bytes in progress here as this host allows one; try again");
         }
-        if held.values().sum::<u64>().saturating_add(bytes) > self.host {
+        if past(self.host, &|_| true) {
             return Err("this host has as many bytes in progress as it allows; try again");
         }
-        held.insert(sender.to_string(), theirs + bytes);
-        Ok(Held { of: Arc::clone(self), sender: sender.to_string(), bytes })
+        if past(self.person, &|holder| holder.0 == user_id) {
+            return Err("this person's devices have as many bytes in progress here as this host allows one person; try again");
+        }
+        let holder = (user_id.to_string(), sender.to_string());
+        *held.entry(holder.clone()).or_default() += bytes;
+        Ok(Held { of: Arc::clone(self), holder, bytes, begun: Instant::now() })
     }
 }
 
 /// One transfer's bytes in an [`InFlight`], given back when this is dropped.
 pub(super) struct Held {
     of: Arc<InFlight>,
-    sender: String,
+    holder: Holder,
     bytes: u64,
+    /// When the transfer's first chunk came: see [`TRANSFER_TTL`].
+    begun: Instant,
 }
 
 impl Drop for Held {
     fn drop(&mut self) {
         let mut held = self.of.held.lock().unwrap();
-        if let Some(theirs) = held.get_mut(&self.sender) {
+        if let Some(theirs) = held.get_mut(&self.holder) {
             *theirs -= self.bytes;
             if *theirs == 0 {
-                held.remove(&self.sender);
+                held.remove(&self.holder);
             }
         }
     }
@@ -398,6 +417,17 @@ use kotton_wire::ipc::{MAX_BUFFERED_FILE_BYTES, STREAM_ABOVE_BYTES};
 
 /// Reap a reassembly buffer a writer abandoned this long ago.
 const REASSEMBLY_TTL: Duration = Duration::from_secs(120);
+
+/// End a transfer a host holds in its memory ([`InFlight`]) this long after its
+/// first chunk, however lately it was touched, so its bytes come back.
+///
+/// A sender sends one chunk after another with no limit of its own on the
+/// whole (`put_sealed` in `core/peer`), and the largest object, 256 MiB, takes
+/// 36 minutes at 1 Mbit/s: two hours is room for it at a third of that. A
+/// transfer ended here is begun again at its device's next pass. A device's own
+/// daemon counts no transfer this way, and none of its transfers ends for this:
+/// a model it takes in may be many times larger.
+const TRANSFER_TTL: Duration = Duration::from_secs(2 * 60 * 60);
 
 /// How many transfers one peer may have in progress here at once.
 ///
@@ -525,10 +555,14 @@ pub async fn write_sealed(
     }
 }
 
-/// Drop reassembly buffers whose writer has gone quiet past the TTL.
+/// Drop reassembly buffers whose writer has gone quiet past the TTL, and those a
+/// host has held for [`TRANSFER_TTL`].
 fn reap_stale(map: &mut HashMap<TransferKey, ReassemblyBuf>) {
     let now = Instant::now();
-    map.retain(|_, b| now.duration_since(b.last_touch) < REASSEMBLY_TTL);
+    map.retain(|_, b| {
+        now.duration_since(b.last_touch) < REASSEMBLY_TTL
+            && b.held.as_ref().is_none_or(|held| now.duration_since(held.begun) < TRANSFER_TTL)
+    });
 }
 
 /// What feeding one chunk to the reassembly map produced.
@@ -581,7 +615,7 @@ pub(super) async fn accept_chunk(
         }
         // The same transfers, held to the host's bytes.
         let held = match (in_flight, &key.4) {
-            (Some(in_flight), Some(sender)) if (chunk.len() as u64) < total_size => match in_flight.take(sender, total_size) {
+            (Some(in_flight), Some(sender)) if (chunk.len() as u64) < total_size => match in_flight.take(&key.0, sender, total_size) {
                 Ok(held) => Some(held),
                 Err(why) => return ChunkOutcome::Reject(why),
             },
@@ -1492,7 +1526,13 @@ mod tests {
 
     /// `sender`'s chunk of `object` at `offset`, held to `in_flight`.
     async fn send(map: &SealedReassembly, in_flight: &Arc<InFlight>, sender: &str, object: &str, chunk: &[u8], offset: u64, total: u64) -> ChunkOutcome {
-        let key = sealed_transfer("alice", "local", object, "hash", sender);
+        send_for("alice", map, in_flight, sender, object, chunk, offset, total).await
+    }
+
+    /// [`send`], for `user_id`.
+    #[allow(clippy::too_many_arguments)]
+    async fn send_for(user_id: &str, map: &SealedReassembly, in_flight: &Arc<InFlight>, sender: &str, object: &str, chunk: &[u8], offset: u64, total: u64) -> ChunkOutcome {
+        let key = sealed_transfer(user_id, "local", object, "hash", sender);
         accept_chunk(map, &key, chunk, offset, total, None, Some(in_flight)).await
     }
 
@@ -1505,6 +1545,7 @@ mod tests {
     }
 
     const DEVICE_FULL: &str = "this device has as many bytes in progress";
+    const PERSON_FULL: &str = "this person's devices have as many bytes in progress";
     const HOST_FULL: &str = "this host has as many bytes in progress";
 
     /// **A device whose transfers in progress reach its share is refused one
@@ -1513,7 +1554,7 @@ mod tests {
     /// transfer it begins again is counted once.
     #[tokio::test]
     async fn a_device_at_its_share_of_the_hosts_memory_is_refused_one_more_transfer_and_another_device_is_not() {
-        let (map, held) = (transfers(), InFlight::new(InFlight::DEFAULT));
+        let (map, held) = (transfers(), InFlight::new(2 * InFlight::DEFAULT));
         for object in ["a", "b", "b"] {
             assert!(matches!(send(&map, &held, "laptop", object, b"x", 0, 128 * MIB).await, ChunkOutcome::NeedMore), "{object}");
         }
@@ -1521,6 +1562,49 @@ mod tests {
         assert!(matches!(send(&map, &held, "phone", "c", b"x", 0, 2).await, ChunkOutcome::NeedMore), "another device");
         assert!(matches!(send(&map, &held, "laptop", "c", b"xy", 0, 2).await, ChunkOutcome::Complete(..)), "whole in one chunk");
         assert!(matches!(send(&map, &held, "laptop", "a", b"y", 1, 128 * MIB).await, ChunkOutcome::NeedMore), "what is in progress");
+    }
+
+    /// **One person's devices together are held to half the host's number**, and
+    /// another person's device is taken while theirs wait; a transfer of theirs
+    /// that ends makes room for the next. Where half is less than one object of
+    /// the largest size, one person may hold the whole number.
+    #[tokio::test]
+    async fn two_devices_of_one_person_at_the_persons_share_are_refused_one_more_and_another_persons_is_not() {
+        let (map, held) = (transfers(), InFlight::new(InFlight::DEFAULT));
+        for device in ["laptop", "phone"] {
+            assert!(matches!(send(&map, &held, device, "a", b"x", 0, 128 * MIB).await, ChunkOutcome::NeedMore), "{device}");
+        }
+        for device in ["laptop", "phone", "tablet"] {
+            refused(send(&map, &held, device, "b", b"x", 0, 2).await, PERSON_FULL);
+        }
+        let bobs = send_for("bob", &map, &held, "bobs", "a", b"x", 0, MAX_SEALED_OBJECT_BYTES).await;
+        assert!(matches!(bobs, ChunkOutcome::NeedMore), "another person's device");
+        refused(send(&map, &held, "phone", "a", b"y", 7, 128 * MIB).await, "out-of-order");
+        assert!(matches!(send(&map, &held, "tablet", "b", b"x", 0, 128 * MIB).await, ChunkOutcome::NeedMore), "in the room it left");
+
+        for (host, person) in [(1024 * MIB, 512 * MIB), (512 * MIB, 256 * MIB), (511 * MIB, 511 * MIB), (256 * MIB, 256 * MIB), (10, 10)] {
+            assert_eq!(InFlight::new(host).person, person, "a host of {host}");
+        }
+    }
+
+    /// **A transfer touched every minute still ends at the total time**, and
+    /// gives its bytes back to the host's memory and to the person's room. One
+    /// that no host counts goes on.
+    #[tokio::test(start_paused = true)]
+    async fn a_transfer_touched_every_minute_ends_at_the_total_time_and_gives_its_bytes_back() {
+        let (map, held) = (transfers(), InFlight::new(200));
+        let own = sealed_transfer("bob", "local", "a", "hash", "bobs");
+        let minutes = TRANSFER_TTL.as_secs() / 60;
+        for minute in 0..minutes {
+            assert!(matches!(send(&map, &held, "laptop", "a", b"x", minute, 200).await, ChunkOutcome::NeedMore), "at minute {minute}");
+            assert!(matches!(accept_chunk(&map, &own, b"x", minute, 200, None, None).await, ChunkOutcome::NeedMore));
+            tokio::time::advance(Duration::from_secs(60)).await;
+        }
+        assert_eq!(open_bytes(&map, "alice").await, 0, "still counted toward the person's room");
+        refused(send(&map, &held, "laptop", "a", b"x", minutes, 200).await, "no transfer in progress");
+        assert!(matches!(accept_chunk(&map, &own, b"x", minutes, 200, None, None).await, ChunkOutcome::NeedMore), "one no host counts");
+        assert!(held.held.lock().unwrap().is_empty(), "its bytes did not come back");
+        assert!(matches!(send(&map, &held, "phone", "a", b"x", 0, 200).await, ChunkOutcome::NeedMore));
     }
 
     /// **All devices together are held to the host's number**, and an object
