@@ -196,11 +196,17 @@ async fn a_change_on_one_device_shows_on_another_in_seconds_by_the_channel_it_ho
     }
 }
 
-/// **However many objects land, the last change shows on another device in seconds.** A sends the
-/// host what it holds of `personal` already, an object at a time for eight seconds, as a carry with
-/// many objects lands, and then makes a change: it shows on B within five seconds of A carrying it.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_change_after_many_landings_shows_on_another_device_in_seconds() {
+/// The kinds of objects a carry lands at the host while nothing new can be read yet.
+enum Lands {
+    /// What the host holds already, sent again.
+    Held,
+    /// Content packs that no index a device can read names yet.
+    New,
+}
+
+/// A sends the host objects one after another for eight seconds, as a long carry lands them, and
+/// then makes a change: it shows on B within five seconds of A carrying it.
+async fn the_last_change_shows_after(lands: Lands) {
     use std::time::{Duration, Instant};
     init_crypto();
     let vault = spawn_vault("vault").await;
@@ -212,20 +218,25 @@ async fn a_change_after_many_landings_shows_on_another_device_in_seconds() {
 
     let tree = personal_tree(&a, &drive.pubkey_hex).await;
     let (held, domain_id) = (sealed_in(&vault, &tree).await, domain_at(&vault, &tree));
-    let (began, mut landed) = (Instant::now(), 0);
-    let superblocks = || held.iter().filter(|(key, _)| key.starts_with("_superblock/"));
-    for (path, blob) in superblocks().cycle().take_while(|_| began.elapsed() < Duration::from_secs(8)) {
+    let superblocks: Vec<_> = held.into_iter().filter(|(key, _)| key.starts_with("_superblock/")).collect();
+    let (began, mut landed) = (Instant::now(), 0usize);
+    while began.elapsed() < Duration::from_secs(8) {
+        let (path, blob) = match lands {
+            Lands::Held => superblocks[landed % superblocks.len()].clone(),
+            Lands::New => (format!("_pack/c-{landed:032x}"), landed.to_le_bytes().repeat(64)),
+        };
         let write = VaultPeerRequest::WriteSealed {
             user_id: USER.into(),
             mount: tree.clone(),
-            path: path.clone(),
-            blob: blob.clone(),
-            domain_id: domain_id.clone(),
+            path,
             offset: 0,
             total_size: blob.len() as u64,
-            content_hash: blake3::hash(blob).to_hex().to_string(),
+            content_hash: blake3::hash(&blob).to_hex().to_string(),
+            blob,
+            domain_id: domain_id.clone(),
         };
-        assert!(matches!(as_device(&a, &drive, &write).await, UserResponse::Ok));
+        let answer = as_device(&a, &drive, &write).await;
+        assert!(matches!(answer, UserResponse::Ok), "{answer:?}");
         landed += 1;
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
@@ -239,6 +250,19 @@ async fn a_change_after_many_landings_shows_on_another_device_in_seconds() {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     println!("after {landed} landings A's change shows on B {:?} after A carried it", carried.elapsed());
+}
+
+/// **However many objects land, the last change shows on another device in seconds**, where each is
+/// one the host holds already.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_change_after_many_landings_shows_on_another_device_in_seconds() {
+    the_last_change_shows_after(Lands::Held).await;
+}
+
+/// **The end of a long carry of new content shows on another device in seconds.**
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_end_of_a_long_carry_of_new_content_shows_on_another_device_in_seconds() {
+    the_last_change_shows_after(Lands::New).await;
 }
 
 /// Ask for a pass and wait for it to end, its telling of owed withdrawals

@@ -126,6 +126,8 @@ impl KottonClient {
                 pulled,
                 skipped,
                 transfers,
+                brought_new: false,
+                lists: 0,
             }),
             UserResponse::Error { message } => Err(io::Error::other(message)),
             got => Err(crate::protocol::unexpected(got)),

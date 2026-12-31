@@ -100,4 +100,9 @@ pub struct SyncResult {
     pub skipped: u32,
     /// Per-transfer record: `(direction, object_key, bytes_transferred)`.
     pub transfers: Vec<(crate::ipc::SyncDirection, String, u64)>,
+    /// Whether an object pulled was one the local side did not hold. Not said over IPC.
+    pub brought_new: bool,
+    /// The names of what the remote lists as the pass ends, what the pass pushed among them, as one
+    /// number: another number is another listing. Not said over IPC.
+    pub lists: u64,
 }

@@ -46,6 +46,7 @@ use kotton_sys::store::{ObjectStorageError, SyncableStore};
 use kotton_wire::ipc::SyncDirection;
 pub use kotton_wire::remote::SyncResult;
 use std::collections::{BTreeMap, BTreeSet};
+use std::hash::{Hash as _, Hasher as _};
 use std::path::Path;
 
 /// What a pass may carry, either way.
@@ -369,12 +370,21 @@ impl UserStore {
             _ => None,
         };
 
+        // A content pack a setting keeps is fetched because it is not held here.
+        let brought_new = report.as_ref().is_some_and(|r| r.fetched > 0)
+            || transfers.iter().any(|(way, key, _)| {
+                matches!(way, SyncDirection::Pull) && !local_map.keys().any(|held| held.as_str() == key)
+            });
+        let mut lists = std::hash::DefaultHasher::new();
+        on_remote.hash(&mut lists);
         Ok((
             SyncResult {
                 pushed,
                 pulled,
                 skipped,
                 transfers,
+                brought_new,
+                lists: lists.finish(),
             },
             report,
         ))

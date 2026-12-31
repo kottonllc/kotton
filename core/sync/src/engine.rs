@@ -192,6 +192,16 @@ const DEFAULT_MAX_PARALLEL: usize = 4;
 
 type SyncTarget = (String, String); // (user_id, "<vault key hex>/<tenancy>")
 
+/// What a pass read of a drive: its tree there, and what is listed in it
+/// ([`SyncResult::lists`](kotton_wire::remote::SyncResult::lists)).
+type Seen = (String, u64);
+
+/// Whether a pass found something changed: it brought an object this device did not hold, or the
+/// storage lists something other than it did as this device's last pass there ended.
+fn found_something(before: Option<&Seen>, now: &Seen, brought_new: bool) -> bool {
+    brought_new || before.is_some_and(|before| before != now)
+}
+
 /// Observed state of a tracked sync job.
 #[derive(Debug, Clone)]
 pub enum JobState {
@@ -293,6 +303,9 @@ pub struct SyncEngine {
     running: Arc<Mutex<HashSet<SyncTarget>>>,
     /// How many passes of each drive have left [`Self::running`], said as each does.
     passes_ended: watch::Sender<HashMap<SyncTarget, u64>>,
+    /// What the last pass of each drive read there, and how many passes of it found something
+    /// ([`found_something`]). In this process alone.
+    seen: Arc<Mutex<HashMap<SyncTarget, (Seen, u64)>>>,
     /// Wakes the background loop (from non-async contexts such as the VFS watcher).
     notify: Arc<Notify>,
     /// When each user's mount was last maintained (monotonic, for the due test).
@@ -334,6 +347,7 @@ impl SyncEngine {
             jobs: Arc::new(Mutex::new(HashMap::new())),
             running: Arc::new(Mutex::new(HashSet::new())),
             passes_ended: Default::default(),
+            seen: Default::default(),
             notify: Arc::new(Notify::new()),
             last_sync_at: Arc::new(RwLock::new(HashMap::new())),
             last_maintenance: Arc::new(Mutex::new(HashMap::new())),
@@ -648,7 +662,8 @@ impl SyncEngine {
                 match sync_drive_with_outcome(&engine.db, &engine.runtime, &*engine.resources, &key.0, target)
                     .await
                 {
-                    Ok(o) => {
+                    Ok((o, seen, brought_new)) => {
+                        engine.saw(key, seen, brought_new);
                         engine.mark_synced(&key.0);
                         agg.files += o.files;
                         agg.pulled += o.pulled;
@@ -705,6 +720,19 @@ impl SyncEngine {
     fn end_pass(&self, key: &SyncTarget) {
         self.running.lock().unwrap().remove(key);
         self.passes_ended.send_modify(|ended| *ended.entry(key.clone()).or_default() += 1);
+    }
+
+    fn saw(&self, key: &SyncTarget, now: Seen, brought_new: bool) {
+        let mut seen = self.seen.lock().unwrap();
+        let (before, finds) = seen.remove(key).map_or((None, 0), |(before, finds)| (Some(before), finds));
+        let found = found_something(before.as_ref(), &now, brought_new);
+        seen.insert(key.clone(), (now, finds + u64::from(found)));
+    }
+
+    /// How many passes of `user_id`'s drives have found something changed since this process
+    /// started, whoever asked for them.
+    pub fn finds(&self, user_id: &str) -> u64 {
+        self.seen.lock().unwrap().iter().filter(|(key, _)| key.0 == user_id).map(|(_, (_, finds))| finds).sum()
     }
 
     /// Block until job `job_id` completes, fails, or `timeout` elapses.
@@ -1143,7 +1171,8 @@ impl SyncEngine {
                 running.insert(key.clone());
             }
             match sync_drive_with_outcome(&self.db, &self.runtime, &*self.resources, user_id, target).await {
-                Ok(o) => {
+                Ok((o, seen, brought_new)) => {
+                    self.saw(key, seen, brought_new);
                     self.mark_synced(user_id);
                     *self.last_activity.lock().unwrap() = Instant::now();
                     tracing::info!(user_id, drive, files = o.files, "sync_engine: background pass complete");
@@ -1268,7 +1297,8 @@ fn target_key(user_id: &str, target: &DriveTarget) -> SyncTarget {
 
 /// Sync one drive: reach the vault it is kept on through its node, and run the
 /// object pass with the sealed record segments riding in its packs
-/// ([`sync_mount_with_records`]). Returns a [`SyncOutcome`], or why not.
+/// ([`sync_mount_with_records`]). Returns a [`SyncOutcome`], what the pass read there and whether
+/// it brought an object not held here ([`found_something`]), or why not.
 ///
 /// Nothing else crosses. Until the replication model changed, a pass toward a
 /// paired node went on to tell it what had been pushed (`SyncAvailable`,
@@ -1283,7 +1313,7 @@ async fn sync_drive_with_outcome(
     resources: &dyn crate::SyncHost,
     user_id: &str,
     target: &DriveTarget,
-) -> Result<SyncOutcome, String> {
+) -> Result<(SyncOutcome, Seen, bool), String> {
     let start = Instant::now();
     let node = target.drive.node.clone();
     let node_id = node.id.clone();
@@ -1391,13 +1421,14 @@ async fn sync_drive_with_outcome(
         kotton_peer::daemon::nodes::project_membership_into_allowlist(store.as_ref(), db, &set, user_id).await;
     }
 
-    Ok(SyncOutcome {
+    let outcome = SyncOutcome {
         files: r.pushed + r.pulled,
         pulled: packs_brought(&r.transfers),
         bytes,
         conflicts_resolved: 0,
         duration_ms: start.elapsed().as_millis() as u64,
-    })
+    };
+    Ok((outcome, (target.drive.tree.clone(), r.lists), r.brought_new))
 }
 
 /// How many packs a pass brought to this device. A pack held on both sides crosses neither
@@ -3124,7 +3155,7 @@ mod write_wake_tests {
 mod drive_target_tests {
     //! The shape of what a pass syncs: drives, in this device's direction for
     //! each, and nothing that is not a drive.
-    use super::{packs_brought, targets, DriveRule, SyncDirection};
+    use super::{found_something, packs_brought, targets, DriveRule, SyncDirection};
     use kotton_peer::daemon::drives::Drive;
     use kotton_wire::peer::PairedNode;
 
@@ -3167,6 +3198,18 @@ mod drive_target_tests {
         assert_eq!(packs_brought(&transfers), 0);
         let brought = [moved(SyncDirection::Pull, "_pack/i-1"), moved(SyncDirection::Pull, "_pack/c-1")];
         assert_eq!(packs_brought(&[&transfers[..], &brought].concat()), 2);
+    }
+
+    /// **A pass found something where it brought an object not held here, or where the storage lists
+    /// other than the last pass there read**, in the same tree or in another. A first pass has
+    /// nothing to compare with, and one that reads what the last did found nothing.
+    #[test]
+    fn a_pass_found_something_where_it_brought_an_object_or_the_listing_differs() {
+        let (before, now, moved) = (("t".to_string(), 1), ("t".to_string(), 2), ("u".to_string(), 1));
+        assert!(!found_something(None, &now, false));
+        assert!(!found_something(Some(&before), &before, false));
+        assert!(found_something(None, &now, true) && found_something(Some(&before), &before, true));
+        assert!(found_something(Some(&before), &now, false) && found_something(Some(&before), &moved, false));
     }
 
     /// **A pass the person asks for syncs every drive**, each in the direction
