@@ -23,13 +23,13 @@ use kotton_wire::did::Did;
 use kotton_wire::ipc::{unasked, UserResponse};
 use kotton_wire::note::quoted_cut;
 use kotton_wire::runner::{
-    FRAME_HEAD, RootsUnread, RunnerAdmittedBrowser, RunnerAuthError, RunnerAuthVerb, RunnerDeletedEntry, RunnerDeviceVerb,
+    FRAME_HEAD, RootsUnread, RunnerAdmittedBrowser, RunnerAuthError, RunnerAuthVerb, RunnerAvailableDrive, RunnerDeletedEntry, RunnerDeviceVerb,
     RunnerDirEntry, RunnerDrive, RunnerDriveFacts, RunnerFileVerb, RunnerGrantedPath, RunnerHostCall, RunnerHostReply,
-    RunnerIdentity, RunnerInstanceVerb, RunnerNetworkVerb, RunnerPairedDevice, RunnerPathKind, RunnerPutBackAsk, RunnerRelay, RunnerRoot, RunnerRoots, RunnerSurfaceVerb, RunnerThisDevice, RunnerVault,
+    RunnerIdentity, RunnerInstanceVerb, RunnerKeeperKind, RunnerNetworkVerb, RunnerPairedDevice, RunnerPathKind, RunnerPutBackAsk, RunnerRelay, RunnerRoot, RunnerRoots, RunnerSurfaceVerb, RunnerThisDevice, RunnerVault,
 };
 use kotton_wire::{GrantEnvelope, GrantLifetime};
 use kotton_wire::{RunnerInput, RunnerMessage, RunnerOp, RunnerOutput};
-use kotton_wire::{ComputerPick, CopiesAsked, DriveCard, DriveKeeper, DriveNameRefusal, OutsideAnswer, SurfaceHandle, SurfaceRole, MAX_SURFACES_PER_INSTANCE};
+use kotton_wire::{ComputerPick, CopiesAsked, DriveCard, DriveHolds, DriveKeeper, DriveNameRefusal, OutsideAnswer, SurfaceHandle, SurfaceRole, MAX_SURFACES_PER_INSTANCE};
 use sqlx::SqlitePool;
 use std::future::Future;
 use std::io;
@@ -242,6 +242,35 @@ pub trait AppHost: Send + Sync {
         None
     }
 
+    /// The person's drives that a host keeps and that they have not added on this device. Nothing is
+    /// dialled for it. None from a host with no record of any.
+    async fn waiting_drives(&self, user_id: &str) -> Vec<WaitingDrive> {
+        let _ = user_id;
+        Vec::new()
+    }
+
+    /// Kotton's card of `drive`, the id of one a host keeps and this person has added here, or `None`
+    /// where what it says cannot be read now. Nothing is dialled for it.
+    async fn shared_drive_card(&self, user_id: &str, drive: &str) -> Option<DriveCard> {
+        let _ = (user_id, drive);
+        None
+    }
+
+    /// Add `drive`, the id of one of [`Self::waiting_drives`], for this person on this device, held
+    /// so. Whether it is added: the log says why not. A pass is asked for and not waited for.
+    async fn add_drive(&self, user_id: &str, drive: &str, holds: DriveHolds) -> bool {
+        let _ = (user_id, drive, holds);
+        false
+    }
+
+    /// Have `drive`, by its id, no longer added for this person on this device, where a host elsewhere
+    /// keeps it. Whether it was done: the log says why not. No file is let go here: a pass is asked
+    /// for and not waited for, and lets go of what the host has shown it holds.
+    async fn eject_drive(&self, user_id: &str, drive: &str) -> bool {
+        let _ = (user_id, drive);
+        false
+    }
+
     /// The binary that runs an app — the sandbox, as a process.
     ///
     /// Stated once by the host: the daemon finds it beside its own executable at
@@ -322,6 +351,22 @@ pub trait AppHost: Send + Sync {
         let _ = user_id;
         vec![first_drive()]
     }
+}
+
+/// A drive of a person's that a host keeps and that is not added on this device.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WaitingDrive {
+    pub id: String,
+    pub name: String,
+    pub kept_by: RunnerKeeperKind,
+    /// As [`RunnerDriveFacts::keeper`].
+    pub keeper: Option<String>,
+    /// This device still keeps something of it that its host has not shown it holds. For Kotton's
+    /// card, and for no app.
+    pub keeps_unsent: bool,
+    /// The person recovered their identity here from it and has not answered for it since. For
+    /// Kotton's card, and for no app.
+    pub after_recovery: bool,
 }
 
 /// The first drive, the tree in `data`, as a grant names it and as the person knows it.
@@ -691,6 +736,20 @@ impl PersonalReach {
     pub(crate) fn writes_every_drive(&self) -> bool {
         let every = CapabilityTarget::Vfs { drive: GrantDrive::All, path: "/".to_owned() };
         self.held.allows(&CapabilityKind::Write, &every, grant_check::now())
+    }
+
+    /// `waiting`, by this instance's numbers, where a grant writes every drive, and otherwise none.
+    fn waiting(&self, waiting: Vec<WaitingDrive>) -> Vec<RunnerAvailableDrive> {
+        if !self.writes_every_drive() {
+            return Vec::new();
+        }
+        let told = |drive: WaitingDrive| RunnerAvailableDrive {
+            number: self.number_of(&drive.id),
+            name: drive.name,
+            kept_by: drive.kept_by,
+            keeper: drive.keeper,
+        };
+        waiting.into_iter().map(told).collect()
     }
 
     /// Whether a grant reaches something in `drive`.
@@ -4098,32 +4157,48 @@ pub enum DriveChange {
     Is,
     /// It is called or kept otherwise: its name, its keeper or how many places hold all of it.
     Facts,
+    /// It waits to be added, or no longer does, or it is called or kept otherwise while it waits.
+    Waits,
 }
 
-/// A person's drives by id, with what each is.
-pub type Drives = Vec<(String, Option<RunnerDriveFacts>)>;
+/// A person's drives by id, with what each is, and those that wait to be added.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Drives {
+    here: Vec<(String, Option<RunnerDriveFacts>)>,
+    waiting: Vec<WaitingDrive>,
+}
 
 /// The drives of `person` as they are now, to be compared after an act that may change one
 /// ([`tell_drives_changed`]). What a pass kept back is left out: no app is told it, so none is told
 /// that it changed.
 pub async fn drives_now(host: &dyn AppHost, person: &str) -> Drives {
-    let mut drives = Vec::new();
+    let mut here = Vec::new();
     for drive in host.drives(person).await {
         let facts = host.drive_facts(person, &drive.id).await;
-        drives.push((drive.id, facts.map(|facts| RunnerDriveFacts { kept_back: Default::default(), ..facts })));
+        here.push((drive.id, facts.map(|facts| RunnerDriveFacts { kept_back: Default::default(), ..facts })));
     }
-    drives
+    let as_told = |drive| WaitingDrive { keeps_unsent: false, after_recovery: false, ..drive };
+    Drives { here, waiting: host.waiting_drives(person).await.into_iter().map(as_told).collect() }
 }
 
 /// What came to each drive that is not as it was.
 fn changes(before: &Drives, after: &Drives) -> Vec<(String, DriveChange)> {
-    let facts_in = |drives: &Drives, id: &str| drives.iter().find(|(drive, _)| drive == id).map(|(_, facts)| facts.clone());
-    let gone = before.iter().filter(|(id, _)| facts_in(after, id).is_none()).map(|(id, _)| (id.clone(), DriveChange::Is));
-    let changed = after.iter().filter_map(|(id, facts)| match facts_in(before, id) {
+    let facts_in = |drives: &Drives, id: &str| drives.here.iter().find(|(drive, _)| drive == id).map(|(_, facts)| facts.clone());
+    let gone = before.here.iter().filter(|(id, _)| facts_in(after, id).is_none()).map(|(id, _)| (id.clone(), DriveChange::Is));
+    let changed = after.here.iter().filter_map(|(id, facts)| match facts_in(before, id) {
         None => Some((id.clone(), DriveChange::Is)),
         Some(were) => (were != *facts).then(|| (id.clone(), DriveChange::Facts)),
     });
-    gone.chain(changed).collect()
+    let mut all: Vec<_> = gone.chain(changed).collect();
+    // One that is told as made or removed is told once.
+    for (one, other) in [(before, after), (after, before)] {
+        for drive in one.waiting.iter().filter(|drive| !other.waiting.contains(drive)) {
+            if !all.iter().any(|(id, _)| *id == drive.id) {
+                all.push((drive.id.clone(), DriveChange::Waits));
+            }
+        }
+    }
+    all
 }
 
 /// Tell the running apps of `person`'s what of their drives is not as it was `before`
@@ -4140,7 +4215,8 @@ pub async fn tell_drives_changed(host: &dyn AppHost, live_instances: &LiveInstan
 /// [`app_windows_changed`] sends one: it says *now*, and not which drive. So it is said to an app
 /// that can then learn something by asking, and to no other. A drive made or removed is a handle
 /// more or less to any app with a grant that reaches it. What a drive is, is told by a handle on
-/// the whole of it, so an app that holds a folder there is told of no change to that.
+/// the whole of it, so an app that holds a folder there is told of no change to that. Which drives
+/// wait is told to an app that writes every drive, and so is a change to that.
 ///
 /// An app that fails is ended, as at any word, and the others are told.
 async fn app_drives_changed(
@@ -4157,6 +4233,7 @@ async fn app_drives_changed(
         instance.personal.as_ref().filter(|reach| reach.person() == person).is_some_and(|reach| match change {
             DriveChange::Is => reach.reaches(drive),
             DriveChange::Facts => whole(reach),
+            DriveChange::Waits => reach.writes_every_drive(),
         })
     };
     let told: Vec<String> = instances.iter().filter(|(_, instance)| is_told(instance)).map(|(app_id, _)| app_id.clone()).collect();
@@ -4466,6 +4543,9 @@ async fn drain_until_result(
                 match verb {
                     RunnerInstanceVerb::Drives => {
                         RunnerHostReply::FileDrives { drives: reach.drives(&host.drives(reach.person()).await) }
+                    }
+                    RunnerInstanceVerb::AvailableDrives => {
+                        RunnerHostReply::FileAvailable { drives: reach.waiting(host.waiting_drives(reach.person()).await) }
                     }
                     // From memory, and holding nothing a transfer that is reading holds.
                     RunnerInstanceVerb::TransferStatus { told } => {
@@ -8446,17 +8526,54 @@ desc    = "The folder this editor reads and saves files in."
         }
     }
 
+    /// **Which drives wait is told to an instance that writes every drive**, by the number each will
+    /// have once it is added, and so is that it changed. One that reads them all, or writes a folder
+    /// of each or one drive, is told of none.
+    #[test]
+    fn only_what_writes_every_drive_is_told_which_wait() {
+        let waits = || vec![WaitingDrive {
+            id: "w".into(), name: "Photos".into(), kept_by: RunnerKeeperKind::Host, keeper: Some("Study".into()), keeps_unsent: true, after_recovery: true,
+        }];
+        let write = CapabilityKind::Write;
+        for (grant, told) in [
+            (CapabilityGrant::vfs(write.clone(), GrantDrive::All, "/"), true),
+            (CapabilityGrant::vfs(CapabilityKind::Read, GrantDrive::All, "/"), false),
+            (CapabilityGrant::vfs(write.clone(), GrantDrive::All, "/notes"), false),
+            (CapabilityGrant::vfs(write.clone(), GrantDrive::first(), "/"), false),
+            (CapabilityGrant::vfs(write.clone(), GrantDrive::One("w".into()), "/"), false),
+        ] {
+            let reach = PersonalReach::granting(OWNER, vec![grant.clone()]);
+            let said = reach.waiting(waits());
+            assert_eq!(said.len(), usize::from(told), "{grant:?}");
+            for drive in said {
+                assert_eq!((drive.name.as_str(), drive.keeper.as_deref()), ("Photos", Some("Study")));
+                assert_eq!(reach.drive(drive.number).as_deref(), Some("w"));
+            }
+        }
+    }
+
     /// A drive made and one gone are each a drive more or less, one called or kept otherwise is
-    /// not, and one that is as it was is nothing.
+    /// not, and one that is as it was is nothing. So is one that waits as it did.
     #[test]
     fn what_differs_is_what_is_told() {
         let desk = |name: &str, copies: u32| {
             Some(RunnerDriveFacts { name: name.into(), kept_by: kotton_wire::runner::RunnerKeeperKind::ThisDevice, keeper: None, copies, kept_back: Default::default() })
         };
-        let before = vec![("first".to_owned(), desk("personal", 1)), ("a".to_owned(), desk("Desk", 1)), ("b".to_owned(), None)];
+        let wait = |id: &str, name: &str| WaitingDrive {
+            id: id.into(), name: name.into(), kept_by: RunnerKeeperKind::Host, keeper: None, keeps_unsent: false, after_recovery: false,
+        };
+        let drives = |here: Vec<_>, waiting: Vec<_>| super::Drives { here, waiting };
+        let before = drives(
+            vec![("first".to_owned(), desk("personal", 1)), ("a".to_owned(), desk("Desk", 1)), ("b".to_owned(), None)],
+            vec![wait("w", "Photos"), wait("c", "New"), wait("s", "Study")],
+        );
         assert_eq!(changes(&before, &before), []);
-        let after = vec![("first".to_owned(), desk("personal", 2)), ("a".to_owned(), desk("Desk", 1)), ("c".to_owned(), desk("New", 1))];
-        let told = [("b", DriveChange::Is), ("first", DriveChange::Facts), ("c", DriveChange::Is)];
+        let after = drives(
+            vec![("first".to_owned(), desk("personal", 2)), ("a".to_owned(), desk("Desk", 1)), ("c".to_owned(), desk("New", 1))],
+            vec![wait("w", "Pictures"), wait("b", "Letters"), wait("s", "Study")],
+        );
+        // One added and one ejected are told as drives more and less, and not again as waiting.
+        let told = [("b", DriveChange::Is), ("first", DriveChange::Facts), ("c", DriveChange::Is), ("w", DriveChange::Waits)];
         assert_eq!(changes(&before, &after), told.map(|(id, change)| (id.to_owned(), change)));
     }
 

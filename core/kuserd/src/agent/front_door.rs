@@ -27,7 +27,9 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use kotton_app::daemon::apps::AppHost as _;
 use kotton_app::daemon::started::Started;
+use kotton_app::daemon::transfers::drive_card::Ask;
 use kotton_session::lock_policy::PinAttempt;
 use kotton_session::service::tokens;
 use kotton_wire::ipc::{unasked, SecretText, UserResponse};
@@ -102,6 +104,7 @@ impl DeviceDaemon {
                 match walk {
                     Ok((over, Some(desk))) => {
                         let up = Instant::now();
+                        tokio::spawn(ask_about_what_was_recovered_from(ctx.clone(), over.user_id.clone(), Arc::clone(&desk)));
                         let ended = tokio::select! {
                             _ = next => false,
                             () = this.in_no_longer(&ctx, &over) => false,
@@ -359,6 +362,19 @@ impl DeviceDaemon {
         }
         self.ask_them(ctx, seat, PlatformPrompt::NoDesk).await.map(|_| None)
     }
+}
+
+/// Ask on Kotton's own card, over the `desk`, how this device holds the drive `person` was recovered
+/// from, where they have not said. Closed, it is asked again when their desk next starts: nothing
+/// answers for them.
+async fn ask_about_what_was_recovered_from(ctx: AgentContext, person: String, desk: Arc<Started>) {
+    let host = ctx.app_host();
+    let Some(waits) = host.waiting_drives(&person).await.into_iter().find(|waits| waits.after_recovery) else { return };
+    let Some(ask) = Ask::after_a_recovery(&desk, &person, waits.id).await else { return };
+    let occupant = super::occupant_host::occupant_host(
+        &ctx.runtime, &ctx.users, &ctx.sessions, &ctx.base, &ctx.db, &ctx.user_dbs, &ctx.device_db, &ctx.connected_peers,
+    );
+    ask.run(&host, &ctx.live_instances, Some(&occupant)).await;
 }
 
 /// Whether the person let in still is: the session they were let in on lives, their store

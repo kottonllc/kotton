@@ -5,14 +5,14 @@ use std::sync::Arc;
 
 use kotton_schemas::{is_one_name, to_object_key};
 use kotton_wire::runner::{
-    is_opened_outside, LeftOutReason as Why, RunnerDriveCardAsk, RunnerKeeperKind, RunnerOutsideAsk, RunnerOutsideFile, RunnerOutsideState,
+    is_opened_outside, LeftOutReason as Why, RunnerAvailableDrive, RunnerDriveCardAsk, RunnerKeeperKind, RunnerOutsideAsk, RunnerOutsideFile, RunnerOutsideState,
     RunnerPathKind, RunnerPutBackAsk, RunnerTransferAsk, RunnerTransferState,
     TransferDirection as Direction, OPEN_ELSEWHERE, OUTSIDE_OPEN_MAX, PATHS_TOO_LONG,
 };
 use wasmtime::component::Resource;
 
 use super::kotton::app::files::{
-    DeletedEntry, DirEntry, DriveFacts, Host, HostDirectory, KeeperKind, LeftOut, LeftOutReason, OutsideFile, OutsideState,
+    AvailableDrive, DeletedEntry, DirEntry, DriveFacts, Host, HostDirectory, KeeperKind, LeftOut, LeftOutReason, OutsideFile, OutsideState,
     PutBackAsk, Transfer, TransferDirection, TransferOutcome, TransferState,
 };
 use super::AppState;
@@ -428,6 +428,16 @@ impl AppState {
     }
 }
 
+impl From<RunnerKeeperKind> for KeeperKind {
+    fn from(kind: RunnerKeeperKind) -> Self {
+        match kind {
+            RunnerKeeperKind::ThisDevice => Self::ThisDevice,
+            RunnerKeeperKind::OwnComputer => Self::OwnComputer,
+            RunnerKeeperKind::Host => Self::Host,
+        }
+    }
+}
+
 impl Host for AppState {
     async fn preopens(&mut self) -> wasmtime::Result<Vec<Resource<DirHandle>>> {
         let handles = self.granted_vfs_roots().await;
@@ -436,6 +446,25 @@ impl Host for AppState {
 
     async fn ask_new_drive(&mut self) -> Result<(), String> {
         self.queue_drive_card(RunnerDriveCardAsk::NewDrive)
+    }
+
+    async fn available_drives(&mut self) -> Vec<AvailableDrive> {
+        let Some(port) = self.ports.files.as_ref() else { return Vec::new() };
+        let drives = port.available().await.unwrap_or_else(|words| {
+            tracing::warn!(app_id = %self.app_id, %words, "which drives wait to be added was not answered");
+            Vec::new()
+        });
+        let told = |drive: RunnerAvailableDrive| AvailableDrive {
+            drive: drive.number,
+            name: drive.name,
+            kept_by: drive.kept_by.into(),
+            keeper: drive.keeper,
+        };
+        drives.into_iter().map(told).collect()
+    }
+
+    async fn ask_add_drive(&mut self, drive: u32) -> Result<(), String> {
+        self.queue_drive_card(RunnerDriveCardAsk::Add { drive })
     }
 
     async fn transfer_status(&mut self) -> Option<Transfer> {
@@ -520,11 +549,7 @@ impl HostDirectory for AppState {
         };
         Some(DriveFacts {
             name: facts.name,
-            kept_by: match facts.kept_by {
-                RunnerKeeperKind::ThisDevice => KeeperKind::ThisDevice,
-                RunnerKeeperKind::OwnComputer => KeeperKind::OwnComputer,
-                RunnerKeeperKind::Host => KeeperKind::Host,
-            },
+            kept_by: facts.kept_by.into(),
             keeper: facts.keeper,
             copies: facts.copies,
         })

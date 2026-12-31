@@ -41,7 +41,7 @@ fn named(name: &str) -> DriveCardAnswer {
 }
 
 /// How many times the app on `surface` was told that its drives changed.
-fn told(window: &Window, surface: SurfaceHandle) -> usize {
+pub(crate) fn told(window: &Window, surface: SurfaceHandle) -> usize {
     let changed = |frame: &String| {
         let frame: Value = serde_json::from_str(frame).expect("a frame is JSON");
         let patch = frame["SurfaceCommit"]["patch"].as_str().map(|text| BASE64_STANDARD.decode(text).expect("base64"));
@@ -51,7 +51,7 @@ fn told(window: &Window, surface: SurfaceHandle) -> usize {
     window.every_frame().iter().filter(|frame| changed(frame)).count()
 }
 
-async fn is_told(window: &Window, surface: SurfaceHandle, times: usize) {
+pub(crate) async fn is_told(window: &Window, surface: SurfaceHandle, times: usize) {
     let telling = async {
         while told(window, surface) < times {
             tokio::time::sleep(Duration::from_millis(10)).await;

@@ -2061,6 +2061,22 @@ mod tests {
     /// **A name for a keeper leaves the card up**, so what follows it on the same card arrives.
     #[tokio::test]
     async fn a_name_for_a_keeper_keeps_the_card_up() {
+        let named = DriveCardAnswer::NamedFor { name: SecretText::new("Letters"), keeper: kotton_wire::DriveKeeper::ThisComputer };
+        let said = [named.clone(), DriveCardAnswer::Closed];
+        assert_eq!(what_arrives_of(said).await, [Some(named), Some(DriveCardAnswer::Closed)]);
+    }
+
+    /// **An Add and an Eject each take their card down**: what follows either on the same card moves
+    /// nothing.
+    #[tokio::test]
+    async fn add_and_eject_take_the_card_down() {
+        for answer in [DriveCardAnswer::Add(kotton_wire::DriveHolds::All), DriveCardAnswer::Eject] {
+            assert_eq!(what_arrives_of([answer.clone(), DriveCardAnswer::Eject]).await, [Some(answer), None]);
+        }
+    }
+
+    /// What of the two answers `said` on one card about a drive reaches the one waiting on it.
+    async fn what_arrives_of(said: [DriveCardAnswer; 2]) -> [Option<DriveCardAnswer>; 2] {
         let proxy = SurfaceProxy::new();
         let (_, window) = handle();
         let spec = kotton_wire::SurfaceSpec { role: SurfaceRole::Window, edge: None, title: "Files".into(), width: 1, height: 1 };
@@ -2080,12 +2096,11 @@ mod tests {
         asked.recv().await.expect("the open");
         let card = DriveCard::New { refused: None, keepers: vec![kotton_wire::DriveKeeper::ThisComputer] };
         let mut up = proxy.raise_drive_card(window, card).await.expect("it is up");
-        let named = DriveCardAnswer::NamedFor { name: SecretText::new("Letters"), keeper: kotton_wire::DriveKeeper::ThisComputer };
-        for answer in [named.clone(), DriveCardAnswer::Closed] {
+        for answer in said {
             let event = FromCompositor::Event(CompositorEvent::DriveCardAnswered { id: up.id, answer });
             write_frame(&mut *kuid_write.lock().await, &event).await.unwrap();
         }
-        assert_eq!((up.answers.recv().await, up.answers.recv().await), (Some(named), Some(DriveCardAnswer::Closed)));
+        [up.answers.recv().await, up.answers.recv().await]
     }
 
     /// **A card about a drive is raised, said again and taken down by its id**, and each name on it

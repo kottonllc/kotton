@@ -27,6 +27,10 @@
 //! 3. **Make the name the identity this machine acts as.**
 //! 4. **Sync** this machine's drives, as `kotton sync` does.
 //!
+//! 5. **Ask how this machine holds the drive** it recovered from, where it waits to be added here
+//!    (`kotton_shell::recover::ask_how_held`): the last thing the command does, whatever the sync
+//!    answered.
+//!
 //! Four things are said beside the success: other sets of the person's words that this
 //! recovery retired and each node that did not take it, as soon as it has, a sync that
 //! brought nothing back, with the likely reason (`kotton_shell::recover`), and last, whatever the
@@ -96,8 +100,8 @@ pub(crate) async fn run(given: Option<&str>) -> io::Result<()> {
     let answers = asked.map_err(|why| io::Error::new(io::ErrorKind::InvalidInput, format!("id recover: {why}")))?;
 
     let mut client = KottonClient::connect().await?;
-    let mut first_drive = None;
-    let back = recover_here(&mut client, &answers, &mut asking, &mut first_drive).await;
+    let (mut first_drive, mut opened) = (None, None);
+    let back = recover_here(&mut client, &answers, &mut asking, &mut first_drive, &mut opened).await;
     match &back {
         Err(_) => {}
         Ok(Back { name, things: 0, held_here }) => {
@@ -109,6 +113,12 @@ pub(crate) async fn run(given: Option<&str>) -> io::Result<()> {
              passphrase unlocks them here.",
             name
         ),
+    }
+    if let Some(name) = opened {
+        if let Err(e) = kotton_shell::recover::ask_how_held(&mut client, &name, &mut asking, &mut said).await {
+            said.push(kotton_shell::recover::not_asked_how_held(&e));
+        }
+        kotton_shell::out::render(&said, None);
     }
     if let Some(first) = &first_drive {
         println!("  {}", kotton_shell::commands::first_drive_line(first));
@@ -126,13 +136,15 @@ struct Back {
     held_here: bool,
 }
 
-/// The pieces, in order, on one connection; what the sync brought back, and in `first_drive` the
-/// drive the recovery made. See the module doc.
+/// The pieces, in order, on one connection; what the sync brought back, in `first_drive` the
+/// drive the recovery made, and in `opened` the name, once it is recovered and unlocked here,
+/// whatever the steps after answer. See the module doc.
 async fn recover_here(
     client: &mut KottonClient,
     a: &Answers,
     asking: &mut Asking,
     first_drive: &mut Option<FirstDrive>,
+    opened: &mut Option<String>,
 ) -> io::Result<Back> {
     let refused = |e: String| io::Error::other(format!("id recover: {e}"));
     InstanceLine::vault(&a.card.line).map_err(|why| refused(format!("{why}; nothing was changed")))?;
@@ -166,6 +178,8 @@ async fn recover_here(
             )))
         }
     }
+
+    *opened = Some(name.to_string());
 
     // 3. The identity this machine acts as.
     kotton::active_identity::set(name)?;

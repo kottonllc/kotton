@@ -8,13 +8,15 @@
 //! What the person does on the card is what acts ([`Ask::run`]): a name they give makes a drive, on
 //! this device alone or on the host on this computer as they say on the card, or
 //! renames the one that was resolved when the ask was taken, for the person the app was started for.
+//! A drive a host keeps is added from its card and from no other, and is ejected from its card.
+//! The card that adds one is raised by Kotton itself after a recovery ([`Ask::after_a_recovery`]).
 //! The compositor is told which drive by its name and the size of its files, and is never told its id.
 //! What came of it the app learns as every app that holds the drive does, by its drives having changed.
 //!
 //! A name goes to the drive's own record, and to no line of the log.
 
 use super::{AppHost, LiveInstances, OccupantHost, PersonalReach, Started};
-use crate::daemon::apps::{drives_now, tell_drives_changed, Drives};
+use crate::daemon::apps::{drives_now, tell_drives_changed, Drives, WaitingDrive};
 use kotton_schemas::CapabilityKind;
 use kotton_wire::ipc::SecretText;
 use kotton_wire::runner::{RunnerDriveCardAsk, RunnerKeeperKind};
@@ -30,16 +32,33 @@ pub struct Up {
     pub answers: mpsc::UnboundedReceiver<DriveCardAnswer>,
 }
 
+/// What a card is about, a drive by its id.
+#[derive(Clone)]
+enum About {
+    /// One that is to be made.
+    New,
+    /// One that is here.
+    Drive(String),
+    /// One that waits to be added.
+    Waits(String),
+}
+
 /// An ask that was taken.
 pub struct Ask {
     started: Arc<Started>,
     person: String,
     /// The window the input was on, which the card is over.
     surface: SurfaceHandle,
-    /// The id of the drive the card is about, or `None` for one that is to be made.
-    drive: Option<String>,
+    about: About,
     /// Changes when the app's last window closes.
     closed: watch::Receiver<()>,
+}
+
+/// Have a card that takes a name say why the last one was refused.
+fn refuse(says: &mut DriveCard, why: DriveNameRefusal) {
+    if let DriveCard::New { refused, .. } | DriveCard::OneComputer { refused, .. } = says {
+        *refused = Some(why);
+    }
 }
 
 /// Take an app's ask for a card, or do nothing.
@@ -55,25 +74,36 @@ pub(crate) fn accept(
     ask: RunnerDriveCardAsk,
 ) -> Option<Ask> {
     let taken = reach.filter(|reach| may_ask && host.keys_loaded(reach.person())).and_then(|reach| {
-        let drive = match ask {
-            RunnerDriveCardAsk::NewDrive => reach.writes_every_drive().then_some(None),
-            RunnerDriveCardAsk::Settings { drive } => reach.drive(drive).filter(|drive| reach.allows(&CapabilityKind::Write, drive, "/")).map(Some),
+        let about = match ask {
+            RunnerDriveCardAsk::NewDrive => reach.writes_every_drive().then_some(About::New),
+            RunnerDriveCardAsk::Settings { drive } => {
+                reach.drive(drive).filter(|drive| reach.allows(&CapabilityKind::Write, drive, "/")).map(About::Drive)
+            }
+            RunnerDriveCardAsk::Add { drive } => reach.drive(drive).filter(|_| reach.writes_every_drive()).map(About::Waits),
         }?;
-        Some((reach.person().to_owned(), drive))
+        Some((reach.person().to_owned(), about))
     });
-    let Some((person, drive)) = taken else {
+    let Some((person, about)) = taken else {
         tracing::warn!(app_id = %started.app_id(), "an ask for a card about a drive was not taken");
         return None;
     };
-    Some(Ask { started: Arc::clone(started), person, surface, drive, closed: started.closed.subscribe() })
+    Some(Ask { started: Arc::clone(started), person, surface, about, closed: started.closed.subscribe() })
 }
 
 impl Ask {
+    /// The card that adds `drive`, over the first window of the desk that is `started` for `person`:
+    /// Kotton's own ask, which no app made. `None` where the desk has no window.
+    pub async fn after_a_recovery(started: &Arc<Started>, person: &str, drive: String) -> Option<Self> {
+        let surface = *started.held().await.ok()?.first()?;
+        let closed = started.closed.subscribe();
+        Some(Self { started: Arc::clone(started), person: person.to_owned(), surface, about: About::Waits(drive), closed })
+    }
+
     /// Show the card and do what the person says on it, for as long as they take.
     ///
     /// It ends with the app's last window, its runner and a lock. The apps are told of a change beside
     /// the card and never before it, so that one slow to answer holds up nothing on the glass.
-    pub(super) async fn run(self, host: &dyn AppHost, live: &LiveInstances, occupant: Option<&dyn OccupantHost>) {
+    pub async fn run(self, host: &dyn AppHost, live: &LiveInstances, occupant: Option<&dyn OccupantHost>) {
         let person = self.person.clone();
         let (changed, mut changes) = mpsc::unbounded_channel();
         let telling = async {
@@ -86,20 +116,18 @@ impl Ask {
 
     /// `changed` is given the person's drives as they were before each act that changed one.
     async fn work(mut self, host: &dyn AppHost, changed: mpsc::UnboundedSender<Drives>) {
-        let mut says = match &self.drive {
-            None => DriveCard::New { refused: None, keepers: host.keepers(&self.person).await },
-            Some(drive) => match host.drive_facts(&self.person, drive).await {
-                Some(facts) if facts.kept_by == RunnerKeeperKind::ThisDevice => {
-                    DriveCard::OneComputer { name: SecretText::new(facts.name), space_used: None, refused: None }
-                }
-                _ => {
-                    tracing::warn!(app_id = %self.started.app_id(), "a card was asked for about a drive this device does not keep alone; not shown");
-                    return;
-                }
-            },
+        let Some(mut says) = self.says(host).await else {
+            tracing::warn!(app_id = %self.started.app_id(), "a card was asked for about a drive that is not here to be shown, or not waiting to be added; not shown");
+            return;
         };
         let Some(mut card) = host.surface_raise_drive_card(self.surface, says.clone()).await else { return };
-        let (person, drive) = (self.person.clone(), self.drive.clone());
+        let (person, drive) = (self.person.clone(), match &self.about {
+            About::New => None,
+            About::Drive(drive) | About::Waits(drive) => Some(drive.clone()),
+        });
+        if let (DriveCard::Shared { .. } | DriveCard::Add { .. }, Some(drive)) = (&says, &drive) {
+            return self.hosted(host, &says, drive, card, changed).await;
+        }
         let mut measuring = std::pin::pin!(async {
             match &drive {
                 Some(drive) => host.drive_space(&person, drive).await,
@@ -125,7 +153,7 @@ impl Ask {
                 Some(DriveCardAnswer::Named(name)) => (name, None),
                 Some(DriveCardAnswer::NamedFor { name, keeper }) => (name, Some(keeper)),
                 // Anything else and the card is down already.
-                Some(DriveCardAnswer::Closed | DriveCardAnswer::NotShown) | None => return,
+                _ => return,
             };
             if !self.is_there(host).await {
                 break;
@@ -148,8 +176,7 @@ impl Ask {
                         return host.keep_at_this_computer(&person, &name).await;
                     }
                     Err(why) => {
-                        let (DriveCard::New { refused, .. } | DriveCard::OneComputer { refused, .. }) = &mut says;
-                        *refused = Some(why);
+                        refuse(&mut says, why);
                         host.surface_drive_card_now(card.id, says.clone()).await;
                         continue;
                     }
@@ -167,11 +194,60 @@ impl Ask {
             match (done, &mut says) {
                 (Ok(Some(new)), DriveCard::OneComputer { name, refused, .. }) => (*name, *refused) = (SecretText::new(new), None),
                 (Ok(_), _) => break,
-                (Err(why), DriveCard::New { refused, .. } | DriveCard::OneComputer { refused, .. }) => *refused = Some(why),
+                (Err(why), says) => refuse(says, why),
             }
             host.surface_drive_card_now(card.id, says.clone()).await;
         }
         host.surface_withdraw_drive_card(card.id).await;
+    }
+
+    /// What the card says as it is raised, or `None` where the drive is not one it can be of.
+    async fn says(&self, host: &dyn AppHost) -> Option<DriveCard> {
+        match &self.about {
+            About::New => Some(DriveCard::New { refused: None, keepers: host.keepers(&self.person).await }),
+            About::Drive(drive) => match host.drive_facts(&self.person, drive).await? {
+                facts if facts.kept_by == RunnerKeeperKind::ThisDevice => {
+                    Some(DriveCard::OneComputer { name: SecretText::new(facts.name), space_used: None, refused: None })
+                }
+                _ => host.shared_drive_card(&self.person, drive).await,
+            },
+            About::Waits(drive) => {
+                let waits = host.waiting_drives(&self.person).await.into_iter().find(|waits| waits.id == *drive)?;
+                let WaitingDrive { name, keeper, keeps_unsent, after_recovery, .. } = waits;
+                Some(DriveCard::Add { name: SecretText::new(name), kept_by: keeper, keeps_unsent, after_recovery })
+            }
+        }
+    }
+
+    /// Do the one thing the person says on a card that `says` it is of a drive a host keeps: add it
+    /// from the card that adds one, and eject it from the drive's own.
+    async fn hosted(mut self, host: &dyn AppHost, says: &DriveCard, drive: &str, mut card: Up, changed: mpsc::UnboundedSender<Drives>) {
+        let answer = tokio::select! {
+            biased;
+            () = self.ended() => return host.surface_withdraw_drive_card(card.id).await,
+            answer = card.answers.recv() => answer,
+        };
+        let holds = match (says, answer) {
+            (DriveCard::Add { .. }, Some(DriveCardAnswer::Add(holds))) => Some(holds),
+            (DriveCard::Shared { .. }, Some(DriveCardAnswer::Eject)) => None,
+            // The card is down already.
+            (_, Some(DriveCardAnswer::Closed | DriveCardAnswer::NotShown) | None) => return,
+            _ => {
+                tracing::warn!(app_id = %self.started.app_id(), "a card about a drive was answered with what it does not ask; nothing was done");
+                return host.surface_withdraw_drive_card(card.id).await;
+            }
+        };
+        if !self.is_there(host).await {
+            return;
+        }
+        let before = drives_now(host, &self.person).await;
+        let done = match holds {
+            Some(holds) => host.add_drive(&self.person, drive, holds).await,
+            None => host.eject_drive(&self.person, drive).await,
+        };
+        if done {
+            let _ = changed.send(before);
+        }
     }
 
     /// Wait until what asked has ended.
@@ -196,6 +272,7 @@ pub(super) mod tests {
     use super::*;
     use kotton_schemas::{CapabilityGrant, GrantDrive, NamedDrive, FIRST_DRIVE_ID};
     use kotton_wire::runner::RunnerDriveFacts;
+    use kotton_wire::DriveHolds;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::Duration;
 
@@ -208,6 +285,8 @@ pub(super) mod tests {
         Made(String),
         Renamed(String, String),
         KeptHere(String),
+        Added(String, DriveHolds),
+        Ejected(String),
     }
 
     /// A person's drives, and a compositor whose card is answered by [`Hand::person`].
@@ -218,6 +297,8 @@ pub(super) mod tests {
         /// Who can keep a new drive.
         pub(crate) keepers: std::sync::Mutex<Vec<DriveKeeper>>,
         pub(crate) drives: std::sync::Mutex<Vec<(String, RunnerDriveFacts)>>,
+        /// The drives that wait to be added.
+        pub(crate) waiting: std::sync::Mutex<Vec<WaitingDrive>>,
         did: std::sync::Mutex<Vec<Did>>,
         does: tokio::sync::Notify,
         person: std::sync::Mutex<Option<mpsc::UnboundedSender<DriveCardAnswer>>>,
@@ -268,6 +349,27 @@ pub(super) mod tests {
             self.takes(name)?;
             self.note(Did::Renamed(drive.into(), name.into()));
             Ok(name.into())
+        }
+
+        /// Whether `drive` waited, and now does not.
+        pub(crate) fn add(&self, drive: &str, holds: DriveHolds) -> bool {
+            self.note(Did::Added(drive.into(), holds));
+            let mut waiting = self.waiting.lock().unwrap();
+            let before = waiting.len();
+            waiting.retain(|waits| waits.id != drive);
+            waiting.len() < before
+        }
+
+        pub(crate) fn eject(&self, drive: &str) -> bool {
+            self.note(Did::Ejected(drive.into()));
+            true
+        }
+
+        /// The card of `drive`, as one a host keeps.
+        pub(crate) fn shared(&self, drive: &str) -> Option<DriveCard> {
+            self.facts(drive).map(|facts| DriveCard::Shared {
+                name: SecretText::new(facts.name), kept_by: facts.keeper, on_now: true, holds: DriveHolds::All, copies: facts.copies, can_eject: true, unsent: false,
+            })
         }
 
         pub(crate) async fn space(&self) -> Option<u64> {
@@ -392,19 +494,115 @@ pub(super) mod tests {
         assert!(asks(&desk, &open, &granted(vec![holds(CapabilityKind::Write, own(), "/")]), SETTINGS).is_some());
     }
 
+    /// A drive that is no longer hers has no card.
     #[tokio::test]
-    async fn a_settings_ask_for_a_drive_a_host_keeps_draws_nothing() {
-        for kept_by in [RunnerKeeperKind::Host, RunnerKeeperKind::OwnComputer] {
-            let desk = at_her_desk(Hand::default());
-            desk.hand.drives.lock().unwrap()[0].1.kept_by = kept_by;
-            let open = Open::on(&desk).await;
-            asks(&desk, &open, &every_drive(), RunnerDriveCardAsk::Settings { drive: 0 }).unwrap().run(&desk, &open.live, None).await;
-            // Nor for one that is no longer hers.
-            let gone = asks(&desk, &open, &every_drive(), SETTINGS).unwrap();
-            desk.hand.drives.lock().unwrap().clear();
+    async fn a_settings_ask_for_a_drive_that_went_draws_nothing() {
+        let desk = at_her_desk(Hand::default());
+        let open = Open::on(&desk).await;
+        for ask in [SETTINGS, OF_THE_HOSTS] {
+            let gone = asks(&desk, &open, &every_drive(), ask).unwrap();
+            let drives = std::mem::take(&mut *desk.hand.drives.lock().unwrap());
             gone.run(&desk, &open.live, None).await;
-            assert_eq!(desk.hand.did(), []);
+            *desk.hand.drives.lock().unwrap() = drives;
         }
+        assert_eq!(desk.hand.did(), []);
+    }
+
+    const OF_THE_HOSTS: RunnerDriveCardAsk = RunnerDriveCardAsk::Settings { drive: 0 };
+    const ADD: RunnerDriveCardAsk = RunnerDriveCardAsk::Add { drive: 1 };
+
+    /// Ana's desk where the drive of [`OWN`]'s id is one a host keeps and she has not added.
+    fn one_waits() -> Desk {
+        let desk = at_her_desk(Hand::default());
+        desk.hand.drives.lock().unwrap().remove(1);
+        let waits = WaitingDrive {
+            id: OWN.into(), name: "Letters".into(), kept_by: RunnerKeeperKind::Host, keeper: Some("Study".into()), keeps_unsent: true, after_recovery: true,
+        };
+        desk.hand.waiting.lock().unwrap().push(waits);
+        desk
+    }
+
+    /// Run `ask`, give its card `answer`, and say what was done after the card was raised.
+    async fn answered(desk: &Desk, ask: RunnerDriveCardAsk, answer: DriveCardAnswer) -> Vec<Did> {
+        let open = Open::on(desk).await;
+        let from = desk.hand.did().len();
+        let ask = asks(desk, &open, &every_drive(), ask).unwrap();
+        let running = async { tokio::join!(ask.run(desk, &open.live, None), async {
+            desk.hand.until(from + 1).await;
+            desk.hand.answers(answer);
+        }) };
+        tokio::time::timeout(Duration::from_secs(10), running).await.expect("the card is over once it is answered");
+        desk.hand.did().split_off(from + 1)
+    }
+
+    /// **The card that adds a drive is raised for one that waits and for no other**, by an app that
+    /// writes every drive, and says what this device keeps of it still. What it adds is held as the
+    /// person said.
+    #[tokio::test]
+    async fn an_add_card_is_raised_only_for_a_drive_that_waits() {
+        let desk = one_waits();
+        let open = Open::on(&desk).await;
+        let write = CapabilityKind::Write;
+        for grants in [
+            vec![holds(write.clone(), GrantDrive::One(OWN.into()), "/"), holds(write.clone(), GrantDrive::first(), "/")],
+            vec![holds(CapabilityKind::Read, GrantDrive::All, "/")],
+        ] {
+            assert!(asks(&desk, &open, &granted(grants.clone()), ADD).is_none(), "{grants:?}");
+        }
+        assert!(accept(&desk, &open.started, Some(&every_drive()), open.window, false, ADD).is_none(), "in answer to nothing");
+        // One that is here already, and one never told.
+        asks(&desk, &open, &every_drive(), RunnerDriveCardAsk::Add { drive: 0 }).unwrap().run(&desk, &open.live, None).await;
+        assert!(asks(&desk, &open, &every_drive(), RunnerDriveCardAsk::Add { drive: 9 }).is_none());
+        assert_eq!(desk.hand.did(), []);
+
+        for how in [DriveHolds::All, DriveHolds::WhenNeeded] {
+            let desk = one_waits();
+            assert_eq!(answered(&desk, ADD, DriveCardAnswer::Add(how)).await, [Did::Added(OWN.into(), how)]);
+            let card = DriveCard::Add { name: SecretText::new("Letters"), kept_by: Some("Study".into()), keeps_unsent: true, after_recovery: true };
+            assert!(matches!(&desk.hand.did()[0], Did::Raised(_, raised) if *raised == card), "{:?}", desk.hand.did());
+        }
+    }
+
+    /// **A drive is ejected from its own card and added from the one that adds it**: each answer to
+    /// the other, or a name to either, does nothing and leaves no card up. Closing one does nothing.
+    #[tokio::test]
+    async fn eject_is_taken_only_from_the_shared_card() {
+        let desk = one_waits();
+        assert_eq!(answered(&desk, OF_THE_HOSTS, DriveCardAnswer::Eject).await, [Did::Ejected(FIRST_DRIVE_ID.into())]);
+        for (ask, not_asked) in [(ADD, DriveCardAnswer::Eject), (OF_THE_HOSTS, DriveCardAnswer::Add(DriveHolds::All))] {
+            let named = DriveCardAnswer::Named(SecretText::new("Work"));
+            for answer in [not_asked, named, named_for("Work", DriveKeeper::OnlyThisComputer)] {
+                assert_eq!(answered(&desk, ask, answer.clone()).await, [Did::TookDown], "{answer:?}");
+            }
+            assert_eq!(answered(&desk, ask, DriveCardAnswer::Closed).await, []);
+        }
+    }
+
+    /// **Neither is taken from the card of a drive this device keeps alone**, nor from the one that
+    /// makes a drive.
+    #[tokio::test]
+    async fn add_and_eject_do_nothing_on_the_other_cards() {
+        let desk = at_her_desk(Hand::default());
+        for ask in [NEW, SETTINGS] {
+            for answer in [DriveCardAnswer::Eject, DriveCardAnswer::Add(DriveHolds::All)] {
+                assert_eq!(answered(&desk, ask, answer).await, []);
+            }
+        }
+    }
+
+    /// **After a recovery Kotton raises the card over the desk itself**, and what the person says there
+    /// is what is done.
+    #[tokio::test]
+    async fn after_a_recovery_the_card_is_raised_with_no_ask() {
+        let desk = one_waits();
+        let open = Open::on(&desk).await;
+        let ask = Ask::after_a_recovery(&open.started, "ana", OWN.into()).await.expect("the desk has a window");
+        tokio::join!(ask.run(&desk, &open.live, None), async {
+            let raised = desk.hand.until(1).await;
+            assert!(matches!(&raised[0], Did::Raised(over, DriveCard::Add { after_recovery: true, .. }) if *over == open.window), "{raised:?}");
+            desk.hand.answers(DriveCardAnswer::Add(DriveHolds::All));
+        });
+        assert_eq!(desk.hand.did()[1..], [Did::Added(OWN.into(), DriveHolds::All)]);
     }
 
     /// **The settings card is up before its drive is measured**, and is told the number after. A name

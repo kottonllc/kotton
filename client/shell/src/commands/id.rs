@@ -350,7 +350,7 @@ async fn recover(rest: &[&str], state: &mut ShellState) -> Result<CommandOutput>
     let told = crate::recover::beside(&username, &recovered);
     let first_drive = first_drive_said(&recovered);
     let mut said = vec![
-        Out::Confirm { action: "recovered onto this device".to_string(), subject: username },
+        Out::Confirm { action: "recovered onto this device".to_string(), subject: username.clone() },
         Out::Record(vec![
             ("identity".to_string(), recovered.did),
             ("this device signs for it".to_string(), recovered.new_key_hex),
@@ -370,6 +370,10 @@ async fn recover(rest: &[&str], state: &mut ShellState) -> Result<CommandOutput>
         }),
     }
     said.extend(first_drive);
+    let mut client = state.client.lock().await;
+    if let Err(e) = crate::recover::ask_how_held(&mut client, &username, &mut state.asking, &mut said).await {
+        said.push(crate::recover::not_asked_how_held(&e));
+    }
     Ok(CommandOutput::shapes(said))
 }
 

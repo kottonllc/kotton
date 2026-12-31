@@ -76,6 +76,11 @@ pub async fn install(
             let (user_id, vault) = wiped(fetched);
             // The phrase proved: the vault the person's line names is one of theirs.
             let drive_not_recorded = record_the_drive(db, &user_id, vault.as_ref()).await;
+            if vault.is_some() {
+                if let Err(e) = super::added::mark_recovered(runtime, db, &user_id, kotton_schemas::FIRST_DRIVE_ID).await {
+                    tracing::warn!(user_id = %user_id, "a recovery could not keep that it is to ask how this device holds the drive: {e}");
+                }
+            }
             // The copy the section wrote, read under the lock it was written under, for the
             // admissions to hand to each node that keeps one.
             let copy = read_recovery_bundle_raw(runtime.base_dir(), &user_id).unwrap_or_else(|e| {

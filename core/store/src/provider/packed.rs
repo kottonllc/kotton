@@ -346,6 +346,7 @@ use crate::manifest::{
     PackChunkRef,
 };
 use crate::pack::{open_pack, read_chunk_from_plaintext, scan_chunks, ChunkRef};
+use crate::runtime::user::files::PERSON_TREE_ROOT;
 use crate::superblock::{
     commit_superblock, load_adopted_superblock, load_current_superblock, read_superblock,
     read_superblock_checked, superblock_keys, NotOpened, PassedOver, Superblock, WhyNotOpened,
@@ -358,7 +359,7 @@ use chacha20poly1305::{
     ChaCha20Poly1305, Nonce,
 };
 use kotton_sys::store::{
-    CompactSummary, DeletedFile, FileVersion, ObjectMetadata, ObjectSink, ObjectStorage, ObjectStorageError,
+    Changes, CompactSummary, DeletedFile, FileVersion, ObjectMetadata, ObjectSink, ObjectStorage, ObjectStorageError,
     ObjectStorageResult, PackSummary, ReconcileSummary, RecordSegmentView, ScanRecovery,
     PutBack, SealedObjectAccess, SnapshotSummary, SyncableStore, DELETED_KEPT_SECS,
 };
@@ -1165,6 +1166,8 @@ struct PackState {
     /// ([`land_pack`]): the backing's one, whatever the pack key, which a
     /// fetch on open into the same shelf takes too (`crate::landing`).
     landing: Arc<crate::landing::Landing>,
+    /// The changes made to the person's files, for whoever runs a pass.
+    changes: Changes,
     /// A digest of the pack key the state was made for, so a store over the
     /// same backing under another key is not handed it. A digest, so the map
     /// of every backing's state holds no key.
@@ -1180,6 +1183,14 @@ static STATES: std::sync::LazyLock<Mutex<HashMap<Backing, Vec<std::sync::Weak<Pa
     std::sync::LazyLock::new(Mutex::default);
 
 impl PackState {
+    /// Count a change that was made at `paths`, where one is the person's.
+    fn changed<'p>(&self, mut paths: impl Iterator<Item = &'p str>) {
+        let is_theirs = |path: &str| path.strip_prefix(PERSON_TREE_ROOT).is_some_and(|rest| rest.starts_with('/'));
+        if paths.any(is_theirs) {
+            self.changes.one_more();
+        }
+    }
+
     /// The state of `backing` under `k_pack`: the one a live store over it
     /// keeps, or a new one, which the next store over it is handed.
     fn of(backing: &Backing, k_pack: [u8; 32]) -> Arc<Self> {
@@ -3508,7 +3519,9 @@ impl<S: LooseObjectSource + 'static> Loose<S> {
     /// Write `data` at `key`, at the store's count.
     async fn put(&self, key: &Path, data: &[u8]) -> ObjectStorageResult<()> {
         let count = self.record().await?.count;
-        self.shelf.put_at(key, count, data).await
+        self.shelf.put_at(key, count, data).await?;
+        self.state.changed(key.to_str().into_iter());
+        Ok(())
     }
 
     /// Whether the sealed object `blob`, under the storage key `key`, is one
@@ -3575,7 +3588,9 @@ impl<S: LooseObjectSource + 'static> Loose<S> {
     async fn delete_pending(&self, path: &str, at: u64) -> ObjectStorageResult<()> {
         let mut set = (*self.pending().await?).clone();
         set.deleted.insert(path.to_owned(), PendingDelete { at, count: self.record().await?.count });
-        self.save_set(set).await
+        self.save_set(set).await?;
+        self.state.changed(std::iter::once(path));
+        Ok(())
     }
 
     /// Make `deletes`, each a path and when it was made, the pending deletes,
@@ -5002,6 +5017,7 @@ impl<S: LooseObjectSource + 'static> PackStreamSink<S> {
         };
 
         cache_state(&self.manifest_cache, Some((generation, Arc::new(new_manifest))));
+        self.of.loose.state.changed(std::iter::once(self.path.as_str()));
 
         // Only now is the new content the answer at this path, so only now are
         // the two things that would still shadow it removed. Both run after the
@@ -6049,6 +6065,10 @@ impl<S: LooseObjectSource + 'static> PackedObjectStorage<S> {
         };
         hold_committed(&*self.inner, &self.k_pack, &self.state, base, &deleted).await;
         cache_state(&self.manifest_cache, Some((generation, Arc::new(next))));
+        if logged {
+            let gone = deleted.iter().map(|delete| delete.path.as_str());
+            self.state.changed(written.iter().map(String::as_str).chain(gone).chain(renamed.iter().map(|moved| moved.to.as_str())));
+        }
         if let Err(e) = retire_superseded(&*self.inner, &self.k_pack, &self.known, &key, reading).await {
             tracing::warn!(error = %e, "old superblock retirement failed; harmless, retried next pass");
         }
@@ -7078,6 +7098,10 @@ impl<S: LooseObjectSource + 'static> SealedObjectAccess for PackedObjectStorage<
         Ok(Some(packs_named(left.as_ref().unwrap_or(&manifest)).iter().map(|p| p.as_key().clone()).collect()))
     }
 
+    fn changes(&self) -> Option<&Changes> {
+        Some(&self.state.changes)
+    }
+
     async fn versions_cost(&self, key: &Path) -> ObjectStorageResult<u64> {
         PackedObjectStorage::versions_cost(self, key).await
     }
@@ -7751,6 +7775,9 @@ impl<S: LooseObjectSource + 'static> SealedObjectAccess for StandingStore<S> {
     }
     async fn packs_named(&self) -> ObjectStorageResult<Option<BTreeSet<crate::StorageKey>>> {
         standing_read!(self, packs_named())
+    }
+    fn changes(&self) -> Option<&Changes> {
+        self.store.changes()
     }
     async fn versions_cost(&self, key: &Path) -> ObjectStorageResult<u64> {
         standing_read!(self, versions_cost(key))
@@ -11074,6 +11101,50 @@ mod tests {
     async fn content_packs(s: &TestStore) -> BTreeSet<String> {
         let listed = s.inner.list_sealed(Path::new(PACK_PREFIX)).await.unwrap();
         listed.into_iter().map(|m| m.key).filter(|k| is_content_pack(k)).collect()
+    }
+
+    /// **Each change to a file of the person's is one a pass has yet to send**, whatever made it, until
+    /// one that began after it has sent it; what the daemon keeps beside them, and what a pass itself
+    /// writes, is none.
+    #[tokio::test]
+    async fn a_change_is_unsent_until_a_pass_that_began_after_it() {
+        let s = logging_store();
+        let changes = s.changes().unwrap();
+        s.put(Path::new(TRIP), b"one").await.unwrap();
+        assert_eq!(changes.is_any_unsent(), None, "no pass has sent anything");
+        let sent = || changes.sent(changes.made());
+        sent();
+        assert_eq!(changes.is_any_unsent(), Some(false));
+
+        let made = changes.made();
+        s.put(Path::new(TRIP), b"two").await.unwrap();
+        changes.sent(made);
+        assert_eq!(changes.is_any_unsent(), Some(true), "the pass began before it");
+        s.pack_loose().await.unwrap();
+        assert_eq!(changes.is_any_unsent(), Some(true), "packed is not sent");
+        sent();
+        s.put(Path::new("daemon/marks"), b"none of theirs").await.unwrap();
+        s.pack_loose().await.unwrap();
+        s.append_record_segment(&[b"a row".to_vec()]).await.unwrap();
+        assert_eq!(changes.is_any_unsent(), Some(false));
+
+        s.rename(Path::new(TRIP), Path::new("files/notes/other.md"), 4096).await.unwrap();
+        assert_eq!(changes.is_any_unsent(), Some(true), "renamed");
+        sent();
+        s.delete_kept(&[Path::new("files/notes/other.md")]).await.unwrap();
+        assert_eq!(changes.is_any_unsent(), Some(true), "deleted");
+        sent();
+        s.put(Path::new(TRIP), b"three").await.unwrap();
+        s.pack_loose().await.unwrap();
+        sent();
+        s.delete(Path::new(TRIP)).await.unwrap();
+        assert_eq!(changes.is_any_unsent(), Some(true), "deleted, and not kept to be put back");
+        sent();
+        let mut sink = s.begin_stream(Path::new(TRIP)).await.unwrap().unwrap();
+        sink.push(b"four").await.unwrap();
+        assert_eq!(changes.is_any_unsent(), Some(false), "nothing is there yet");
+        sink.commit().await.unwrap();
+        assert_eq!(changes.is_any_unsent(), Some(true), "streamed");
     }
 
     /// A file deleted a second after it was written, before any pass, is kept

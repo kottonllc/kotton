@@ -295,7 +295,9 @@ impl AgentContext {
             db: &self.db,
             device_db: &self.device_db,
             hand_overs: self.sync_engine.hand_over_signal(),
+            engine: &self.sync_engine,
             home_hosts: &self.home_hosts,
+            holding: &self.holding,
         }
     }
 }

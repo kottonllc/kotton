@@ -165,6 +165,17 @@ interface files {
     copies: u32,
   }
 
+  /// A drive of the person's that is not added on this device. No handle is on it.
+  record available-drive {
+    /// What `ask-add-drive` names it by, for as long as this app runs.
+    drive: u32,
+    /// The person's name for it.
+    name: string,
+    kept-by: keeper-kind,
+    /// As `drive-facts.keeper`.
+    keeper: option<string>,
+  }
+
   /// A rooted subtree of one drive of the person's, which this app may address.
   ///
   /// Every call acts on the drive of the handle it is made on, and on no other.
@@ -193,7 +204,9 @@ interface files {
     drive: func() -> option<drive-facts>;
 
     /// Ask Kotton to show its own card for this handle's drive. Served as `ask-new-drive`
-    /// is, for a handle that writes the whole of a drive this device keeps.
+    /// is, for a handle that writes the whole of a drive this device keeps or a host keeps. On the
+    /// card of one a host keeps the person sees who keeps it, and may eject it from this device:
+    /// the drive is then no longer among `preopens`, and is among `available-drives`.
     ask-drive-settings: func() -> result<_, string>;
 
     /// Read at most `length` bytes of a file, from `offset`.
@@ -352,6 +365,16 @@ interface files {
   /// Enter or Space in this app's window, once in a call, to an app that holds every drive to
   /// write.
   ask-new-drive: func() -> result<_, string>;
+
+  /// The person's drives that are not added on this device, for an app that holds every drive to
+  /// write. Any other app is given none. It needs no press. `kotton:drives-changed` is given when
+  /// this changes.
+  available-drives: func() -> list<available-drive>;
+
+  /// Ask Kotton to show its own card for adding a drive that `available-drives` named. Served as
+  /// `ask-new-drive` is. The person says on the card how much of it this device keeps; a drive that
+  /// is added is among `preopens` from then on, before its files have arrived.
+  ask-add-drive: func(drive: u32) -> result<_, string>;
 
   /// How this app's one transfer stands, or `none` where it has asked for none. `over` is
   /// answered until the next ask.

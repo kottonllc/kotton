@@ -1532,9 +1532,11 @@ pub async fn sync_mount_with_records(
     // they say, and consults them only for content packs.
     let keep = keep_for(runtime, resources, &store, user_rt.as_ref(), user_id, (mount, remote), drive).await;
 
+    // The changes this pass sends: those made before it packs. One made after is the next one's.
+    let pushes = !matches!(direction, Some(kotton_wire::ipc::SyncDirection::Pull));
+    let changed = mount_store.changes().filter(|_| pushes).map(|changes| (changes, changes.made()));
     let outbound = match user_rt.peer_of(remote) {
         Some(peer_did) => {
-            let pushes = !matches!(direction, Some(kotton_wire::ipc::SyncDirection::Pull));
             ensure_packed_for_peer(user_id, &peer_did, mount, mount_store.as_ref(), pushes)
                 .await
                 .map_err(anyhow::Error::msg)?
@@ -1565,6 +1567,9 @@ pub async fn sync_mount_with_records(
     // A remote a caller named is not the drive's host, and says nothing of what that holds. A pass
     // that only sends keeps nothing back, and has no report.
     if let (Some(drive), Some(db)) = (drive, &machine_db) {
+        if let Some((changes, made)) = changed {
+            changes.sent(made);
+        }
         let kept_back = kept.map(|report| report.kept_back).unwrap_or_default();
         if let Err(e) = pins::note_kept_back(db, user_id, drive, kept_back).await {
             tracing::warn!(user_id, error = %e, "sync: what this pass kept back was not noted");

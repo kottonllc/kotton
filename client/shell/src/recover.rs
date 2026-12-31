@@ -19,11 +19,15 @@
 //! itself, and neither says what a drive is: until #80 the one-shot added the vault
 //! and then marked it a drive with a flag any local session could set, and the REPL's
 //! door, which added the vault with `peer add`, never marked it (#76).
+//!
+//! **Last, each asks how this device holds the drive** the person recovered from
+//! ([`ask_how_held`]), where it waits to be added here. The person answers, or it goes on waiting.
 
 use std::fs::File;
 use std::io::{self, Read};
 use std::path::Path;
 
+use kotton_wire::ipc::{PinScope, PinValue, FIRST_DRIVE_NAME};
 use kotton_wire::line::{InstanceLine, LINE_PREFIX};
 
 use crate::out::Out;
@@ -186,6 +190,55 @@ pub fn nothing_came_back(held_here: bool) -> Out {
         }
         .to_string(),
     }
+}
+
+/// What a person is told where [`ask_how_held`] failed: the recovery stands.
+pub fn not_asked_how_held(why: &io::Error) -> Out {
+    Out::Warn {
+        what: format!("⚠ how this device holds '{FIRST_DRIVE_NAME}' was not kept ({why})."),
+        consequence: format!("you are recovered here; `kotton pin {FIRST_DRIVE_NAME} whole` keeps all of it on this device"),
+    }
+}
+
+/// What answers [`how_held`], besides Enter.
+const WHEN_NEEDED: [&str; 3] = ["when needed", "on-demand", "on demand"];
+
+/// Ask how this device holds `drive`, with keeping all of it as what Enter takes, until an answer is
+/// one of the two. `None` where nobody is here to answer, or what is typed has ended.
+fn how_held(drive: &str, asking: &mut Asking, said: &mut Vec<Out>) -> io::Result<Option<PinValue>> {
+    let question = format!("how this device holds '{drive}': Enter keeps all of it here, `when needed` fetches each file as you open it");
+    loop {
+        // Enter is a line with its end; the end of the input is a line with none.
+        let Some(typed) = asking.line_after(said, &question)?.filter(|typed| !typed.is_empty()) else { return Ok(None) };
+        match typed.trim().to_ascii_lowercase().as_str() {
+            "" | "all" | "whole" => return Ok(Some(PinValue::Whole)),
+            other if WHEN_NEEDED.contains(&other) => return Ok(Some(PinValue::OnDemand)),
+            _ => said.push(Out::Note("Press Enter to keep all of it, or type `when needed`.".to_string())),
+        }
+    }
+}
+
+/// The last question of a recovery, by either door: how this device holds the drive `name` recovered
+/// from, where it waits to be added here. The answer is given as `pin <drive>` gives it, which adds
+/// the drive. With nobody to answer it is not asked, the drive waits, and `said` says so.
+pub async fn ask_how_held(client: &mut kotton::KottonClient, name: &str, asking: &mut Asking, said: &mut Vec<Out>) -> io::Result<()> {
+    // The listing first: it is what learns of the drive from a host just recorded.
+    client.drive_list(name).await?;
+    let waits = client.status(name).await?.drives.into_iter().any(|held| held.name == FIRST_DRIVE_NAME && held.keeps.is_none());
+    if !waits {
+        return Ok(());
+    }
+    let drive = FIRST_DRIVE_NAME;
+    let Some(value) = how_held(drive, asking, said)? else {
+        said.push(Out::Note(format!("'{drive}' waits to be added on this device: `kotton pin {drive} whole` adds it and keeps all of it here.")));
+        return Ok(());
+    };
+    client.pin_set(name, PinScope::Drive { drive: drive.to_string() }, Some(value)).await?;
+    said.push(Out::Note(match value {
+        PinValue::Whole => format!("'{drive}' is added on this device, and all of it is kept here as it arrives."),
+        PinValue::OnDemand => format!("'{drive}' is added on this device, and each file is fetched when you open it."),
+    }));
+    Ok(())
 }
 
 #[cfg(test)]
@@ -361,5 +414,26 @@ mod tests {
             let Out::Warn { what, consequence } = nothing_came_back(held) else { panic!("not a warning") };
             assert!(what.contains("nothing came back") && consequence.contains(says), "{what} {consequence}");
         }
+    }
+
+    /// **Enter keeps all of the drive, and no answer is no answer**: with nobody there, or where what
+    /// is typed ends, nothing is chosen. What is neither of the two is asked again.
+    #[test]
+    fn enter_keeps_all_of_it_and_nobody_answers_nothing() {
+        let asked = |answers: &[&str]| {
+            let mut asking = Asking::Given(answers.iter().map(|a| a.to_string()).collect());
+            let mut said = Vec::new();
+            let held = how_held("personal", &mut asking, &mut said).unwrap();
+            let Asking::Given(left) = asking else { unreachable!("the tests answer in advance") };
+            assert!(left.is_empty(), "{answers:?} left {left:?}");
+            (held, said.len())
+        };
+        assert_eq!(asked(&["\n"]), (Some(PinValue::Whole), 0));
+        assert_eq!(asked(&["When Needed\n"]), (Some(PinValue::OnDemand), 0));
+        assert_eq!(asked(&["on-demand\n"]), (Some(PinValue::OnDemand), 0));
+        assert_eq!(asked(&["what?\n", "\n"]), (Some(PinValue::Whole), 1));
+        assert_eq!(asked(&[""]), (None, 0), "the input ended");
+        assert_eq!(asked(&[]), (None, 0));
+        assert_eq!(how_held("personal", &mut Asking::Nobody, &mut Vec::new()).unwrap(), None);
     }
 }

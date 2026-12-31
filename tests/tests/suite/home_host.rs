@@ -659,6 +659,31 @@ async fn once_the_host_keeps_its_drive_this_computer_is_not_listed() {
     answers_the_card(&alice.window, &id, DriveCardAnswer::Closed).await;
 }
 
+/// **The computer whose host keeps a drive holds all of it, and cannot eject it**: its card offers no
+/// Eject, and an Eject answered all the same changes nothing. Neither does closing the card.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn the_computer_whose_host_keeps_a_drive_cannot_eject_it() {
+    let mut alice = AtHerWindow::sits_down().await;
+    alice.presses("Family").await;
+    alice.is_ready().await;
+    let here = kotton_device::config::ops::resolve_device_name(&alice.device_db().await).await;
+    let settings = installed(&mut alice.env, "sh.kotton.test-settings", true).await;
+    let (settings, before) = opened(&mut alice.env, &mut alice.window, &settings, &[("in", "Family"), ("settings", "")]).await;
+    assert!(before["drives"].as_array().unwrap().iter().any(|drive| drive["name"] == "Family"), "{before}");
+    for answer in [DriveCardAnswer::Closed, DriveCardAnswer::Eject, DriveCardAnswer::Closed] {
+        strikes(&alice.window, settings, "Enter").await;
+        let raised = alice.window.next("DriveCardRaise").await;
+        let shared = &raised["card"]["Shared"];
+        let said = [&shared["name"], &shared["kept_by"], &shared["on_now"], &shared["holds"], &shared["copies"], &shared["can_eject"]];
+        assert_eq!(said, [&json!("Family"), &json!(here), &json!(true), &json!("All"), &json!(1), &json!(false)], "{raised}");
+        answers_the_card(&alice.window, &raised["id"], answer).await;
+    }
+    let looker = installed(&mut alice.env, "sh.kotton.test-looker", true).await;
+    let (_, after) = opened(&mut alice.env, &mut alice.window, &looker, &[]).await;
+    assert_eq!(after["drives"], before["drives"]);
+}
+
 /// **A window that knows no keepers makes a drive on this computer as before**: it answers with a
 /// name alone, and no host is set up.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

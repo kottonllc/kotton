@@ -333,6 +333,46 @@ pub enum DriveCard {
         /// Why the name before did not become this drive's.
         refused: Option<DriveNameRefusal>,
     },
+    /// A drive a host keeps, added on this device. A name on it is not taken.
+    Shared {
+        name: SecretText,
+        /// What this device calls the host that keeps it, where it has a name for it.
+        kept_by: Option<String>,
+        /// Whether this device reaches that host now.
+        on_now: bool,
+        holds: DriveHolds,
+        /// How many places hold all of it, this device among them where it does.
+        copies: u32,
+        /// `false` on the computer whose host keeps it, which takes no [`DriveCardAnswer::Eject`].
+        can_eject: bool,
+        /// This device holds something of the drive that its host has not shown it holds: after an
+        /// Eject this device keeps that until the host has shown it.
+        #[serde(default)]
+        unsent: bool,
+    },
+    /// A drive a host keeps, not added on this device. Nothing on it is chosen for the person.
+    Add {
+        name: SecretText,
+        /// As for [`Self::Shared`].
+        kept_by: Option<String>,
+        /// This device still keeps something of the drive its host has not shown it holds.
+        #[serde(default)]
+        keeps_unsent: bool,
+        /// The person recovered their identity here from what this drive holds, and has not said
+        /// since how this device holds it. Kotton raises the card by itself then, with
+        /// [`DriveHolds::All`] as the choice marked.
+        #[serde(default)]
+        after_recovery: bool,
+    },
+}
+
+/// How a device holds a drive a host keeps.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DriveHolds {
+    /// Every file of it, as far as there is room.
+    All,
+    /// A file is fetched when it is opened, and may be let go again.
+    WhenNeeded,
 }
 
 /// Who may keep a new drive ([`DriveCard::New`]).
@@ -365,6 +405,10 @@ pub enum DriveCardAnswer {
     Named(SecretText),
     /// A new drive's name and who keeps it. The card stays up, as for [`Self::Named`].
     NamedFor { name: SecretText, keeper: DriveKeeper },
+    /// To [`DriveCard::Add`]: add the drive on this device, held so. The card is down.
+    Add(DriveHolds),
+    /// To [`DriveCard::Shared`]: the drive is no longer added on this device. The card is down.
+    Eject,
     /// Cancel, Done or Escape. The card is down.
     Closed,
     /// No card was shown, or it went with its window.
@@ -1281,6 +1325,43 @@ mod tests {
                 panic!("the answer did not arrive as itself")
             };
             assert_eq!(back, answer);
+        }
+    }
+
+    /// The cards of a drive a host keeps and their two answers, as they are on the wire. A card with
+    /// none of the later fields is read with each `false`.
+    #[test]
+    fn the_cards_of_a_drive_a_host_keeps_are_these_bytes() {
+        let name = || SecretText::new("Letters");
+        let kept_by = || Some("Study".to_string());
+        let shared = |unsent| DriveCard::Shared {
+            name: name(), kept_by: kept_by(), on_now: true, holds: DriveHolds::WhenNeeded, copies: 2, can_eject: true, unsent,
+        };
+        let add = |keeps_unsent, after_recovery| DriveCard::Add { name: name(), kept_by: kept_by(), keeps_unsent, after_recovery };
+        for (card, wire, earlier) in [
+            (
+                shared(true),
+                r#"{"Shared":{"name":"Letters","kept_by":"Study","on_now":true,"holds":"WhenNeeded","copies":2,"can_eject":true,"unsent":true}}"#,
+                (shared(false), r#"{"Shared":{"name":"Letters","kept_by":"Study","on_now":true,"holds":"WhenNeeded","copies":2,"can_eject":true}}"#),
+            ),
+            (
+                add(true, true),
+                r#"{"Add":{"name":"Letters","kept_by":"Study","keeps_unsent":true,"after_recovery":true}}"#,
+                (add(false, false), r#"{"Add":{"name":"Letters","kept_by":"Study"}}"#),
+            ),
+        ] {
+            assert!(!format!("{card:?}").contains("Letters"), "{card:?}");
+            assert_eq!(serde_json::to_string(&card).unwrap(), wire);
+            assert_eq!(serde_json::from_str::<DriveCard>(wire).unwrap(), card);
+            assert_eq!(serde_json::from_str::<DriveCard>(earlier.1).unwrap(), earlier.0);
+        }
+        for (answer, wire) in [
+            (DriveCardAnswer::Add(DriveHolds::All), r#"{"Add":"All"}"#),
+            (DriveCardAnswer::Add(DriveHolds::WhenNeeded), r#"{"Add":"WhenNeeded"}"#),
+            (DriveCardAnswer::Eject, r#""Eject""#),
+        ] {
+            assert_eq!(serde_json::to_string(&answer).unwrap(), wire);
+            assert_eq!(serde_json::from_str::<DriveCardAnswer>(wire).unwrap(), answer);
         }
     }
 
