@@ -213,10 +213,10 @@ async fn section(
                 // that row clear of both; the machine's database now says the same. Where a
                 // claim's removal took its record and then failed to sweep, this is the sweep
                 // run again: a recovery onto the name always runs it.
+                super::added::forget(runtime, user_id);
                 kotton_peer::daemon::db::remove_every_row_of(db, user_id, line_key.as_ref())
                     .await
                     .map_err(|e| anyhow!("the rows this device keeps under '{user_id}' could not be removed ({e}); {}", unchanged()))?;
-                super::added::forget(runtime, user_id);
             }
             kel_store::write_whole(base, user_id, &fetched_log)?;
             if let Some(bundle) = bundle.as_deref() {

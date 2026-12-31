@@ -210,6 +210,35 @@ async fn a_device_says_it_keeps_a_drive_whole_only_where_it_is_added_and_kept_wh
     }
 }
 
+/// **The device that makes a drive has it added before any pass can run with it.** Its database takes
+/// the host's listing of the drive only where the drive is added, and does not mark the drive made:
+/// the drive is listed there, added and not marked, and a pass with it lets go of nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_pass_with_a_drive_listed_and_not_yet_marked_made_lets_go_of_nothing() {
+    init_crypto();
+    let host = spawn_vault("vault").await;
+    let a = TestEnv::spawn().await;
+    let mut on_a = connect_when_ready(&a.endpoint, "client A").await;
+    on_a.create_user(USER, TEST_PASSPHRASE).await.expect("create_user on A");
+    let db = a.daemon.machine_db();
+    let stops = "CREATE TRIGGER listed_where_added BEFORE INSERT ON drives \
+                 WHEN NEW.drive_id = 'first' AND NOT EXISTS (SELECT 1 FROM added_drives WHERE user_id = NEW.user_id AND drive_id = 'first') \
+                 BEGIN SELECT RAISE(ABORT, 'listed before it was added'); END; \
+                 CREATE TRIGGER not_marked BEFORE UPDATE OF synced ON drives BEGIN SELECT RAISE(ABORT, 'not marked'); END;";
+    sqlx::raw_sql(stops).execute(db.as_ref()).await.expect("the maker stops before its mark");
+    let (mut on_a, _) = enrol_vault_from(on_a, "device-a", &host, USER, "vault").await;
+    let firsts = kotton_peer::daemon::drives::firsts(&db, USER).await.expect("the drives listed");
+    assert_eq!(firsts.len(), 1, "the listing is recorded, with the drive added by then");
+    let marked: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM drives WHERE synced = 1").fetch_one(db.as_ref()).await.unwrap();
+    assert_eq!(marked, 0, "the premise: the drive is not marked made");
+
+    on_a.write_file(USER, PHOTO, &noise(64 * 1024, 1)).await.expect("write on A");
+    for _ in 0..2 {
+        synced(&mut on_a, "A").await;
+        assert!(is_held(&a, PHOTO).await, "the maker let go of a file");
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_device_that_made_the_drive_has_it_added() {
     let mut two = a_drive_b_has_not_added().await;

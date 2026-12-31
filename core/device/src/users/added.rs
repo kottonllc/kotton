@@ -6,7 +6,10 @@
 //! One row per person and drive, by the drive's id (`added_drives`, migration `0039`), and none for
 //! a drive this device has not answered for. The answer is this device's own: it is sent nowhere,
 //! and one drive's says nothing of another's. `pin <drive> whole` and `pin <drive> on-demand` give
-//! it ([`super::pins::set`]), and so does making the drive here (`super::drive_verbs`).
+//! it ([`super::pins::set`]), and so does making the drive here (`super::drive_verbs`): its row is
+//! written before its host is asked to make it, so that it is added before any pass can run with it.
+//! A make the host refuses leaves the row. The row is this device's alone, and a drive no host keeps
+//! gives nothing by being added.
 //!
 //! **A drive not added** is listed for its person and given to no app. A pass keeps its index,
 //! passes changes both ways, and holds none of the person's files that its host holds
@@ -56,7 +59,7 @@ pub async fn add(runtime: &DeviceRuntime, db: &SqlitePool, user_id: &str, drive:
     Ok(())
 }
 
-/// Let go of what is held of `user_id`, whose rows on this device were removed with them.
+/// Let go of what is held of `user_id`, before their rows on this device are removed.
 pub fn forget(runtime: &DeviceRuntime, user_id: &str) {
     runtime.drives_added.write().unwrap().remove(user_id);
 }

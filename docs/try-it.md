@@ -40,7 +40,7 @@ kotton device add
 kotton id add-recovery alice
 
 # On a new machine: asks for the words, the line and a passphrase for this
-# machine, fetches your identity and the names of your things from the vault, and
+# machine, fetches your identity and the names of your things from the host, and
 # this machine is yours again. kotton pin personal whole there keeps them all.
 kotton id recover
 ```

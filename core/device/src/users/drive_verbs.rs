@@ -1219,6 +1219,10 @@ async fn create_holding(
     // its id.
     let id = if name == FIRST_DRIVE_NAME { FIRST_DRIVE_ID.to_string() } else { mint_id() };
     let sealed_name = SealedName { name: name.clone(), id, called: None }.seal(store, &tree, true)?;
+    if name == FIRST_DRIVE_NAME {
+        // Before the host is asked, as in [`make_first_holding`].
+        super::added::add(runtime, db, user_id, FIRST_DRIVE_ID).await?;
+    }
     match ask(&client, VaultPeerRequest::TenantDriveMake { user_id: user_id.to_string(), drive, sealed_name }).await? {
         // The new tree's lease, which nothing here holds it under: let go.
         UserResponse::DriveHold { lease, .. } => holds.keep(&Leased::holding(client.clone(), &device_names(runtime, store, user_id).await, user_id, Holding::Drive(drive), lease)),
@@ -1324,6 +1328,9 @@ async fn make_first_holding(
     let tree = drive.tree();
     let name = SealedName { name: FIRST_DRIVE_NAME.to_string(), id: FIRST_DRIVE_ID.to_string(), called: called.map(str::to_owned) };
     let sealed_name = name.seal(store, &tree, true)?;
+    // The device that makes a drive has it added before any pass can run with it: a pass finds the
+    // drive by the host's listing, and holds another lock than this does.
+    super::added::add(runtime, db, user_id, FIRST_DRIVE_ID).await?;
     match ask(&client, VaultPeerRequest::TenantDriveMake { user_id: user_id.to_string(), drive, sealed_name }).await? {
         UserResponse::DriveHold { lease, .. } => holds.keep(&Leased::holding(client.clone(), &device_names(runtime, store, user_id).await, user_id, Holding::Drive(drive), lease)),
         UserResponse::Error { message } | UserResponse::NotPairedAs { message, .. } => return Err(io::Error::other(format!("the storage '{}' refused it: {}", vault.node.id, quoted_cut(&message)))),
@@ -1349,16 +1356,16 @@ pub async fn finish_first(runtime: &DeviceRuntime, db: &Arc<SqlitePool>, user_id
     }
 }
 
-/// `personal`, made by this device at `made`: the copy its tree syncs with
-/// ([`record::mark_synced`]), added here (`crate::users::added`), and kept
+/// `personal`, made by this device at `made`: added here (`crate::users::added`),
+/// the copy its tree syncs with ([`record::mark_synced`]), and kept
 /// whole until told otherwise — a drive
 /// setting written only when this device's settings would not keep it whole
 /// already, as a device that joined defaults to on demand. The claim that says
 /// so is written by the pass that carries this device's tree to it, which is
 /// the first time the drive can hold it (`crate::users::pins::claim`).
 async fn made_here(runtime: &DeviceRuntime, db: &Arc<SqlitePool>, user_id: &str, made: &Drive) -> io::Result<()> {
-    record::mark_synced(db, user_id, &made.vault_key, &made.tree).await?;
     super::added::add(runtime, db, user_id, FIRST_DRIVE_ID).await?;
+    record::mark_synced(db, user_id, &made.vault_key, &made.tree).await?;
     if !pins::keeps_whole(&pins::settings(db, user_id).await?, FIRST_DRIVE_NAME) {
         pins::write(db, user_id, &kotton_wire::ipc::PinScope::Drive { drive: FIRST_DRIVE_NAME.into() }, Some(kotton_wire::ipc::PinValue::Whole)).await?;
     }
