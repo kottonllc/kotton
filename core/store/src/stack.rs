@@ -266,6 +266,9 @@ impl SealedObjectAccess for ArcStore {
     async fn get_sealed(&self, key: &std::path::Path) -> ObjectStorageResult<bytes::Bytes> {
         self.0.get_sealed(key).await
     }
+    async fn get_sealed_range(&self, key: &std::path::Path, offset: u64, length: u64) -> ObjectStorageResult<(bytes::Bytes, u64)> {
+        self.0.get_sealed_range(key, offset, length).await
+    }
     async fn put_sealed(&self, key: &std::path::Path, blob: &[u8]) -> ObjectStorageResult<()> {
         self.0.put_sealed(key, blob).await
     }

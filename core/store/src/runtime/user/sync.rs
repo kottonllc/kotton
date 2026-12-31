@@ -42,7 +42,7 @@
 use super::UserStore;
 use crate::StorageKey;
 use anyhow::{anyhow, Result};
-use kotton_sys::store::{ObjectStorageError, SyncableStore};
+use kotton_sys::store::{ObjectMetadata, ObjectStorageError, SyncableStore};
 use kotton_wire::ipc::SyncDirection;
 pub use kotton_wire::remote::SyncResult;
 use std::collections::{BTreeMap, BTreeSet};
@@ -115,7 +115,7 @@ pub struct Keep {
     /// bound but the disk's.
     pub budget: Option<u64>,
     /// Whether this device lets go of every content pack that nothing here keeps and the drive
-    /// holds, and not only of what is over its room.
+    /// shows it holds, and not only of what is over its room.
     pub lets_go: bool,
 }
 
@@ -137,8 +137,11 @@ pub struct KeepReport {
     /// Content packs fetched for a whole pin in this pass.
     pub fetched: u32,
     /// Content packs no whole pin keeps, let go to make room, or as [`Keep::lets_go`] says: the
-    /// drive holds each, and a read fetches it again (`crate::fetch`).
+    /// drive showed it holds each just before, and a read fetches it again (`crate::fetch`).
     pub evicted: u32,
+    /// Content packs this pass would have let go of and kept, because the drive has not shown it
+    /// holds them. The room they take is no setting's, and puts none in [`Self::short`].
+    pub kept_back: u32,
 }
 
 impl UserStore {
@@ -175,8 +178,9 @@ impl UserStore {
     /// else that pass wrote: such a neighbour is held as long as the pin is,
     /// counts against the room as the pin's, and is named under the pin's
     /// setting when short (kotton #168 cuts packs by folder).
-    /// Then, over the room, content packs no whole pin keeps and the drive
-    /// holds are let go, since a read fetches them again. A content pack is
+    /// Then, over the room, content packs no whole pin keeps are let go, each
+    /// once the drive has shown it holds it, since a read fetches them again.
+    /// One it has not shown is kept and counted. A content pack is
     /// the unit: a file kept whole brings whatever else its pack holds — what
     /// one packing pass on one device wrote beside it.
     ///
@@ -213,7 +217,7 @@ impl UserStore {
         let mut skipped: u32 = local_refused + remote_refused;
         let mut withheld: u32 = 0;
         let mut transfers: Vec<(SyncDirection, String, u64)> = Vec::new();
-        let mut on_remote: BTreeSet<StorageKey> = remote_map.keys().cloned().collect();
+        let mut on_remote: BTreeMap<StorageKey, u64> = remote_map.iter().map(|(key, m)| (key.clone(), m.size)).collect();
         // The content packs to pull once the reconciled index says which of
         // them it names. A store that cannot say takes each as it is listed.
         let mut after_reconcile: Vec<&StorageKey> = Vec::new();
@@ -227,8 +231,8 @@ impl UserStore {
                 skipped += 1;
                 continue;
             }
-            let local_ts = local_map.get(key).copied();
-            let remote_ts = remote_map.get(key).copied();
+            let local_ts = local_map.get(key).map(|m| m.modified);
+            let remote_ts = remote_map.get(key).map(|m| m.modified);
 
             // Which way this key moves, if at all.
             let wants_push = match &direction {
@@ -274,7 +278,7 @@ impl UserStore {
                 };
                 pushed += 1;
                 transfers.push((SyncDirection::Push, key.to_string(), bytes));
-                on_remote.insert(key.clone());
+                on_remote.insert(key.clone(), bytes);
             } else if pull && names_its_packs && crate::packed::is_content_pack(key.as_str()) {
                 after_reconcile.push(key);
             } else if pull {
@@ -386,7 +390,7 @@ impl UserStore {
                 transfers,
                 brought_new,
                 read: listing(remote_map.keys()),
-                left: listing(on_remote.iter()),
+                left: listing(on_remote.keys()),
             },
             report,
         ))
@@ -429,6 +433,11 @@ impl UserStore {
 /// that this device lacks, within the room, and let go of content packs no
 /// whole pin keeps when it is over the room, or wherever [`Keep::lets_go`] says so.
 ///
+/// A pack goes only once the remote has [`shown`] it holds it, one pushed in this pass included,
+/// and at the size it was listed or pushed at (`on_remote`). One not shown stays, and the pass
+/// goes on. A remote that gave no answer in time is asked no more in this pass, which holds the
+/// mount.
+///
 /// The packs it fetches are named by the reconciled index, which other
 /// devices wrote. Each id was admitted where the manifest naming it was
 /// decoded ([`crate::packed::PackId`], kotton #273), so a manifest naming
@@ -441,7 +450,7 @@ async fn keep_whole(
     remote: &dyn SyncableStore,
     keep: &Keep,
     holding: Option<BTreeMap<StorageKey, Vec<String>>>,
-    on_remote: &BTreeSet<StorageKey>,
+    on_remote: &BTreeMap<StorageKey, u64>,
     transfers: &mut Vec<(SyncDirection, String, u64)>,
 ) -> Result<KeepReport> {
     let pack = crate::pack::PACK_SIZE as u64;
@@ -464,17 +473,19 @@ async fn keep_whole(
     let mut report = KeepReport { budget: keep.budget, wanted: wanted.len() as u64 * pack, ..Default::default() };
     let fits = |held: &BTreeMap<StorageKey, u64>| keep.budget.is_none_or(|b| bytes(held) + pack <= b);
     let mut short: BTreeSet<String> = BTreeSet::new();
+    let mut unfetched: u64 = 0;
     for (id, paths) in &wanted {
         if held.contains_key(id) {
             continue;
         }
-        if !on_remote.contains(id) {
+        if !on_remote.contains_key(id) {
             // Named by the index and held by neither side: the pass that wrote
             // it has not reached this drive yet, and a later one brings it.
             continue;
         }
         if !fits(&held) {
             short.extend(paths.iter().filter_map(|p| (keep.whole)(p)));
+            unfetched += pack;
             continue;
         }
         let got = transfer_sealed(remote, local, id).await?;
@@ -482,15 +493,25 @@ async fn keep_whole(
         held.insert(id.clone(), got);
         report.fetched += 1;
     }
+    let mut kept_back: u64 = 0;
     if let Some(room) = if keep.lets_go { Some(0) } else { keep.budget } {
         let spare: Vec<StorageKey> = held
             .keys()
-            .filter(|k| crate::packed::is_content_pack(k.as_str()) && !wanted.contains_key(*k) && on_remote.contains(*k))
+            .filter(|k| crate::packed::is_content_pack(k.as_str()) && !wanted.contains_key(*k))
             .cloned()
             .collect();
+        let mut answers = true;
         for key in spare {
             if bytes(&held) <= room {
                 break;
+            }
+            let listed = on_remote.get(&key).is_some_and(|size| crate::packed::has_its_fixed_size(key.as_str(), *size));
+            let shown = if listed && answers { shown(local, remote, &key).await } else { Some(false) };
+            answers &= shown.is_some();
+            if shown != Some(true) {
+                kept_back += held[&key];
+                report.kept_back += 1;
+                continue;
             }
             local.delete_sealed(key.as_path()).await?;
             held.remove(&key);
@@ -498,10 +519,17 @@ async fn keep_whole(
         }
     }
     report.held = bytes(&held);
-    // Over the room with nothing left to let go: what it holds is the index
-    // and what its whole pins keep, so each of those settings keeps more than
-    // fits.
-    if keep.budget.is_some_and(|b| report.held > b) {
+    if report.kept_back > 0 {
+        tracing::warn!(from = local_mount, packs = report.kept_back, "sync: kept what the drive has not shown it holds");
+        // Without what was kept back everything the pins keep would fit.
+        if keep.budget.is_some_and(|b| report.held - kept_back + unfetched <= b) {
+            short.clear();
+        }
+    }
+    // Over the room with nothing left to let go: but for what was kept back,
+    // what it holds is the index and what its whole pins keep, so each of
+    // those settings keeps more than fits.
+    if keep.budget.is_some_and(|b| report.held - kept_back > b) {
         for (id, paths) in &wanted {
             if held.contains_key(id) {
                 short.extend(paths.iter().filter_map(|p| (keep.whole)(p)));
@@ -516,7 +544,30 @@ async fn keep_whole(
     Ok(report)
 }
 
-/// Every leaf `(key, modified)` on a store, recursing into the directory entries
+/// How much of a pack is read back before this device lets go of its copy.
+const SHOWN_LEN: u64 = 64 * 1024;
+
+/// How long a remote has to answer that read.
+const SHOWN_WITHIN: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Whether `remote` shows, now, that it holds the pack `key` as `local` does: in one request, the
+/// pack is its fixed size there, and a range of it at an offset drawn fresh is this device's bytes.
+/// Any other answer is `Some(false)`, and none in time is `None`.
+async fn shown(local: &dyn SyncableStore, remote: &dyn SyncableStore, key: &StorageKey) -> Option<bool> {
+    let offset = rand::random::<u64>() % (crate::pack::PACK_SIZE as u64 - SHOWN_LEN + 1);
+    let asked = remote.get_sealed_range(key.as_path(), offset, SHOWN_LEN);
+    let there = match tokio::time::timeout(SHOWN_WITHIN, asked).await.ok()? {
+        Ok(there) => there,
+        Err(e) => {
+            tracing::debug!(pack = %key, error = %e, "sync: the drive did not show a pack");
+            return Some(false);
+        }
+    };
+    let here = local.get_sealed_range(key.as_path(), offset, SHOWN_LEN).await;
+    Some(crate::packed::has_its_fixed_size(key.as_str(), there.1) && here.is_ok_and(|here| here == there))
+}
+
+/// Every leaf key on a store with what it was listed with, recursing into the directory entries
 /// its `list_sealed` reports, and how many keys it listed were refused.
 ///
 /// A filesystem backend lists one level and returns `is_dir` entries, so a flat
@@ -537,7 +588,7 @@ async fn keep_whole(
 async fn list_sealed_recursive(
     store: &dyn SyncableStore,
     side: &str,
-) -> Result<(BTreeMap<StorageKey, Option<u64>>, u32)> {
+) -> Result<(BTreeMap<StorageKey, ObjectMetadata>, u32)> {
     let mut out = BTreeMap::new();
     let mut refused: u32 = 0;
     let mut queue: Vec<String> = vec![String::new()];
@@ -550,7 +601,7 @@ async fn list_sealed_recursive(
             if entry.is_dir {
                 queue.push(key.to_string());
             } else {
-                out.insert(key, entry.modified);
+                out.insert(key, entry);
             }
         }
     }
@@ -613,7 +664,7 @@ mod keep_tests {
     use super::*;
     use crate::runtime::{pack_mount, UserKeys};
     use kotton_crypto::derive_cek;
-    use kotton_sys::store::{ObjectMetadata, ObjectStorageResult};
+    use kotton_sys::store::ObjectStorageResult;
     use kotton_wire::remote::{KeyFormat, RemoteBackend, RemoteConfig};
     use std::sync::Arc;
 
@@ -730,10 +781,25 @@ mod keep_tests {
         assert!(!home.join("x").exists(), "write_sealed wrote `../x` beside the mount");
     }
 
-    /// A drive that keeps what each pass asked it for.
+    /// A drive that keeps what each pass asked it for, and answers the first range it is asked
+    /// for as `first` says.
     struct Asked {
         drive: Arc<dyn SyncableStore>,
         keys: std::sync::Mutex<BTreeSet<String>>,
+        ranges: std::sync::Mutex<Vec<(String, u64, u64)>>,
+        first: std::sync::Mutex<Option<Answer>>,
+    }
+
+    /// What a drive answers to a range of a pack it was sent whole.
+    #[derive(Debug, Clone, Copy)]
+    enum Answer {
+        NotFound,
+        /// The bytes asked for, of a pack one byte short of its size.
+        Short,
+        /// The size it should be, and every byte another.
+        OtherBytes,
+        Error,
+        Nothing,
     }
 
     #[async_trait::async_trait]
@@ -765,6 +831,24 @@ mod keep_tests {
             self.keys.lock().unwrap().insert(key.to_string_lossy().into_owned());
             self.drive.get_sealed(key).await
         }
+        async fn get_sealed_range(&self, key: &Path, offset: u64, length: u64) -> ObjectStorageResult<(bytes::Bytes, u64)> {
+            let name = key.to_string_lossy().into_owned();
+            self.ranges.lock().unwrap().push((name.clone(), offset, length));
+            let first = self.first.lock().unwrap().take();
+            let (blob, total) = self.drive.get_sealed_range(key, offset, length).await?;
+            match first {
+                None => Ok((blob, total)),
+                Some(Answer::NotFound) => Err(ObjectStorageError::NotFound(name)),
+                Some(Answer::Short) => Ok((blob, total - 1)),
+                Some(Answer::OtherBytes) => Ok((blob.iter().map(|b| !b).collect(), total)),
+                Some(Answer::Error) => Err(ObjectStorageError::BackendError("the drive failed".into())),
+                Some(Answer::Nothing) => {
+                    // The clock goes to the next timer once nothing else is running.
+                    tokio::time::pause();
+                    std::future::pending().await
+                }
+            }
+        }
         async fn put_sealed(&self, key: &Path, blob: &[u8]) -> ObjectStorageResult<()> {
             self.drive.put_sealed(key, blob).await
         }
@@ -786,7 +870,7 @@ mod keep_tests {
         async fn new() -> Self {
             let dirs = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
             let (a, b) = (device(&dirs[0], "did:key:zA"), device(&dirs[1], "did:key:zB"));
-            let drive = Arc::new(Asked { drive: drive(&dirs[2]), keys: Default::default() });
+            let drive = Arc::new(Asked { drive: drive(&dirs[2]), keys: Default::default(), ranges: Default::default(), first: Default::default() });
             let shared: Arc<dyn SyncableStore> = drive.clone();
             reach(&a, &shared, &dirs[2]);
             reach(&b, &shared, &dirs[2]);
@@ -859,7 +943,7 @@ mod keep_tests {
         for key in ["files/old.md", "files/gone.md"] {
             on_a.put(Path::new(key), b"first").await.unwrap();
         }
-        let loose = |listed: BTreeMap<StorageKey, Option<u64>>| -> Vec<StorageKey> {
+        let loose = |listed: BTreeMap<StorageKey, ObjectMetadata>| -> Vec<StorageKey> {
             listed.into_keys().filter(|key| crate::packed::kind(key.as_ref()) == crate::packed::ObjectKind::File).collect()
         };
         let old = loose(list_sealed_recursive(on_a.as_ref(), "A").await.unwrap().0);
@@ -1817,5 +1901,152 @@ mod keep_tests {
         assert_eq!(sent.evicted, 1, "{sent:?}");
         assert!(!here("/notes/c.md").await.unwrap() && here("/photos/a.jpg").await.unwrap());
         assert_eq!(b.read_file("/notes/c.md").await.unwrap(), b"written here", "the host holds what was let go");
+    }
+
+    impl Listing {
+        /// A writes each of `paths` in a content pack of its own.
+        async fn a_packs(&self, paths: &[&str]) {
+            for path in paths {
+                self.a.write_file(path, path.as_bytes()).await.unwrap();
+                pack_mount(&*self.a.get_remote("local").unwrap(), "local").await.unwrap().unwrap();
+            }
+        }
+
+        /// The drive answers the first range of the next pass as `first` says.
+        async fn pass(&self, rt: &UserStore, keep: &Keep, first: Option<Answer>) -> KeepReport {
+            *self.drive.first.lock().unwrap() = first;
+            self.drive.ranges.lock().unwrap().clear();
+            rt.sync_mount_keeping("local", "drive", None, Outbound::PacksOnly, Some(keep)).await.unwrap().1.unwrap()
+        }
+
+        fn asked(&self) -> usize {
+            self.drive.ranges.lock().unwrap().len()
+        }
+    }
+
+    const NOTES: [&str; 2] = ["/notes/a.md", "/notes/b.md"];
+
+    fn lets_go() -> Keep {
+        Keep { lets_go: true, ..photos_whole(None) }
+    }
+
+    /// Which of [`NOTES`] A holds here.
+    async fn a_holds(there: &Listing) -> usize {
+        let mut held = 0;
+        for path in NOTES {
+            held += there.a.kept_here("local", path).await.unwrap() as usize;
+        }
+        held
+    }
+
+    /// A packs two notes and sends both in one pass that lets go, in which the drive answers for
+    /// the first of them as `first` says and for the other as it is. A holds the first still and
+    /// not the other, and lets the first go in the next pass, which the drive answers as it is.
+    async fn keeps_the_one_not_shown(first: Answer) {
+        let there = Listing::new().await;
+        there.a_packs(&NOTES).await;
+        let kept = there.pass(&there.a, &lets_go(), Some(first)).await;
+        assert_eq!((kept.kept_back, kept.evicted, there.asked()), (1, 1, 2), "{first:?}: {kept:?}");
+        assert_eq!(a_holds(&there).await, 1, "{first:?}");
+        let next = there.pass(&there.a, &lets_go(), None).await;
+        assert_eq!((next.kept_back, next.evicted, there.asked()), (0, 1, 1), "{first:?}: {next:?}");
+        assert_eq!(a_holds(&there).await, 0, "{first:?}");
+    }
+
+    /// **A pack its host lists and does not hold stays**, and the pass goes on to the next.
+    #[tokio::test]
+    async fn a_pack_the_host_lists_and_does_not_hold_stays() {
+        keeps_the_one_not_shown(Answer::NotFound).await;
+    }
+
+    /// **A pack its host holds short stays**, though the bytes asked for are the right ones.
+    #[tokio::test]
+    async fn a_pack_the_host_holds_short_stays() {
+        keeps_the_one_not_shown(Answer::Short).await;
+    }
+
+    /// **A pack whose bytes at the host are others stays**, though its size is right.
+    #[tokio::test]
+    async fn a_pack_the_host_holds_with_other_bytes_stays() {
+        keeps_the_one_not_shown(Answer::OtherBytes).await;
+    }
+
+    /// **A pack its host answers an error for stays.**
+    #[tokio::test]
+    async fn a_pack_the_host_answers_an_error_for_stays() {
+        keeps_the_one_not_shown(Answer::Error).await;
+    }
+
+    /// **A host that gives no answer in time keeps no pass waiting**: it is asked once, every pack
+    /// stays, and the pass ends well.
+    #[tokio::test]
+    async fn a_host_that_answers_nothing_is_asked_once_and_every_pack_stays() {
+        let there = Listing::new().await;
+        there.a_packs(&NOTES).await;
+        let kept = there.pass(&there.a, &lets_go(), Some(Answer::Nothing)).await;
+        assert_eq!((kept.kept_back, kept.evicted, there.asked()), (2, 0, 1), "{kept:?}");
+        assert_eq!(a_holds(&there).await, 2);
+    }
+
+    /// **Every pack goes after one request each**, those sent in the same pass included: 64 KiB,
+    /// inside the pack, and the pass asks for no pack whole.
+    #[tokio::test]
+    async fn every_pack_goes_after_one_request_each() {
+        let there = Listing::new().await;
+        there.a_packs(&NOTES).await;
+        let kept = there.pass(&there.a, &lets_go(), None).await;
+        assert_eq!((kept.kept_back, kept.evicted), (0, 2), "{kept:?}");
+        assert_eq!(a_holds(&there).await, 0);
+        let ranges = there.drive.ranges.lock().unwrap().clone();
+        let packs: BTreeSet<&String> = ranges.iter().map(|(key, ..)| key).collect();
+        assert_eq!((ranges.len(), packs.len()), (2, 2), "{ranges:?}");
+        for (key, offset, length) in &ranges {
+            assert!(*length == 64 * 1024 && offset + length <= crate::pack::PACK_SIZE as u64, "{ranges:?}");
+            assert!(!there.drive.keys.lock().unwrap().contains(key), "{key} was read whole");
+        }
+    }
+
+    /// **A pack listed at another size is not held for letting go**: it stays, and the host is not
+    /// asked for it.
+    #[tokio::test]
+    async fn a_pack_listed_at_another_size_stays_and_is_not_asked_for() {
+        let there = Listing::new().await;
+        there.a_packs(&NOTES[..1]).await;
+        assert_eq!(there.pass(&there.a, &photos_whole(None), None).await.evicted, 0);
+        let packs = std::fs::read_dir(there._dirs[2].path().join(crate::packed::PACK_PREFIX)).unwrap();
+        let content = packs.map(|e| e.unwrap().path()).find(|p| p.file_name().unwrap().to_string_lossy().starts_with("c-"));
+        let file = std::fs::File::options().write(true).open(content.expect("the premise: the host holds it")).unwrap();
+        file.set_len(crate::pack::PACK_SIZE as u64 - 1).unwrap();
+        let kept = there.pass(&there.a, &lets_go(), None).await;
+        assert_eq!((kept.kept_back, kept.evicted, there.asked()), (1, 0, 0), "{kept:?}");
+        assert!(there.a.kept_here("local", NOTES[0]).await.unwrap());
+    }
+
+    /// **Room taken by a pack kept back is not a pin's**: with room for the index and one pack, a
+    /// pinned photo beside a note kept back names no setting, whether the photo is here or found
+    /// no room. With no room for the photo itself its setting is named.
+    #[tokio::test]
+    async fn the_room_a_pack_kept_back_takes_is_no_pins() {
+        let there = Listing::new().await;
+        there.a_packs(&["/photos/a.jpg", NOTES[0], NOTES[1]]).await;
+        let pack = crate::pack::PACK_SIZE as u64;
+        let index = there.pass(&there.a, &photos_whole(None), None).await.held - 3 * pack;
+        let room = photos_whole(Some(index + pack));
+
+        let here = there.pass(&there.a, &room, Some(Answer::NotFound)).await;
+        assert_eq!((here.kept_back, here.evicted, here.held), (1, 1, index + 2 * pack), "{here:?}");
+        assert!(here.short.is_empty(), "{here:?}");
+        let none = there.pass(&there.a, &photos_whole(Some(index)), Some(Answer::NotFound)).await;
+        assert_eq!((none.kept_back, &none.short[..]), (1, &["personal:/photos".to_string()][..]), "{none:?}");
+
+        // B holds both notes, by a read of each, and not the photo.
+        there.pass(&there.b, &Keep { whole: Box::new(|_: &str| None), budget: None, lets_go: false }, None).await;
+        there.b.lend_pack_source(Arc::new(FromDrive(Arc::clone(&there.drive.drive))));
+        for path in NOTES {
+            there.b.read_file(path).await.unwrap();
+        }
+        let away = there.pass(&there.b, &room, Some(Answer::NotFound)).await;
+        assert_eq!((away.kept_back, away.evicted, away.fetched), (1, 1, 0), "{away:?}");
+        assert!(away.short.is_empty(), "{away:?}");
     }
 }
