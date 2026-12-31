@@ -11,8 +11,9 @@
 //! changed**, it is made again. A channel that will not open, closes, is refused, or is not
 //! answered in [`NO_ANSWER`] is tried again after [`FIRST`], doubling to [`LAST`]. The same wait
 //! stands before the next request where the pass found nothing changed, and where a request was
-//! answered not changed sooner than [`WAITED`], so no storage can have a device ask or pass without
-//! pause. A storage that does not know the request is asked no more until the person next unlocks.
+//! answered not changed sooner than [`WAITED`]; and passes begin [`FIRST`] apart or more, whatever
+//! they find, so no storage can have a device ask or pass without pause. A storage that does not
+//! know the request is asked no more until the person next unlocks.
 //!
 //! What is missed here is a delay and never a lost change: the pass every 300 seconds, the pickup
 //! every 60 and the readings at an unlock are as they are without it.
@@ -169,23 +170,17 @@ async fn dial(runtime: &DeviceRuntime, db: &Arc<SqlitePool>, person: &str, stora
     runtime.dialer().connect_itself(&at.node, person).await
 }
 
-/// One ordinary pass, as the one every 300 seconds: whether it found anything changed, in what it
-/// brought or in the drives there are.
+/// One ordinary pass, as the one every 300 seconds: whether anything was found changed, by it or by
+/// another that ran beside it ([`SyncEngine::finds`]), or in the drives there are.
 async fn pass(engine: &Arc<SyncEngine>, db: &Arc<SqlitePool>, person: &str) -> bool {
     let there_are = || async {
         let all = drives::all(db, person).await.unwrap_or_default();
         all.into_iter().map(|d| (d.vault_key, d.tree, d.name)).collect::<Vec<_>>()
     };
-    let before = there_are().await;
+    let before = (engine.finds(person), there_are().await);
     let (job, _) = engine.enqueue(person).await;
-    let brought = loop {
-        match engine.await_job(&job, LOOK).await {
-            AwaitResult::Timeout => {}
-            AwaitResult::Complete(done) => break done.pulled > 0,
-            AwaitResult::Failed(_) | AwaitResult::NotFound => break false,
-        }
-    };
-    brought || before != there_are().await
+    while matches!(engine.await_job(&job, LOOK).await, AwaitResult::Timeout) {}
+    before != (engine.finds(person), there_are().await)
 }
 
 /// How a request to be told ended.
@@ -208,6 +203,7 @@ where
     P: Future<Output = bool>,
 {
     let mut wait = FIRST;
+    let mut next_pass = Instant::now();
     loop {
         if let Ok(link) = dial().await {
             // Whether a pass is owed for the last answer, and what the last pass found.
@@ -221,10 +217,12 @@ where
                 };
                 // The request first, and then the pass, so that nothing falls between.
                 let ((told, waited), passed) = tokio::join!(biased; ask, async {
-                    match owed {
-                        true => Some(pass().await),
-                        false => None,
+                    if !owed {
+                        return None;
                     }
+                    tokio::time::sleep_until(next_pass).await;
+                    next_pass = Instant::now() + FIRST;
+                    Some(pass().await)
                 });
                 found = passed.unwrap_or(found);
                 if waited || passed == Some(true) {
@@ -393,14 +391,15 @@ mod tests {
     }
 
     /// **Answered changed, the request is made again and then one pass runs, in that order**, on
-    /// the one channel. A pass that found something is followed by no wait.
+    /// the one channel. After a pass that found something the request is made again at once, and the
+    /// next pass begins a second after that one began.
     #[tokio::test(start_paused = true)]
     async fn told_of_a_change_it_asks_again_and_then_passes() {
         let late = Does::SaysAfter(Duration::from_secs(100), CHANGED);
         let (_storage, _task, mut sees) = held(vec![late, Does::Says(CHANGED), Does::Nothing], true, true);
         assert_eq!(
             next(&mut sees, 6).await,
-            [(0, "dialled"), (0, "asked"), (100, "asked"), (100, "passed"), (100, "asked"), (100, "passed")]
+            [(0, "dialled"), (0, "asked"), (100, "asked"), (100, "passed"), (100, "asked"), (101, "passed")]
         );
     }
 
@@ -427,7 +426,7 @@ mod tests {
             assert_eq!(next(&mut sees, 2).await, [(at, "asked"), (at, "passed")]);
         }
         storage.finds.store(true, Ordering::SeqCst);
-        assert_eq!(next(&mut sees, 4).await, [(31, "asked"), (31, "passed"), (31, "asked"), (31, "passed")]);
+        assert_eq!(next(&mut sees, 4).await, [(31, "asked"), (31, "passed"), (31, "asked"), (32, "passed")]);
 
         let (_storage, _task, mut sees) = held(vec![Does::Says(NOT_CHANGED)], true, true);
         assert_eq!(next(&mut sees, 5).await, [(0, "dialled"), (0, "asked"), (1, "asked"), (3, "asked"), (7, "asked")]);

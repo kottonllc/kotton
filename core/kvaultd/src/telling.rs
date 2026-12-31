@@ -4,10 +4,10 @@
 //!
 //! A device of a person's asks ([`BeTold`](kotton_wire::ipc::VaultPeerRequest::BeTold)) and is
 //! answered when another of their devices changes something kept here for them: a sealed write
-//! lands with bytes not held here already, or a drive is made, named or retired. The answer says that it changed, or, at
-//! [`TOLD_WITHIN`], that it did not, and nothing else. What a host holds meanwhile is a question
-//! on a connection the asker opened: whose device asked, by its key, in this process alone. It
-//! is written nowhere, and it goes when the wait ends, however it ends.
+//! lands with bytes not held here already, or a drive is made, named or retired. The answer says
+//! that it changed, or, at [`TOLD_WITHIN`], that it did not, and nothing else. What a host holds
+//! meanwhile is a question on a connection the asker opened: whose device asked, by its key, in
+//! this process alone. It is written nowhere, and it goes when the wait ends, however it ends.
 //!
 //! **What a wait holds.** Neither `PeerContext::tenancy`, which a drop of a person takes, nor
 //! the request's turn at the listener. The transport ends a wait whose connection closes, or on

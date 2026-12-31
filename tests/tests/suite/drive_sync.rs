@@ -196,11 +196,17 @@ async fn a_change_on_one_device_shows_on_another_in_seconds_by_the_channel_it_ho
     }
 }
 
-/// **However many objects land, the last change shows on another device in seconds.** A sends the
-/// host what it holds of `personal` already, an object at a time for eight seconds, as a carry with
-/// many objects lands, and then makes a change: it shows on B within five seconds of A carrying it.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_change_after_many_landings_shows_on_another_device_in_seconds() {
+/// The kinds of objects a carry lands at the host while nothing new can be read yet.
+enum Lands {
+    /// What the host holds already, sent again.
+    Held,
+    /// Content packs that no index a device can read names yet.
+    New,
+}
+
+/// A sends the host objects one after another for eight seconds, as a long carry lands them, and
+/// then makes a change: it shows on B within five seconds of A carrying it.
+async fn the_last_change_shows_after(lands: Lands) {
     use std::time::{Duration, Instant};
     init_crypto();
     let vault = spawn_vault("vault").await;
@@ -212,20 +218,25 @@ async fn a_change_after_many_landings_shows_on_another_device_in_seconds() {
 
     let tree = personal_tree(&a, &drive.pubkey_hex).await;
     let (held, domain_id) = (sealed_in(&vault, &tree).await, domain_at(&vault, &tree));
-    let (began, mut landed) = (Instant::now(), 0);
-    let superblocks = || held.iter().filter(|(key, _)| key.starts_with("_superblock/"));
-    for (path, blob) in superblocks().cycle().take_while(|_| began.elapsed() < Duration::from_secs(8)) {
+    let superblocks: Vec<_> = held.into_iter().filter(|(key, _)| key.starts_with("_superblock/")).collect();
+    let (began, mut landed) = (Instant::now(), 0usize);
+    while began.elapsed() < Duration::from_secs(8) {
+        let (path, blob) = match lands {
+            Lands::Held => superblocks[landed % superblocks.len()].clone(),
+            Lands::New => (format!("_pack/c-{landed:032x}"), landed.to_le_bytes().repeat(64)),
+        };
         let write = VaultPeerRequest::WriteSealed {
             user_id: USER.into(),
             mount: tree.clone(),
-            path: path.clone(),
-            blob: blob.clone(),
-            domain_id: domain_id.clone(),
+            path,
             offset: 0,
             total_size: blob.len() as u64,
-            content_hash: blake3::hash(blob).to_hex().to_string(),
+            content_hash: blake3::hash(&blob).to_hex().to_string(),
+            blob,
+            domain_id: domain_id.clone(),
         };
-        assert!(matches!(as_device(&a, &drive, &write).await, UserResponse::Ok));
+        let answer = as_device(&a, &drive, &write).await;
+        assert!(matches!(answer, UserResponse::Ok), "{answer:?}");
         landed += 1;
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
@@ -239,6 +250,19 @@ async fn a_change_after_many_landings_shows_on_another_device_in_seconds() {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     println!("after {landed} landings A's change shows on B {:?} after A carried it", carried.elapsed());
+}
+
+/// **However many objects land, the last change shows on another device in seconds**, where each is
+/// one the host holds already.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_change_after_many_landings_shows_on_another_device_in_seconds() {
+    the_last_change_shows_after(Lands::Held).await;
+}
+
+/// **The end of a long carry of new content shows on another device in seconds.**
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_end_of_a_long_carry_of_new_content_shows_on_another_device_in_seconds() {
+    the_last_change_shows_after(Lands::New).await;
 }
 
 /// Ask for a pass and wait for it to end, its telling of owed withdrawals
@@ -1668,7 +1692,8 @@ async fn a_move_refuses_a_listed_key_that_is_not_canonical_and_says_so() {
 }
 
 /// Alice's devices A and B, and two vaults A enrolled before B joined, so
-/// both reach both: `personal` at the first, synced by both devices.
+/// both reach both: `personal` at the first, synced by both devices. Neither
+/// holds a channel, so the passes after this are the ones a case asks for.
 async fn two_devices_and_two_vaults() -> (
     RunningVault,
     VaultIdentity,
@@ -1691,6 +1716,7 @@ async fn two_devices_and_two_vaults() -> (
     let client_b = connect_when_ready(&b.ipc, "client B").await;
     let (mut client_a, mut client_b, _node_b) =
         enroll_streamed_as(client_a, client_b, USER, "device-a", "device-b", Posture::Full).await;
+    told_of_nothing([&mut client_a, &mut client_b]).await;
     synced(&mut client_a, "A").await;
     synced(&mut client_b, "B").await;
     (first, first_id, second, second_id, a, client_a, b, client_b)
@@ -1723,7 +1749,6 @@ fn the_lease(answer: UserResponse) -> kotton_wire::ipc::DriveLease {
 async fn a_pass_into_a_drive_another_device_is_moving_is_refused_and_its_write_reaches_the_moved_copy() {
     use kotton_wire::ipc::{Holding, MadeDrive, FIRST_DRIVE_NAME};
     let (first, first_id, _second, second_id, a, mut client_a, b, mut client_b) = two_devices_and_two_vaults().await;
-    told_of_nothing([&mut client_a, &mut client_b]).await;
     let at_first = personal_tree(&a, &first_id.pubkey_hex).await;
     let personal = MadeDrive::from_tree(&at_first).expect("personal is a made drive");
     let hold = VaultPeerRequest::TenantDriveHold { user_id: USER.into(), holding: Holding::Drive(personal), lease: None };
@@ -1858,7 +1883,6 @@ async fn two_devices_creating_one_name_at_once_end_with_one_drive_and_one_refusa
 async fn an_on_demand_device_keeps_what_a_refused_pass_did_not_send_and_it_reaches_the_moved_copy() {
     use kotton_wire::ipc::{Holding, MadeDrive, PinScope, PinValue, FIRST_DRIVE_NAME};
     let (first, first_id, _second, second_id, a, mut client_a, _b, mut client_b) = two_devices_and_two_vaults().await;
-    told_of_nothing([&mut client_a, &mut client_b]).await;
     client_b
         .pin_set(USER, PinScope::Drive { drive: FIRST_DRIVE_NAME.into() }, Some(PinValue::OnDemand))
         .await

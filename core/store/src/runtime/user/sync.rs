@@ -46,6 +46,7 @@ use kotton_sys::store::{ObjectStorageError, SyncableStore};
 use kotton_wire::ipc::SyncDirection;
 pub use kotton_wire::remote::SyncResult;
 use std::collections::{BTreeMap, BTreeSet};
+use std::hash::{Hash as _, Hasher as _};
 use std::path::Path;
 
 /// What a pass may carry, either way.
@@ -369,16 +370,31 @@ impl UserStore {
             _ => None,
         };
 
+        // A content pack a setting keeps is fetched because it is not held here.
+        let brought_new = report.as_ref().is_some_and(|r| r.fetched > 0)
+            || transfers.iter().any(|(way, key, _)| {
+                matches!(way, SyncDirection::Pull) && !local_map.keys().any(|held| held.as_str() == key)
+            });
         Ok((
             SyncResult {
                 pushed,
                 pulled,
                 skipped,
                 transfers,
+                brought_new,
+                read: listing(remote_map.keys()),
+                left: listing(on_remote.iter()),
             },
             report,
         ))
     }
+}
+
+/// The names in a listing, in their order, as one number.
+fn listing<'a>(keys: impl Iterator<Item = &'a StorageKey>) -> u64 {
+    let mut names = std::hash::DefaultHasher::new();
+    keys.for_each(|key| key.hash(&mut names));
+    names.finish()
 }
 
 impl UserStore {
@@ -914,6 +930,45 @@ mod keep_tests {
         assert!(there.b.read_file("/loose.md").await.is_err(), "a loose object crossed");
         let (held, _) = list_sealed_recursive(there.b.get_remote("local").unwrap().as_ref(), "B").await.unwrap();
         assert!(held.keys().filter(|key| Outbound::PacksOnly.admits(key)).count() >= 2, "{held:?}");
+    }
+
+    /// **A pass whose one act is its own push reads what the last one left**, and one after which
+    /// another device's object lands, or an object is gone, reads another listing. What it brings
+    /// is new where this device did not hold it, a superblock with no pack among it.
+    #[tokio::test]
+    async fn a_pass_reads_what_the_last_one_left_until_another_changes_it() {
+        let there = Listing::new().await;
+        let pass = |of: &'static str| {
+            let device = if of == "a" { &there.a } else { &there.b };
+            async move {
+                device.get_remote("local").unwrap().pack_loose().await.unwrap();
+                device.sync_mount("local", "drive", None, Outbound::PacksOnly).await.unwrap()
+            }
+        };
+        there.a.write_file("/one.md", b"one").await.unwrap();
+        let first = pass("a").await;
+        assert!(first.pushed > 0 && first.left != first.read, "the premise: it pushed");
+        there.a.write_file("/two.md", b"two").await.unwrap();
+        let own = pass("a").await;
+        assert!(own.pushed > 0 && own.left != own.read, "the premise: it pushed");
+        assert_eq!((own.read, own.brought_new), (first.left, false), "its own push");
+
+        there.b.write_file("/b.md", b"b's").await.unwrap();
+        assert!(pass("b").await.brought_new);
+        there.a.write_file("/three.md", b"three").await.unwrap();
+        let beside = pass("a").await;
+        assert!(beside.pushed > 0 && beside.read != own.left && beside.brought_new, "another device's, beside its own push");
+
+        let (listed, _) = list_sealed_recursive(there.drive.as_ref(), "the drive").await.unwrap();
+        let superblock = listed.keys().find(|key| crate::packed::kind(key.as_str()) == crate::packed::ObjectKind::Superblock).unwrap();
+        let blob = there.drive.drive.get_sealed(superblock.as_path()).await.unwrap();
+        there.drive.drive.delete_sealed(superblock.as_path()).await.unwrap();
+        let gone = pass("a").await;
+        assert!(gone.read != beside.left, "an object gone from the drive");
+        let another = Path::new("_superblock/00000000000000000001-00000000000000aa");
+        there.drive.drive.put_sealed(another, &blob).await.unwrap();
+        let alone = pass("a").await;
+        assert!(alone.brought_new && alone.read != gone.left, "a superblock with no pack beside it");
     }
 
     /// **A loose key a drive lists is skipped and never asked for**, where
