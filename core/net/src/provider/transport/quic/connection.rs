@@ -48,11 +48,24 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 // dialer's side the QUIC connection has the dial's own wait, and the handshake then has
 // [`ADMIT_WAIT`] from its first frame.
 //
+// **Once admitted.** The peer listener ([`QuicDoorListener::bind`],
+// [`QuicDoorListener::bind_on_link`]) holds at most [`MAX_ADMITTED`] admitted connections, and
+// while it holds them a connection that arrives is ignored, as one past the opening bound is.
+// One key holds at most [`MAX_KEY_ADMITTED`] of them; one more is closed on as soon as the
+// handshake names its key, and is written nothing after that. Of the requests on all of them it
+// reads and serves at most [`MAX_AT_ONCE`] at once: the rest wait their turn, each read no
+// further than its first byte, with what QUIC's own window lets the far side send ahead. From
+// its turn a request has [`REQUEST_FRAME_WAIT`] for each frame and [`REQUEST_WAIT`] in all to
+// arrive, and its answer the same to be written, or its connection is closed; how long it is
+// served has no limit. A turn is given back once the answer is written, and a place when the
+// connection is let go. A listener on a socket that puts sixteen bytes on the front of every
+// datagram has none of these bounds.
+//
 // **What is written.** Nothing on a refusal: no line, no key, no address. The count of the
-// places an address holds is in memory alone, and its entry goes with the last of them. An
-// admitted connection carries the handshake's [`Peer`]: the admitted key, or a recovery
-// claim's standing, which names no key; and the Ed25519 key of the door's static that answered
-// ([`QuicChannel::answered_under`]) with the number its standing was built with
+// places an address or a key holds is in memory alone, and its entry goes with the last of
+// them. An admitted connection carries the handshake's [`Peer`]: the admitted key, or a
+// recovery claim's standing, which names no key; and the Ed25519 key of the door's static that
+// answered ([`QuicChannel::answered_under`]) with the number its standing was built with
 // ([`QuicChannel::answered_by`]).
 
 /// The one close on this path once TLS is complete: QUIC's application close, code 0, no
@@ -316,7 +329,8 @@ impl QuicDoorListener {
     /// Bind at `addr`, answering at the door `doors` gives for each connection, under
     /// [`super::beneath::listener_config`], holding a listener's places
     /// ([`Openings::for_listener`]), of which one address holds only a share
-    /// ([`Openings::shared_by_address`]).
+    /// ([`Openings::shared_by_address`]), and bounding the connections it has admitted and the
+    /// requests it serves at once ([`Openings::bounding_admitted`]).
     pub fn bind(addr: SocketAddr, doors: Doors) -> Result<Self, TransportError> {
         Self::bind_with(super::beneath::listener_config()?, addr, doors)
     }
@@ -324,7 +338,7 @@ impl QuicDoorListener {
     /// [`Self::bind`] under `config`.
     pub fn bind_with(config: quinn::ServerConfig, addr: SocketAddr, doors: Doors) -> Result<Self, TransportError> {
         let endpoint = Endpoint::server(config, addr).map_err(|e| TransportError::ConnectionFailed(e.to_string()))?;
-        Self::start(endpoint, doors, Openings::for_listener().shared_by_address(), None)
+        Self::start(endpoint, doors, Openings::for_listener().shared_by_address().bounding_admitted(), None)
     }
 
     /// [`Self::bind`] at the address of `on` and no other, hearing its network alone: a packet
@@ -338,7 +352,7 @@ impl QuicDoorListener {
                 Endpoint::new_with_abstract_socket(EndpointConfig::default(), Some(config), socket, Arc::new(TokioRuntime))
             })
             .map_err(|e| TransportError::ConnectionFailed(e.to_string()))?;
-        Self::start(endpoint, doors, Openings::for_listener().shared_by_address(), None)
+        Self::start(endpoint, doors, Openings::for_listener().shared_by_address().bounding_admitted(), None)
     }
 
     /// Answer at the door `doors` gives for each connection on `socket`, a socket that puts
