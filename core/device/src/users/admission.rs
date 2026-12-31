@@ -209,7 +209,7 @@ async fn persist_admitted_in(
     kotton_peer::daemon::db::add_paired_node_if_absent(db, &id, &user_id, &key, "[]", now, None).await?;
     paired_keys.write().unwrap().insert(key);
     chains.admission.take_admitted(&peer_pubkey);
-    tracing::info!(user_id = %user_id, peer = %kotton_crypto::DidKeyMethod::from_public_key(&key), "admitted a recovered device on proof");
+    tracing::debug!(user_id = %user_id, peer = %kotton_crypto::DidKeyMethod::from_public_key(&key), "admitted a recovered device on proof");
     Ok(user_id)
 }
 

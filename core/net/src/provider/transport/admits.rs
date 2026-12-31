@@ -32,7 +32,7 @@ use kotton_crypto::ed25519::VerifyingKey;
 /// both, and a claimant is named by no key.
 ///
 /// It is what a peer transport hands the handler for every request on the connection.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Peer {
     /// A key the connection admitted, as the transport names it: its `did:key`.
     Key(String),

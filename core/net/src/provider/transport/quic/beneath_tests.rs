@@ -22,8 +22,10 @@ use tokio::net::UdpSocket;
 use super::beneath::{self, Ceremony, UNSENT_NAME};
 use super::connection::{self, QuicDoorListener};
 use super::OnLink;
-use crate::transport::relayed::{FIRST_FRAME_WAIT, MAX_ADDRESS_OPENING, MAX_LISTENER_OPENING, MAX_OPENING};
-use crate::transport::{CircuitOffer, DialEnded, Door, HeldKeys, Openings};
+use crate::transport::relayed::{
+    FIRST_FRAME_WAIT, MAX_ADDRESS_OPENING, MAX_ADMITTED, MAX_KEY_ADMITTED, MAX_LISTENER_OPENING, MAX_OPENING,
+};
+use crate::transport::{CircuitOffer, DialEnded, Door, HeldKeys, Openings, Peer};
 
 fn key(n: u8) -> SigningKey {
     SigningKey::from_bytes(&[n; 32])
@@ -621,6 +623,75 @@ async fn one_address_holds_a_share_of_the_opening_places_and_another_is_admitted
         let past = sent_back_within(listener.local_addr(), Duration::from_secs(1)).await;
         assert!(past.is_empty(), "past its share at a bound listener, sent {} packets", past.len());
     }
+}
+
+/// **A key holding its admitted connections is closed on for one more, and another key is admitted
+/// in the same moment**, at the peer listener however it is bound. The key is admitted again once
+/// one of its connections ends; and at a listener on a carrying socket it holds as many as it asks.
+#[tokio::test]
+async fn a_key_holding_its_admitted_connections_is_closed_on_and_another_is_admitted() {
+    let (door_key, one, other) = (key(1), key(2), key(3));
+    let door = || connection::fixed(Door::one(&door_key, Arc::new(HeldKeys::only(held(&[&one, &other])))));
+    let responder = door_key.verifying_key().to_bytes();
+    let (offer, soon) = (CircuitOffer::default(), Duration::from_secs(5));
+    let on: OnLink = "127.0.0.1/8".parse().unwrap();
+    for listener in [
+        QuicDoorListener::bind("127.0.0.1:0".parse().unwrap(), door()).unwrap(),
+        QuicDoorListener::bind_on_link(on, 0, door()).unwrap(),
+    ] {
+        let addr = listener.local_addr();
+        let dial = |own: SigningKey| {
+            let offer = offer.clone();
+            async move { connection::dial(addr, &own, &responder, &offer, None, soon).await }
+        };
+        let mut holds = Vec::new();
+        for _ in 0..MAX_KEY_ADMITTED {
+            holds.push((dial(one.clone()).await.expect("within the key's bound"), listener.accept().await.unwrap()));
+        }
+        let (past, beside) = tokio::join!(dial(one.clone()), dial(other.clone()));
+        assert!(matches!(past, Err(DialEnded::Answered(TransportError::ConnectionFailed(_)))), "past the bound: {past:?}");
+        assert!(beside.is_ok(), "another key was not admitted: {:?}", beside.err());
+        assert!(holds.iter().all(|(conn, _)| !conn.is_closed()), "a connection within the bound was closed");
+        holds.pop();
+        assert!(dial(one.clone()).await.is_ok(), "not admitted once one of its own ended");
+    }
+
+    let socket = Elsewhere::new();
+    let carrying = listening_on(&socket, door());
+    let mut holds = Vec::new();
+    for _ in 0..MAX_KEY_ADMITTED + 1 {
+        let dialled = connection::dial(carrying.local_addr(), &one, &responder, &offer, None, soon).await;
+        holds.push((dialled.expect("no bound on a carrying socket"), carrying.accept().await.unwrap()));
+    }
+}
+
+/// **With every admitted place held, a connection that arrives is sent nothing, and one is
+/// admitted when another ends.** All the listener's places but one are held as its connections
+/// hold them; a device is admitted in the last, one more first packet is then answered with no
+/// packet at all, and once that device's connection ends the next is answered and admitted.
+#[tokio::test]
+async fn with_every_admitted_place_held_a_connection_is_sent_nothing() {
+    let (door_key, device) = (key(1), key(2));
+    let openings = Openings::for_listener().shared_by_address().bounding_admitted();
+    let socket = Elsewhere::new();
+    let doors = connection::fixed(Door::one(&door_key, Arc::new(HeldKeys::only(held(&[&device])))));
+    let listener = QuicDoorListener::on_socket(Arc::clone(&socket) as _, doors, openings.clone()).unwrap();
+    let (addr, responder) = (listener.local_addr(), door_key.verifying_key().to_bytes());
+    let offer = CircuitOffer::default();
+    let dial = || connection::dial(addr, &device, &responder, &offer, None, Duration::from_secs(5));
+    let places = openings.admitted.as_ref().unwrap();
+    let holds: Vec<_> = (0..MAX_ADMITTED - 1)
+        .map(|n| places.admit(&Peer::Key(format!("key {}", n / MAX_KEY_ADMITTED))).expect("a place"))
+        .collect();
+
+    let last = (dial().await.expect("admitted in the last place"), listener.accept().await.unwrap());
+    let past = socket.sent_back_at(1).await;
+    assert!(past.is_empty(), "past the bound, sent {} packets", past.len());
+    drop(last);
+    assert_eq!(socket.sent_back_at(1).await.len(), 1, "a place is free");
+    let next = dial().await;
+    assert!(next.is_ok(), "not admitted once another ended: {:?}", next.err());
+    drop(holds);
 }
 
 /// **A share is given back when its connection ends.** With one address a place short of its

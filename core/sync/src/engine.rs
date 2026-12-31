@@ -447,7 +447,7 @@ impl SyncEngine {
     /// Where the person's stores fetch a pack they do not keep when it is
     /// read ([`DrivePacks`]): lent to each user store the host makes resident.
     pub fn pack_source(&self) -> Arc<dyn kotton_store::fetch::PackSource> {
-        Arc::new(DrivePacks { db: Arc::clone(&self.db), resources: Arc::clone(&self.resources) })
+        Arc::new(DrivePacks::new(Arc::clone(&self.db), Arc::clone(&self.resources)))
     }
 
     /// The one thing the host's file verbs may tell this engine: that a
@@ -1662,10 +1662,24 @@ async fn keep_for(
 pub struct DrivePacks {
     db: Arc<SqlitePool>,
     resources: Arc<dyn crate::SyncHost>,
+    turns: Semaphore,
+    /// How long a fetch has, from its turn: [`FETCH_WITHIN`].
+    within: Duration,
 }
 
-/// How long one drive is given to hand over one pack when something reads it.
+/// The most packs fetched at once, each over a connection of its own; a read past them waits
+/// its turn.
+const FETCHES_AT_ONCE: usize = 4;
+
+/// How long one drive is given to hand over one pack when something reads it, from the read's
+/// turn.
 const FETCH_WITHIN: Duration = Duration::from_secs(30);
+
+impl DrivePacks {
+    fn new(db: Arc<SqlitePool>, resources: Arc<dyn crate::SyncHost>) -> Self {
+        Self { db, resources, turns: Semaphore::new(FETCHES_AT_ONCE), within: FETCH_WITHIN }
+    }
+}
 
 /// How long a pass gives one vault to be reached before it reads that vault's
 /// listing ([`SyncEngine::follow_every_vault`]).
@@ -1675,11 +1689,13 @@ const FOLLOW_WITHIN: Duration = Duration::from_secs(30);
 impl kotton_store::fetch::PackSource for DrivePacks {
     async fn fetch(&self, user_id: &str, key: &str) -> anyhow::Result<Option<kotton_store::fetch::Bytes>> {
         use kotton_sys::store::SealedObjectAccess as _;
+        // Held until the fetch ends, its connection with it.
+        let _turn = self.turns.acquire().await?;
         let mut last: Option<anyhow::Error> = None;
         let first: Vec<Drive> = kotton_peer::daemon::drives::first(&self.db, user_id).await?.into_iter().collect();
         for drive in first {
             let store = self.resources.user_store(user_id);
-            let reached = tokio::time::timeout(FETCH_WITHIN, async {
+            let reached = tokio::time::timeout(self.within, async {
                 let client = self.resources.open_peer_client(drive.node.clone(), user_id, store.as_deref()).await?;
                 let client = client.with_remote_mount(drive.tree.clone());
                 Ok::<_, anyhow::Error>(client.get_sealed(std::path::Path::new(key)).await)
@@ -3200,7 +3216,7 @@ mod drive_packs_tests {
     //! [`DrivePacks`] over the real peer client, against a vault that fails
     //! with words that say "not found" (kotton #412).
     use super::*;
-    use kotton_store::fetch::{FetchOnMiss, PackSlot};
+    use kotton_store::fetch::{FetchOnMiss, PackSlot, PackSource as _};
     use kotton_store::runtime::user::UserStore;
     use kotton_store::MemoryObjectStorage;
     use kotton_sys::store::{ObjectStorage as _, SealedObjectAccess as _, SyncableStore};
@@ -3226,9 +3242,41 @@ mod drive_packs_tests {
         }
     }
 
-    /// A host whose one peer link is that vault.
+    /// A vault that holds every pack and is slow to hand one over, at the far end of one open
+    /// link: how many are open, and the most that ever were.
+    struct SlowLink(Arc<Mutex<(usize, usize)>>);
+
+    impl SlowLink {
+        const TAKES: Duration = Duration::from_millis(900);
+
+        fn open(links: &Arc<Mutex<(usize, usize)>>) -> Self {
+            let mut open = links.lock().unwrap();
+            open.0 += 1;
+            open.1 = open.1.max(open.0);
+            Self(Arc::clone(links))
+        }
+    }
+
+    impl Drop for SlowLink {
+        fn drop(&mut self) {
+            self.0.lock().unwrap().0 -= 1;
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl kotton_peer::PeerChannel for SlowLink {
+        async fn request(&self, _req: &[u8]) -> anyhow::Result<Vec<u8>> {
+            tokio::time::sleep(Self::TAKES).await;
+            // The bytes `a pack`, whole.
+            Ok(format!(r#"{{"SealedObject":{{"blob":"YSBwYWNr","domain_id":"{DOMAIN}","total_size":6}}}}"#).into_bytes())
+        }
+    }
+
+    const DOMAIN: &str = "the person's key domain";
+
+    /// A host whose every peer link is one this opens.
     struct Host {
-        vault: Arc<APoolNotResident>,
+        link: Box<dyn Fn() -> Arc<dyn kotton_peer::PeerChannel> + Send + Sync>,
     }
 
     #[async_trait::async_trait]
@@ -3255,9 +3303,8 @@ mod drive_packs_tests {
             user_id: &str,
             _loaded: Option<&UserStore>,
         ) -> anyhow::Result<kotton_peer::KottonPeerObjectStorage> {
-            let channel: Arc<dyn kotton_peer::PeerChannel> = self.vault.clone();
-            Ok(kotton_peer::KottonPeerObjectStorage::new(channel, node, user_id.to_owned(), kotton_common::LOCAL_MOUNT)
-                .with_domain_id("the person's key domain".into()))
+            Ok(kotton_peer::KottonPeerObjectStorage::new((self.link)(), node, user_id.to_owned(), kotton_common::LOCAL_MOUNT)
+                .with_domain_id(DOMAIN.into()))
         }
     }
 
@@ -3277,6 +3324,62 @@ mod drive_packs_tests {
 
     async fn keys(backing: &MemoryObjectStorage) -> BTreeSet<String> {
         backing.list(Path::new("")).await.unwrap().into_iter().map(|m| m.key).collect()
+    }
+
+    /// A device's database whose record has alice's first drive at a vault, and its directory.
+    async fn alices_first_drive() -> (tempfile::TempDir, Arc<SqlitePool>) {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Arc::new(kotton_record::open_sqlite(&dir.path().join("agent.db")).await.unwrap());
+        kotton_device::db::MIGRATOR.run(db.as_ref()).await.unwrap();
+        // The public key of the Ed25519 secret `[5; 32]`: the store's writer
+        // takes a key the rule admits (kottonllc/kotton#597, 27A).
+        let vault = kotton_ed25519::VerifyingKey::from_bytes(&[
+            110, 122, 28, 221, 41, 176, 183, 143, 209, 58, 244, 197, 89, 143, 239, 244, 239, 42, 151, 22, 110, 60, 166, 242,
+            228, 251, 252, 205, 128, 80, 91, 241,
+        ])
+        .unwrap();
+        let vault_key = *vault.as_bytes();
+        kotton_peer::daemon::db::insert_paired_node(
+            &db,
+            "vault",
+            "alice",
+            &vault,
+            "[]",
+            0,
+            Some(kotton_schemas::membership::Posture::BlindStorage.as_str()),
+        )
+        .await
+        .unwrap();
+        kotton_peer::daemon::drives::record(&db, "alice", &vault_key).await.unwrap();
+        let personal = kotton_peer::daemon::drives::Listed {
+            tree: kotton_wire::ipc::MadeDrive([1; 16]).tree(),
+            name: kotton_wire::ipc::FIRST_DRIVE_NAME.into(),
+            id: kotton_wire::ipc::FIRST_DRIVE_ID.into(),
+            called: None,
+        };
+        kotton_peer::daemon::drives::reconcile(&db, "alice", &vault_key, &[personal]).await.unwrap();
+        (dir, db)
+    }
+
+    /// **Reads of packs this device does not keep wait their turn, and each is answered**: of
+    /// twelve made at once no more than [`FETCHES_AT_ONCE`] links are ever open, and the last are
+    /// answered though they waited longer than a fetch is given, which counts from its turn.
+    #[tokio::test]
+    async fn reads_of_packs_not_kept_wait_their_turn_and_are_each_answered() {
+        let (_dir, db) = alices_first_drive().await;
+        let links = Arc::new(Mutex::new((0, 0)));
+        let opened = Arc::clone(&links);
+        let host = Host { link: Box::new(move || Arc::new(SlowLink::open(&opened)) as _) };
+        let packs = Arc::new(DrivePacks { within: SlowLink::TAKES * 2, ..DrivePacks::new(db, Arc::new(host)) });
+        let mut reads = tokio::task::JoinSet::new();
+        for n in 0..3 * FETCHES_AT_ONCE {
+            let packs = Arc::clone(&packs);
+            reads.spawn(async move { packs.fetch("alice", &format!("_pack/{n}")).await });
+        }
+        while let Some(read) = reads.join_next().await {
+            assert_eq!(read.unwrap().expect("a read that waited failed").as_deref(), Some(b"a pack".as_slice()));
+        }
+        assert_eq!(*links.lock().unwrap(), (0, FETCHES_AT_ONCE), "links open now, and the most open at once");
     }
 
     /// **A vault that fails is not a drive that holds nothing** (kotton #412).
@@ -3319,38 +3422,10 @@ mod drive_packs_tests {
             backing.delete_sealed(Path::new(pack)).await.unwrap();
         }
 
-        let dir = tempfile::tempdir().unwrap();
-        let db = Arc::new(kotton_record::open_sqlite(&dir.path().join("agent.db")).await.unwrap());
-        kotton_device::db::MIGRATOR.run(db.as_ref()).await.unwrap();
-        // The public key of the Ed25519 secret `[5; 32]`: the store's writer
-        // takes a key the rule admits (kottonllc/kotton#597, 27A).
-        let vault = kotton_ed25519::VerifyingKey::from_bytes(&[
-            110, 122, 28, 221, 41, 176, 183, 143, 209, 58, 244, 197, 89, 143, 239, 244, 239, 42, 151, 22, 110, 60, 166, 242,
-            228, 251, 252, 205, 128, 80, 91, 241,
-        ])
-        .unwrap();
-        let vault_key = *vault.as_bytes();
-        kotton_peer::daemon::db::insert_paired_node(
-            &db,
-            "vault",
-            "alice",
-            &vault,
-            "[]",
-            0,
-            Some(kotton_schemas::membership::Posture::BlindStorage.as_str()),
-        )
-        .await
-        .unwrap();
-        kotton_peer::daemon::drives::record(&db, "alice", &vault_key).await.unwrap();
-        let personal = kotton_peer::daemon::drives::Listed {
-            tree: kotton_wire::ipc::MadeDrive([1; 16]).tree(),
-            name: kotton_wire::ipc::FIRST_DRIVE_NAME.into(),
-            id: kotton_wire::ipc::FIRST_DRIVE_ID.into(),
-            called: None,
-        };
-        kotton_peer::daemon::drives::reconcile(&db, "alice", &vault_key, &[personal]).await.unwrap();
+        let (_dir, db) = alices_first_drive().await;
         let vault = Arc::new(APoolNotResident { asked: Mutex::new(0) });
-        slot.lend(Arc::new(DrivePacks { db, resources: Arc::new(Host { vault: vault.clone() }) }));
+        let asked = Arc::clone(&vault);
+        slot.lend(Arc::new(DrivePacks::new(db, Arc::new(Host { link: Box::new(move || Arc::clone(&asked) as _) }))));
 
         let before = keys(&backing).await;
         // A store new to the shelf: the one that wrote the generations is

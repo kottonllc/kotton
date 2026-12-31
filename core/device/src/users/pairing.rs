@@ -362,16 +362,21 @@ pub async fn finalize_joined_node(
     // A node that was handed no data keys — a vault, a blind payload — cannot
     // write the membership set, which is sealed under them; the allowlist row below is
     // the whole of what it keeps about the issuer, and that is by design.
+    // It dials no device of the person's either, so the row keeps neither the addresses
+    // nor the relay the issuer announced, as the row a host writes for a device introduced
+    // later has none (`kvaultd::devices`).
     let keyless = sealed.as_ref().is_none_or(|(keys, ..)| keys.is_none());
     let node = joined.peer;
     let now = now_secs();
-    let addresses_json = serde_json::to_string(&node.addresses).map_err(json_err)?;
+    let (addresses, relay) =
+        if keyless { (&[][..], None) } else { (node.addresses.as_slice(), node.relay_url.as_deref()) };
+    let addresses_json = serde_json::to_string(addresses).map_err(json_err)?;
     // Written by its key, and named by the store (kottonllc/kotton#597, 27A,
     // 30A): the issuer's DID is not handed to it.
     let row = network_db::insert_paired_node(db, &node.id, user_id, &key, &addresses_json, now, None).await?;
     // The relay the issuer announced, when the ceremony learned one — see
     // `finalize_enrolled_node`. Written to the row just written, by its DID.
-    if let Some(relay) = node.relay_url.as_deref() {
+    if let Some(relay) = relay {
         network_db::update_paired_node_relay(db, user_id, &row.device_did.to_string(), Some(relay)).await?;
     }
     paired_keys.write().unwrap().insert(key);
@@ -450,7 +455,7 @@ pub async fn finalize_joined_node(
             // the stale one. In-flight requests holding the old handle finish
             // against it.
             if keyless {
-                tracing::info!(
+                tracing::debug!(
                     user_id,
                     "joined blind: the membership set is sealed under keys this node does not hold, so only the allowlist row is kept"
                 );
@@ -1257,7 +1262,7 @@ pub async fn handle_device_join(
             {
                 // Dropped here, unwritten: the vault never holds what it was
                 // handed, and the issuer is told why in its answer.
-                tracing::warn!(user_id = %user_id, "a vault refused a payload carrying keys");
+                tracing::warn!("a vault refused a payload carrying keys");
                 const VAULT: &str =
                     "this node is a vault: it keeps sealed bytes and holds no key, so enrol it blind";
                 let refused = UserResponse::PairFailed {
@@ -2236,7 +2241,7 @@ pub async fn handle_device_invite(
                 if policy == JoinPolicy::BlindOnly
                     && joined.data_keys.is_some() =>
             {
-                tracing::warn!(user_id = %user_id, "a vault refused a payload carrying keys");
+                tracing::warn!("a vault refused a payload carrying keys");
                 let refused = UserResponse::PairFailed {
                     reason: "this node is a vault: it keeps sealed bytes and holds no key, so \
                              admit it blind"
@@ -3057,9 +3062,10 @@ mod handed_drive_tests {
     }
 
     /// **The join writes the issuer's row under its key's derivation**
-    /// (kottonllc/kotton#597, 27A), with the relay the ceremony learned, and
-    /// takes no DID from the node it was handed: the node here says another
-    /// spelling of its key.
+    /// (kottonllc/kotton#597, 27A), and takes no DID from the node it was handed:
+    /// the node here says another spelling of its key. The join is a node's that
+    /// was handed no data keys, so the address and the relay the ceremony learned
+    /// are not in the row.
     #[tokio::test]
     async fn the_join_writes_the_issuers_row_under_its_keys_derivation() {
         let (_dir, db) = machine_db().await;
@@ -3067,18 +3073,53 @@ mod handed_drive_tests {
         let mut issuer = a_node("issuer", 1);
         let derived = issuer.device_did.to_string();
         issuer.device_did = kotton_crypto::DidKeyMethod::spelled_otherwise(&issuer.public_key);
+        issuer.addresses = vec!["127.0.0.1:7".parse().unwrap()];
         issuer.relay_url = Some("https://relay.test".into());
         let answer = join_handing_from(temp.path(), &db, issuer.clone(), Vec::new()).await;
         assert!(!matches!(answer, UserResponse::PairFailed { .. }), "the join was refused: {answer:?}");
         assert_eq!(
             stored_rows(&db, "alice").await,
-            vec![("issuer".into(), derived, issuer.public_key.to_vec(), "[]".into(), None, Some("https://relay.test".into()))]
+            vec![("issuer".into(), derived, issuer.public_key.to_vec(), "[]".into(), None, None)]
         );
     }
 
+    /// **A join handed data keys keeps where the issuer is reached**: its row has the address
+    /// and the relay the ceremony learned, since a device of the person's dials the issuer.
+    #[tokio::test]
+    async fn a_join_handed_keys_keeps_the_issuers_address_and_relay() {
+        let (_dir, db) = machine_db().await;
+        let temp = tempfile::tempdir().unwrap();
+        let mut issuer = a_node("issuer", 1);
+        issuer.addresses = vec!["127.0.0.1:7".parse().unwrap()];
+        issuer.relay_url = Some("https://relay.test".into());
+        let runtime = crate::runtime::DeviceRuntime::new_with_secrets(
+            temp.path().to_path_buf(),
+            crate::config::RuntimeConfig::default(),
+            Arc::new(kotton_secret::MemorySecrets::new()),
+        )
+        .await
+        .unwrap();
+        let made = kotton_identity::provisioning::make_device_key();
+        super::finalize_joined_node(
+            &runtime,
+            &NobodyResident,
+            &db,
+            &Default::default(),
+            "alice",
+            Some(kotton_identity::provisioning::JoinedUnder::Made(&made)),
+            Some(&a_passphrase()),
+            a_join_carrying_keys(&issuer),
+        )
+        .await
+        .unwrap();
+        let rows = stored_rows(&db, "alice").await;
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!((rows[0].3.as_str(), rows[0].5.as_deref()), (r#"["127.0.0.1:7"]"#, Some("https://relay.test")));
+    }
+
     /// **The join, given the issuer's key with a row under another spelling,
-    /// leaves one row under its DID as stored**, with the label, address and
-    /// relay the join brought and the posture the row had (30A).
+    /// leaves one row under its DID as stored**, with the label the join brought,
+    /// the posture the row had (30A), and no address.
     #[tokio::test]
     async fn the_join_rewrites_the_issuers_row_under_another_spelling_in_place() {
         let (_dir, db) = machine_db().await;
@@ -3093,7 +3134,7 @@ mod handed_drive_tests {
         assert!(!matches!(answer, UserResponse::PairFailed { .. }), "the join was refused: {answer:?}");
         assert_eq!(
             stored_rows(&db, "alice").await,
-            vec![("issuer".into(), otherwise, issuer.public_key.to_vec(), "[]".into(), Some("full".into()), Some("https://relay.test".into()))]
+            vec![("issuer".into(), otherwise, issuer.public_key.to_vec(), "[]".into(), Some("full".into()), None)]
         );
     }
 
