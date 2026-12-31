@@ -4,7 +4,7 @@
 //!
 //! A device of a person's asks ([`BeTold`](kotton_wire::ipc::VaultPeerRequest::BeTold)) and is
 //! answered when another of their devices changes something kept here for them: a sealed write
-//! lands, or a drive is made, named or retired. The answer says that it changed, or, at
+//! lands with bytes not held here already, or a drive is made, named or retired. The answer says that it changed, or, at
 //! [`TOLD_WITHIN`], that it did not, and nothing else. What a host holds meanwhile is a question
 //! on a connection the asker opened: whose device asked, by its key, in this process alone. It
 //! is written nowhere, and it goes when the wait ends, however it ends.
@@ -87,6 +87,12 @@ impl Waiting {
     /// `person` was dropped, or their device `key` withdrawn: those requests' channels close.
     pub fn close(&self, person: &str, key: Option<&[u8; 32]>) {
         drop(self.take(|w| w.person == person && key.is_none_or(|key| w.key == *key)));
+    }
+
+    /// How many requests wait, for a case ([`Vault::requests_waiting`](crate::Vault::requests_waiting)).
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn waiting(&self) -> usize {
+        self.held.lock().unwrap().len()
     }
 
     fn take(&self, which: impl Fn(&Waiter) -> bool) -> Vec<Waiter> {
@@ -214,7 +220,7 @@ mod tests {
     }
 
     fn waiting(host: &Vault) -> usize {
-        host.peer.waiting.held.lock().unwrap().len()
+        host.requests_waiting()
     }
 
     async fn until(host: &Vault, n: usize) {
@@ -263,8 +269,21 @@ mod tests {
             assert_eq!(answered(phone).await.as_deref(), Some(CHANGED), "a drive {what}");
         }
 
-        // What changes nothing here, and a change that is refused, tell nobody.
+        // Other bytes of the same length under a key held are a change.
+        for body in [b"kept one", b"kept two"] {
+            let phone = asking(&host, PHONE).await;
+            for offset in [0, 4] {
+                assert!(matches!(said(&host, LAPTOP, &chunk("kept/1", body, offset)).await, UserResponse::Ok));
+            }
+            assert_eq!(answered(phone).await.as_deref(), Some(CHANGED), "a write of other bytes");
+        }
+
+        // What changes nothing here, the bytes held already written again among it, and a change
+        // that is refused, tell nobody.
         let phone = asking(&host, PHONE).await;
+        for offset in [0, 4] {
+            assert!(matches!(said(&host, LAPTOP, &chunk("kept/1", b"kept two", offset)).await, UserResponse::Ok));
+        }
         let unkept = VaultPeerRequest::TenantDriveName { user_id: user_id(), drive, sealed_name: vec![3] };
         assert!(matches!(said(&host, LAPTOP, &unkept).await, UserResponse::Error { .. }));
         said(&host, LAPTOP, &VaultPeerRequest::TenantDrives { user_id: user_id() }).await;

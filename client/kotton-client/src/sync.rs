@@ -332,6 +332,17 @@ impl KottonClient {
         }
     }
 
+    /// `device hold on|off [<storage>]`: whether this device holds a channel open to `storage`, or
+    /// to every one, to be told of a change there.
+    pub async fn device_hold(&mut self, user_id: &str, on: bool, storage: Option<&str>) -> io::Result<()> {
+        let request = UserRequest::DeviceHold { user_id: user_id.into(), on, storage: storage.map(str::to_string) };
+        match self.client.send(&request).await? {
+            UserResponse::Ok => Ok(()),
+            UserResponse::Error { message } => Err(io::Error::other(message)),
+            got => Err(crate::protocol::unexpected(got)),
+        }
+    }
+
     /// `status`: when this device last synced, what it keeps of each drive,
     /// how many entries of the outbox it could not read, and the notices.
     pub async fn status(&mut self, user_id: &str) -> io::Result<kotton_wire::ipc::DeviceStatus> {

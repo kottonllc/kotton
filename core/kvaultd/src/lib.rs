@@ -99,6 +99,12 @@ impl Vault {
         Self::new_with_shelves(base, endpoint, secrets, shelf::local()).await
     }
 
+    /// How many requests to be told wait here now: the channels devices hold to this host.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn requests_waiting(&self) -> usize {
+        self.peer.waiting.waiting()
+    }
+
     /// [`Self::new_with_base_and_secrets`] with its pools on `shelves`, as
     /// [`Self::new`] takes them from the environment.
     #[cfg(any(test, feature = "test-support"))]

@@ -1131,7 +1131,7 @@ async fn an_earlier_machines_delivery_brings_back_no_retired_words_at_the_vault(
     let bundle = kotton_identity::provisioning::read_recovery_bundle_raw(rt.base_dir(), USER).unwrap().expect("her copies");
     let kel = kotton_identity::kel_store::load_chain(rt.base_dir(), USER).unwrap();
     let nodes = kotton_peer::daemon::db::list_paired_nodes(&hers.env.daemon.machine_db(), USER).await.unwrap();
-    let node = nodes.into_iter().next().expect("the vault is paired");
+    let node = nodes.into_iter().find(|n| n.posture.as_deref() == Some("blind-storage")).expect("the vault is paired");
     let client = rt.dialer().connect(node, USER).await.expect("the vault admits it");
     let answer = client.send(&kotton::UserRequest::RecoveryStore { user_id: USER.to_string(), bundle, kel }).await;
     assert!(answer.is_ok(), "the vault did not answer: {answer:?}");

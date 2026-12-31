@@ -867,6 +867,17 @@ pub enum UserRequest {
     Status {
         user_id: String,
     },
+    /// `device hold on|off [<storage>]`: whether this device holds a channel open, while its person
+    /// is unlocked, to each storage it connects to itself, to be told of a change there
+    /// ([`Self::BeTold`]). For `storage`, by its label, its DID or its key in hex, or with none
+    /// named for every one, in place of each set before. The setting is this device's own, and on
+    /// until set off. Answered with `Ok`.
+    DeviceHold {
+        user_id: String,
+        on: bool,
+        #[serde(default)]
+        storage: Option<String>,
+    },
     /// List a mount in **storage-key space** — the keys `ReadSealed`/`WriteSealed`
     /// address, not the caller's logical paths (RFC-0044).
     ///
@@ -2665,6 +2676,7 @@ impl UserRequest {
             Self::PinSet { user_id, .. } => Some(user_id),
             Self::PinList { user_id } => Some(user_id),
             Self::Status { user_id } => Some(user_id),
+            Self::DeviceHold { user_id, .. } => Some(user_id),
             Self::TakeDeliveries { user_id, .. } => Some(user_id),
             Self::NodeList { user_id } => Some(user_id),
             Self::NodeRelay { user_id } => Some(user_id),
@@ -2967,6 +2979,7 @@ impl UserRequest {
             Self::PinSet { .. } => "PinSet",
             Self::PinList { .. } => "PinList",
             Self::Status { .. } => "Status",
+            Self::DeviceHold { .. } => "DeviceHold",
             Self::TakeDeliveries { .. } => "TakeDeliveries",
             Self::ListUsers => "ListUsers",
             Self::Authenticate { .. } => "Authenticate",
@@ -3442,7 +3455,7 @@ impl UserRequest {
             // its status: said at the machine, of this device; `pin` keeps a
             // setting in this device's database, makes its whole-keeper claim
             // in the drive say what it keeps, and may start a pass.
-            Self::PinSet { .. } | Self::PinList { .. } | Self::Status { .. } => Local,
+            Self::PinSet { .. } | Self::PinList { .. } | Self::Status { .. } | Self::DeviceHold { .. } => Local,
             // An introduction opens a listener on the network this machine is on.
             // It is served only over a peer connection to one of the person's own
             // devices; no session, and no peer's `Remote` origin, reaches it.
@@ -4689,6 +4702,7 @@ mod target_user_id_tests {
             UserRequest::PinSet { user_id: u(), scope: crate::ipc::PinScope::Default, value: None },
             UserRequest::PinList { user_id: u() },
             UserRequest::Status { user_id: u() },
+            UserRequest::DeviceHold { user_id: u(), on: false, storage: None },
             UserRequest::ListSealed { user_id: u(), mount: s(), prefix: s() },
             UserRequest::WriteSealed { user_id: u(), mount: s(), path: s(), blob: vec![], domain_id: s(), offset: 0, total_size: 0, content_hash: s() },
             UserRequest::RemoteAdd { user_id: u(), name: s(), backend: RemoteBackend::Local { path: Default::default() } },

@@ -246,6 +246,24 @@ impl Dialer {
     ) -> anyhow::Result<KottonPeerObjectStorage> {
         connect_peer(self, node, user_id).await
     }
+
+    /// Open a connection of its own to `node` for `user_id`, to the address held and no other way:
+    /// no relay is asked, for a circuit or an introduction, and where the node does not answer
+    /// there nothing is opened. Nothing is asked on it, and it is not dialled again when it closes.
+    pub async fn connect_itself(
+        &self,
+        node: &PairedNode,
+        user_id: &str,
+    ) -> anyhow::Result<Arc<dyn crate::channel::PeerChannel>> {
+        let proving = dial_key(self, user_id)?;
+        let config = NatConfig::from(&self.reachability.nat());
+        let offer = self.circuit_offer(user_id);
+        match direct_dial(proving.key(), &offer, node.public_key, node.addresses.first().copied(), &config, None).await {
+            DirectDial::Direct(conn) => Ok(Arc::new(crate::DirectChannel::new(*conn))),
+            DirectDial::Answered(e) => Err(e.into()),
+            DirectDial::Failed(e) => Err(e.into()),
+        }
+    }
 }
 
 async fn connect_peer(
@@ -1648,6 +1666,34 @@ mod a_dial_reads_its_key {
 
     fn events() -> Arc<kotton_diag::EventBus> {
         Arc::new(kotton_diag::EventBus::with_default_capacity())
+    }
+
+    /// **A connection a device opens itself goes to the address held and through no relay.** To a
+    /// node that answers there it is opened under the person's key; to one that does not, whose
+    /// relay is known, nothing is opened and the relay hears nothing; and with no key read for the
+    /// person nothing is dialled anywhere.
+    #[tokio::test]
+    async fn a_connection_opened_itself_is_direct_or_is_none() {
+        let (person, server) = (key(3), key(4));
+        let (node, admitted, _cut) = a_peer(&server, &person).await;
+        let source = Arc::new(Source::default());
+        *source.answers.lock().unwrap() = Some((3, i64::MAX));
+        let reach = Arc::new(crate::Reachability::new(Default::default()));
+        let dialer = Dialer::for_people(Arc::clone(&source) as Arc<dyn crate::DeviceKeys>, reach, events());
+        dialer.connect_itself(&node, "avery").await.expect("the node answers at its address");
+        assert_eq!(admitted.load(Ordering::SeqCst), 1);
+
+        let (away, relayed, udp) = watched().await;
+        assert!(away.relay_url.is_some(), "the premise: a relay is known to reach it through");
+        assert!(dialer.connect_itself(&away, "avery").await.is_err());
+        assert_eq!(relayed.load(Ordering::SeqCst), 0, "the relay was asked");
+        let mut buf = [0u8; 2048];
+        assert!(udp.recv_from(&mut buf).is_ok(), "the premise: the address held was dialled");
+
+        let (locked, relayed, udp) = watched().await;
+        *source.answers.lock().unwrap() = None;
+        assert!(dialer.connect_itself(&locked, "avery").await.is_err());
+        assert!(nothing_dialled(&relayed, &udp), "a dial was made with no key read");
     }
 
     /// **A dial reads at the dial.** A remote opened with `connect` while its person's key

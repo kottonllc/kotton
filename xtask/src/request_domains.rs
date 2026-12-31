@@ -187,6 +187,8 @@ const DOMAINS: &[(&str, &[&str])] = &[
         "device",
         &[
             "DeviceName",
+            // Whether this device holds a channel open to a storage is this device's setting.
+            "DeviceHold",
             "ListUsers",
             "RendezvousSet",
             "RendezvousStatus",

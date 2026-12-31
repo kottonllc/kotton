@@ -492,6 +492,25 @@ window is gone. The compositor draws the question: *Keep open* sends the daemon 
 *Close anyway* is the close it always was. With no host kept nothing is said and nothing asked. A
 compositor that does not know the request answers that it does not, and closes with no question.
 
+## Told of a change in seconds
+
+**While its person is unlocked, a device holds a channel open to each host it connects to itself**, so
+that a change made on another of their devices shows here in seconds. It begins at the unlock and ends
+at the lock. Nothing of it goes through a relay: where this device reaches its host through one, it
+learns of a change as it does without a channel, by the pass every 300 seconds, which goes on either
+way, as does the pickup every 60.
+
+**What the host is shown by it:** that this device is connected and its person unlocked, for as long
+as the channel is held, the moment of the lock with it, and the address the device connects from. It
+is shown no content by it, no name, and nothing of a change that it did not hold already. At a host
+the person keeps, that is theirs. At one someone else keeps, it is that keeper's: a record of when the
+person sat at this device, for how long and from where. The networks between this device and the host
+are shown one connection for the length of the unlock.
+
+`kotton device hold off` ends it on this device, for every host or, with a host's name after it, for
+that one, and costs only speed. `kotton device hold on` begins it again, and it is on until set off.
+`kotton status` says which hosts this device holds a channel to. The window has no switch for it yet.
+
 ## Before unlock
 
 **Until a person is unlocked, no app runs.** The welcome, making an identity and unlocking are

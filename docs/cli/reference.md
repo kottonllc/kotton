@@ -457,7 +457,7 @@ Manage the devices on your identity — add, join, list, revoke, name (six-digit
 **Usage:** `Kotton device [OPTIONS] [ARGS]...`
 
 ```text
-device add|join|list|name|revoke — pair another of your machines to this identity (six-digit confirmation); `--browser` admits a phone's browser, `--gateway <code>` a gateway elsewhere. A vault's invite is `drive enrol <invite>`. `kotton device reset` starts this whole device fresh and is the CLI's, not this shell's — it deletes the directory this runtime is using
+device add|join|list|name|revoke|hold — pair another of your machines to this identity (six-digit confirmation); `--browser` admits a phone's browser, `--gateway <code>` a gateway elsewhere. A vault's invite is `drive enrol <invite>`. `hold off` stops this device holding a channel open to your host, or to the one named, while you are unlocked: with it a change on another device shows here in seconds, and the host is shown for how long you are unlocked, and from what address; without it you lose only speed. `kotton device reset` starts this whole device fresh and is the CLI's, not this shell's — it deletes the directory this runtime is using
 
 RETIRED:
   device admit             gone: type `drive enrol`
@@ -465,7 +465,7 @@ RETIRED:
 
 ###### **Arguments:**
 
-* `<ARGS>` — Arguments to the verb: `add [--as NAME] [--blind]` | `add --browser` | `add --gateway <code>` | `join [code] [--as NAME]` | `list` | `revoke <id>` | `revoke --browser <name>` | `name [NAME]` | `reset [--yes]`
+* `<ARGS>` — Arguments to the verb: `add [--as NAME] [--blind]` | `add --browser` | `add --gateway <code>` | `join [code] [--as NAME]` | `list` | `revoke <id>` | `revoke --browser <name>` | `name [NAME]` | `hold on|off [<host>]` | `reset [--yes]`
 
 ###### **Options:**
 
@@ -1050,7 +1050,7 @@ When this device last synced, what it keeps of each drive, how many entries wait
 **Usage:** `Kotton status [OPTIONS]`
 
 ```text
-status — when this device last synced, what it keeps of each drive, how many entries waiting to be sent it could not read (when some could not), and the notices: a drive no device of yours keeps whole, and this device short of room
+status — when this device last synced, which hosts it holds a channel open to, what it keeps of each drive, how many entries waiting to be sent it could not read (when some could not), and the notices: a drive no device of yours keeps whole, and this device short of room
 
 USAGE:
   status

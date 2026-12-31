@@ -727,7 +727,7 @@ impl Read {
                 name,
             });
         }
-        Ok(DeviceStatus { last_sync_at, default: readout.default, drives, notices: readout.notices, outbox_skipped: None })
+        Ok(DeviceStatus { last_sync_at, default: readout.default, drives, notices: readout.notices, outbox_skipped: None, held: Vec::new() })
     }
 }
 

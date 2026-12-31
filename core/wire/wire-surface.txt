@@ -2,7 +2,7 @@
 # Regenerate with `cargo xtask wire-surface`; `cargo xtask wire-check` gates it.
 # Variants sorted by name; fields in declaration order, which is the order
 # serde writes them. See xtask/src/wire_check.rs for why this file exists.
-# variants: 189
+# variants: 190
 AddRecoveryPhrase
     user_id: String
 AppGetBundlePath
@@ -121,6 +121,11 @@ DeviceAdmit
     posture: kotton_schemas::membership::Posture
     #[serde(default)]
     operator_of: Option<String>
+DeviceHold
+    user_id: String
+    on: bool
+    #[serde(default)]
+    storage: Option<String>
 DeviceInvite
     user_id: String
     ttl_seconds: u64

@@ -138,6 +138,15 @@ impl DeviceRuntime {
         self.reachability.withdraw_person(user_id)
     }
 
+    /// Wait for `user_id` to leave ([`Self::person_leaves`]), for what is held for them only while
+    /// they stand. `None` where they do not stand; read and begun in one step under their lock.
+    pub fn until_person_leaves(&self, user_id: &str) -> Option<impl std::future::Future<Output = ()> + Send + 'static> {
+        let lock = self.reads_of(user_id);
+        let _one_step = one_step(&lock);
+        self.reachability.person_standing(user_id)?;
+        Some(self.ceremony_opened_by(user_id).comes())
+    }
+
     /// `user_id`'s device key as it reads now, for a ceremony they open here, with that
     /// ceremony's end: read under their lock and opened in the same step, so a ceremony that
     /// read their key is one their leaving ends ([`Self::person_leaves`]). `None` where no key

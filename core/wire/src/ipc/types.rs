@@ -1322,6 +1322,10 @@ pub struct DeviceStatus {
     /// listed. An answer without it has not said none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub outbox_skipped: Option<u64>,
+    /// The storages this device holds a channel open to now, to be told of a change there, by
+    /// their labels ([`crate::UserRequest::DeviceHold`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub held: Vec<String>,
 }
 
 #[cfg(test)]

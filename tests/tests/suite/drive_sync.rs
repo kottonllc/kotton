@@ -134,6 +134,113 @@ async fn a_drive_that_pairs_two_devices(vault: &RunningVault) -> (RunningDevice,
     (a, client_a, b, drive, node_b.id)
 }
 
+/// Wait until `n` requests to be told wait at `vault`: the channels devices hold to it.
+async fn channels_held(vault: &RunningVault, n: usize) {
+    let settled = async {
+        while vault.vault.requests_waiting() != n {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(30), settled)
+        .await
+        .unwrap_or_else(|_| panic!("{} channels are held to the host, not {n}", vault.vault.requests_waiting()));
+}
+
+/// **A change on one unlocked device shows on another in seconds, by the channel it holds.** A and
+/// B each hold one channel to the host, and `status` names it. With B's set off, by `device hold
+/// off`, A's change is not shown on B; with it on again, one A makes then is, well inside the 60
+/// seconds of the pickup and the 300 of the pass, B asking for nothing. B locks: its channel closes,
+/// and none is opened while it is locked.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_change_on_one_device_shows_on_another_in_seconds_by_the_channel_it_holds() {
+    use std::time::{Duration, Instant};
+    init_crypto();
+    let vault = spawn_vault("vault").await;
+    let (_a, client_a, _drive) = a_person_with_a_drive(&vault).await;
+    channels_held(&vault, 1).await;
+    let b = spawn_device("device B").await;
+    let client_b = connect_when_ready(&b.ipc, "client B").await;
+    let (mut client_a, mut client_b, _node_b) =
+        enroll_streamed_as(client_a, client_b, USER, "device-a", "device-b", Posture::Full).await;
+    channels_held(&vault, 2).await;
+    assert_eq!(client_b.status(USER).await.expect("status on B").held, ["vault"]);
+
+    // Each device's own first passes are over before anything is timed.
+    a_pass_has_ended(&mut client_a).await;
+    a_pass_has_ended(&mut client_b).await;
+    client_b.device_hold(USER, false, Some("vault")).await.expect("B's is set off");
+    channels_held(&vault, 1).await;
+    assert!(client_b.status(USER).await.expect("status on B").held.is_empty());
+    client_a.write_file(USER, "untold.txt", b"written on A").await.expect("write on A");
+    a_pass_has_ended(&mut client_a).await;
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert!(client_b.read_file(USER, "untold.txt").await.is_err(), "the premise: B passes for another reason");
+
+    client_b.device_hold(USER, true, None).await.expect("B's is set on");
+    channels_held(&vault, 2).await;
+    client_a.write_file(USER, "told.txt", b"written on A").await.expect("write on A");
+    a_pass_has_ended(&mut client_a).await;
+    let carried = Instant::now();
+    while client_b.read_file(USER, "told.txt").await.ok().as_deref() != Some(b"written on A") {
+        assert!(carried.elapsed() < Duration::from_secs(20), "A's change does not show on B");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    println!("A's change shows on B {:?} after A carried it", carried.elapsed());
+    channels_held(&vault, 2).await;
+
+    client_b.lock_custody(USER).await.expect("B locks");
+    channels_held(&vault, 1).await;
+    for _ in 0..50 {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(vault.vault.requests_waiting() <= 1, "a channel was opened while B is locked");
+    }
+}
+
+/// **However many objects land, the last change shows on another device in seconds.** A sends the
+/// host what it holds of `personal` already, an object at a time for eight seconds, as a carry with
+/// many objects lands, and then makes a change: it shows on B within five seconds of A carrying it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_change_after_many_landings_shows_on_another_device_in_seconds() {
+    use std::time::{Duration, Instant};
+    init_crypto();
+    let vault = spawn_vault("vault").await;
+    let (a, mut client_a, _b, mut client_b, drive) = two_devices_and_a_drive(&vault).await;
+    a_pass_has_ended(&mut client_a).await;
+    a_pass_has_ended(&mut client_b).await;
+    client_a.device_hold(USER, false, None).await.expect("A holds none");
+    channels_held(&vault, 1).await;
+
+    let tree = personal_tree(&a, &drive.pubkey_hex).await;
+    let (held, domain_id) = (sealed_in(&vault, &tree).await, domain_at(&vault, &tree));
+    let (began, mut landed) = (Instant::now(), 0);
+    let superblocks = || held.iter().filter(|(key, _)| key.starts_with("_superblock/"));
+    for (path, blob) in superblocks().cycle().take_while(|_| began.elapsed() < Duration::from_secs(8)) {
+        let write = VaultPeerRequest::WriteSealed {
+            user_id: USER.into(),
+            mount: tree.clone(),
+            path: path.clone(),
+            blob: blob.clone(),
+            domain_id: domain_id.clone(),
+            offset: 0,
+            total_size: blob.len() as u64,
+            content_hash: blake3::hash(blob).to_hex().to_string(),
+        };
+        assert!(matches!(as_device(&a, &drive, &write).await, UserResponse::Ok));
+        landed += 1;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(landed > 10, "the premise: many objects land, not {landed}");
+
+    client_a.write_file(USER, "last.txt", b"written on A").await.expect("write on A");
+    a_pass_has_ended(&mut client_a).await;
+    let carried = Instant::now();
+    while client_b.read_file(USER, "last.txt").await.ok().as_deref() != Some(b"written on A") {
+        assert!(carried.elapsed() < Duration::from_secs(5), "A's change does not show on B after {landed} landings");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    println!("after {landed} landings A's change shows on B {:?} after A carried it", carried.elapsed());
+}
+
 /// Ask for a pass and wait for it to end, its telling of owed withdrawals
 /// included. How it ended is not asked: a pass that finds the drive asleep
 /// ends Failed, having followed nothing, and still told what it owed first.
@@ -528,6 +635,7 @@ async fn a_device_that_joins_learns_the_persons_drives_at_the_join() {
     init_crypto();
     let vault = spawn_vault("vault").await;
     let (a, mut client_a, b, mut client_b, drive) = two_devices_and_a_drive(&vault).await;
+    told_of_nothing([&mut client_a, &mut client_b]).await;
 
     let enrolled = said_of(&a.daemon.drives(USER).await.expect("A's drives"));
     let joined = said_of(&b.daemon.drives(USER).await.expect("B's drives"));
@@ -569,6 +677,7 @@ async fn a_drive_enrolled_after_a_device_joined_reaches_that_device_by_way_of_a_
     let (client_a, mut client_b, _node_b) =
         enroll_streamed_as(client_a, client_b, USER, "device-a", "device-b", Posture::Full).await;
     let (mut client_a, _second_drive) = enrol_vault_from(client_a, "device-a", &second, USER, "vault-2").await;
+    told_of_nothing([&mut client_a, &mut client_b]).await;
     let enrolled = said_of(&a.daemon.drives(USER).await.expect("A's drives"));
     assert_eq!(enrolled.len(), 2, "A records both drives: {enrolled:?}");
     client_a.write_file(USER, "from-a.txt", b"written on A").await.expect("write on A");
@@ -593,6 +702,14 @@ async fn a_drive_enrolled_after_a_device_joined_reaches_that_device_by_way_of_a_
     };
     let joined = said_of(&b.daemon.drives(USER).await.expect("B's drives"));
     assert_eq!(drive_of(joined), drive_of(enrolled), "B does not record the drives A does");
+}
+
+/// Hold no channel on `each` device, so the passes in a case are the ones it asks for: for a case
+/// that says what one pass took, or that a storage's bytes are what they were.
+pub(crate) async fn told_of_nothing(each: [&mut kotton::KottonClient; 2]) {
+    for client in each {
+        client.device_hold(USER, false, None).await.expect("device hold off");
+    }
 }
 
 /// `sync`, as the shell's bare verb runs it: this device's drives, now, and
@@ -713,6 +830,7 @@ async fn a_write_on_one_device_reaches_the_other_only_by_way_of_the_drive() {
     init_crypto();
     let vault = spawn_vault("vault").await;
     let (a, mut client_a, b, mut client_b, _drive) = two_devices_and_a_drive(&vault).await;
+    told_of_nothing([&mut client_a, &mut client_b]).await;
     // Neither device listens: there is no address at which one could reach the
     // other, so the drive is the only way between them.
     assert!(a.daemon.runtime().peer_listen_addr().is_none(), "A runs a peer listener");
@@ -962,6 +1080,7 @@ async fn a_vault_keeps_several_drives_and_a_moved_drive_is_followed_by_every_dev
     let client_b = connect_when_ready(&b.ipc, "client B").await;
     let (mut client_a, mut client_b, _node_b) =
         enroll_streamed_as(client_a, client_b, USER, "device-a", "device-b", Posture::Full).await;
+    told_of_nothing([&mut client_a, &mut client_b]).await;
 
     // `personal`, made at the vault enrolled first: what A's tree syncs with.
     client_a.write_file(USER, "from-a.txt", b"written on A").await.expect("write on A");
@@ -1100,6 +1219,7 @@ async fn personal_moves_like_any_drive_and_every_device_follows() {
     let client_b = connect_when_ready(&b.ipc, "client B").await;
     let (mut client_a, mut client_b, _node_b) =
         enroll_streamed_as(client_a, client_b, USER, "device-a", "device-b", Posture::Full).await;
+    told_of_nothing([&mut client_a, &mut client_b]).await;
 
     // Before any move: the trees sync with personal at A, and B, the vault
     // enrolled second, receives no copy of either.
@@ -1603,6 +1723,7 @@ fn the_lease(answer: UserResponse) -> kotton_wire::ipc::DriveLease {
 async fn a_pass_into_a_drive_another_device_is_moving_is_refused_and_its_write_reaches_the_moved_copy() {
     use kotton_wire::ipc::{Holding, MadeDrive, FIRST_DRIVE_NAME};
     let (first, first_id, _second, second_id, a, mut client_a, b, mut client_b) = two_devices_and_two_vaults().await;
+    told_of_nothing([&mut client_a, &mut client_b]).await;
     let at_first = personal_tree(&a, &first_id.pubkey_hex).await;
     let personal = MadeDrive::from_tree(&at_first).expect("personal is a made drive");
     let hold = VaultPeerRequest::TenantDriveHold { user_id: USER.into(), holding: Holding::Drive(personal), lease: None };
@@ -1737,6 +1858,7 @@ async fn two_devices_creating_one_name_at_once_end_with_one_drive_and_one_refusa
 async fn an_on_demand_device_keeps_what_a_refused_pass_did_not_send_and_it_reaches_the_moved_copy() {
     use kotton_wire::ipc::{Holding, MadeDrive, PinScope, PinValue, FIRST_DRIVE_NAME};
     let (first, first_id, _second, second_id, a, mut client_a, _b, mut client_b) = two_devices_and_two_vaults().await;
+    told_of_nothing([&mut client_a, &mut client_b]).await;
     client_b
         .pin_set(USER, PinScope::Drive { drive: FIRST_DRIVE_NAME.into() }, Some(PinValue::OnDemand))
         .await

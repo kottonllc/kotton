@@ -874,6 +874,7 @@ kinds! {
     PinSet => RunsToItsEnd("migrates the pins, writes this one, then claims what it keeps"),
     PinList => ReadRunsToItsEnd("may move this device's pin settings from the drive: writes each row here, then withdraws its record"),
     Status => ReadRunsToItsEnd("may move this device's pin settings from the drive: writes each row here, then withdraws its record"),
+    DeviceHold => RunsToItsEnd("writes this device's setting, then has the channels follow it"),
     ListSealed => WritesNothing,
     WriteSealed => RunsToItsEnd("writes the sealed object beside its name, then renames it over it"),
     RemoteAdd => RunsToItsEnd("makes the remote's directory, then adds the remote"),
@@ -1207,6 +1208,7 @@ async fn answer_request(
         runner: _,
         shipped_apps: _,
         home_hosts,
+        holding,
         sync_helper: _,
         pending_confirms,
         browser_desks: _,
@@ -1963,7 +1965,17 @@ async fn answer_request(
             // `status` answers either way.
             status.outbox_skipped =
                 kotton_msg::daemon::outbox::skipped(&msg_host(runtime, users, record_stores), &user_id).await;
+            status.held = holding.labels(db, &user_id).await?;
             Ok(UserResponse::Status { status })
+        }
+        UserRequest::DeviceHold { user_id, on, storage } => {
+            Ok(match super::held_channel::set(db, &user_id, on, storage.as_deref()).await? {
+                Ok(()) => {
+                    holding.look();
+                    UserResponse::Ok
+                }
+                Err(message) => UserResponse::Error { message },
+            })
         }
         UserRequest::SyncDrives { user_id } => {
             let (job_id, targets) = sync_engine.enqueue(&user_id).await;
@@ -3714,7 +3726,7 @@ mod kinds_tests {
             BTreeSet::from([
                 "WriteFile", "DeleteFile", "ResolveConflict", "PurgeFile", "OperatorMint", "HostSetUp", "HostHome",
                 "OperatorForget", "OperatorEnrol", "OperatorEnrolLines", "AsOperator",
-                "DriveCreate", "DriveRename", "DriveMove", "PinSet", "WriteSealed", "RemoteAdd", "RemoteRemove",
+                "DriveCreate", "DriveRename", "DriveMove", "PinSet", "DeviceHold", "WriteSealed", "RemoteAdd", "RemoteRemove",
                 "StorageReload", "SyncMount", "PairNodeEphemeral", "NodeRevoke", "PeerAdd",
                 "SyncDrives", "SessionEnd", "RendezvousSet", "RelayStand", "ModelAdd",
                 "ModelWeights", "ModelRemove", "ModelUse", "LocalDoor", "QuicGatewaySet",

@@ -229,6 +229,13 @@ pub struct Landing {
     _one_at_a_time: tokio::sync::OwnedMutexGuard<()>,
 }
 
+impl Landing {
+    /// How many bytes the shelf held under the key before.
+    pub fn was(&self) -> u64 {
+        self.was
+    }
+}
+
 /// The lock of each drive an object is landing in, by person and drive. Weak,
 /// so a drive nothing is landing in leaves nothing here past the next landing.
 type LandingLocks = Mutex<HashMap<(String, String), Weak<tokio::sync::Mutex<()>>>>;

@@ -3,8 +3,8 @@
 // that cannot read kotton-protocol (`verb_check.rs` says why). Generated: with a checkout,
 // `cargo xtask-docs verb-check --pinned` prints this from it.
 pub const PINNED: Pinned = Pinned {
-    commit: "348573b",
-    decision_names: &["ask", "cat", "contact", "cp", "device", "diff", "direct", "doctor", "drive", "edit", "find", "grep", "head", "host", "id", "identity", "log", "ls", "message", "mkdir", "mv", "open", "pin", "receive", "record", "recovery", "repl", "restore", "rm", "rmdir", "schema", "search", "secret", "send", "session", "share", "sort", "status", "sync", "tail", "touch", "trash", "versions", "wc"],
+    commit: "eeaf6c46",
+    decision_names: &["ask", "cat", "contact", "cp", "device", "diff", "direct", "doctor", "drive", "edit", "find", "grep", "head", "hold", "host", "id", "identity", "log", "ls", "message", "mkdir", "mv", "open", "pin", "receive", "record", "recovery", "repl", "restore", "rm", "rmdir", "schema", "search", "secret", "send", "session", "share", "sort", "status", "sync", "tail", "touch", "trash", "versions", "wc"],
     decision_verbs: &[
         ("drive", &["create", "enrol", "export", "list", "move", "rename", "show"]),
         ("pin", &["<drive>", "default", "list"]),
