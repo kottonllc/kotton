@@ -377,6 +377,7 @@ impl AppHost for DaemonAppHost<'_> {
             name: SecretText::new(kept.name),
             kept_by: kept.keeper,
             on_now: kept.is_here || self.holding.is_held(user_id, &kept.at),
+            hold_off: !kept.is_here && self.is_hold_off(user_id, &kept.at).await,
             holds: if kept.whole_here { DriveHolds::All } else { DriveHolds::WhenNeeded },
             copies: kept.copies,
             can_eject: !kept.is_here,
@@ -427,24 +428,45 @@ impl DaemonAppHost<'_> {
     }
 
     /// Take back that `drive` is added here, and its settings with it. Not on the computer whose host
-    /// keeps it, which is where all of it is.
+    /// keeps it, which is where all of it is. Where something of it is not known to be sent, that
+    /// is marked first, to be said until a pass has sent it. Once the answer is taken back it is
+    /// ejected, whatever became of its settings, which hold nothing of a drive that is not added.
     async fn eject(&self, user_id: &str, drive: &str) -> Result<(), String> {
         let store = self.users.get(user_id).filter(|_| drive == FIRST_DRIVE_ID).ok_or("it is no drive a host keeps")?;
         let kept = self.the_first_drives_host(user_id, &store).await.ok_or("which host keeps it was not read")?;
         if kept.is_here {
             return Err("the host on this computer keeps it".into());
         }
+        if self.keeps_unsent(user_id, &store, drive).await.unwrap_or(true) {
+            kotton_device::users::pins::mark_unsent(self.db, user_id, drive, true).await.map_err(|e| e.to_string())?;
+        }
         added::remove(self.runtime, self.db, user_id, drive).await.map_err(|e| e.to_string())?;
-        kotton_device::users::pins::clear(self.db, user_id, drive).await.map_err(|e| e.to_string())
+        if let Err(why) = kotton_device::users::pins::clear(self.db, user_id, drive).await {
+            tracing::warn!(%user_id, "a drive was ejected, and its settings here were not removed: {why}");
+        }
+        Ok(())
+    }
+
+    /// Whether `user_id` has set off that this device holds a channel to the host `at`.
+    async fn is_hold_off(&self, user_id: &str, at: &[u8; 32]) -> bool {
+        super::held_channel::wanted(self.db, user_id).await.map(|wanted| !wanted.contains(at)).unwrap_or_else(|why| {
+            tracing::warn!(%user_id, "whether a channel is held to a host could not be read, so it is not said: {why}");
+            false
+        })
     }
 
     /// Whether this device holds something of `drive` its host has not shown it holds: what the last
-    /// pass kept back, or a change made since one last sent. `None` where neither says and no pass
-    /// has sent anything since the store was opened.
+    /// pass kept back, what an eject marked, or a change made since a pass last sent. `None` where
+    /// none of them says and no pass has sent anything since the store was opened.
     async fn keeps_unsent(&self, user_id: &str, store: &kotton_store::runtime::user::UserStore, drive: &str) -> Option<bool> {
-        match kotton_device::users::pins::kept_back(self.db, user_id, drive).await {
-            Ok(kept) if kept.is_none() => {}
-            Ok(_) => return Some(true),
+        use kotton_device::users::pins;
+        let noted = async {
+            let kept = pins::kept_back(self.db, user_id, drive).await?;
+            Ok::<_, std::io::Error>(!kept.is_none() || pins::is_marked_unsent(self.db, user_id, drive).await?)
+        };
+        match noted.await {
+            Ok(false) => {}
+            Ok(true) => return Some(true),
             Err(why) => {
                 tracing::warn!(%user_id, "what the last pass with a drive kept back could not be read: {why}");
                 return Some(true);

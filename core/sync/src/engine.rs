@@ -1571,7 +1571,19 @@ pub async fn sync_mount_with_records(
             changes.sent(made);
         }
         let kept_back = kept.map(|report| report.kept_back).unwrap_or_default();
-        if let Err(e) = pins::note_kept_back(db, user_id, drive, kept_back).await {
+        let noted = async {
+            pins::note_kept_back(db, user_id, drive, kept_back).await?;
+            // This pass sent everything made before it. A change made since is read after the mark
+            // is off, so that an eject taken as this ends keeps the mark it set for one.
+            if let Some((changes, _)) = changed.filter(|_| kept_back.is_none()) {
+                pins::mark_unsent(db, user_id, drive, false).await?;
+                if changes.is_any_unsent() == Some(true) {
+                    pins::mark_unsent(db, user_id, drive, true).await?;
+                }
+            }
+            std::io::Result::Ok(())
+        };
+        if let Err(e) = noted.await {
             tracing::warn!(user_id, error = %e, "sync: what this pass kept back was not noted");
         }
     }

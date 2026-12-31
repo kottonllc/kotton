@@ -425,6 +425,11 @@ impl Served {
     }
 }
 
+/// A runtime for one daemon, its threads named from `prefix`.
+fn daemon_runtime(prefix: &str) -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_multi_thread().worker_threads(2).thread_name(prefix).enable_all().build().expect("daemon runtime")
+}
+
 /// A client of the daemon at `endpoint`, once it accepts one.
 ///
 /// Polled rather than slept for. A fixed sleep is unreliable under a fully
@@ -466,12 +471,15 @@ impl TestEnv {
 
     /// Quit the daemon, and start another on its directory and on the store beneath its custody, in the
     /// same process. Nobody is unlocked on it, and [`Self::client`] is a new one with no session. The
-    /// tokens minted for the first are not the second's.
+    /// tokens minted for the first are not the second's. The first's runtime ends with it, so no
+    /// task of its keeps what it held in memory for the second to find.
     pub async fn restarts(&mut self) {
         self.daemon_task.abort();
         let _ = (&mut self.daemon_task).await;
         self.daemon.shutdown().await;
-        let rt = self.daemon_rt.as_ref().expect("it is taken only as this is dropped");
+        let ended = self.daemon_rt.replace(daemon_runtime(&self.daemon_thread_prefix)).expect("it is taken only as this is dropped");
+        tokio::task::spawn_blocking(move || ended.shutdown_timeout(Duration::from_secs(5))).await.expect("its runtime ends");
+        let rt = self.daemon_rt.as_ref().expect("it was just put there");
         (self.daemon, self.daemon_task) = self.served.clone().on(rt).await;
         self.runtime = self.daemon.runtime();
         self.users = self.daemon.users();
@@ -641,12 +649,7 @@ impl TestEnv {
         static ENVS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let env_id = ENVS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let daemon_thread_prefix = format!("kotton-env-{env_id}");
-        let daemon_rt = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .thread_name(daemon_thread_prefix.clone())
-            .enable_all()
-            .build()
-            .expect("daemon runtime");
+        let daemon_rt = daemon_runtime(&daemon_thread_prefix);
 
         let served = Served {
             base: base.path().to_owned(),

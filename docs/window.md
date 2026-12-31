@@ -502,7 +502,8 @@ keeps all of the drive here, and `WhenNeeded` fetches each file when it is opene
 `kotton pin <drive> whole` or `on-demand` does, takes the card down, and has the drive among the
 app's directories at once, before any of its files has arrived. `keeps_unsent` says that this device
 still keeps something of the drive that its host has not shown it holds, as after an eject with the
-host away.
+host away. Kotton writes that down on this device as the drive is ejected, so it is said after a
+restart too, until a pass has sent everything.
 
 **After a recovery Kotton asks this itself.** The card is raised over the desk, with no app asking
 and `after_recovery` true, and *Keep all of it* is the choice marked. Until the person answers
@@ -513,18 +514,18 @@ nothing, and says how to add the drive.
 **`ask-drive-settings` of a drive a host keeps raises its own card**, from which it is ejected.
 
 ```json
-{"Shared":{"name":"Letters","kept_by":"Study","on_now":true,"holds":"All","copies":2,
-           "can_eject":true,"unsent":false}}
+{"Shared":{"name":"Letters","kept_by":"Study","on_now":true,"hold_off":false,"holds":"All",
+           "copies":2,"can_eject":true,"unsent":false}}
 "Eject"
 ```
 
 `on_now` is whether this device holds a channel to that host now, or is the computer the host is on;
-it is false where the channel is set off. `copies` is how many places hold all of it. An `Eject`
-takes the card down and the drive is no longer added here: it leaves every app's directories at
-once, whether its host is reached or not, and its pins on this device are removed. **Ejecting lets
-go of nothing.** The next pass sends what this device has not sent, and lets go of each thing once
-the host has shown it holds it; with the host away all of it stays. Where `unsent` is true the card
-says so when Eject is pressed: *Some changes in <drive> haven't reached your host yet. This computer
+it is false where the channel is set off, and `hold_off` is true then. With both false the host is
+not reached. `copies` is how many places hold all of it. An `Eject` takes the card down and the drive
+is no longer added here: it leaves every app's directories at once, whether its host is reached or
+not, and its pins on this device are removed. **Ejecting lets go of nothing.** The next pass sends
+what this device has not sent, and lets go of each thing once the host has shown it holds it; with
+the host away all of it stays. Where `unsent` is true the card says so when Eject is pressed: *Some changes in <drive> haven't reached your host yet. This computer
 keeps them until they do.* It is true while the last pass kept something back, from a change here
 until a pass that began after it has sent it, and until the first pass after an unlock, before which
 it is not known. Added again, the drive is as it was. This holds the clause *a device keeps what its

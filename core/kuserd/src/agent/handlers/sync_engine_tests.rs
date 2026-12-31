@@ -235,7 +235,7 @@ mod b3_tests {
     /// leaves nothing noted, whether it only sends or reads too.
     #[tokio::test]
     async fn a_pass_notes_what_it_kept_back_until_one_keeps_nothing_back() {
-        use kotton_device::users::pins::kept_back;
+        use kotton_device::users::pins::{is_marked_unsent, kept_back, mark_unsent};
         use kotton_wire::ipc::{KeptBack, SyncDirection::{Pull, Push}};
         let (dir, runtime, resources) = env().await;
         let store = resources.user_store("alice").expect("user runtime");
@@ -264,5 +264,23 @@ mod b3_tests {
         assert_eq!(noted(Some(Push), Some(first)).await, KeptBack::default());
         kotton_device::users::pins::note_kept_back(&db, "alice", first, away).await.unwrap();
         assert_eq!(noted(None, Some(first)).await, KeptBack::default());
+
+        // The mark that something is unsent goes only with a pass with the drive that sends.
+        for (direction, drive, stands) in [
+            (Some(Pull), Some(first), true),
+            (None, None, true),
+            (Some(Push), Some(first), false),
+            (None, Some(first), false),
+        ] {
+            mark_unsent(&db, "alice", first, true).await.unwrap();
+            assert_eq!(noted(direction.clone(), drive).await, KeptBack::default());
+            assert_eq!(is_marked_unsent(&db, "alice", first).await.unwrap(), stands, "{direction:?} {drive:?}");
+        }
+        // Nor with one that keeps something back.
+        store.write_file("/notes/b.md", b"another").await.unwrap();
+        kotton_store::runtime::maintenance::pack_mount(&*store.get_remote("local").unwrap(), "local").await.unwrap().expect("a pack");
+        mark_unsent(&db, "alice", first, true).await.unwrap();
+        assert_eq!(noted(Some(Pull), Some(first)).await, away);
+        assert!(is_marked_unsent(&db, "alice", first).await.unwrap());
     }
 }

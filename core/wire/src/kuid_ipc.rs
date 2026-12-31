@@ -339,8 +339,12 @@ pub enum DriveCard {
         /// What this device calls the host that keeps it, where it has a name for it.
         kept_by: Option<String>,
         /// Whether this device holds a channel to that host now, or is the computer the host is on;
-        /// false where holding is set off.
+        /// false where holding is set off, which `hold_off` says.
         on_now: bool,
+        /// The person set off that this device holds a channel to that host, which is why it holds
+        /// none. With this and `on_now` both false the host is not reached.
+        #[serde(default)]
+        hold_off: bool,
         holds: DriveHolds,
         /// How many places hold all of it, this device among them where it does.
         copies: u32,
@@ -1335,15 +1339,15 @@ mod tests {
     fn the_cards_of_a_drive_a_host_keeps_are_these_bytes() {
         let name = || SecretText::new("Letters");
         let kept_by = || Some("Study".to_string());
-        let shared = |unsent| DriveCard::Shared {
-            name: name(), kept_by: kept_by(), on_now: true, holds: DriveHolds::WhenNeeded, copies: 2, can_eject: true, unsent,
+        let shared = |on_now, hold_off, unsent| DriveCard::Shared {
+            name: name(), kept_by: kept_by(), on_now, hold_off, holds: DriveHolds::WhenNeeded, copies: 2, can_eject: true, unsent,
         };
         let add = |keeps_unsent, after_recovery| DriveCard::Add { name: name(), kept_by: kept_by(), keeps_unsent, after_recovery };
         for (card, wire, earlier) in [
             (
-                shared(true),
-                r#"{"Shared":{"name":"Letters","kept_by":"Study","on_now":true,"holds":"WhenNeeded","copies":2,"can_eject":true,"unsent":true}}"#,
-                (shared(false), r#"{"Shared":{"name":"Letters","kept_by":"Study","on_now":true,"holds":"WhenNeeded","copies":2,"can_eject":true}}"#),
+                shared(false, true, true),
+                r#"{"Shared":{"name":"Letters","kept_by":"Study","on_now":false,"hold_off":true,"holds":"WhenNeeded","copies":2,"can_eject":true,"unsent":true}}"#,
+                (shared(true, false, false), r#"{"Shared":{"name":"Letters","kept_by":"Study","on_now":true,"holds":"WhenNeeded","copies":2,"can_eject":true}}"#),
             ),
             (
                 add(true, true),
