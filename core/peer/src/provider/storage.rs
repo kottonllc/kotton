@@ -414,6 +414,10 @@ impl ObjectStorage for KottonPeerObjectStorage {
 // Tests
 // ---------------------------------------------------------------------------
 
+/// The most one `ReadSealed` asks for. A pack is a fixed 16 MiB, larger than the peer channel's
+/// 10 MiB response cap; base64 on the wire keeps a 4 MiB range comfortably under it.
+const SEALED_RANGE_MAX: u32 = 4 * 1024 * 1024;
+
 /// Sealed access over the peer link uses the dedicated replication verbs, not the
 /// VFS ones.
 ///
@@ -427,64 +431,61 @@ impl ObjectStorage for KottonPeerObjectStorage {
 #[async_trait]
 impl SealedObjectAccess for KottonPeerObjectStorage {
     async fn get_sealed(&self, key: &Path) -> ObjectStorageResult<Bytes> {
-        let domain = self.require_domain_id()?;
-        let path = Self::path_str(key);
-
-        // Fetch the sealed object as a sequence of sub-cap ranges. A pack is a
-        // fixed 16 MiB, larger than the peer channel's 10 MiB
-        // response cap, so a single oversized response is impossible; base64 on
-        // the wire keeps a 4 MiB range comfortably under the cap. The response
+        // Fetch the sealed object as a sequence of sub-cap ranges. The response
         // carries `total_size`, so the reader knows when it has the whole object.
-        const RANGE_LEN: u32 = 4 * 1024 * 1024;
         let mut out: Vec<u8> = Vec::new();
         loop {
-            let req = SealedVerb::ReadSealed {
-                user_id: self.user_id.clone(),
-                mount: self.remote_mount.clone(),
-                path: path.clone(),
-                offset: out.len() as u64,
-                length: RANGE_LEN,
-            };
-            match self.send_sealed(req).await.map_err(Self::io_err)? {
-                UserResponse::SealedObject {
-                    blob,
-                    domain_id,
-                    total_size,
-                } => {
-                    // Pulling a blob from a key domain we cannot open would store
-                    // something unreadable; refuse at the boundary instead.
-                    if domain_id != domain {
-                        return Err(ObjectStorageError::BackendError(format!(
-                            "peer object at {path} belongs to key domain {}, this node \
-                             holds {domain}",
-                            kotton_wire::note::quoted_cut(&domain_id)
-                        )));
-                    }
-                    let advanced = !blob.is_empty();
-                    out.extend_from_slice(&blob);
-                    if out.len() as u64 >= total_size {
-                        return Ok(Bytes::from(out));
-                    }
-                    // A peer that returns an empty range before the end is
-                    // under-reporting; refuse rather than spin forever.
-                    if !advanced {
-                        return Err(ObjectStorageError::BackendError(format!(
-                            "peer stalled at {} of {total_size} bytes for {path}",
-                            out.len()
-                        )));
-                    }
-                }
-                // The serving store found no such object, and said so in the
-                // one answer that means it. Absence is that answer alone: an
-                // `Error` is the peer failing, whatever its words — a vault
-                // whose tenant's pool is not resident answers
-                // `user '…' not found` — and reading its text as absence let
-                // compaction delete what only a held generation names
-                // (kotton #412).
-                UserResponse::SealedNotFound => return Err(ObjectStorageError::NotFound(path)),
-                UserResponse::Error { message } | UserResponse::NotPairedAs { message, .. } => return Err(Self::answered(&message)),
-                other => return Err(Self::unexpected(&other)),
+            let (blob, total_size) = self.get_sealed_range(key, out.len() as u64, SEALED_RANGE_MAX.into()).await?;
+            out.extend_from_slice(&blob);
+            if out.len() as u64 >= total_size {
+                return Ok(Bytes::from(out));
             }
+            // A peer that returns an empty range before the end is
+            // under-reporting; refuse rather than spin forever.
+            if blob.is_empty() {
+                return Err(ObjectStorageError::BackendError(format!(
+                    "peer stalled at {} of {total_size} bytes for {}",
+                    out.len(),
+                    Self::path_str(key)
+                )));
+            }
+        }
+    }
+
+    /// One `ReadSealed`, for at most [`SEALED_RANGE_MAX`] bytes however many are asked for.
+    async fn get_sealed_range(&self, key: &Path, offset: u64, length: u64) -> ObjectStorageResult<(Bytes, u64)> {
+        let domain = self.require_domain_id()?;
+        let path = Self::path_str(key);
+        let req = SealedVerb::ReadSealed {
+            user_id: self.user_id.clone(),
+            mount: self.remote_mount.clone(),
+            path: path.clone(),
+            offset,
+            length: u32::try_from(length).unwrap_or(u32::MAX).min(SEALED_RANGE_MAX),
+        };
+        match self.send_sealed(req).await.map_err(Self::io_err)? {
+            UserResponse::SealedObject { blob, domain_id, total_size } => {
+                // Pulling a blob from a key domain we cannot open would store
+                // something unreadable; refuse at the boundary instead.
+                if domain_id != domain {
+                    return Err(ObjectStorageError::BackendError(format!(
+                        "peer object at {path} belongs to key domain {}, this node \
+                         holds {domain}",
+                        kotton_wire::note::quoted_cut(&domain_id)
+                    )));
+                }
+                Ok((Bytes::from(blob), total_size))
+            }
+            // The serving store found no such object, and said so in the
+            // one answer that means it. Absence is that answer alone: an
+            // `Error` is the peer failing, whatever its words — a vault
+            // whose tenant's pool is not resident answers
+            // `user '…' not found` — and reading its text as absence let
+            // compaction delete what only a held generation names
+            // (kotton #412).
+            UserResponse::SealedNotFound => Err(ObjectStorageError::NotFound(path)),
+            UserResponse::Error { message } | UserResponse::NotPairedAs { message, .. } => Err(Self::answered(&message)),
+            other => Err(Self::unexpected(&other)),
         }
     }
 
@@ -667,6 +668,25 @@ mod tests {
         assert!(matches!(&err, ObjectStorageError::NotFound(k) if k == "_pack/0a"), "{err:?}");
     }
 
+    /// **A range is one `ReadSealed` with its offset and its length**, answered with the bytes and
+    /// the size the peer says.
+    #[tokio::test]
+    async fn a_sealed_range_is_one_request_with_its_offset_and_length() {
+        let answer = UserResponse::SealedObject { blob: vec![7, 8], domain_id: "d".to_string(), total_size: 99 };
+        let ch = Arc::new(MockPeerChannel::new(vec![mock_response(&answer)]));
+        let storage = make_storage(ch.clone()).with_domain_id("d".to_string());
+
+        let (blob, total) = storage.get_sealed_range(Path::new("_pack/c-0a"), 40, 2).await.unwrap();
+        assert_eq!((blob.as_ref(), total), (&[7u8, 8][..], 99));
+        let sent = ch.take_received();
+        assert_eq!(sent.len(), 1);
+        let req: UserRequest = serde_json::from_slice(&sent[0]).unwrap();
+        assert!(
+            matches!(&req, UserRequest::ReadSealed { path, offset: 40, length: 2, .. } if path == "_pack/c-0a"),
+            "{req:?}"
+        );
+    }
+
     // -- put ------------------------------------------------------------------
 
     #[tokio::test]
@@ -769,6 +789,7 @@ mod tests {
             ("delete", said(storage().delete(Path::new("/a")).await.unwrap_err())),
             ("list", said(storage().list(Path::new("/")).await.unwrap_err())),
             ("get_sealed", said(storage().get_sealed(Path::new("_pack/0a")).await.unwrap_err())),
+            ("get_sealed_range", said(storage().get_sealed_range(Path::new("_pack/0a"), 1, 2).await.unwrap_err())),
             ("list_sealed", said(storage().list_sealed(Path::new("_pack")).await.unwrap_err())),
             ("put_sealed", said(storage().put_sealed(Path::new("_pack/0a"), b"x").await.unwrap_err())),
         ]

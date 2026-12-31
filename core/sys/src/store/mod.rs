@@ -572,6 +572,20 @@ pub trait SealedObjectAccess: ObjectStorage {
     /// Same conditions as [`ObjectStorage::get`].
     async fn get_sealed(&self, key: &Path) -> ObjectStorageResult<Bytes>;
 
+    /// Read `[offset, offset + length)` of the object exactly as it rests in the backing store,
+    /// and its total size, clipped as [`ObjectStorage::get_range`] is. The default reads the
+    /// whole sealed object and slices it.
+    ///
+    /// # Errors
+    /// Same conditions as [`Self::get_sealed`].
+    async fn get_sealed_range(&self, key: &Path, offset: u64, length: u64) -> ObjectStorageResult<(Bytes, u64)> {
+        let whole = self.get_sealed(key).await?;
+        let total = whole.len() as u64;
+        let start = offset.min(total) as usize;
+        let end = offset.saturating_add(length).min(total) as usize;
+        Ok((whole.slice(start..end), total))
+    }
+
     /// Write `blob` verbatim to the backing store.
     ///
     /// `blob` is expected to be a sealed object produced by [`get_sealed`] on a

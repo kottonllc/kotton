@@ -55,7 +55,10 @@ there.
 
 Segments ride in **index packs**, and every device takes every index pack of a drive at
 each pass, whatever it keeps of the content. So a device that keeps `personal` on demand
-receives every record, and fetches a content pack only when something opens it (`fetch.rs`).
+receives every record, and fetches a content pack only when something opens it (`fetch.rs`). It
+lets go of a content pack only once the storage has shown, just before, that it holds it: the pack is
+its fixed size there, and 64 KiB of it at an offset drawn fresh are the device's bytes. What is not
+shown is kept, and the pass goes on (`runtime/user/sync.rs`).
 
 ## Mounts, drives and a pass
 
