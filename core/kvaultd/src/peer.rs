@@ -272,7 +272,7 @@ pub async fn handle(control: &ControlContext, from: &Peer, request: VaultPeerReq
     };
     // Whose waiting requests this one answers, if it is done: a sealed write's
     // last chunk, or a drive made, named or retired (`crate::telling`).
-    let changes = match &request {
+    let mut changes = match &request {
         TenantVerb::WriteSealed { user_id, blob, offset, total_size, .. }
             if offset.checked_add(blob.len() as u64) == Some(*total_size) =>
         {
@@ -353,6 +353,13 @@ pub async fn handle(control: &ControlContext, from: &Peer, request: VaultPeerReq
             } else {
                 None
             };
+            // The bytes the shelf holds already, written again, change nothing, and tell nobody.
+            if let Some((landing, shelf, key)) = &landing {
+                let holds = async || Some(blake3::hash(&shelf.get_sealed(key.as_path()).await.ok()?).to_hex().to_string());
+                if landing.was() == total_size && holds().await.as_ref() == Some(&content_hash) {
+                    changes = None;
+                }
+            }
             let resp = kotton_device::users::files::write_sealed(
                 &host,
                 user_id,

@@ -196,6 +196,51 @@ async fn a_change_on_one_device_shows_on_another_in_seconds_by_the_channel_it_ho
     }
 }
 
+/// **However many objects land, the last change shows on another device in seconds.** A sends the
+/// host what it holds of `personal` already, an object at a time for eight seconds, as a carry with
+/// many objects lands, and then makes a change: it shows on B within five seconds of A carrying it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_change_after_many_landings_shows_on_another_device_in_seconds() {
+    use std::time::{Duration, Instant};
+    init_crypto();
+    let vault = spawn_vault("vault").await;
+    let (a, mut client_a, _b, mut client_b, drive) = two_devices_and_a_drive(&vault).await;
+    a_pass_has_ended(&mut client_a).await;
+    a_pass_has_ended(&mut client_b).await;
+    client_a.device_hold(USER, false, None).await.expect("A holds none");
+    channels_held(&vault, 1).await;
+
+    let tree = personal_tree(&a, &drive.pubkey_hex).await;
+    let (held, domain_id) = (sealed_in(&vault, &tree).await, domain_at(&vault, &tree));
+    let (began, mut landed) = (Instant::now(), 0);
+    let superblocks = || held.iter().filter(|(key, _)| key.starts_with("_superblock/"));
+    for (path, blob) in superblocks().cycle().take_while(|_| began.elapsed() < Duration::from_secs(8)) {
+        let write = VaultPeerRequest::WriteSealed {
+            user_id: USER.into(),
+            mount: tree.clone(),
+            path: path.clone(),
+            blob: blob.clone(),
+            domain_id: domain_id.clone(),
+            offset: 0,
+            total_size: blob.len() as u64,
+            content_hash: blake3::hash(blob).to_hex().to_string(),
+        };
+        assert!(matches!(as_device(&a, &drive, &write).await, UserResponse::Ok));
+        landed += 1;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(landed > 10, "the premise: many objects land, not {landed}");
+
+    client_a.write_file(USER, "last.txt", b"written on A").await.expect("write on A");
+    a_pass_has_ended(&mut client_a).await;
+    let carried = Instant::now();
+    while client_b.read_file(USER, "last.txt").await.ok().as_deref() != Some(b"written on A") {
+        assert!(carried.elapsed() < Duration::from_secs(5), "A's change does not show on B after {landed} landings");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    println!("after {landed} landings A's change shows on B {:?} after A carried it", carried.elapsed());
+}
+
 /// Ask for a pass and wait for it to end, its telling of owed withdrawals
 /// included. How it ended is not asked: a pass that finds the drive asleep
 /// ends Failed, having followed nothing, and still told what it owed first.
@@ -1678,6 +1723,7 @@ fn the_lease(answer: UserResponse) -> kotton_wire::ipc::DriveLease {
 async fn a_pass_into_a_drive_another_device_is_moving_is_refused_and_its_write_reaches_the_moved_copy() {
     use kotton_wire::ipc::{Holding, MadeDrive, FIRST_DRIVE_NAME};
     let (first, first_id, _second, second_id, a, mut client_a, b, mut client_b) = two_devices_and_two_vaults().await;
+    told_of_nothing([&mut client_a, &mut client_b]).await;
     let at_first = personal_tree(&a, &first_id.pubkey_hex).await;
     let personal = MadeDrive::from_tree(&at_first).expect("personal is a made drive");
     let hold = VaultPeerRequest::TenantDriveHold { user_id: USER.into(), holding: Holding::Drive(personal), lease: None };
@@ -1812,6 +1858,7 @@ async fn two_devices_creating_one_name_at_once_end_with_one_drive_and_one_refusa
 async fn an_on_demand_device_keeps_what_a_refused_pass_did_not_send_and_it_reaches_the_moved_copy() {
     use kotton_wire::ipc::{Holding, MadeDrive, PinScope, PinValue, FIRST_DRIVE_NAME};
     let (first, first_id, _second, second_id, a, mut client_a, _b, mut client_b) = two_devices_and_two_vaults().await;
+    told_of_nothing([&mut client_a, &mut client_b]).await;
     client_b
         .pin_set(USER, PinScope::Drive { drive: FIRST_DRIVE_NAME.into() }, Some(PinValue::OnDemand))
         .await
