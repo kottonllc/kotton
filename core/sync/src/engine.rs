@@ -1553,18 +1553,21 @@ pub async fn sync_mount_with_records(
     }
 
     let (result, kept) = user_rt.sync_mount_keeping(mount, remote, direction, outbound, keep.as_ref()).await?;
-    if let (Some(report), Some(db)) = (kept, resources.machine_db()) {
+    let machine_db = resources.machine_db();
+    if let (Some(report), Some(db)) = (&kept, &machine_db) {
         if !report.short.is_empty() {
             tracing::warn!(user_id, held = report.held, budget = ?report.budget, wanted = report.wanted, "sync: short of room for what this device keeps whole");
         }
-        if let Err(e) = pins::note_room(&db, user_id, FIRST_DRIVE_NAME, &report).await {
+        if let Err(e) = pins::note_room(db, user_id, FIRST_DRIVE_NAME, report).await {
             tracing::warn!(user_id, error = %e, "sync: what this pass found of the room was not kept");
         }
-        // A remote a caller named is not the drive's host, and says nothing of what that holds.
-        if let Some(drive) = drive {
-            if let Err(e) = pins::note_kept_back(&db, user_id, drive, report.kept_back).await {
-                tracing::warn!(user_id, error = %e, "sync: what this pass kept back was not noted");
-            }
+    }
+    // A remote a caller named is not the drive's host, and says nothing of what that holds. A pass
+    // that only sends keeps nothing back, and has no report.
+    if let (Some(drive), Some(db)) = (drive, &machine_db) {
+        let kept_back = kept.map(|report| report.kept_back).unwrap_or_default();
+        if let Err(e) = pins::note_kept_back(db, user_id, drive, kept_back).await {
+            tracing::warn!(user_id, error = %e, "sync: what this pass kept back was not noted");
         }
     }
 

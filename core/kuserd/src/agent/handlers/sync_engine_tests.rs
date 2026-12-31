@@ -232,11 +232,11 @@ mod b3_tests {
     /// **A pass with a drive notes what it kept back until one keeps nothing back**: files this device
     /// has not sent are not at the host, and a pass that only reads says so by the drive's id. A pass
     /// with a remote her caller named says nothing of the drive's host, and the pass that sends them
-    /// leaves nothing noted.
+    /// leaves nothing noted, whether it only sends or reads too.
     #[tokio::test]
     async fn a_pass_notes_what_it_kept_back_until_one_keeps_nothing_back() {
         use kotton_device::users::pins::kept_back;
-        use kotton_wire::ipc::{KeptBack, SyncDirection::Pull};
+        use kotton_wire::ipc::{KeptBack, SyncDirection::{Pull, Push}};
         let (dir, runtime, resources) = env().await;
         let store = resources.user_store("alice").expect("user runtime");
         let db = Arc::new(kotton_device::db::open_machine_db(dir.path().join("agent.db")).await.unwrap());
@@ -260,6 +260,9 @@ mod b3_tests {
         let away = KeptBack { not_at_host: 1, not_shown: 0 };
         assert_eq!(noted(Some(Pull), Some(first)).await, away);
         assert_eq!(noted(Some(Pull), None).await, away);
+        assert_eq!(noted(Some(Push), None).await, away);
+        assert_eq!(noted(Some(Push), Some(first)).await, KeptBack::default());
+        kotton_device::users::pins::note_kept_back(&db, "alice", first, away).await.unwrap();
         assert_eq!(noted(None, Some(first)).await, KeptBack::default());
     }
 }

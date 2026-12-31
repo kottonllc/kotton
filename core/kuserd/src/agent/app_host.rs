@@ -331,8 +331,8 @@ impl AppHost for DaemonAppHost<'_> {
         let kept_back = match kotton_device::users::pins::kept_back(self.db, user_id, drive).await {
             Ok(kept) => kept,
             Err(why) => {
-                tracing::warn!(%user_id, "what the last pass with a drive kept back could not be read, so an app that asked was not told of the drive: {why}");
-                return None;
+                tracing::warn!(%user_id, "what the last pass with a drive kept back could not be read, so it is not said: {why}");
+                Default::default()
             }
         };
         Some(RunnerDriveFacts { name: named.name, kept_by, keeper, copies, kept_back })

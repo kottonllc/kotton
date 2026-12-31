@@ -554,7 +554,8 @@ const SHOWN_WITHIN: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// Whether `remote` shows, now, that it holds the pack `key` as `local` does: in one request, the
 /// pack is its fixed size there, and a range of it at an offset drawn fresh is this device's bytes.
-/// Any other answer is `Some(false)`, and none in time is `None`.
+/// Any other answer is `Some(false)`, and none in time is `None`. This device's own copy that does
+/// not read is `Some(false)` too: nothing was shown to match it.
 async fn shown(local: &dyn SyncableStore, remote: &dyn SyncableStore, key: &StorageKey) -> Option<bool> {
     let offset = rand::random::<u64>() % (crate::pack::PACK_SIZE as u64 - SHOWN_LEN + 1);
     let asked = remote.get_sealed_range(key.as_path(), offset, SHOWN_LEN);

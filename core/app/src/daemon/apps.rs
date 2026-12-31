@@ -921,7 +921,8 @@ pub(crate) async fn service_files_call(
     }
     if verb == RunnerFileVerb::Drive {
         return Ok(match files.facts(&reach.user_id, &drive).await {
-            Some(facts) => RunnerHostReply::FileDrive { facts },
+            // The app's process is given neither count of what a pass kept back.
+            Some(facts) => RunnerHostReply::FileDrive { facts: RunnerDriveFacts { kept_back: Default::default(), ..facts } },
             None => RunnerHostReply::FileFailed { message: "what this drive is cannot be said now".to_string() },
         });
     }
@@ -9315,7 +9316,7 @@ mod files_call_tests {
         }
         async fn facts(&self, _: &str, drive: &str) -> Option<RunnerDriveFacts> {
             let name = if drive == OWN { "Desk" } else { "personal" };
-            Some(RunnerDriveFacts { name: name.into(), kept_by: kotton_wire::runner::RunnerKeeperKind::ThisDevice, keeper: None, copies: 1, kept_back: Default::default() })
+            Some(RunnerDriveFacts { name: name.into(), kept_by: kotton_wire::runner::RunnerKeeperKind::ThisDevice, keeper: None, copies: 1, kept_back: kotton_wire::ipc::KeptBack { not_at_host: 1, not_shown: 2 } })
         }
         fn done_outside(&self, _: &str, _: &str) -> bool {
             false
@@ -9992,5 +9993,17 @@ mod files_call_tests {
         assert_eq!(facts(service_files_call(RunnerFileVerb::Drive, own, Some(&every), &drives).await.unwrap()), Some("Desk".into()));
         let answer = service_files_call(RunnerFileVerb::Drive, 0, Some(&both("/notes")), &drives).await.unwrap();
         assert!(matches!(&answer, RunnerHostReply::FileFailed { message } if message.starts_with("permission denied")), "{answer:?}");
+    }
+
+    /// **An app's process is given neither count of what a pass kept back**, which the daemon's own
+    /// facts of the drive have.
+    #[tokio::test]
+    async fn an_app_that_asks_what_a_drive_is_is_not_told_what_a_pass_kept_back() {
+        let drives = Drives(Arc::new(Spy::default()), Arc::new(Spy::default()));
+        assert!(!drives.facts("owner", OWN).await.unwrap().kept_back.is_none(), "the premise: a pass kept some back");
+        let every = [CapabilityKind::Read, CapabilityKind::Write].map(|kind| CapabilityGrant::vfs(kind, GrantDrive::All, "/"));
+        let reply = service_files_call(RunnerFileVerb::Drive, 0, Some(&granted(every.into())), &drives).await.unwrap();
+        assert!(matches!(&reply, RunnerHostReply::FileDrive { facts } if facts.kept_back.is_none()), "{reply:?}");
+        assert!(!serde_json::to_string(&reply).unwrap().contains("kept_back"));
     }
 }
