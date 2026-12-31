@@ -287,6 +287,7 @@ pub(crate) async fn remove_person(
     holders.gates.at(crate::agent::custody_window::holds::REMOVAL_LET_GO, &user_id).await;
     let mut result = logout_user(holders, user_id.clone()).await;
     if matches!(result, Ok(UserResponse::UserLoggedOut)) {
+        kotton_device::users::added::forget(runtime, &user_id);
         if let Err(e) = kotton_peer::daemon::db::remove_every_row_of(db, &user_id, keep).await {
             result = Ok(UserResponse::Error {
                 message: format!("'{user_id}' was removed and the rows this device keeps under the name were not: {e}"),

@@ -604,6 +604,13 @@ alone keeps. An app that asks for one drive is offered `personal` where a storag
 first of this device's own where none does. Until a storage keeps `personal` it is no drive: no app is
 told of it, `kotton drive list` does not say it, and a grant that names it reaches nothing.
 
+**A drive a storage keeps waits on each device until it is added there.** The device that makes
+`personal` adds it. One that joins, or is recovered on, lists it for its person, keeps its index and
+none of its files, and gives it to no app: a grant that names it, or every drive, reaches nothing of it,
+until `kotton pin personal whole` or `kotton pin personal on-demand` there says how that device holds
+it. Nothing in the window says it yet. The answer is that device's own, by the drive's id, and is
+sent nowhere.
+
 The device makes its own first drive when a person's identity comes to it: made, joined, recovered, or
 logged in with recovery words that open their keys. It asks nothing. The drive is called "My PC" on
 Windows, "My Mac" on macOS and "My computer" on anything else, with " 2", then " 3" after it where a
@@ -623,7 +630,7 @@ no pin.
 **An app is handed one directory for each drive it reaches and path it was given there.** Every call is of
 the drive of the directory it is made on, and no call names a drive: what was deleted, a transfer and an
 open outside are of that drive alone, but for a copy or a move to another, which is handed a directory of each. A file the app was opened on comes first, and then the
-drives, `personal` where a storage keeps it, by the name its person typed for it if any, and each
+drives, `personal` where a storage keeps it and it is added here, by the name its person typed for it if any, and each
 of this device's own in the order they were made.
 A directory on the whole of a drive answers `drive`: its name, who keeps it (this device, a storage on a computer of the person's, or
 one a host runs), the keeper's name, and how many places hold all of it. A drive

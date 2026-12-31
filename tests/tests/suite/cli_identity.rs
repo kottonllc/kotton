@@ -1358,7 +1358,7 @@ async fn the_terminal_says_the_drive_it_made() {
 }
 
 /// **An app that ships opens on a device her words recovered**, in the real runner: it is given
-/// what it asks by one grant recorded there, and reads her files.
+/// what it asks by one grant recorded there, and reads her files once she has added the drive there.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_app_that_ships_opens_on_a_recovered_device_and_reads_her_files() {
     const SHIPS: &str = "sh.kotton.test-files-probe";
@@ -1375,6 +1375,8 @@ async fn an_app_that_ships_opens_on_a_recovered_device_and_reads_her_files() {
     std::fs::write(ships.join("app.wasm"), wasm).unwrap();
     let recovered = clean.recovers_with(&words);
     assert!(recovered.ok, "the words did not recover.\n{recovered}");
+    let added = clean.cli.run(&["pin", "--user", USER, "personal", "whole"]);
+    assert!(added.status.success(), "{}", said(&added));
 
     let mut alice = clean.reads_her_things("a recovery").await;
     alice.write_file(USER, "/Notebook/today.txt", b"a note").await.expect("she keeps a file");

@@ -21,14 +21,14 @@ use kotton_wire::ipc::{DrivePlace, PinNotice, PinScope, PinValue, FIRST_DRIVE_ID
 const USER: &str = "alice";
 
 /// `sync`, as the bare verb runs it: this device's drives, now.
-async fn synced(client: &mut kotton::KottonClient, who: &str) -> kotton_wire::ipc::SyncOutcome {
+pub(crate) async fn synced(client: &mut kotton::KottonClient, who: &str) -> kotton_wire::ipc::SyncOutcome {
     let (job, drives) = client.sync_drives(USER).await.unwrap_or_else(|e| panic!("{who}'s sync: {e}"));
     assert!(drives >= 1, "{who} syncs no drive");
     client.sync_await(USER, job, 120).await.unwrap_or_else(|e| panic!("{who}'s sync pass: {e}"))
 }
 
 /// Deterministic content, too entropic to share a chunk with anything.
-fn noise(len: usize, seed: u64) -> Vec<u8> {
+pub(crate) fn noise(len: usize, seed: u64) -> Vec<u8> {
     let mut out = Vec::with_capacity(len);
     let mut state = seed;
     while out.len() < len {
@@ -107,7 +107,7 @@ async fn alice_with_two_devices(
     (a, client_a, b, client_b, node_b)
 }
 
-/// **Sprint 2's finish line.** B, paired later, keeps the drive on demand and
+/// **Sprint 2's finish line.** B, paired later, adds the drive on demand and
 /// pins one folder whole. A file A puts in that folder is on B after B's next
 /// pass, with no drive asked when B reads it; a file A puts elsewhere is on B
 /// as a name in the index only, and is fetched from the drive when B opens
@@ -124,11 +124,12 @@ async fn a_device_on_demand_keeps_the_folder_it_pins_whole_and_fetches_the_rest_
     assert_eq!(joined.default, PinValue::OnDemand, "a device paired later keeps drives on demand: {joined:?}");
     client_b.pin_set(USER, pin("default"), Some(PinValue::OnDemand)).await.expect("pin default on-demand");
     // B was handed the vault at the join, not the drives in it: it learns `personal`
-    // from the vault's listing at its first pass, and pins a folder of it after.
+    // from the vault's listing at its first pass, adds it on demand, and pins a folder of it after.
     synced(&mut client_b, "B").await;
+    client_b.pin_set(USER, pin("personal"), Some(PinValue::OnDemand)).await.expect("pin personal on-demand");
     let pinned = client_b.pin_set(USER, pin("personal:/photos"), Some(PinValue::Whole)).await.expect("pin personal:/photos whole");
-    assert_eq!(pinned.exceptions.len(), 1, "{pinned:?}");
-    assert_eq!(pinned.exceptions[0].scope.said(), "personal:/photos");
+    let set: Vec<String> = pinned.exceptions.iter().map(|s| s.scope.said()).collect();
+    assert_eq!(set, ["personal", "personal:/photos"], "{pinned:?}");
     synced(&mut client_b, "B").await;
 
     // Two edits on A, made apart: two passes, two content packs.

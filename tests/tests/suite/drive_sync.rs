@@ -2074,8 +2074,8 @@ async fn the_devices_own_drive_is_in_nothing_a_storage_or_another_device_holds()
 /// lists**, through the real runner: A and B each keep a storage and give one app every drive.
 /// On A the app has a directory for `personal`, one for the drive A made for its person and one for
 /// the drive they made there, and writes a file through the last. After both sync, B's app has the
-/// first and one for the drive B made, reads the shared file through the first and the other through
-/// neither, and the storage keeps the trees it kept and nothing of that drive's.
+/// first, once it is added there, and one for the drive B made, reads the shared file through the
+/// first and the other through neither, and the storage keeps the trees it kept and nothing of that drive's.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn what_an_app_writes_in_a_devices_own_drive_is_on_no_other_device() {
     use crate::common::{InstallApprovingAll as _, TestEnv};
@@ -2105,6 +2105,8 @@ async fn what_an_app_writes_in_a_devices_own_drive_is_on_no_other_device() {
     client_a.drive_create(USER, "Desk", Some(DrivePlace::Here)).await.expect("a drive of A's own");
     synced(&mut client_a, "A").await;
     synced(&mut client_b, "B").await;
+    let on_demand = Some(kotton_wire::ipc::PinValue::OnDemand);
+    client_b.pin_set(USER, kotton_wire::ipc::PinScope::parse("personal").unwrap(), on_demand).await.expect("B adds the drive");
     let trees = trees_at(&vault);
 
     let (app, _, _) = client_a.app_install_approving_all(USER, manifest.clone(), wasm.clone()).await.expect("on A");

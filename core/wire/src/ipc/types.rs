@@ -1283,7 +1283,7 @@ impl PinNotice {
 /// its exceptions, and the notices.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PinReadout {
-    /// This device's default for every drive it has not been told about.
+    /// This device's default, for a drive added here whose own setting is `default`.
     pub default: PinValue,
     /// This device's settings for a drive or a folder, which the nearest of
     /// wins.
@@ -1299,7 +1299,8 @@ pub struct DriveHeld {
     pub vaults: Vec<String>,
     /// What this device keeps of the drive as a whole: its drive setting, or
     /// its default; `None` for a drive it keeps no tree of yet (a drive
-    /// `drive create` made: its vault alone holds it).
+    /// `drive create` made: its vault alone holds it), and for one this device
+    /// has not been told how to hold.
     pub keeps: Option<PinValue>,
     /// This device's folder settings in it, which the nearest of wins.
     pub folders: Vec<PinSetting>,

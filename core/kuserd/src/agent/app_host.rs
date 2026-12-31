@@ -16,6 +16,7 @@
 use crate::surface_proxy::SurfaceProxy;
 use kotton_app::daemon::apps::{first_drive, AppHost, MAX_FILE_PATH};
 use kotton_app::daemon::transfers::{drive_card, NotShown, Picked};
+use kotton_device::users::added;
 use kotton_device::users::drive_verbs::{self, NotNamed};
 use kotton_schemas::{is_the_record_of_what_is_kept, NamedDrive};
 use kotton_diag::service::EventBus;
@@ -66,13 +67,18 @@ pub struct DaemonAppHost<'a> {
 }
 
 /// The drives a grant can name for `user_id`, whose open store is `store`: the tree in `data` where
-/// this device records that a storage keeps it, by what its person called it if they did, then this
-/// device's own in the order they were made.
-/// Empty where no storage does and there are none of the device's own, no store is open, or neither
-/// could be read.
-async fn drives_of(db: &Arc<sqlx::SqlitePool>, user_id: &str, store: Option<&kotton_store::runtime::user::UserStore>) -> Vec<NamedDrive> {
+/// this device records that a storage keeps it and its person has added it here ([`added`]), by what
+/// its person called it if they did, then this device's own in the order they were made.
+/// Empty where the first is not so and there are none of the device's own, no store is open, or
+/// neither could be read.
+async fn drives_of(
+    runtime: &kotton_device::DeviceRuntime,
+    db: &Arc<sqlx::SqlitePool>,
+    user_id: &str,
+    store: Option<&kotton_store::runtime::user::UserStore>,
+) -> Vec<NamedDrive> {
     let mut drives = match kotton_peer::daemon::drives::firsts(db, user_id).await {
-        Ok(kept) if kept.is_empty() => Vec::new(),
+        Ok(kept) if kept.is_empty() || !added::is_added(runtime, user_id, FIRST_DRIVE_ID) => Vec::new(),
         Ok(kept) => {
             let first = first_drive();
             let name = kept.into_iter().find_map(|kept| kept.called).unwrap_or(first.name);
@@ -270,7 +276,7 @@ impl AppHost for DaemonAppHost<'_> {
 
     async fn drives(&self, user_id: &str) -> Vec<NamedDrive> {
         let store = self.users.get(user_id);
-        drives_of(self.db, user_id, store.as_deref()).await
+        drives_of(self.runtime, self.db, user_id, store.as_deref()).await
     }
 
     fn keys_loaded(&self, user_id: &str) -> bool {
@@ -286,12 +292,14 @@ impl AppHost for DaemonAppHost<'_> {
     ///
     /// `None` where the store is not loaded: the keys that open it arrive with
     /// an unlock, and a device that has not been unlocked has nothing to answer
-    /// a file from. `None` too for an id that names no drive of theirs here. A drive whose
+    /// a file from. `None` too for an id that names no drive of theirs here, and for a drive a host
+    /// keeps that they have not added here: every call asks, so a handle answers for as long as its
+    /// drive is added and no longer. A drive whose
     /// store did not open is there, and each verb on it says why.
     fn personal_tree(&self, user_id: &str, drive: &str) -> Option<Arc<dyn kotton_app::daemon::apps::PersonalTree>> {
         let store = self.users.get(user_id)?;
         let drive = match drive {
-            FIRST_DRIVE_ID => None,
+            FIRST_DRIVE_ID => added::is_added(self.runtime, user_id, drive).then_some(None)?,
             id => Some(store.own_drives().ok()?.into_iter().find(|own| own.id == id)?.id),
         };
         Some(Arc::new(DaemonPersonalTree {
@@ -305,7 +313,7 @@ impl AppHost for DaemonAppHost<'_> {
 
     async fn drive_facts(&self, user_id: &str, drive: &str) -> Option<RunnerDriveFacts> {
         let store = self.users.get(user_id)?;
-        let named = drives_of(self.db, user_id, Some(&store)).await.into_iter().find(|named| named.id == drive)?;
+        let named = drives_of(self.runtime, self.db, user_id, Some(&store)).await.into_iter().find(|named| named.id == drive)?;
         let (kept_by, keeper, copies) = match named.id.as_str() {
             FIRST_DRIVE_ID => match self.first_drive_is_kept(user_id, &store).await {
                 Ok(kept) => kept?,
@@ -343,7 +351,7 @@ impl DaemonAppHost<'_> {
         };
         let (_, records) = super::dispatch::resident_with_records(self.runtime, self.users, self.record_stores, user_id)?;
         let me = self.runtime.device_public_key(user_id);
-        let read = kotton_device::users::pins::Read::now(&self.runtime.schema_registry, &records, store, self.db, user_id, me.as_ref());
+        let read = kotton_device::users::pins::Read::now(self.runtime, &records, store, self.db, user_id, me.as_ref());
         let mut whole = read.await.map_err(|e| e.to_string())?.whole_on(at.id.as_deref());
         let is_here = self.home_hosts.keeps_for(user_id).await == Some(at.vault_key);
         whole.retain(|device| !is_here || device != kotton_device::users::pins::THIS_DEVICE);
@@ -1860,8 +1868,14 @@ mod tests {
             (drive.id, drive.name)
         }
 
-        /// Alice's first drive is at a storage she calls `label`.
+        /// Alice's first drive is at a storage she calls `label`, and is added here.
         async fn a_storage_keeps_the_first(&self, label: &str) {
+            self.a_storage_lists_the_first(label).await;
+            super::added::add(&self.runtime, &self.db, "alice", kotton_schemas::FIRST_DRIVE_ID).await.unwrap();
+        }
+
+        /// Alice's first drive is at a storage she calls `label`, and nothing is said of it here.
+        async fn a_storage_lists_the_first(&self, label: &str) {
             use kotton_peer::daemon::{db, drives};
             let key = ed25519_dalek::SigningKey::from_bytes(&[STORAGE; 32]).verifying_key().to_bytes();
             let named = kotton_crypto::ed25519::VerifyingKey::from_bytes(&key).unwrap();
@@ -1875,6 +1889,36 @@ mod tests {
             };
             drives::reconcile(&self.db, "alice", &key, &[listed]).await.unwrap();
         }
+    }
+
+    /// The first drive, as the ids of the drives added.
+    fn added() -> std::collections::BTreeSet<String> {
+        [kotton_schemas::FIRST_DRIVE_ID.to_owned()].into()
+    }
+
+    /// **A drive a storage keeps that is not added on this device is given to no app there**: it is
+    /// not among the drives an app can be given, it has no facts, and a handle on it answers
+    /// nothing. The device's own drives answer beside it. A drive of another id added says nothing
+    /// of it, nor another person's answer, and once it is added it answers.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_handle_on_a_drive_not_added_answers_nothing() {
+        use super::AppHost as _;
+        let alice = Facts::of_alice().await;
+        let own = alice.first_of_her_own().await;
+        let first = kotton_schemas::FIRST_DRIVE_ID;
+        alice.a_storage_lists_the_first("attic").await;
+        for (person, drive) in [("alice", "another"), ("bob", first)] {
+            super::added::add(&alice.runtime, &alice.db, person, drive).await.unwrap();
+            assert_eq!(alice.told().await, std::slice::from_ref(&own));
+            assert!(alice.of(first).await.is_none());
+            assert!(alice.host().personal_tree("alice", first).is_none(), "a drive not added answered an app");
+            assert!(alice.host().personal_tree("alice", &own.0).is_some());
+        }
+        super::added::add(&alice.runtime, &alice.db, "alice", first).await.unwrap();
+        assert_eq!(alice.told().await, [the_first(), own]);
+        assert!(alice.host().personal_tree("alice", first).is_some());
+        super::added::forget(&alice.runtime, "alice");
+        assert!(alice.host().personal_tree("alice", first).is_none(), "the handle outlasted its drive");
     }
 
     /// The tree in `data`, as one of a person's drives.
@@ -1898,9 +1942,9 @@ mod tests {
         alice.a_storage_keeps_the_first("attic").await;
         assert_eq!(alice.told().await, [the_first(), own, study]);
         assert_eq!(alice.of(kotton_schemas::FIRST_DRIVE_ID).await.expect("it is a drive").name, "personal");
-        let no_store: Vec<_> = super::drives_of(&alice.db, "alice", None).await.into_iter().map(|drive| (drive.id, drive.name)).collect();
+        let no_store: Vec<_> = super::drives_of(&alice.runtime, &alice.db, "alice", None).await.into_iter().map(|drive| (drive.id, drive.name)).collect();
         assert_eq!(no_store, [the_first()]);
-        assert!(super::drives_of(&alice.db, "bob", None).await.is_empty(), "a storage of alice's is read for bob");
+        assert!(super::drives_of(&alice.runtime, &alice.db, "bob", None).await.is_empty(), "a storage of alice's is read for bob");
     }
 
     /// **With no storage and no drive of the device's own a person has no drives**, and nothing is
@@ -1989,7 +2033,7 @@ mod tests {
         drives::reconcile(&alice.db, "alice", &key, &[listed]).await.unwrap();
         let here = kotton_crypto::DidKeyMethod::from_public_key(&alice.runtime.device_public_key("alice").unwrap()).to_string();
         let records = alice.record_stores.get_or_open(alice.runtime.base_dir(), "alice", alice.runtime.secrets()).unwrap();
-        kotton_device::users::pins::claim(&alice.runtime.schema_registry, &records, &[], &here).await.unwrap();
+        kotton_device::users::pins::claim(&alice.runtime.schema_registry, &records, &[], &added(), &here).await.unwrap();
         let said = || async {
             let facts = alice.of(kotton_schemas::FIRST_DRIVE_ID).await.expect("it is a drive");
             (facts.name, facts.kept_by, facts.keeper, facts.copies)
@@ -2042,7 +2086,7 @@ mod tests {
             };
             alice.store.write_member(&member).await.unwrap();
             for _twice in 0..2 {
-                kotton_device::users::pins::claim(&alice.runtime.schema_registry, &records, &[], &did(key)).await.unwrap();
+                kotton_device::users::pins::claim(&alice.runtime.schema_registry, &records, &[], &added(), &did(key)).await.unwrap();
             }
             assert_eq!(copies().await, 2 + at as u32);
         }

@@ -146,6 +146,7 @@ mod b3_tests {
             "plain",
             "peer",
             Some(kotton_wire::ipc::SyncDirection::Push),
+            None,
         )
         .await
         .expect_err("a full peer was pushed loose objects");
@@ -166,7 +167,7 @@ mod b3_tests {
         a_plain_mount_and_a_peer(&user_rt, &peer.did);
 
         for direction in [Some(kotton_wire::ipc::SyncDirection::Push), None] {
-            let err = sync_mount_with_records(&runtime, &*resources, "alice", "plain", "peer", direction.clone())
+            let err = sync_mount_with_records(&runtime, &*resources, "alice", "plain", "peer", direction.clone(), None)
                 .await
                 .expect_err("a keyless peer must not receive loose objects");
             assert!(err.to_string().contains("no pack layer"), "unexpected reason ({direction:?}): {err}");
@@ -178,8 +179,53 @@ mod b3_tests {
             "plain",
             "peer",
             Some(kotton_wire::ipc::SyncDirection::Pull),
+            None,
         )
         .await
         .expect("a pull hands the peer nothing, so it needs no pack");
+    }
+
+    /// **A pass with a drive not added notes no shortage of room**: over the room its person's mount
+    /// gives it, a device that has added the drive says so, and the same device, where the drive is
+    /// not added, has nothing to say and says none of what it said before. Where no host is recorded
+    /// as keeping the drive there is nothing to answer for, and a pass with a remote her caller named
+    /// brings its files back.
+    #[tokio::test]
+    async fn a_pass_with_a_drive_not_added_notes_no_room() {
+        use kotton_device::users::added;
+        let (dir, runtime, resources) = env().await;
+        let store = resources.user_store("alice").expect("user runtime");
+        let db = Arc::new(kotton_device::db::open_machine_db(dir.path().join("agent.db")).await.unwrap());
+        let users = crate::residency::UserRegistry::new();
+        users.install_for_a_case("alice".to_string(), Arc::clone(&store));
+        let dbs = Arc::new(RwLock::new(HashMap::new()));
+        let stores = crate::residency::RecordStores::new();
+        let resources = crate::residency::DaemonUserResources::new(users, stores, dbs, Arc::clone(&runtime), Some(Arc::clone(&db)));
+
+        let key = ed25519_dalek::SigningKey::from_bytes(&[9; 32]).verifying_key().to_bytes();
+        let key = kotton_crypto::ed25519::VerifyingKey::from_bytes(&key).unwrap();
+        kotton_peer::daemon::db::insert_paired_node(&db, "host", "alice", &key, "[]", 0, None).await.unwrap();
+        kotton_peer::daemon::drives::record(&db, "alice", key.as_bytes()).await.unwrap();
+        a_plain_mount_and_a_peer(&store, &kotton_crypto::DidKeyMethod::from_public_key(&key).to_string());
+        let hers = resources.agent_db("alice").await.expect("her own database");
+        let room = "INSERT INTO mount_configs (user_id, node_id, remote_path, local_path, cache_budget_bytes, mounted_at) \
+                    VALUES ('alice', 'host', '/', '/', 1, 5)";
+        sqlx::query(room).execute(hers.as_ref()).await.unwrap();
+        store.write_file("/notes/a.md", b"a note").await.unwrap();
+
+        let first = kotton_wire::ipc::FIRST_DRIVE_ID;
+        let noted = || async {
+            sync_mount_with_records(&runtime, &*resources, "alice", "local", "peer", None, Some(first)).await.expect("a pass");
+            sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM pin_room").fetch_one(db.as_ref()).await.unwrap()
+        };
+        added::add(&runtime, &db, "alice", first).await.unwrap();
+        assert_eq!(noted().await, 1, "the premise: over its room, and the drive is added");
+        added::forget(&runtime, "alice");
+        assert_eq!(noted().await, 0);
+        assert!(!store.kept_here("local", "/notes/a.md").await.unwrap(), "a file the host holds was kept");
+
+        sqlx::query("DELETE FROM mount_configs").execute(hers.as_ref()).await.unwrap();
+        sync_mount_with_records(&runtime, &*resources, "alice", "local", "peer", None, None).await.expect("a pass");
+        assert!(store.kept_here("local", "/notes/a.md").await.unwrap(), "a file no host is known to keep was not fetched");
     }
 }

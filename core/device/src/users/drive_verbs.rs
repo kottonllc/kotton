@@ -817,7 +817,7 @@ fn describe(drive: &Drive, sizes: &HashMap<([u8; 32], String), u64>, pins: &pins
 /// ([`pins::Read::now`]).
 async fn pins_now(runtime: &DeviceRuntime, records: &SqliteRecordStore, store: &UserStore, db: &SqlitePool, user_id: &str) -> io::Result<pins::Read> {
     let me = runtime.device_public_key(user_id);
-    pins::Read::now(&runtime.schema_registry, records, store, db, user_id, me.as_ref()).await
+    pins::Read::now(runtime, records, store, db, user_id, me.as_ref()).await
 }
 
 /// The name of the lock a drive is held under on this device while a verb
@@ -1219,6 +1219,10 @@ async fn create_holding(
     // its id.
     let id = if name == FIRST_DRIVE_NAME { FIRST_DRIVE_ID.to_string() } else { mint_id() };
     let sealed_name = SealedName { name: name.clone(), id, called: None }.seal(store, &tree, true)?;
+    if name == FIRST_DRIVE_NAME {
+        // Before the host is asked, as in [`make_first_holding`].
+        super::added::add(runtime, db, user_id, FIRST_DRIVE_ID).await?;
+    }
     match ask(&client, VaultPeerRequest::TenantDriveMake { user_id: user_id.to_string(), drive, sealed_name }).await? {
         // The new tree's lease, which nothing here holds it under: let go.
         UserResponse::DriveHold { lease, .. } => holds.keep(&Leased::holding(client.clone(), &device_names(runtime, store, user_id).await, user_id, Holding::Drive(drive), lease)),
@@ -1241,7 +1245,7 @@ async fn create_holding(
     // telling that only the vault holds it (`crate::users::pins`), which is
     // the truth.
     if name == FIRST_DRIVE_NAME {
-        made_here(db, user_id, &made).await?;
+        made_here(runtime, db, user_id, &made).await?;
     }
     tracing::info!(user_id, vault = %vault.node.id, "made a drive");
     Ok(UserResponse::Drives { drives: vec![describe(&made, &sizes, &pins_now(runtime, records, store, db, user_id).await?)], own_unread: None, notes: Vec::new() })
@@ -1324,6 +1328,9 @@ async fn make_first_holding(
     let tree = drive.tree();
     let name = SealedName { name: FIRST_DRIVE_NAME.to_string(), id: FIRST_DRIVE_ID.to_string(), called: called.map(str::to_owned) };
     let sealed_name = name.seal(store, &tree, true)?;
+    // The device that makes a drive has it added before any pass can run with it: a pass finds the
+    // drive by the host's listing, and holds another lock than this does.
+    super::added::add(runtime, db, user_id, FIRST_DRIVE_ID).await?;
     match ask(&client, VaultPeerRequest::TenantDriveMake { user_id: user_id.to_string(), drive, sealed_name }).await? {
         UserResponse::DriveHold { lease, .. } => holds.keep(&Leased::holding(client.clone(), &device_names(runtime, store, user_id).await, user_id, Holding::Drive(drive), lease)),
         UserResponse::Error { message } | UserResponse::NotPairedAs { message, .. } => return Err(io::Error::other(format!("the storage '{}' refused it: {}", vault.node.id, quoted_cut(&message)))),
@@ -1335,27 +1342,29 @@ async fn make_first_holding(
         .into_iter()
         .find(|d| d.vault_key == *vault_key && d.tree == tree)
         .ok_or_else(|| io::Error::other("the storage made the drive but did not list it"))?;
-    made_here(db, user_id, &made).await?;
+    made_here(runtime, db, user_id, &made).await?;
     tracing::info!(user_id, vault = %vault.node.id, "made the first drive at the first storage");
     Ok(MadeFirst::Made)
 }
 
 /// Finish a first drive that was made at the host `vault_key` by a setup that stopped before it
 /// marked it ([`made_here`]). Whether that host keeps one at all.
-pub async fn finish_first(db: &Arc<SqlitePool>, user_id: &str, vault_key: &[u8; 32]) -> io::Result<bool> {
+pub async fn finish_first(runtime: &DeviceRuntime, db: &Arc<SqlitePool>, user_id: &str, vault_key: &[u8; 32]) -> io::Result<bool> {
     match record::firsts(db, user_id).await?.iter().find(|first| first.vault_key == *vault_key) {
-        Some(made) => made_here(db, user_id, made).await.map(|()| true),
+        Some(made) => made_here(runtime, db, user_id, made).await.map(|()| true),
         None => Ok(false),
     }
 }
 
-/// `personal`, made by this device at `made`: the copy its tree syncs with
-/// ([`record::mark_synced`]), kept whole here until told otherwise — a drive
+/// `personal`, made by this device at `made`: added here (`crate::users::added`),
+/// the copy its tree syncs with ([`record::mark_synced`]), and kept
+/// whole until told otherwise — a drive
 /// setting written only when this device's settings would not keep it whole
 /// already, as a device that joined defaults to on demand. The claim that says
 /// so is written by the pass that carries this device's tree to it, which is
 /// the first time the drive can hold it (`crate::users::pins::claim`).
-async fn made_here(db: &Arc<SqlitePool>, user_id: &str, made: &Drive) -> io::Result<()> {
+async fn made_here(runtime: &DeviceRuntime, db: &Arc<SqlitePool>, user_id: &str, made: &Drive) -> io::Result<()> {
+    super::added::add(runtime, db, user_id, FIRST_DRIVE_ID).await?;
     record::mark_synced(db, user_id, &made.vault_key, &made.tree).await?;
     if !pins::keeps_whole(&pins::settings(db, user_id).await?, FIRST_DRIVE_NAME) {
         pins::write(db, user_id, &kotton_wire::ipc::PinScope::Drive { drive: FIRST_DRIVE_NAME.into() }, Some(kotton_wire::ipc::PinValue::Whole)).await?;
@@ -3266,7 +3275,7 @@ mod tests {
             }],
             unanswered: Vec::new(),
         };
-        let pins = pins::Read { settings: Vec::new(), claims: Vec::new(), devices: Vec::new() };
+        let pins = pins::Read { settings: Vec::new(), added: Default::default(), claims: Vec::new(), devices: Vec::new() };
         let described: Vec<DriveDescriptor> = record::kept(&db, "alice").await.unwrap().iter().map(|d| describe(d, &HashMap::new(), &pins)).collect();
         let id_at = |vault: &str, name: &str| -> Option<String> {
             let found: Vec<_> = described.iter().filter(|d| d.storage() == Some(vault) && d.name == name).collect();
@@ -3571,8 +3580,8 @@ mod tests {
         let me = device.rt.device_public_key(alice.id).unwrap();
         for (drive, why) in [("Desk", "takes no pin"), ("Shed", "you have no drive called 'Shed'")] {
             for scope in [PinScope::Drive { drive: drive.into() }, PinScope::Folder { drive: drive.into(), folder: "/a".into() }] {
-                let (registry, value) = (&device.rt.schema_registry, Some(PinValue::Whole));
-                let refused = pins::set(registry, &alice.records, &alice.store, &device.db, alice.id, &me, &scope, value).await.unwrap().unwrap_err();
+                let value = Some(PinValue::Whole);
+                let refused = pins::set(&device.rt, &alice.records, &alice.store, &device.db, alice.id, &me, &scope, value).await.unwrap().unwrap_err();
                 assert!(refused.contains(why), "{refused}");
             }
         }

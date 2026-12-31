@@ -80,6 +80,7 @@ impl FileHost for DaemonFileHost<'_> {
             mount,
             remote,
             direction,
+            None,
         )
         .await
     }

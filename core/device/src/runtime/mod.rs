@@ -129,6 +129,10 @@ pub struct DeviceRuntime {
     /// mounts, and a stale entry is an idle mutex.
     pub(crate) mount_locks: MountLocks,
 
+    /// The drives each person has added on this device, as its rows say (`users::added`), held here
+    /// so that what answers an app a drive's tree reads no database.
+    pub(crate) drives_added: crate::users::added::Held,
+
     // Schema Layer
     /// In-memory registry of all known schema definitions (core + app).
     pub schema_registry: Arc<RwLock<SchemaRegistry>>,
@@ -362,6 +366,7 @@ impl DeviceRuntime {
             read_holds: Default::default(),
             device_routing: Arc::new(RwLock::new(HashMap::new())),
             mount_locks: Arc::new(RwLock::new(HashMap::new())),
+            drives_added: Default::default(),
             schema_registry: Arc::new(RwLock::new(SchemaRegistry::new())),
             started: Arc::new(RwLock::new(false)),
             secrets,

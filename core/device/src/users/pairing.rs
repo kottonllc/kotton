@@ -470,12 +470,13 @@ pub async fn finalize_joined_node(
                 wire_own_device_allowlist(store.as_ref(), db, paired_keys, user_id, &node)
                     .await;
             }
-            // A device paired later keeps its person's drives on demand until
-            // told otherwise (the protocol's storage model): its default, kept
+            // A device paired later holds a drive its person adds there on demand
+            // unless told otherwise (the protocol's storage model), and adds none
+            // (`crate::users::added`): its default, kept
             // in its own database (`crate::users::pins`), and nothing of it
             // replicated. Best-effort: a device that could not write it keeps
-            // what a device that stated nothing keeps, which is whole, and
-            // says so by its claim at its first pass.
+            // what a device that stated nothing keeps of a drive added there, which
+            // is whole.
             if !keyless {
                 let said = crate::users::pins::write(
                     db,

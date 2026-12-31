@@ -114,6 +114,9 @@ pub struct Keep {
     /// The bytes of packs this device may hold of the drive, or `None` for no
     /// bound but the disk's.
     pub budget: Option<u64>,
+    /// Whether this device lets go of every content pack that nothing here keeps and the drive
+    /// holds, and not only of what is over its room.
+    pub lets_go: bool,
 }
 
 /// What a pass kept, against the room it had.
@@ -133,8 +136,8 @@ pub struct KeepReport {
     pub short: Vec<String>,
     /// Content packs fetched for a whole pin in this pass.
     pub fetched: u32,
-    /// Content packs no whole pin keeps, let go to make room: the drive holds
-    /// each, and a read fetches it again (`crate::fetch`).
+    /// Content packs no whole pin keeps, let go to make room, or as [`Keep::lets_go`] says: the
+    /// drive holds each, and a read fetches it again (`crate::fetch`).
     pub evicted: u32,
 }
 
@@ -363,7 +366,7 @@ impl UserStore {
             Some(keep) if !matches!(direction, Some(SyncDirection::Push)) => {
                 let kept_paths = |path: &str| (keep.whole)(path).is_some();
                 let holding = local.packs_holding(&kept_paths).await?;
-                let r = keep_whole(local.as_ref(), remote.as_ref(), keep, holding, &on_remote, &mut transfers).await?;
+                let r = keep_whole((local.as_ref(), local_mount), remote.as_ref(), keep, holding, &on_remote, &mut transfers).await?;
                 pulled += r.fetched;
                 Some(r)
             }
@@ -399,10 +402,10 @@ fn listing<'a>(keys: impl Iterator<Item = &'a StorageKey>) -> u64 {
 
 impl UserStore {
     /// Whether this device holds, here, every pack the content of the file at
-    /// `path` in the person's tree is in — kept whole, or fetched since — so
+    /// `path` in the person's tree on `mount` is in — kept whole, or fetched since — so
     /// reading it asks no drive. `false` for a path the index does not name.
-    pub async fn kept_here(&self, path: &str) -> Result<bool> {
-        let local = self.get_remote("local").ok_or_else(|| anyhow!("Local mount 'local' not found"))?;
+    pub async fn kept_here(&self, mount: &str, path: &str) -> Result<bool> {
+        let local = self.get_remote(mount).ok_or_else(|| anyhow!("Local mount '{mount}' not found"))?;
         let key = crate::fs_view::rooted_key(super::files::PERSON_TREE_ROOT, path);
         let named = |p: &str| p == key;
         let Some(holding) = local.packs_holding(&named).await? else {
@@ -424,7 +427,7 @@ impl UserStore {
 /// The second step of a pass that keeps less than everything
 /// ([`UserStore::sync_mount_keeping`]): fetch the content packs `holding` names
 /// that this device lacks, within the room, and let go of content packs no
-/// whole pin keeps when it is over the room.
+/// whole pin keeps when it is over the room, or wherever [`Keep::lets_go`] says so.
 ///
 /// The packs it fetches are named by the reconciled index, which other
 /// devices wrote. Each id was admitted where the manifest naming it was
@@ -434,7 +437,7 @@ impl UserStore {
 /// made (kotton #301): it is read and written as it comes, with no second
 /// parse to stand in for a trait that carried text.
 async fn keep_whole(
-    local: &dyn SyncableStore,
+    (local, local_mount): (&dyn SyncableStore, &str),
     remote: &dyn SyncableStore,
     keep: &Keep,
     holding: Option<BTreeMap<StorageKey, Vec<String>>>,
@@ -449,7 +452,7 @@ async fn keep_whole(
         .await?
         .into_iter()
         .filter(|m| !m.is_dir)
-        .filter_map(|m| Some((admit(&m.key, "local")?, m.size)))
+        .filter_map(|m| Some((admit(&m.key, local_mount)?, m.size)))
         .collect();
     let bytes = |held: &BTreeMap<StorageKey, u64>| held.values().sum::<u64>();
     let holding = holding.unwrap_or_default();
@@ -479,14 +482,14 @@ async fn keep_whole(
         held.insert(id.clone(), got);
         report.fetched += 1;
     }
-    if let Some(budget) = keep.budget {
+    if let Some(room) = if keep.lets_go { Some(0) } else { keep.budget } {
         let spare: Vec<StorageKey> = held
             .keys()
             .filter(|k| crate::packed::is_content_pack(k.as_str()) && !wanted.contains_key(*k) && on_remote.contains(*k))
             .cloned()
             .collect();
         for key in spare {
-            if bytes(&held) <= budget {
+            if bytes(&held) <= room {
                 break;
             }
             local.delete_sealed(key.as_path()).await?;
@@ -661,6 +664,7 @@ mod keep_tests {
                 None => Some(String::new()),
             }),
             budget,
+            lets_go: false,
         }
     }
 
@@ -1638,7 +1642,7 @@ mod keep_tests {
         pack_mount(&*a.get_remote("local").unwrap(), "local").await.unwrap().unwrap();
         a.sync_mount("local", "drive", Some(SyncDirection::Push), Outbound::PacksOnly).await.unwrap();
 
-        let nothing = Keep { whole: Box::new(|_: &str| None), budget: Some(0) };
+        let nothing = Keep { whole: Box::new(|_: &str| None), budget: Some(0), lets_go: false };
         let (_, report) = b
             .sync_mount_keeping("local", "drive", Some(SyncDirection::Pull), Outbound::PacksOnly, Some(&nothing))
             .await
@@ -1693,8 +1697,8 @@ mod keep_tests {
         let report = report.expect("a keeping pass reports");
         assert_eq!(report.fetched, 1, "{report:?}");
         assert!(report.short.is_empty(), "{report:?}");
-        assert!(b.kept_here("/photos/a.jpg").await.unwrap(), "the photo was not kept");
-        assert!(!b.kept_here("/notes/b.md").await.unwrap(), "the note was kept, which nothing pins");
+        assert!(b.kept_here("local", "/photos/a.jpg").await.unwrap(), "the photo was not kept");
+        assert!(!b.kept_here("local", "/notes/b.md").await.unwrap(), "the note was kept, which nothing pins");
         assert_eq!(b.read_file("/photos/a.jpg").await.unwrap(), photo);
         let listed = b.list_files("/notes").await.unwrap();
         assert!(format!("{listed:?}").contains("b.md"), "the index does not name the note: {listed:?}");
@@ -1702,7 +1706,7 @@ mod keep_tests {
 
         b.lend_pack_source(Arc::new(FromDrive(Arc::clone(&the_drive))));
         assert_eq!(b.read_file("/notes/b.md").await.unwrap(), b"a note", "fetched on open");
-        assert!(b.kept_here("/notes/b.md").await.unwrap(), "what was opened is kept");
+        assert!(b.kept_here("local", "/notes/b.md").await.unwrap(), "what was opened is kept");
 
         // Room for all B holds but the note's pack, which no pin keeps: it goes.
         let held = |rt: &UserStore| {
@@ -1716,8 +1720,8 @@ mod keep_tests {
             .unwrap();
         let kept = kept.unwrap();
         assert_eq!((kept.evicted, kept.held), (1, room), "{kept:?}");
-        assert!(!b.kept_here("/notes/b.md").await.unwrap());
-        assert!(b.kept_here("/photos/a.jpg").await.unwrap(), "a pinned pack was let go");
+        assert!(!b.kept_here("local", "/notes/b.md").await.unwrap());
+        assert!(b.kept_here("local", "/photos/a.jpg").await.unwrap(), "a pinned pack was let go");
         assert_eq!(b.read_file("/notes/b.md").await.unwrap(), b"a note", "fetched again");
 
         // A fresh device with room for the index alone: short, and it says
@@ -1741,7 +1745,7 @@ mod keep_tests {
         assert_eq!(short.fetched, 0, "{short:?}");
         assert_eq!(short.short, ["personal:/photos"], "{short:?}");
         assert_eq!(short.wanted, crate::pack::PACK_SIZE as u64);
-        assert!(!c.kept_here("/photos/a.jpg").await.unwrap());
+        assert!(!c.kept_here("local", "/photos/a.jpg").await.unwrap());
     }
 
     /// **A pass with room for nothing lets go of no content pack that its host did not list and was
@@ -1775,5 +1779,43 @@ mod keep_tests {
         assert_eq!((sent.evicted, on_the_host().await), (1, 1), "the host holds the pack, and it was not let go: {sent:?}");
         assert!(rt.read_file("/moved/a.bin").await.is_err());
         assert_eq!(rt.read_file("/moved/loose.md").await.unwrap(), b"not packed yet");
+    }
+
+    /// **A pass that lets go of what nothing here keeps leaves no such pack its host holds, and
+    /// keeps what is kept whatever the room**: the photo, by its pin, is fetched, and the note,
+    /// read here before, goes. A note this device wrote and has not sent stays until the pass that
+    /// sends it, and goes in it.
+    #[tokio::test]
+    async fn with_nothing_whole_every_content_pack_the_host_holds_goes() {
+        let (dir_a, dir_b, dir_drive) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (a, b) = (device(&dir_a, "did:key:zA"), device(&dir_b, "did:key:zB"));
+        let the_drive = drive(&dir_drive);
+        reach(&a, &the_drive, &dir_drive);
+        reach(&b, &the_drive, &dir_drive);
+        for path in ["/photos/a.jpg", "/notes/b.md"] {
+            a.write_file(path, path.as_bytes()).await.unwrap();
+            pack_mount(&*a.get_remote("local").unwrap(), "local").await.unwrap().unwrap();
+        }
+        a.sync_mount("local", "drive", Some(SyncDirection::Push), Outbound::PacksOnly).await.unwrap();
+        b.lend_pack_source(Arc::new(FromDrive(Arc::clone(&the_drive))));
+
+        let keep = Keep { lets_go: true, ..photos_whole(None) };
+        let pass = |direction| b.sync_mount_keeping("local", "drive", direction, Outbound::PacksOnly, Some(&keep));
+        let first = pass(Some(SyncDirection::Pull)).await.unwrap().1.unwrap();
+        assert_eq!((first.fetched, first.evicted, first.short.len()), (1, 0, 0), "{first:?}");
+        assert_eq!(b.read_file("/notes/b.md").await.unwrap(), b"/notes/b.md");
+        b.write_file("/notes/c.md", b"written here").await.unwrap();
+        pack_mount(&*b.get_remote("local").unwrap(), "local").await.unwrap().unwrap();
+        let here = |path| b.kept_here("local", path);
+        assert!(here("/notes/b.md").await.unwrap(), "the premise: what was read is here");
+
+        let read = pass(Some(SyncDirection::Pull)).await.unwrap().1.unwrap();
+        assert_eq!((read.evicted, read.short.len()), (1, 0), "{read:?}");
+        assert!(!here("/notes/b.md").await.unwrap());
+        assert!(here("/notes/c.md").await.unwrap(), "what the host does not hold was let go");
+        let sent = pass(None).await.unwrap().1.unwrap();
+        assert_eq!(sent.evicted, 1, "{sent:?}");
+        assert!(!here("/notes/c.md").await.unwrap() && here("/photos/a.jpg").await.unwrap());
+        assert_eq!(b.read_file("/notes/c.md").await.unwrap(), b"written here", "the host holds what was let go");
     }
 }

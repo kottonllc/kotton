@@ -675,7 +675,7 @@ impl Keeper {
         match make_first(&ctx.runtime, &store, &ctx.db, user_id, &key, Some(name)).await.map_err(|e| not_reached(e.to_string()))? {
             MadeFirst::Made => Ok(Pressed::Made(line)),
             // Made by a press that was stopped before it said so, under the name of that one.
-            MadeFirst::Kept if finish_first(&ctx.db, user_id, &key).await.map_err(|e| e.to_string())? => Ok(Pressed::Made(line)),
+            MadeFirst::Kept if finish_first(&ctx.runtime, &ctx.db, user_id, &key).await.map_err(|e| e.to_string())? => Ok(Pressed::Made(line)),
             MadeFirst::Kept => Err("another host keeps the first drive".into()),
             MadeFirst::Unanswered(hosts) => Err(not_reached(format!("no answer from {}", hosts.join(", ")))),
             MadeFirst::Making(why) => Err(why.into()),
