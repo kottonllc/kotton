@@ -338,7 +338,8 @@ pub enum DriveCard {
         name: SecretText,
         /// What this device calls the host that keeps it, where it has a name for it.
         kept_by: Option<String>,
-        /// Whether this device reaches that host now.
+        /// Whether this device holds a channel to that host now, or is the computer the host is on;
+        /// false where holding is set off.
         on_now: bool,
         holds: DriveHolds,
         /// How many places hold all of it, this device among them where it does.
