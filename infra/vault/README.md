@@ -72,12 +72,14 @@ identity chain and sealed recovery copy, and who is paired. A person's device is
 of bytes, the same whichever shelf is beneath.
 
 **What a person's number covers.** Their sealed files on every drive they keep here, the sealed
-messages held for their devices until one takes them, and the sealed messages carried for them
-until they are signed for: one number, which `capacity` and `tenants` print and their own device
-is told. At their number they are refused one more of any of the three, and nothing kept is
-changed; a delivery refused stays in its sender's outbox. A pickup gives back the room of what it
-clears. Beside the number, one person has at most 4,096 messages held, 1,024 carried and 43,520
-doors: a week of doors for each of 256 people they know.
+messages held for their devices until one takes them, and the sealed messages carried for them until
+they are signed for: one number, which `capacity` and `tenants` print and their own device is told.
+At their number they are refused one more of any of the three, and nothing kept is changed; a
+delivery refused stays in its sender's outbox. A pickup gives back the room of what it clears. The
+host keeps each message's length beside it, written when the message is kept, and adds the lengths
+up to answer, so it reads no message to count one; a host that already holds messages gives each its
+length when it starts. Beside the number, one person has at most 4,096 messages held, 1,024 carried
+and 43,520 doors: a week of doors for each of 256 people they know.
 A file still arriving counts toward the number at its whole size from its first part, though the
 number printed is what has landed.
 

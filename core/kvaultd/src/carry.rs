@@ -71,6 +71,9 @@ pub const DOORS_PER_MESSAGE: usize = rendezvous::WINDOW_DOORS;
 /// How long one dial is given before the message waits for its next try.
 const DIAL_WITHIN: Duration = Duration::from_secs(15);
 
+/// The length of each message carried for a person, by id.
+pub(crate) const LENGTHS: &str = "SELECT ephemeral_pub, sealed_len FROM carried_messages WHERE user_id = ?1";
+
 pub async fn init(db: &SqlitePool) -> io::Result<()> {
     sqlx::query(
         "CREATE TABLE IF NOT EXISTS carried_messages (
@@ -82,6 +85,7 @@ pub async fn init(db: &SqlitePool) -> io::Result<()> {
             attempts INTEGER NOT NULL,
             next_at INTEGER NOT NULL,
             through_epoch INTEGER NOT NULL DEFAULT 0,
+            sealed_len INTEGER,
             PRIMARY KEY (user_id, ephemeral_pub)
         )",
     )
@@ -104,7 +108,7 @@ pub async fn init(db: &SqlitePool) -> io::Result<()> {
             .await
             .map_err(io::Error::other)?;
     }
-    Ok(())
+    crate::meter::keep_lengths(db, "carried_messages").await
 }
 
 /// `CarryFrame`: stop carrying what `drop` names, then carry `messages` for
@@ -159,14 +163,12 @@ pub async fn carry(
     let _keeping = room.meter.keeping(user_id).await;
     // Asked before the transaction, so a walk of the shelves holds up no writer.
     if !rows.is_empty() {
-        let mut carried: HashMap<String, u64> = match sqlx::query(
-            "SELECT ephemeral_pub, LENGTH(CAST(sealed AS BLOB)) AS n FROM carried_messages WHERE user_id = ?",
-        )
+        let mut carried: HashMap<String, u64> = match sqlx::query(LENGTHS)
         .bind(user_id)
         .fetch_all(db.as_ref())
         .await
         {
-            Ok(r) => r.into_iter().map(|r| (r.get("ephemeral_pub"), r.get::<i64, _>("n") as u64)).collect(),
+            Ok(r) => r.into_iter().map(|r| (r.get("ephemeral_pub"), r.get::<i64, _>("sealed_len") as u64)).collect(),
             Err(e) => return err(e),
         };
         let leaving: u64 = drop.iter().filter_map(|id| carried.remove(id)).sum();
@@ -204,8 +206,8 @@ pub async fn carry(
         // time; its doors, and so its window, are the ones the device handed
         // now — which is how a device extends a window about to close.
         if let Err(e) = sqlx::query(
-            "INSERT INTO carried_messages (user_id, ephemeral_pub, sealed, doors, handed_at, attempts, next_at, through_epoch)
-             VALUES (?, ?, ?, ?, ?, 0, ?, ?)
+            "INSERT INTO carried_messages (user_id, ephemeral_pub, sealed, doors, handed_at, attempts, next_at, through_epoch, sealed_len)
+             VALUES (?, ?, ?, ?, ?, 0, ?, ?, ?)
              ON CONFLICT (user_id, ephemeral_pub) DO UPDATE SET doors = excluded.doors, through_epoch = excluded.through_epoch",
         )
         .bind(user_id)
@@ -215,6 +217,7 @@ pub async fn carry(
         .bind(now)
         .bind(now)
         .bind(*through as i64)
+        .bind(sealed.len() as i64)
         .execute(&mut *tx)
         .await
         {
