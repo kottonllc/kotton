@@ -19,7 +19,7 @@
 //! channel with nothing said. Standing is read again before any answer.
 
 use crate::peer::{reaches, refusal, PeerContext};
-use kotton_device::users::admission::peer_standing;
+use kotton_device::users::admission::{peer_standing, PeerStanding};
 use kotton_peer::door::Peer;
 use kotton_wire::ipc::{TenantVerb, UserResponse, VaultVerb, NOT_KNOWN};
 use std::sync::{Arc, Mutex};
@@ -130,13 +130,22 @@ pub async fn be_told(ctx: &PeerContext, from: &Peer, give_back: impl FnOnce()) -
         Err(_) => false,
     };
     let _steady = ctx.tenancy.read().await;
-    refused(ctx, from, person.as_deref()).await.is_none().then_some(UserResponse::Told { changed })
+    if refused(ctx, from, person.as_deref()).await.is_some() {
+        return None;
+    }
+    // The entry stands until here, so a change made since the wait ended is told too.
+    Some(UserResponse::Told { changed: changed || entered.woken.try_recv().is_ok() })
 }
 
 /// What `from` reads where it may not ask to be told of `person`'s: read now, from the records.
 async fn refused(ctx: &PeerContext, from: &Peer, person: Option<&str>) -> Option<UserResponse> {
     match peer_standing(&ctx.runtime, &ctx.db, &ctx.runtime.node_set(), from, person).await {
         Ok(standing) if reaches(&standing, &VaultVerb::Tenant(TenantVerb::BeTold)) => None,
+        // A key with no row here: one admitted by proof has its row once it makes a request that
+        // names its person, so it is told to ask again and not that the request is not known.
+        Ok(PeerStanding::Stranger) if person.is_none() => Some(UserResponse::Error {
+            message: "this host has nobody written down for this device's key; ask again later".to_string(),
+        }),
         Ok(standing) => Some(refusal(&standing, from.did().unwrap_or_default(), person, None, "BeTold")),
         Err(e) => Some(UserResponse::Error { message: format!("authorization check failed: {e}") }),
     }
@@ -334,6 +343,44 @@ mod tests {
         let answer = asked.await.unwrap().expect("an answer");
         assert_eq!(serde_json::to_string(&answer).unwrap(), r#"{"Told":{"changed":false}}"#);
         assert_eq!((TOLD_WITHIN.as_secs(), waiting(&host)), (240, 0));
+        host.shutdown().await;
+    }
+
+    /// **A change made after the 240 seconds and before the answer is told**: the wait ends while
+    /// a drop holds the host still, a change is made, and the answer says changed.
+    #[tokio::test]
+    async fn a_change_made_as_the_wait_ends_is_told() {
+        let base = crate::instance::tests::a_state_dir();
+        let host = a_host(base.path()).await;
+        let (gave_back, given_back) = oneshot::channel();
+        let ctx = Arc::clone(&host.peer);
+        let asked = tokio::spawn(async move { be_told(&ctx, &Peer::Key(did(PHONE)), || gave_back.send(()).unwrap()).await });
+        given_back.await.unwrap();
+        let still = host.peer.tenancy.write().await;
+        tokio::time::pause();
+        tokio::time::advance(TOLD_WITHIN + Duration::from_secs(1)).await;
+        tokio::task::yield_now().await;
+        // The wait is over: the one thing it left to take is the lock held here.
+        assert!(!asked.is_finished() && waiting(&host) == 1);
+        host.peer.waiting.changed("alice", Some(*key(LAPTOP).as_bytes()));
+        tokio::time::resume();
+        drop(still);
+        assert!(matches!(asked.await.unwrap(), Some(UserResponse::Told { changed: true })), "the change was not told");
+        host.shutdown().await;
+    }
+
+    /// **A key the host has no row for is told to ask again**, in a sentence of its own that is
+    /// not how a request not known is answered: a device admitted by proof has its row once it
+    /// makes a request that names its person.
+    #[tokio::test]
+    async fn a_key_with_no_row_yet_is_told_to_ask_again() {
+        let base = crate::instance::tests::a_state_dir();
+        let host = a_host(base.path()).await;
+        host.runtime().node_set().write().unwrap().insert(key(10));
+        let UserResponse::Error { message } = said(&host, 10, &VaultPeerRequest::BeTold).await else { panic!("held for nobody") };
+        assert_eq!(message, "this host has nobody written down for this device's key; ask again later");
+        assert!(!message.starts_with(NOT_KNOWN));
+        assert_eq!(host.peer.waiting.most, (8, 64), "what a host that was set to nothing holds");
         host.shutdown().await;
     }
 

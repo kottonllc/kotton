@@ -516,7 +516,9 @@ impl Openings {
     /// These places, bounding the connections once admitted too: [`MAX_ADMITTED`] at once, of
     /// which one key holds [`MAX_KEY_ADMITTED`]; [`MAX_AT_ONCE`] of their requests read and
     /// served at once, of which one key's are [`MAX_KEY_AT_ONCE`]; and [`REQUEST_FRAME_WAIT`]
-    /// and [`REQUEST_WAIT`] for one to arrive. For the peer listener.
+    /// and [`REQUEST_WAIT`] for one to arrive. For the peer listener. Only a listener bounded so
+    /// gives a request a [`Turn`], and a request whose answer waits by design needs one to give
+    /// back: on any other connection it cannot be served.
     pub fn bounding_admitted(self) -> Self {
         let admitted = AdmittedPlaces {
             places: Arc::new(Semaphore::new(MAX_ADMITTED)),
