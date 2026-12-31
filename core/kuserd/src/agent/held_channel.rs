@@ -12,7 +12,8 @@
 //! answered in [`NO_ANSWER`] is tried again after [`FIRST`], doubling to [`LAST`]. The same wait
 //! stands before the next request where the pass found nothing changed, and where a request was
 //! answered not changed sooner than [`WAITED`]; and passes begin [`FIRST`] apart or more, whatever
-//! they find, so no storage can have a device ask or pass without pause. A storage that does not know the request is asked no more until the person next unlocks.
+//! they find, so no storage can have a device ask or pass without pause. A storage that does not
+//! know the request is asked no more until the person next unlocks.
 //!
 //! What is missed here is a delay and never a lost change: the pass every 300 seconds, the pickup
 //! every 60 and the readings at an unlock are as they are without it.

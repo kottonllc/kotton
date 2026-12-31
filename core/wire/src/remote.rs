@@ -102,7 +102,9 @@ pub struct SyncResult {
     pub transfers: Vec<(crate::ipc::SyncDirection, String, u64)>,
     /// Whether an object pulled was one the local side did not hold. Not said over IPC.
     pub brought_new: bool,
-    /// The names of what the remote lists as the pass ends, what the pass pushed among them, as one
-    /// number: another number is another listing. Not said over IPC.
-    pub lists: u64,
+    /// The names the remote listed as the pass read it, as one number: another number is another
+    /// listing. Not said over IPC.
+    pub read: u64,
+    /// The same of what the pass left there: what it read, and what it pushed.
+    pub left: u64,
 }

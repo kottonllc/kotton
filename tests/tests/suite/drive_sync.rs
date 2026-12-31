@@ -1692,7 +1692,8 @@ async fn a_move_refuses_a_listed_key_that_is_not_canonical_and_says_so() {
 }
 
 /// Alice's devices A and B, and two vaults A enrolled before B joined, so
-/// both reach both: `personal` at the first, synced by both devices.
+/// both reach both: `personal` at the first, synced by both devices. Neither
+/// holds a channel, so the passes after this are the ones a case asks for.
 async fn two_devices_and_two_vaults() -> (
     RunningVault,
     VaultIdentity,
@@ -1715,6 +1716,7 @@ async fn two_devices_and_two_vaults() -> (
     let client_b = connect_when_ready(&b.ipc, "client B").await;
     let (mut client_a, mut client_b, _node_b) =
         enroll_streamed_as(client_a, client_b, USER, "device-a", "device-b", Posture::Full).await;
+    told_of_nothing([&mut client_a, &mut client_b]).await;
     synced(&mut client_a, "A").await;
     synced(&mut client_b, "B").await;
     (first, first_id, second, second_id, a, client_a, b, client_b)
@@ -1747,7 +1749,6 @@ fn the_lease(answer: UserResponse) -> kotton_wire::ipc::DriveLease {
 async fn a_pass_into_a_drive_another_device_is_moving_is_refused_and_its_write_reaches_the_moved_copy() {
     use kotton_wire::ipc::{Holding, MadeDrive, FIRST_DRIVE_NAME};
     let (first, first_id, _second, second_id, a, mut client_a, b, mut client_b) = two_devices_and_two_vaults().await;
-    told_of_nothing([&mut client_a, &mut client_b]).await;
     let at_first = personal_tree(&a, &first_id.pubkey_hex).await;
     let personal = MadeDrive::from_tree(&at_first).expect("personal is a made drive");
     let hold = VaultPeerRequest::TenantDriveHold { user_id: USER.into(), holding: Holding::Drive(personal), lease: None };
@@ -1882,7 +1883,6 @@ async fn two_devices_creating_one_name_at_once_end_with_one_drive_and_one_refusa
 async fn an_on_demand_device_keeps_what_a_refused_pass_did_not_send_and_it_reaches_the_moved_copy() {
     use kotton_wire::ipc::{Holding, MadeDrive, PinScope, PinValue, FIRST_DRIVE_NAME};
     let (first, first_id, _second, second_id, a, mut client_a, _b, mut client_b) = two_devices_and_two_vaults().await;
-    told_of_nothing([&mut client_a, &mut client_b]).await;
     client_b
         .pin_set(USER, PinScope::Drive { drive: FIRST_DRIVE_NAME.into() }, Some(PinValue::OnDemand))
         .await
