@@ -10,8 +10,9 @@
 # that judges it is the base's.
 #
 # Not here, each because a line the check reads names it: docs/try-it.md (a test of the shell
-# reads it), DCO.md and SECURITY.md (the public release's manifest names them), and
-# core/wire/README.md (a test walks core/wire/ and reads every file there).
+# reads it), DCO.md and SECURITY.md (the public release's manifest names them),
+# core/wire/README.md (a test walks core/wire/ and reads every file there), and
+# infra/vault/README.md (tests of the host read the pages of infra/vault/).
 #
 # `check` finds a reader by the page's name, and a test that walks a directory is not one it finds,
 # so whoever adds a page reads the tree for walks over its directory.
@@ -38,4 +39,3 @@ docs/README.md
 docs/cli/reference.md
 docs/windows.md
 infra/relay/README.md
-infra/vault/README.md

@@ -2110,7 +2110,7 @@ where
                 // the ordinary end of a session, not a fault.
                 let text = e.to_string();
                 if text.contains("reset") || text.contains("closed") {
-                    tracing::info!(peer = %named, "relayed circuit ended without a close");
+                    tracing::debug!(peer = %named, "relayed circuit ended without a close");
                 } else {
                     tracing::warn!(peer = %named, error = %e, "relayed request error");
                 }

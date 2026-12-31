@@ -451,4 +451,117 @@ mod tests {
             assert!(why.starts_with(&format!("KVAULTD_LISTEN_ADDR is '{said}'")), "{why}");
         }
     }
+
+    /// **What `infra/vault/README.md` says a host keeps, and the tables a host makes, are one
+    /// list.** Every table of a host just started is named in "What you keep, stated plainly",
+    /// and every table named there is one a host makes. A name in that section written in
+    /// backticks with small letters and `_` alone is a table's.
+    #[tokio::test]
+    async fn the_list_of_what_a_host_keeps_names_every_table_it_makes() {
+        let dir = instance::tests::a_state_dir();
+        instance::tests::created(dir.path()).await;
+        let (_door_dir, endpoint) = control::tests::a_door();
+        let vault = Vault::new_with_base_and_secrets(dir.path().into(), endpoint, Arc::new(kotton_secret::MemorySecrets::new()))
+            .await
+            .unwrap();
+        let mut made = std::collections::BTreeSet::new();
+        for db in [&vault.peer.db, &vault.device_db] {
+            let tables: Vec<String> = sqlx::query_scalar(
+                "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND name <> '_sqlx_migrations'",
+            )
+            .fetch_all(db.as_ref())
+            .await
+            .unwrap();
+            made.extend(tables);
+        }
+        vault.shutdown().await;
+
+        let pages = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../infra/vault");
+        let pages = std::fs::read_dir(pages).unwrap().map(|page| page.unwrap().path());
+        let readme: String =
+            pages.filter(|page| page.extension().is_some_and(|e| e == "md")).map(|page| std::fs::read_to_string(page).unwrap()).collect();
+        let (_, list) = readme.split_once("\n## What you keep, stated plainly").expect("the README says what a host keeps");
+        let list = list.split("\n## ").next().unwrap();
+        let said: std::collections::BTreeSet<String> = list
+            .split('`')
+            .skip(1)
+            .step_by(2)
+            .filter(|word| word.chars().all(|c| c.is_ascii_lowercase() || c == '_'))
+            .map(str::to_string)
+            .collect();
+        assert!(made.contains("paired_nodes") && made.contains("held_doors"), "the premise: {made:?}");
+        assert_eq!(said, made, "left: what the README names; right: the tables a host makes");
+    }
+
+    /// The lines of `source` at `info`, `warn` and `error`, each as its macro's arguments.
+    fn shipped_lines(source: &str) -> Vec<String> {
+        let mut lines = Vec::new();
+        for level in ["info!(", "warn!(", "error!("] {
+            for (at, _) in source.match_indices(level) {
+                let (mut depth, mut quoted, mut escaped) = (1, false, false);
+                let args = &source[at + level.len()..];
+                let end = args.find(|c| {
+                    match c {
+                        _ if escaped => escaped = false,
+                        '\\' if quoted => escaped = true,
+                        '"' => quoted = !quoted,
+                        '(' if !quoted => depth += 1,
+                        ')' if !quoted => depth -= 1,
+                        _ => {}
+                    }
+                    depth == 0
+                });
+                lines.push(args[..end.expect("the macro ends")].to_string());
+            }
+        }
+        lines
+    }
+
+    /// The first word of `line`, outside its text or captured into it, that is one of the names
+    /// this crate gives a person, a device of theirs or a drive.
+    fn names_a_person(line: &str) -> Option<&str> {
+        const NAMES: &[&str] = &[
+            "user_id", "user", "tenant", "pool", "person", "peer_did", "did", "device", "device_did", "peer", "node",
+            "public_key", "peer_pubkey", "handle_did", "aid", "tree", "drive", "mount", "path", "caller",
+        ];
+        let words = |text| str::split(text, |c: char| !(c.is_ascii_alphanumeric() || c == '_'));
+        line.split('"')
+            .enumerate()
+            .flat_map(|(n, part)| match n % 2 {
+                0 => vec![part],
+                _ => part.split('{').skip(1).filter_map(|c| c.split('}').next()).collect(),
+            })
+            .flat_map(words)
+            .find(|word| NAMES.contains(word))
+    }
+
+    /// **No line a host writes at the shipped level names a person, a device of theirs or a
+    /// drive**: read over this crate's source, `info` and the levels above it. A line that does
+    /// is written at `debug`.
+    #[test]
+    fn no_line_at_the_shipped_level_names_a_person() {
+        for (line, name) in [
+            (r#"tracing::info!(user_id, "made a drive");"#, Some("user_id")),
+            (r#"tracing::warn!(key = %change.device_did, "x (y");"#, Some("device_did")),
+            (r#"tracing::error!("kept for {tree}");"#, Some("tree")),
+            (r#"tracing::info!(count, "a tenant's drive");"#, None),
+        ] {
+            let read = shipped_lines(line);
+            assert_eq!((read.len(), names_a_person(&read[0])), (1, name), "{line}");
+        }
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut read = 0;
+        for file in std::fs::read_dir(src).unwrap() {
+            let file = file.unwrap().path();
+            // This file's fixtures are above; its own lines end where its tests begin.
+            let source = std::fs::read_to_string(&file).unwrap();
+            let source = if file.ends_with("lib.rs") { source.split("\nmod tests {").next().unwrap() } else { &source };
+            for line in shipped_lines(source) {
+                read += 1;
+                // `self.peer` is what the host serves its peers with, and nobody's name.
+                assert_eq!(names_a_person(&line.replace("self.peer.", "")), None, "{}: {line}", file.display());
+            }
+        }
+        assert!(read > 30, "the premise: the source was read, {read} lines");
+    }
 }
