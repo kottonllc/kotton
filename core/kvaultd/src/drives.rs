@@ -449,7 +449,7 @@ pub async fn make(ctx: &PeerContext, user_id: &str, caller: &str, drive: MadeDri
         let _ = pool.remove_remote(&tree);
         return Err(io::Error::other(e));
     }
-    tracing::info!(user_id, tree, "made a drive for a tenant");
+    tracing::debug!(user_id, tree, "made a drive for a tenant");
     Ok(ctx.trees.take(user_id, &Held::Tree(tree), caller, None))
 }
 
@@ -579,11 +579,11 @@ pub async fn retire(ctx: &PeerContext, user_id: &str, caller: &str, drive: MadeD
     }
     let keys_refused = cleared.refused.len();
     if keys_refused > 0 && crate::tenancy::left_on(shelf.as_ref()).await {
-        tracing::warn!(user_id, tree, keys_refused, "a retired drive's shelf still holds objects whose keys are not storage keys; nothing at the shelf seam removes them by prefix");
+        tracing::warn!(keys_refused, "a retired drive's shelf still holds objects whose keys are not storage keys; nothing at the shelf seam removes them by prefix");
     }
     ctx.meter.set(user_id, crate::peer::measure_pool(&pool).await);
     ctx.trees.forget(user_id, &tree);
-    tracing::info!(user_id, tree, objects = cleared.removed, keys_refused, "retired a tenant's drive");
+    tracing::debug!(user_id, tree, objects = cleared.removed, keys_refused, "retired a tenant's drive");
     Ok(UserResponse::Ok)
 }
 
