@@ -66,6 +66,8 @@
 //! - *The dialer.* [`RelayedConnection::connect`] has [`ADMIT_WAIT`] too, from its first
 //!   frame to being admitted.
 
+use std::collections::HashMap;
+use std::net::{IpAddr, Ipv6Addr};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -113,6 +115,13 @@ pub const MAX_ADMITTING: usize = 16;
 /// open; a listener by whoever holds its address, so its bounds are larger. One that arrives
 /// past the bound is sent nothing ([`crate::transport::quic::connection::QuicDoorListener`]).
 pub const MAX_LISTENER_OPENING: usize = 64;
+
+/// The most of a listener's opening places ([`MAX_LISTENER_OPENING`]) one address holds at once,
+/// where the listener counts them by address ([`Openings::shared_by_address`]). One that arrives
+/// past its address's share is sent nothing, as one past the listener's bound is.
+pub const MAX_ADDRESS_OPENING: usize = 8;
+
+const _: () = assert!(MAX_ADDRESS_OPENING < MAX_LISTENER_OPENING);
 
 /// The most connections a QUIC peer listener holds once their first frame is whole and before
 /// they are admitted or refused; one past the bound is closed on, having been written nothing.
@@ -340,6 +349,53 @@ impl std::fmt::Debug for CircuitOffer {
 pub struct Openings {
     opening: Arc<Semaphore>,
     admitting: Arc<Semaphore>,
+    /// The opening places held by address, where one address holds only a share of them.
+    by_address: Option<ByAddress>,
+}
+
+/// How many opening places each address holds now, by [`counted_as`]. In memory alone, written
+/// and logged nowhere; an address that holds none has no entry.
+type ByAddress = Arc<std::sync::Mutex<HashMap<IpAddr, usize>>>;
+
+/// What an address is counted as: an IPv4 address as itself, in either form it arrives in, and
+/// an IPv6 address as its /64, which is what one network is given.
+fn counted_as(from: IpAddr) -> IpAddr {
+    match from.to_canonical() {
+        IpAddr::V6(v6) => Ipv6Addr::from_bits(v6.to_bits() & (u128::MAX << 64)).into(),
+        v4 => v4,
+    }
+}
+
+/// One opening place in its address's share, given back when dropped.
+struct Share {
+    of: ByAddress,
+    from: IpAddr,
+}
+
+impl Share {
+    /// One more place for `from`, or `None` where it holds [`MAX_ADDRESS_OPENING`].
+    fn take(of: &ByAddress, from: IpAddr) -> Option<Self> {
+        let from = counted_as(from);
+        let mut held = of.lock().unwrap();
+        let places = held.entry(from).or_insert(0);
+        if *places >= MAX_ADDRESS_OPENING {
+            return None;
+        }
+        *places += 1;
+        Some(Self { of: Arc::clone(of), from })
+    }
+}
+
+impl Drop for Share {
+    fn drop(&mut self) {
+        let mut held = self.of.lock().unwrap();
+        if let Some(places) = held.get_mut(&self.from) {
+            *places -= 1;
+            if *places == 0 {
+                held.remove(&self.from);
+            }
+        }
+    }
 }
 
 impl Default for Openings {
@@ -359,7 +415,15 @@ impl Openings {
         Self {
             opening: Arc::new(Semaphore::new(opening)),
             admitting: Arc::new(Semaphore::new(admitting)),
+            by_address: None,
         }
+    }
+
+    /// These places, of which one address holds at most [`MAX_ADDRESS_OPENING`] before a first
+    /// frame is whole: for a listener whose socket shows the caller's own address, and not a
+    /// carrier's.
+    pub fn shared_by_address(self) -> Self {
+        Self { by_address: Some(ByAddress::default()), ..self }
     }
 
     /// A place for one more circuit's opening, or `None` where every opening place is held.
@@ -368,13 +432,31 @@ impl Openings {
         Some(Place {
             opening,
             admitting: Arc::clone(&self.admitting),
+            share: None,
         })
+    }
+
+    /// [`Self::admit`] for a connection from `from`, an address QUIC has validated: `None` too
+    /// where the places are shared by address and `from` holds its whole share.
+    pub(crate) fn admit_from(&self, from: IpAddr) -> Option<Place> {
+        let share = match &self.by_address {
+            Some(held) => Some(Share::take(held, from)?),
+            None => None,
+        };
+        Some(Place { share, ..self.admit()? })
     }
 
     /// Whether an opening place is free now, taking none: a connection is told nothing until
     /// one is ([`crate::transport::quic::connection::QuicDoorListener`]).
     pub fn has_room(&self) -> bool {
         self.opening.available_permits() > 0
+    }
+
+    /// [`Self::has_room`] for a connection from `from`: whether its address's share has a place
+    /// free too, where the places are shared by address.
+    pub(crate) fn has_room_for(&self, from: IpAddr) -> bool {
+        let held = |by: &ByAddress| by.lock().unwrap().get(&counted_as(from)).copied().unwrap_or(0);
+        self.has_room() && self.by_address.as_ref().is_none_or(|by| held(by) < MAX_ADDRESS_OPENING)
     }
 }
 
@@ -383,13 +465,15 @@ impl Openings {
 pub struct Place {
     opening: OwnedSemaphorePermit,
     admitting: Arc<Semaphore>,
+    /// Its part of its address's share, given back with the opening place.
+    share: Option<Share>,
 }
 
 impl Place {
     /// Give up the opening place for an admitting one; `None` where [`MAX_ADMITTING`] are
     /// held, and the opening place is given up either way.
     fn advance(self) -> Option<OwnedSemaphorePermit> {
-        drop(self.opening);
+        drop((self.opening, self.share));
         self.admitting.try_acquire_owned().ok()
     }
 }
@@ -2599,6 +2683,36 @@ mod tests {
         assert!(openings.admit().is_none(), "one past the bound has no place");
         drop(held);
         assert!(openings.admit().is_some());
+    }
+
+    /// Each address is counted as [`counted_as`] says, an address that holds no place has no
+    /// entry, and a place refused by the listener's bound takes nothing from a share.
+    #[test]
+    fn an_address_that_holds_no_opening_place_has_no_entry() {
+        let ip = |text: &str| text.parse::<IpAddr>().unwrap();
+        for (one, other, same) in [
+            ("192.0.2.1", "192.0.2.2", false),
+            ("192.0.2.1", "::ffff:192.0.2.1", true),
+            ("::ffff:192.0.2.1", "::ffff:192.0.2.2", false),
+            ("2001:db8::1", "2001:db8::ffff:0:0:1", true),
+            ("2001:db8::1", "2001:db8:0:1::1", false),
+        ] {
+            assert_eq!(counted_as(ip(one)) == counted_as(ip(other)), same, "{one} and {other}");
+        }
+
+        let openings = Openings::for_listener().shared_by_address();
+        let entries = || openings.by_address.as_ref().unwrap().lock().unwrap().len();
+        let held: Vec<_> = (0..MAX_ADDRESS_OPENING).map(|_| openings.admit_from(ip("192.0.2.1")).expect("a place")).collect();
+        assert!(!openings.has_room_for(ip("192.0.2.1")) && openings.admit_from(ip("192.0.2.1")).is_none());
+        assert!(openings.has_room_for(ip("192.0.2.2")));
+        let rest: Vec<_> = (0..MAX_LISTENER_OPENING - MAX_ADDRESS_OPENING).map(|_| openings.admit().unwrap()).collect();
+        assert!(openings.admit_from(ip("192.0.2.2")).is_none(), "every place is held");
+        assert_eq!(entries(), 1, "an address given no place has an entry");
+        let mut held = held.into_iter();
+        assert!(held.next().unwrap().advance().is_some());
+        assert!(openings.has_room_for(ip("192.0.2.1")), "an admitting place is still counted in the share");
+        drop((held, rest));
+        assert_eq!(entries(), 0, "an address that holds no place has an entry");
     }
 
     /// A circuit that sends nothing is closed on once the first frame's wait runs out, and
