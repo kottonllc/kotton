@@ -36,7 +36,7 @@ the files beside it.
 | `KOTTON_PEER_LISTEN_PORT` | `7710` | UDP, where devices reach it — the [port table](../README.md)'s |
 | `KVAULTD_QUOTA_BYTES` | `0` | the number a person starts with when their invite set none; `0` or unset is none. A person with their own number is not moved by a change here |
 | `KVAULTD_FREE_FLOOR_BYTES` | `1073741824` (1 GiB) | the free space left on the disk `KOTTON_BASE_DIR` is on, whichever shelf the pools rest on; unset is the same 1 GiB, `0` is no floor. A file, a delivery or a message to carry that would leave less is refused, for everyone: a file and a message to carry with a sentence that says so, a delivery in the words a full host uses. Reads, pickups and recovery are answered all the same |
-| `KVAULTD_INFLIGHT_BYTES` | `536870912` (512 MiB) | the bytes held in memory at once for files still arriving, for every device together; unset is the same 512 MiB, `0` is no number for them together. One person's devices together have at most half of them, or all of them where this number is under 512 MiB. One device has at most 256 MiB of them, or this number where it is smaller. See **The memory a host needs** below |
+| `KVAULTD_INFLIGHT_BYTES` | `536870912` (512 MiB) | the bytes held in memory at once for files still arriving, for every device together; unset is the same 512 MiB, `0` is no number for them together. One person's devices together have at most half of them, but never less than 256 MiB, or this number where it is smaller. One device has at most 256 MiB of them, or this number where it is smaller. See **The memory a host needs** below |
 | `KVAULTD_SHELF` | `local` | where pools rest: `local` (`KOTTON_BASE_DIR`) or `s3` |
 | `KVAULTD_S3_ENDPOINT`, `_BUCKET`, `_REGION`, `_PREFIX` | empty; region `us-east-1` | an S3-compatible bucket — MinIO, Garage, Ceph, AWS. Path-style requests; the bucket must exist; pools live under `<prefix>/<person>/local/` |
 | `KVAULTD_S3_ACCESS_KEY`, `_SECRET_KEY` | empty | a secret, which is why the file is 0640 and no one's but root's and the vault's user's. `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` are read when these are absent |
@@ -90,13 +90,15 @@ until it is whole and written, counted at its whole size from its first part. `K
 is the most a host holds that way: past it, or past one person's or one device's share, a new file
 is refused, the ones arriving go on, and the refused one is sent again at its device's next pass. A
 file left unfinished for two minutes gives its bytes back, and so does one still arriving two hours
-after its first part, which is then sent again from the start. A file that arrives in one request is
-never refused for this.
+after its first part, which is then sent again from the start: a file of the largest size, 256 MiB,
+needs about 300 kbit/s sustained to land inside that. A file that arrives in one request is never
+refused for this.
 
 One person's devices together hold at most half the number, so while theirs wait another person's
-file is taken: 256 MiB of the 512 MiB a host starts with. Under 512 MiB, half is less than one file
-of the largest size, 256 MiB, so one person's share is the whole number: a host that small serves
-one large file at a time. With the number set to `0` there is no share for one person.
+file is taken: 256 MiB of the 512 MiB a host starts with. A share is never less than one file of the
+largest size, 256 MiB, nor more than the number. So under 512 MiB a host serves one file of that
+size at a time, and at 256 MiB or less one person's files may be all of it. With the number set to
+`0` there is no share for one person.
 
 A host needs up to twice the number in memory while files land, beside what it uses to run and to
 answer requests: a server with 1 GB of memory sets `KVAULTD_INFLIGHT_BYTES=268435456` in place of

@@ -299,10 +299,9 @@ pub struct ReassemblyBuf {
 }
 
 /// The bytes a host holds in its memory for transfers in progress: one number
-/// for everyone together; for one person's devices together half of it, or all
-/// of it where half is less than one object of the largest size; and for each
-/// device at most one object of that size, or the host's number where that is
-/// smaller.
+/// for everyone together; for one person's devices together half of it, but
+/// never less than one object of the largest size; and for each device one
+/// object of that size. No share is more than the host's number.
 ///
 /// A transfer is counted at its declared size from its first chunk until its
 /// object is written, refused or abandoned.
@@ -325,7 +324,7 @@ impl InFlight {
     /// so none for one person, and each device is still held to its share.
     pub fn new(host: u64) -> Arc<Self> {
         let host = if host == 0 { u64::MAX } else { host };
-        let person = if host / 2 < MAX_SEALED_OBJECT_BYTES { host } else { host / 2 };
+        let person = (host / 2).max(MAX_SEALED_OBJECT_BYTES).min(host);
         Arc::new(Self { host, person, each: host.min(MAX_SEALED_OBJECT_BYTES), held: Default::default() })
     }
 
@@ -423,7 +422,7 @@ const REASSEMBLY_TTL: Duration = Duration::from_secs(120);
 ///
 /// A sender sends one chunk after another with no limit of its own on the
 /// whole (`put_sealed` in `core/peer`), and the largest object, 256 MiB, takes
-/// 36 minutes at 1 Mbit/s: two hours is room for it at a third of that. A
+/// 36 minutes at 1 Mbit/s: two hours is room for it at 300 kbit/s sustained. A
 /// transfer ended here is begun again at its device's next pass. A device's own
 /// daemon counts no transfer this way, and none of its transfers ends for this:
 /// a model it takes in may be many times larger.
@@ -1566,8 +1565,9 @@ mod tests {
 
     /// **One person's devices together are held to half the host's number**, and
     /// another person's device is taken while theirs wait; a transfer of theirs
-    /// that ends makes room for the next. Where half is less than one object of
-    /// the largest size, one person may hold the whole number.
+    /// that ends makes room for the next. The share is never less than one object
+    /// of the largest size, nor more than the host's number; a host with no
+    /// number holds one person to none.
     #[tokio::test]
     async fn two_devices_of_one_person_at_the_persons_share_are_refused_one_more_and_another_persons_is_not() {
         let (map, held) = (transfers(), InFlight::new(InFlight::DEFAULT));
@@ -1582,7 +1582,16 @@ mod tests {
         refused(send(&map, &held, "phone", "a", b"y", 7, 128 * MIB).await, "out-of-order");
         assert!(matches!(send(&map, &held, "tablet", "b", b"x", 0, 128 * MIB).await, ChunkOutcome::NeedMore), "in the room it left");
 
-        for (host, person) in [(1024 * MIB, 512 * MIB), (512 * MIB, 256 * MIB), (511 * MIB, 511 * MIB), (256 * MIB, 256 * MIB), (10, 10)] {
+        for (host, person) in [
+            (1024 * MIB, 512 * MIB),
+            (512 * MIB, 256 * MIB),
+            (511 * MIB, 256 * MIB),
+            (257 * MIB, 256 * MIB),
+            (256 * MIB, 256 * MIB),
+            (10, 10),
+            // No number: more than any device's transfers come to.
+            (0, u64::MAX / 2),
+        ] {
             assert_eq!(InFlight::new(host).person, person, "a host of {host}");
         }
     }

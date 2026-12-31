@@ -562,15 +562,19 @@ impl Meter {
             return Ok(());
         }
         let now = Instant::now();
-        let walked = self.held.read().unwrap().get(user_id).and_then(|count| count.walked);
+        let (measures, walked) = self.held.read().unwrap().get(user_id).map_or((0, None), |count| (count.measures, count.walked));
         if walked.is_some_and(|at| now.duration_since(at) < RECENT) {
             return Err(Full { held: cached.saturating_add(messages), quota });
         }
         let measured = Self::measure_all(shelves).await;
-        self.set(user_id, measured);
-        if let Some(count) = self.held.write().unwrap().get_mut(user_id) {
-            count.walked = Some(now);
+        // A drive retired while this walked has set a newer count, and a dropped
+        // person has none: this one is then older, and is not kept.
+        let mut map = self.held.write().unwrap();
+        if map.get(user_id).map_or(0, |count| count.measures) == measures {
+            let count = map.entry(user_id.to_string()).or_default();
+            *count = Count { bytes: measured, measures: measures + 1, walked: Some(now) };
         }
+        drop(map);
         let held = measured.saturating_add(messages);
         if held.saturating_add(incoming) <= quota {
             Ok(())
@@ -811,6 +815,8 @@ pub(crate) mod tests {
     struct Asked {
         asked: std::sync::Mutex<Vec<String>>,
         listing: Vec<(&'static str, Vec<ObjectMetadata>)>,
+        /// What happens while it is being listed.
+        meanwhile: Box<dyn Fn() + Send + Sync>,
     }
 
     fn dir(key: &str) -> ObjectMetadata {
@@ -854,6 +860,7 @@ pub(crate) mod tests {
         async fn list_sealed(&self, prefix: &Path) -> ObjectStorageResult<Vec<ObjectMetadata>> {
             let prefix = prefix.to_string_lossy().into_owned();
             self.asked.lock().unwrap().push(prefix.clone());
+            (self.meanwhile)();
             Ok(self.listing.iter().find(|(p, _)| *p == prefix).map(|(_, l)| l.clone()).unwrap_or_default())
         }
     }
@@ -875,6 +882,7 @@ pub(crate) mod tests {
                 ("a", vec![leaf("a/b", 5)]),
                 ("../x", vec![leaf("../x/served", 6)]),
             ],
+            meanwhile: Box::new(|| ()),
         };
         let total = Meter::measure(&shelf).await;
 
@@ -882,6 +890,26 @@ pub(crate) mod tests {
         asked.sort();
         assert_eq!(asked, ["", "a"], "the store was asked under a directory key that is not canonical");
         assert_eq!(total, 8);
+    }
+
+    /// **A walk that a newer count overtakes is not kept**: a drive retired while
+    /// the shelves are walked sets what is left, and that count stands, with no
+    /// refusal answered from the older walk.
+    #[tokio::test]
+    async fn a_walk_overtaken_by_a_newer_count_is_not_kept() {
+        let m = Arc::new(Meter::new(Some(100)));
+        m.set("a", 150);
+        let retires = Arc::clone(&m);
+        let shelf = Asked {
+            asked: Default::default(),
+            listing: vec![("", vec![leaf("top", 150)])],
+            meanwhile: Box::new(move || retires.set("a", 40)),
+        };
+        assert_eq!(m.admits("a", &[&shelf], 0, 1).await, Err(Full { held: 150, quota: 100 }));
+        assert_eq!(m.held("a"), Some(40), "the older walk replaced the newer count");
+        assert_eq!(m.admits("a", &[&shelf], 0, 60).await, Ok(()), "what fits beside the newer count");
+        assert!(m.admits("a", &[&shelf], 0, 61).await.is_err());
+        assert_eq!(shelf.asked.lock().unwrap().len(), 2, "a refusal was answered from the older walk");
     }
 
     #[tokio::test]
