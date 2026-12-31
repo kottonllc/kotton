@@ -99,6 +99,7 @@ pub async fn change(ctx: &PeerContext, user_id: &str, change: TenantDeviceChange
         return refused(why);
     }
     if change.act == TenantDeviceAct::Withdraw {
+        ctx.waiting.close(user_id, Some(&change.public_key));
         // Recomputed from what is left, never subtracted, as a drop does.
         let stores: Vec<(String, Arc<dyn kotton_peer::membership::MemberStore>)> = ctx
             .pools
@@ -366,6 +367,9 @@ async fn apply_in(
 }
 
 #[cfg(test)]
+pub(crate) use tests::{a_tenant_at, signed};
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::collections::HashSet;
@@ -514,12 +518,12 @@ mod tests {
 
     /// A tenant whose identity is `identity`, with its key log at `base` as
     /// the vault keeps it; and a change signed under it.
-    fn a_tenant_at(base: &std::path::Path, identity: &ed25519_dalek::SigningKey) {
+    pub(crate) fn a_tenant_at(base: &std::path::Path, identity: &ed25519_dalek::SigningKey) {
         let inception = kotton_crypto::kel_verify::build_fresh_inception(identity);
         kotton_identity::kel_store::save_chain(base, "alice", &[inception]).expect("the key log");
     }
 
-    fn signed(identity: &ed25519_dalek::SigningKey, change: &TenantDeviceChange) -> Vec<u8> {
+    pub(crate) fn signed(identity: &ed25519_dalek::SigningKey, change: &TenantDeviceChange) -> Vec<u8> {
         use ed25519_dalek::Signer as _;
         identity.sign(&change.signed_bytes("alice")).to_bytes().to_vec()
     }

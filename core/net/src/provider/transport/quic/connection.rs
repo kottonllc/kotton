@@ -7,7 +7,7 @@
 use kotton_sys::net::TransportError;
 use quinn::{AsyncUdpSocket, Endpoint, EndpointConfig, Runtime as _, TokioRuntime};
 use crate::transport::admits::Peer;
-use crate::transport::relayed::{CircuitOffer, DialEnded, Door, Openings, Place, RelayedConnection, ADMIT_WAIT};
+use crate::transport::relayed::{CircuitOffer, DialEnded, Door, Openings, Place, RelayedConnection, Turn, ADMIT_WAIT};
 use kotton_handshake::FIRST_FRAME_WAIT;
 use std::net::SocketAddr;
 use std::pin::Pin;
@@ -58,9 +58,9 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 // further than its first byte, with what QUIC's own window lets the far side send ahead. From
 // its turn a request has [`REQUEST_FRAME_WAIT`] for each frame and [`REQUEST_WAIT`] in all to
 // arrive, and its answer the same to be written, or its connection is closed; how long it is
-// served has no limit. A turn is given back once the answer is written, and a place when the
-// connection is let go. A listener on a socket that puts sixteen bytes on the front of every
-// datagram has none of these bounds.
+// served has no limit. A turn is given back once the answer is written, or before it by what
+// serves a request that waits ([`Turn`]), and a place when the connection is let go. A listener
+// on a socket that puts sixteen bytes on the front of every datagram has none of these bounds.
 //
 // **What is written.** Nothing on a refusal: no line, no key, no address. The count of the
 // places an address or a key holds is in memory alone, and its entry goes with the last of
@@ -215,6 +215,16 @@ impl QuicChannel {
         Fut: std::future::Future<Output = Option<Vec<u8>>>,
     {
         self.inner.serve_one_request_or_end(handler).await
+    }
+
+    /// [`serve_one_request_or_end`](Self::serve_one_request_or_end), where `handler` is handed
+    /// the request's [`Turn`] too ([`RelayedConnection::serve_one_request_in_turn`]).
+    pub async fn serve_one_request_in_turn<F, Fut>(&self, handler: F) -> Result<bool, TransportError>
+    where
+        F: FnOnce(Vec<u8>, Option<Turn>) -> Fut,
+        Fut: std::future::Future<Output = Option<Vec<u8>>>,
+    {
+        self.inner.serve_one_request_in_turn(handler).await
     }
 }
 

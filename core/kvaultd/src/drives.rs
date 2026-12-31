@@ -632,6 +632,7 @@ mod tests {
             tenancy: tokio::sync::RwLock::new(()),
             drops: tokio::sync::Mutex::new(()),
             trees: Default::default(),
+            waiting: crate::telling::Waiting::new(8, 64),
         }
     }
 

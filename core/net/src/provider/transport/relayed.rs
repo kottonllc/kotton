@@ -86,7 +86,7 @@ use kotton_handshake::handshake::{split_message, Answer, AskReply, MessageReader
 use kotton_handshake::{read_opening, Channel, Initiator, Opening, Responder};
 use kotton_sys::net::TransportError;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
-use tokio::sync::{mpsc, Mutex, OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{mpsc, oneshot, Mutex, OwnedSemaphorePermit, Semaphore};
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::{Error as WsError, Message};
 use tokio_tungstenite::{connect_async, MaybeTlsStream, WebSocketStream};
@@ -583,6 +583,21 @@ impl Place {
     }
 }
 
+/// A request's turn at a peer listener ([`Openings::bounding_admitted`]), in the hands of what
+/// serves the request: on no other connection is there one. Let go of, it changes nothing.
+pub struct Turn(oneshot::Sender<()>);
+
+impl Turn {
+    /// Give the turn back before the answer is made, for an answer that waits on something other
+    /// than this request's own work. It is not taken again: the answer is written without one,
+    /// within the time any answer has. From here the far side owes nothing until it is answered,
+    /// so a byte from it, or its close, ends the link, and what was serving the request is
+    /// dropped. How many wait this way is for whoever gives their turn back to bound.
+    pub fn give_back(self) {
+        let _ = self.0.send(());
+    }
+}
+
 /// A channel to a peer over a byte stream (a relay's circuit, or a QUIC stream), the
 /// handshake done.
 ///
@@ -985,12 +1000,23 @@ where
     /// On a connection that holds a place at a peer listener ([`Openings::bounding_admitted`]),
     /// a request takes one of [`MAX_AT_ONCE`] turns, of which its key holds at most
     /// [`MAX_KEY_AT_ONCE`], once its first byte is read and before any more of it is, and keeps
-    /// it until its answer is written or this future is dropped. From
+    /// it until its answer is written, this future is dropped, or what serves it gives it back
+    /// ([`serve_one_request_in_turn`](Self::serve_one_request_in_turn)). From
     /// its turn, one that does not arrive within [`REQUEST_FRAME_WAIT`] a frame and
     /// [`REQUEST_WAIT`] in all ends the link, as does an answer not written within them.
     pub async fn serve_one_request_or_end<F, Fut>(&self, handler: F) -> Result<bool, TransportError>
     where
         F: FnOnce(Vec<u8>) -> Fut,
+        Fut: std::future::Future<Output = Option<Vec<u8>>>,
+    {
+        self.serve_one_request_in_turn(|req, _| handler(req)).await
+    }
+
+    /// [`serve_one_request_or_end`](Self::serve_one_request_or_end), where `handler` is handed
+    /// the request's [`Turn`] too, if it took one, and may give it back while it waits.
+    pub async fn serve_one_request_in_turn<F, Fut>(&self, handler: F) -> Result<bool, TransportError>
+    where
+        F: FnOnce(Vec<u8>, Option<Turn>) -> Fut,
         Fut: std::future::Future<Output = Option<Vec<u8>>>,
     {
         let mut carried = self.inner.lock().await;
@@ -1011,7 +1037,23 @@ where
         let Some(req) = read.inspect_err(|_| self.end(&mut carried))? else {
             return Ok(false);
         };
-        let Some(resp) = handler(req).await else {
+        let (give_back, given_back) = oneshot::channel();
+        let answering = handler(req, turn.is_some().then_some(Turn(give_back)));
+        let ended = async {
+            if given_back.await.is_err() {
+                std::future::pending::<()>().await;
+            }
+            drop(turn.take());
+            if let Some(stream) = carried.stream.as_mut() {
+                let _ = stream.read(&mut [0u8]).await;
+            }
+        };
+        let answer = tokio::select! {
+            biased;
+            answer = answering => answer,
+            () = ended => None,
+        };
+        let Some(resp) = answer else {
             self.end(&mut carried);
             return Ok(false);
         };
@@ -3039,6 +3081,81 @@ mod tests {
             let answer = tokio::time::timeout(Duration::from_secs(5), asked).await.expect("a request that waited was not served");
             assert_eq!(answer.unwrap().expect("a request that waited failed"), [n as u8; 8192]);
         }
+    }
+
+    /// **A request whose turn is given back waits without one, and one wait is held on a link**:
+    /// more requests than a key has turns wait at once with every turn free, and an ordinary one
+    /// is served beside them. One that is let answer is answered, and its link carries another. A
+    /// second request on a link whose first waits ends it, nothing being written and what served
+    /// the first being dropped; so does the far side's close.
+    #[tokio::test]
+    async fn a_request_whose_turn_is_given_back_waits_without_one_and_a_second_ends_its_link() {
+        const WAITING: usize = 2 * MAX_KEY_AT_ONCE;
+        let openings = Openings::for_listener().bounding_admitted();
+        let (alive, release) = (Arc::new(()), Arc::new(Semaphore::new(0)));
+        let (mut serving, mut conns) = (Vec::new(), Vec::new());
+        for _ in 0..WAITING {
+            let (door, conn) = admitted_in(&openings, &key(2), 4096).await.expect("admitted");
+            let (alive, release) = (Arc::clone(&alive), Arc::clone(&release));
+            serving.push(tokio::spawn(async move {
+                let waits = |req: Vec<u8>, turn: Option<Turn>| async move {
+                    let _alive = alive;
+                    turn.expect("a turn at a listener that bounds them").give_back();
+                    release.acquire().await.unwrap().forget();
+                    Some(req)
+                };
+                let first = door.serve_one_request_in_turn(waits).await;
+                (first, door.serve_one_request(|req| async move { req }).await)
+            }));
+            conn.inner.lock().await.send_parts(parts_of(b"first").unwrap(), None).await.unwrap();
+            conns.push(conn);
+        }
+        let settles = |n: usize| {
+            let alive = Arc::clone(&alive);
+            async move {
+                let settled = async {
+                    // This task's two, and one for each that waits.
+                    while Arc::strong_count(&alive) != n + 2 {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                };
+                tokio::time::timeout(Duration::from_secs(5), settled).await.expect("as many wait as should");
+            }
+        };
+        let turns_free = async || {
+            let free = async {
+                while left(&openings).2 < MAX_AT_ONCE {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            };
+            tokio::time::timeout(Duration::from_secs(5), free).await.expect("a waiting request held a turn");
+        };
+        settles(WAITING).await;
+        turns_free().await;
+        let (door, beside) = admitted_in(&openings, &key(2), 4096).await.expect("admitted");
+        let served = tokio::spawn(async move { echo(&door).await });
+        assert_eq!(beside.request(b"beside").await.unwrap(), b"echo:beside");
+        assert!(served.await.unwrap());
+
+        // A second request where the first waits, and a close.
+        let (second, closes) = (conns.pop().unwrap(), conns.pop().unwrap());
+        second.inner.lock().await.send_parts(parts_of(b"second").unwrap(), None).await.unwrap();
+        assert!(second.inner.lock().await.read_message(None, None).await.ok().flatten().is_none(), "a second was answered");
+        drop(closes);
+        for _ in 0..2 {
+            assert!(!serving.pop().unwrap().await.unwrap().0.unwrap(), "the link stood");
+        }
+        settles(WAITING - 2).await;
+
+        release.add_permits(WAITING);
+        for (conn, serving) in conns.into_iter().zip(serving) {
+            assert_eq!(conn.inner.lock().await.read_message(None, None).await.unwrap().unwrap(), b"first");
+            assert_eq!(conn.request(b"next").await.unwrap(), b"next");
+            let (first, next) = serving.await.unwrap();
+            assert!(first.unwrap() && next.unwrap());
+        }
+        drop(beside);
+        assert_eq!(left(&openings), (0, MAX_ADMITTED, MAX_AT_ONCE), "a place or a turn was not given back");
     }
 
     /// Send a request of `frames` full frames and one more on `conn`, waiting `each` before

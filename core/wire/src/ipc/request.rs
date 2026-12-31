@@ -780,6 +780,16 @@ pub enum UserRequest {
         holding: crate::ipc::Holding,
         lease: crate::ipc::DriveLease,
     },
+    /// Be told when something a vault keeps for the person whose device asks is changed by
+    /// another device of theirs: a sealed write that lands, or a drive made, named or retired.
+    /// Answered with `Told`, late: at 240 seconds if nothing was. It carries nothing
+    /// but its kind: whose it is, the key the connection was admitted by says. One waits on a
+    /// connection at a time.
+    ///
+    /// Peer-only, from a paired device of the person's, on a connection it opened to the vault
+    /// itself; one that came by a relay's circuit is answered as one not known
+    /// ([`crate::ipc::NOT_KNOWN`]). A vault verb.
+    BeTold,
     /// `drive create <name> --here | --on <storage>`: make a drive called `name`
     /// where `place` says. With no place it is refused, and the refusal names the
     /// places there are. For one kept here no storage is asked or told anything.
@@ -2810,6 +2820,7 @@ impl UserRequest {
             | Self::GetActiveSession
             | Self::LockSession
             | Self::Tenants
+            | Self::BeTold
             | Self::StandAt { .. }
             | Self::GetNodeIdentity
             | Self::RendezvousSet { .. }
@@ -2947,6 +2958,7 @@ impl UserRequest {
             Self::TenantDriveRetire { .. } => "TenantDriveRetire",
             Self::TenantDriveHold { .. } => "TenantDriveHold",
             Self::TenantDriveLetGo { .. } => "TenantDriveLetGo",
+            Self::BeTold => "BeTold",
             Self::DriveCreate { .. } => "DriveCreate",
             Self::DriveRename { .. } => "DriveRename",
             Self::DriveList { .. } => "DriveList",
@@ -3419,7 +3431,8 @@ impl UserRequest {
             | Self::TenantDriveName { .. }
             | Self::TenantDriveRetire { .. }
             | Self::TenantDriveHold { .. }
-            | Self::TenantDriveLetGo { .. } => Local,
+            | Self::TenantDriveLetGo { .. }
+            | Self::BeTold => Local,
             // The drive's verbs (RFC 0003): `create` and `move` mint and
             // retire sealed trees at the person's vaults, and every one of the
             // four dials them under this device's key; said at the machine.

@@ -278,7 +278,7 @@ impl Meter {
             .ok()
             .and_then(|s| s.trim().parse::<u64>().ok())
             .filter(|q| *q > 0);
-        let floor = bytes_set("KVAULTD_FREE_FLOOR_BYTES", FREE_FLOOR);
+        let floor = number_set("KVAULTD_FREE_FLOOR_BYTES", FREE_FLOOR);
         Self { floor: AtomicU64::new(floor), state: state.to_path_buf(), ..Self::new(quota) }
     }
 
@@ -556,17 +556,17 @@ impl Meter {
     }
 }
 
-/// The setting `name` as the keeper's environment has it: a number of bytes,
-/// `unset` where it is not set or is not one.
-pub fn bytes_set(name: &str, unset: u64) -> u64 {
-    bytes_from(name, std::env::var(name).ok().as_deref(), unset)
+/// The setting `name` as the keeper's environment has it: a number, of bytes or
+/// of what the setting counts, `unset` where it is not set or is not one.
+pub fn number_set(name: &str, unset: u64) -> u64 {
+    number_from(name, std::env::var(name).ok().as_deref(), unset)
 }
 
-fn bytes_from(name: &str, set: Option<&str>, unset: u64) -> u64 {
+fn number_from(name: &str, set: Option<&str>, unset: u64) -> u64 {
     match set.map(str::trim) {
         None | Some("") => unset,
         Some(set) => set.parse().unwrap_or_else(|_| {
-            tracing::warn!("{name} is not a number of bytes; it is taken as {unset}");
+            tracing::warn!("{name} is not a number; it is taken as {unset}");
             unset
         }),
     }
@@ -1050,7 +1050,7 @@ pub(crate) mod tests {
     #[test]
     fn the_floor_is_one_gib_where_the_setting_is_absent_or_no_number() {
         for (set, floor) in [(None, FREE_FLOOR), (Some(""), FREE_FLOOR), (Some("1 GiB"), FREE_FLOOR), (Some(" 4096 "), 4096), (Some("0"), 0)] {
-            assert_eq!(bytes_from("KVAULTD_FREE_FLOOR_BYTES", set, FREE_FLOOR), floor, "{set:?}");
+            assert_eq!(number_from("KVAULTD_FREE_FLOOR_BYTES", set, FREE_FLOOR), floor, "{set:?}");
         }
     }
 }

@@ -318,6 +318,7 @@ pub async fn drop_tenant(
 
     // 1. Standing: every row keyed by them, then what memory projects.
     let swept = sweep(&ctx.db, user_id).await?;
+    ctx.waiting.close(user_id, None);
     ctx.pools.remove(user_id);
     ctx.meter.forget(user_id).await;
     kotton_session::service::tokens::remove_user(sessions, user_id);

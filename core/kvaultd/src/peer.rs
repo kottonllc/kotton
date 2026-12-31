@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! What a vault answers on the authenticated peer transport.
 //!
-//! Twenty-three verbs, and nothing else exists here to be reached. Seventeen are a
+//! Twenty-four verbs, and nothing else exists here to be reached. Eighteen are a
 //! tenant's: sealed read, write and list; the recovery packet, kept and
 //! returned; where this vault reserves; how much it keeps; the doors held
 //! for a person, what arrived at them, and what the vault carries for them;
@@ -10,7 +10,8 @@
 //! drives here, made, listed, named and retired (`TenantDriveMake`,
 //! `TenantDrives`, `TenantDriveName`, `TenantDriveRetire`, `crate::drives`),
 //! and the lease one device at a time holds on one, or on making one
-//! (`TenantDriveHold`, `TenantDriveLetGo`).
+//! (`TenantDriveHold`, `TenantDriveLetGo`); and being told, late, that another
+//! of the person's devices changed something here (`BeTold`, `crate::telling`).
 //! Six are the
 //! landlord's — an invite and its digits, the tenants, one pool's quota,
 //! dropping one pool, and where the vault stands — and are reached by one
@@ -22,7 +23,7 @@
 //!
 //! **Absent at the decoder, not refused by an arm.** The acceptor
 //! (`crate::Vault::peer_handler`) decodes a peer's bytes as
-//! [`VaultPeerRequest`], which holds the twenty-three and nothing else, so
+//! [`VaultPeerRequest`], which holds the twenty-four and nothing else, so
 //! `ReadFile`, `RecordInsert` and every other verb of a device's door is an
 //! unknown variant there and never reaches [`handle`]. Until kotton #239 it
 //! decoded the device's whole `UserRequest` and [`handle`] refused by arm what
@@ -47,7 +48,7 @@
 //! the decision.** A standing is what `peer_standing` says the connection is to
 //! the pool it names; the table says what each standing may say:
 //!
-//! | standing | the seventeen a tenant says | the landlord's six |
+//! | standing | the eighteen a tenant says | the landlord's six |
 //! |---|---|---|
 //! | `Paired` — a tenant's device, to its own pool | yes | no |
 //! | `Claim` — a phrase-only device | `RecoveryFetch` of its own identity only | no |
@@ -101,6 +102,8 @@ pub struct PeerContext {
     /// for writing by its retire (`crate::drives::retire`), so a write either
     /// lands before the retire begins or finds the tree gone and is refused.
     pub trees: crate::drives::Trees,
+    /// The requests waiting to be told that something here changed.
+    pub waiting: crate::telling::Waiting,
 }
 
 impl PeerContext {
@@ -143,9 +146,12 @@ pub fn reaches(standing: &PeerStanding, request: &VaultVerb) -> bool {
 /// recovery claim's standing, which names no key (#511) and is answered from
 /// that standing alone ([`handle_claim`]).
 pub async fn handle(control: &ControlContext, from: &Peer, request: VaultPeerRequest) -> UserResponse {
-    use kotton_crypto::did::DidKeyMethod;
-    use kotton_wire::did::Did;
     let ctx: &PeerContext = &control.peer;
+    // Answered where the connection lets it wait, which is before this
+    // (`crate::Vault::peer_handler`); reached here, it is a request not known.
+    if matches!(request, VaultPeerRequest::BeTold) {
+        return crate::telling::not_known();
+    }
     let peer_did = match from {
         Peer::Key(did) => did.as_str(),
         Peer::Claim { .. } => return handle_claim(ctx, from, request).await,
@@ -176,7 +182,7 @@ pub async fn handle(control: &ControlContext, from: &Peer, request: VaultPeerReq
         | VaultPeerRequest::InviteDigits { user_id }
         | VaultPeerRequest::SetQuota { user_id, .. }
         | VaultPeerRequest::DropTenant { user_id } => Some(user_id.clone()),
-        VaultPeerRequest::Tenants | VaultPeerRequest::StandAt { .. } => None,
+        VaultPeerRequest::Tenants | VaultPeerRequest::StandAt { .. } | VaultPeerRequest::BeTold => None,
     };
     // The verb's name, for a refusal and for the operator's record, and the
     // verb in its set.
@@ -187,10 +193,7 @@ pub async fn handle(control: &ControlContext, from: &Peer, request: VaultPeerReq
     // then its tenant's devices are strangers (`PeerContext::tenancy`).
     let steady = ctx.tenancy.read().await;
 
-    let peer_pubkey: Option<[u8; 32]> = Did::parse(peer_did)
-        .ok()
-        .and_then(|d| DidKeyMethod::to_public_key(&d).ok())
-        .map(|vk| *vk.as_bytes());
+    let peer_pubkey: Option<[u8; 32]> = key_of(peer_did);
 
     // Who is asking, to this pool. A vault grants no guest session, so a
     // stranger is refused here and there is no second door.
@@ -266,6 +269,19 @@ pub async fn handle(control: &ControlContext, from: &Peer, request: VaultPeerReq
     let host = VaultHost {
         runtime: &ctx.runtime,
         pools: &ctx.pools,
+    };
+    // Whose waiting requests this one answers, if it is done: a sealed write's
+    // last chunk, or a drive made, named or retired (`crate::telling`).
+    let changes = match &request {
+        TenantVerb::WriteSealed { user_id, blob, offset, total_size, .. }
+            if offset.checked_add(blob.len() as u64) == Some(*total_size) =>
+        {
+            Some(user_id.clone())
+        }
+        TenantVerb::TenantDriveMake { user_id, .. }
+        | TenantVerb::TenantDriveName { user_id, .. }
+        | TenantVerb::TenantDriveRetire { user_id, .. } => Some(user_id.clone()),
+        _ => None,
     };
     let result: std::io::Result<UserResponse> = match request {
         TenantVerb::ReadSealed {
@@ -430,10 +446,20 @@ pub async fn handle(control: &ControlContext, from: &Peer, request: VaultPeerReq
         TenantVerb::TenantDriveLetGo { user_id, holding, lease } => {
             Ok(crate::drives::let_go(ctx, &user_id, holding, lease))
         }
+        TenantVerb::BeTold => Ok(crate::telling::not_known()),
     };
+    if let (Some(person), Ok(UserResponse::Ok | UserResponse::DriveHold { .. })) = (&changes, &result) {
+        ctx.waiting.changed(person, peer_pubkey);
+    }
     result.unwrap_or_else(|e| UserResponse::Error {
         message: e.to_string(),
     })
+}
+
+/// The key a `did:key` names, if it names one.
+pub(crate) fn key_of(did: &str) -> Option<[u8; 32]> {
+    let did = kotton_wire::did::Did::parse(did).ok()?;
+    kotton_crypto::did::DidKeyMethod::to_public_key(&did).ok().map(|key| *key.as_bytes())
 }
 
 /// What a refused caller reads: the sentence for its standing.
@@ -531,7 +557,7 @@ async fn handle_claim(ctx: &PeerContext, from: &Peer, request: VaultPeerRequest)
 /// request names a pool reads [`UserResponse::NotPairedAs`], its kind
 /// `AsAnother` exactly where `held` is a pool; every other refusal is an
 /// `Error` with the sentence for its standing.
-fn refusal(
+pub(crate) fn refusal(
     standing: &PeerStanding,
     peer_did: &str,
     pool: Option<&str>,
@@ -631,6 +657,9 @@ pub(crate) fn where_a_tenant_reserves(runtime: &DeviceRuntime) -> UserResponse {
 }
 
 #[cfg(test)]
+pub(crate) use tests::{a_vault_with_two_of_alices_devices, chunk};
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
@@ -639,7 +668,7 @@ mod tests {
     use std::path::Path;
     use std::sync::atomic::{AtomicBool, Ordering};
 
-    /// One of each verb a tenant's device says to its pool — the seventeen.
+    /// One of each verb a tenant's device says to its pool — the eighteen.
     fn tenant_verbs() -> Vec<VaultPeerRequest> {
         let u = || "alice".to_string();
         vec![
@@ -722,6 +751,7 @@ mod tests {
                 holding: kotton_wire::ipc::Holding::Making,
                 lease: kotton_wire::ipc::DriveLease([0; 16]),
             },
+            VaultPeerRequest::BeTold,
         ]
     }
 
@@ -755,7 +785,7 @@ mod tests {
     /// The standing table, row by row (the module note's): the operator
     /// reaches the landlord's six and not one verb a tenant's standing
     /// reaches — no sealed read, no write, no recovery packet; a tenant's
-    /// device reaches its seventeen and none of the six; a claim reaches the
+    /// device reaches its eighteen and none of the six; a claim reaches the
     /// recovery fetch alone; a stranger reaches nothing. Each verb's set is
     /// the enum's own split (`VaultPeerRequest::split`), not this test's
     /// lists, and the verbs exercised are counted against the enum's recorded
@@ -819,7 +849,7 @@ mod tests {
 
     /// A vault that keeps one pool, `alice`'s, and two of her devices paired
     /// there, each by the key it connects as.
-    async fn a_vault_with_two_of_alices_devices(base: &std::path::Path) -> (crate::Vault, Peer, Peer) {
+    pub(crate) async fn a_vault_with_two_of_alices_devices(base: &std::path::Path) -> (crate::Vault, Peer, Peer) {
         a_vault_on(base, crate::shelf::local()).await
     }
 
@@ -859,7 +889,7 @@ mod tests {
     }
 
     /// The chunk of `body` at `offset`, four bytes of it, as a device sends it.
-    fn chunk(path: &str, body: &[u8], offset: usize) -> VaultPeerRequest {
+    pub(crate) fn chunk(path: &str, body: &[u8], offset: usize) -> VaultPeerRequest {
         VaultPeerRequest::WriteSealed {
             user_id: "alice".into(),
             mount: "local".into(),

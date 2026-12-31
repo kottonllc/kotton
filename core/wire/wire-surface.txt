@@ -2,7 +2,7 @@
 # Regenerate with `cargo xtask wire-surface`; `cargo xtask wire-check` gates it.
 # Variants sorted by name; fields in declaration order, which is the order
 # serde writes them. See xtask/src/wire_check.rs for why this file exists.
-# variants: 188
+# variants: 189
 AddRecoveryPhrase
     user_id: String
 AppGetBundlePath
@@ -59,6 +59,7 @@ Authenticate
     token: crate::ipc::SecretText
     #[serde(default, skip_serializing_if = "Option::is_none")]
     scope: Option<Vec<String>>
+BeTold
 BindDeviceHardware
     user_id: String
     credential: crate::ipc::vault_request::SecretText
