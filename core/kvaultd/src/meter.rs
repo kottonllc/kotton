@@ -23,9 +23,10 @@
 //! paid only at the boundary rather than on every write. An object written
 //! again is counted once, and a transfer that does not land is not counted.
 //! The count is not stored anywhere: the shelf *is* the record of what is held.
-//! The messages' part is not cached either: it is summed from the rows
-//! themselves when it is asked for ([`Room::messages`]), so a pickup gives its
-//! room back by deleting them.
+//! The messages' part is not cached either: each message's row says its length,
+//! written by the statement that keeps the message, and the lengths are summed
+//! when the number is asked for ([`Room::messages`]), from an index that holds
+//! them, so no message is read. A pickup gives its room back by deleting rows.
 //!
 //! **The floor** is the free space the vault leaves on the disk its state is
 //! on, `KVAULTD_FREE_FLOOR_BYTES` ([`FREE_FLOOR`] when it is not set). No
@@ -109,15 +110,62 @@ pub struct Room {
     pub reassembly: SealedReassembly,
 }
 
+/// The lengths of the messages held and carried for a person, added up.
+const MESSAGES: &str = "SELECT COALESCE(SUM(sealed_len), 0) AS n FROM (
+    SELECT sealed_len FROM held_deliveries WHERE user_id = ?1
+    UNION ALL SELECT sealed_len FROM carried_messages WHERE user_id = ?1)";
+
+/// Give `table`, of messages sealed for a person, its `sealed_len` column and
+/// the index the lengths are read from, and every row that has no length its
+/// own: the bytes of `sealed`. Called when the host starts, before anything is
+/// kept or counted.
+///
+/// The index is what makes a count cheap. A row is stored in the order of its
+/// columns, so a length behind `sealed` is reached by reading past the message.
+///
+/// Each row is given its length in a write of its own: a row that gains one is
+/// written again whole, so one write for all of them would need as much free
+/// disk as everything held. A start that ends part way leaves the rest without
+/// a length, and the next one goes on from there; so does the next start after
+/// a build from before the column, which keeps messages without one.
+pub(crate) async fn keep_lengths(db: &SqlitePool, table: &'static str) -> io::Result<()> {
+    let has: bool = sqlx::query("SELECT COUNT(*) AS n FROM pragma_table_info(?) WHERE name = 'sealed_len'")
+        .bind(table)
+        .fetch_one(db)
+        .await
+        .map(|r| r.get::<i64, _>("n") > 0)
+        .map_err(io::Error::other)?;
+    if !has {
+        sqlx::query(&format!("ALTER TABLE {table} ADD COLUMN sealed_len INTEGER"))
+            .execute(db)
+            .await
+            .map_err(io::Error::other)?;
+    }
+    sqlx::query(&format!(
+        "CREATE INDEX IF NOT EXISTS {table}_lengths ON {table} (user_id, ephemeral_pub, sealed_len)"
+    ))
+    .execute(db)
+    .await
+    .map_err(io::Error::other)?;
+    let without = sqlx::query(&format!("SELECT rowid AS id FROM {table} WHERE sealed_len IS NULL"))
+        .fetch_all(db)
+        .await
+        .map_err(io::Error::other)?;
+    for row in without {
+        sqlx::query(&format!("UPDATE {table} SET sealed_len = LENGTH(CAST(sealed AS BLOB)) WHERE rowid = ?"))
+            .bind(row.get::<i64, _>("id"))
+            .execute(db)
+            .await
+            .map_err(io::Error::other)?;
+    }
+    Ok(())
+}
+
 impl Room {
     /// The sealed bytes of the messages held and carried for a person, summed
-    /// from the rows.
+    /// from the length kept beside each.
     pub async fn messages(&self, user_id: &str) -> io::Result<u64> {
-        let bytes: i64 = sqlx::query(
-            "SELECT COALESCE(SUM(LENGTH(CAST(sealed AS BLOB))), 0) AS n FROM (
-                SELECT sealed FROM held_deliveries WHERE user_id = ?1
-                UNION ALL SELECT sealed FROM carried_messages WHERE user_id = ?1)",
-        )
+        let bytes: i64 = sqlx::query(MESSAGES)
         .bind(user_id)
         .fetch_one(self.db.as_ref())
         .await
@@ -527,6 +575,7 @@ fn bytes_from(name: &str, set: Option<&str>, unset: u64) -> u64 {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 
     use kotton_store::fetch::Bytes;
     use kotton_store::MemoryObjectStorage;
@@ -838,6 +887,10 @@ pub(crate) mod tests {
         }
         sqlx::query("INSERT INTO carried_messages (user_id, ephemeral_pub, sealed, doors, handed_at, attempts, next_at) VALUES ('alice', 'c1', 'carried', '[]', 0, 0, 0)")
             .execute(db.as_ref()).await.unwrap();
+        // The rows say no length, as a build from before the column leaves
+        // them: the next start gives each its own.
+        crate::doors::init(&db).await.unwrap();
+        crate::carry::init(&db).await.unwrap();
         let room = a_room(&db, Some(100));
         let messages = room.messages("alice").await.unwrap();
         assert_eq!(messages, 10 + 2 + 7, "bytes held and carried for alice");
@@ -847,6 +900,134 @@ pub(crate) mod tests {
         land(&room.meter, "alice", &shelf, "packs/a", 60).await;
         assert_eq!(room.meter.admits("alice", &[&shelf], messages, 21).await, Ok(()));
         assert_eq!(room.meter.admits("alice", &[&shelf], messages, 22).await, Err(Full { held: 79, quota: 100 }));
+    }
+
+    /// What a person's messages add up to, read from the messages themselves.
+    async fn read_whole(db: &SqlitePool, user_id: &str) -> u64 {
+        let n: i64 = sqlx::query(
+            "SELECT COALESCE(SUM(LENGTH(CAST(sealed AS BLOB))), 0) AS n FROM (
+                SELECT sealed FROM held_deliveries WHERE user_id = ?1
+                UNION ALL SELECT sealed FROM carried_messages WHERE user_id = ?1)",
+        )
+        .bind(user_id).fetch_one(db).await.unwrap().get("n");
+        n as u64
+    }
+
+    /// Every message kept, as it is kept.
+    async fn kept(db: &SqlitePool) -> Vec<(String, String, String, i64)> {
+        sqlx::query_as(
+            "SELECT user_id, ephemeral_pub, sealed, received_at FROM held_deliveries
+             UNION ALL SELECT user_id, ephemeral_pub, sealed, handed_at FROM carried_messages ORDER BY 1, 2",
+        )
+        .fetch_all(db).await.unwrap()
+    }
+
+    /// **A host started on state from before the lengths shows the number it
+    /// showed**, and shows it again after a restart: the tables gain the column,
+    /// each row its length, and every message is kept as it was. A message kept
+    /// with no length since, as an older build keeps one, is counted from the
+    /// next start.
+    #[tokio::test]
+    async fn a_host_started_on_state_from_before_the_lengths_shows_the_same_number() {
+        let base = crate::instance::tests::a_state_dir();
+        crate::instance::tests::created(base.path()).await;
+        let path = base.path().join("system").join("agent.db");
+        let db = kotton_device::db::open_machine_db(&path).await.unwrap();
+        // The tables and the rows as that build wrote them.
+        for ddl in [
+            "CREATE TABLE held_deliveries (user_id TEXT NOT NULL, handle_did TEXT NOT NULL, ephemeral_pub TEXT NOT NULL,
+             sealed TEXT NOT NULL, received_at INTEGER NOT NULL, handed_out INTEGER NOT NULL DEFAULT 0,
+             PRIMARY KEY (user_id, ephemeral_pub))",
+            "CREATE TABLE carried_messages (user_id TEXT NOT NULL, ephemeral_pub TEXT NOT NULL, sealed TEXT NOT NULL,
+             doors TEXT NOT NULL, handed_at INTEGER NOT NULL, attempts INTEGER NOT NULL, next_at INTEGER NOT NULL,
+             through_epoch INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (user_id, ephemeral_pub))",
+        ] {
+            sqlx::query(ddl).execute(&db).await.unwrap();
+        }
+        const HOLD: &str = "INSERT INTO held_deliveries (user_id, handle_did, ephemeral_pub, sealed, received_at) VALUES (?, '', ?, ?, 7)";
+        for (who, id, sealed) in [("alice", "h1", "é".repeat(100_000)), ("alice", "h2", "short".into()), ("bob", "h3", "bob's".into())] {
+            sqlx::query(HOLD).bind(who).bind(id).bind(sealed).execute(&db).await.unwrap();
+        }
+        sqlx::query("INSERT INTO carried_messages (user_id, ephemeral_pub, sealed, doors, handed_at, attempts, next_at) VALUES ('alice', 'c1', ?, '[]', 5, 0, 0)")
+            .bind("c".repeat(9_000)).execute(&db).await.unwrap();
+        let (alice, bob, before) = (read_whole(&db, "alice").await, read_whole(&db, "bob").await, kept(&db).await);
+        assert_eq!((alice, bob), (200_000 + 5 + 9_000, 5));
+        kotton_record::close_sqlite(&db).await;
+
+        let secrets = Arc::new(kotton_secret::MemorySecrets::new());
+        for start in ["first", "second"] {
+            let (_dir, door) = crate::control::tests::a_door();
+            let host = crate::Vault::new_with_base_and_secrets(base.path().to_owned(), door, secrets.clone()).await.expect("a host");
+            let room = host.peer.room();
+            assert_eq!(room.messages("alice").await.unwrap(), alice, "alice's number at the {start} start");
+            assert_eq!(room.messages("bob").await.unwrap(), bob, "bob's number at the {start} start");
+            assert_eq!(kept(&room.db).await, before, "a message changed at the {start} start");
+            host.shutdown().await;
+        }
+
+        let db = kotton_device::db::open_machine_db(&path).await.unwrap();
+        sqlx::query(HOLD).bind("bob").bind("h4").bind("older build's").execute(&db).await.unwrap();
+        crate::doors::init(&db).await.unwrap();
+        assert_eq!(a_room(&Arc::new(db), None).messages("bob").await.unwrap(), bob + 13);
+    }
+
+    /// **Counting reads no message**: every table a count goes to is answered
+    /// from an index that covers it, and no index holds a message.
+    #[tokio::test]
+    async fn counting_a_persons_room_reads_no_message() {
+        let db = SqlitePool::connect("sqlite::memory:").await.unwrap();
+        crate::doors::init(&db).await.unwrap();
+        crate::carry::init(&db).await.unwrap();
+        for (count, tables) in [(MESSAGES, vec!["held_deliveries", "carried_messages"]), (crate::carry::LENGTHS, vec!["carried_messages"])] {
+            let plan: Vec<String> = sqlx::query(&format!("EXPLAIN QUERY PLAN {count}"))
+                .bind("alice").fetch_all(&db).await.unwrap().iter().map(|r| r.get("detail")).collect();
+            let reads: Vec<&String> = plan.iter().filter(|step| step.contains("held_") || step.contains("carried_")).collect();
+            let covered: Vec<String> = tables.iter().map(|t| format!("SEARCH {t} USING COVERING INDEX {t}_lengths (user_id=?)")).collect();
+            assert_eq!(reads, covered.iter().collect::<Vec<_>>(), "{plan:?}");
+        }
+        let holding: i64 = sqlx::query(
+            "SELECT COUNT(*) AS n FROM sqlite_master AS m, pragma_index_info(m.name) AS i WHERE m.type = 'index' AND i.name = 'sealed'",
+        )
+        .fetch_one(&db).await.unwrap().get("n");
+        assert_eq!(holding, 0);
+    }
+
+    /// **A pickup, a drop and an expiry give back exactly what was counted.**
+    /// After each, the number is what the messages still kept add up to.
+    #[tokio::test]
+    async fn a_pickup_a_drop_and_an_expiry_give_back_exactly_what_was_counted() {
+        use kotton_wire::ipc::{CarriedMessage, HeldDoor, SealedDm};
+        let db = Arc::new(SqlitePool::connect("sqlite::memory:").await.unwrap());
+        crate::doors::init(&db).await.unwrap();
+        crate::carry::init(&db).await.unwrap();
+        sqlx::query("INSERT INTO held_doors (user_id, epoch, handle_did, seed, admit) VALUES ('alice', 1, 'h', '', '')")
+            .execute(db.as_ref()).await.unwrap();
+        let room = a_room(&db, None);
+        let sealed = |id: &str, pad: usize| SealedDm { ephemeral_pub: id.into(), nonce: "n".into(), body: "é".repeat(pad) };
+        let len = |id: &str, pad| serde_json::to_string(&sealed(id, pad)).unwrap().len() as u64;
+        let door = || HeldDoor { epoch: 1, seed: B64.encode([1; 32]), admit: B64.encode([2; 32]) };
+        let carried = |id: &str, pad| CarriedMessage { sealed: sealed(id, pad), doors: vec![door()] };
+        let week = crate::doors::HELD_FOR_SECS;
+
+        for (id, pad, at) in [("h1", 10, 5 * week), ("h2", 2_000, 5 * week), ("h3", 300, 6 * week)] {
+            crate::doors::keep_at(&room, "alice", "h", sealed(id, pad), at).await;
+        }
+        crate::carry::carry(&room, "alice", vec![carried("c1", 40), carried("c2", 5_000)], vec![]).await;
+        // Handed again with other bytes, the message kept is the first.
+        crate::carry::carry(&room, "alice", vec![carried("c1", 41)], vec![]).await;
+        let mut number = len("h1", 10) + len("h2", 2_000) + len("h3", 300) + len("c1", 40) + len("c2", 5_000);
+        assert_eq!(room.messages("alice").await.unwrap(), number);
+
+        crate::doors::take_at(&db, "alice", vec!["h1".into()], 6 * week).await;
+        number -= len("h1", 10);
+        assert_eq!(room.messages("alice").await.unwrap(), number, "a pickup");
+        crate::carry::carry(&room, "alice", vec![], vec!["c2".into()]).await;
+        number -= len("c2", 5_000);
+        assert_eq!(room.messages("alice").await.unwrap(), number, "a drop");
+        crate::doors::take_at(&db, "alice", vec![], 6 * week + 1).await;
+        number -= len("h2", 2_000);
+        assert_eq!(room.messages("alice").await.unwrap(), number, "an expiry");
+        assert_eq!(read_whole(&db, "alice").await, number, "what is still kept");
     }
 
     /// The floor is what is left free after what arrives, on the disk the

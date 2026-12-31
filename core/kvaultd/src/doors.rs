@@ -123,6 +123,7 @@ pub async fn init(db: &SqlitePool) -> io::Result<()> {
             sealed TEXT NOT NULL,
             received_at INTEGER NOT NULL,
             handed_out INTEGER NOT NULL DEFAULT 0,
+            sealed_len INTEGER,
             PRIMARY KEY (user_id, ephemeral_pub)
         )",
     ] {
@@ -150,7 +151,7 @@ pub async fn init(db: &SqlitePool) -> io::Result<()> {
             .await
             .map_err(io::Error::other)?;
     }
-    Ok(())
+    crate::meter::keep_lengths(db, "held_deliveries").await
 }
 
 /// `HoldDoors`: replace the window this vault holds for `user_id`.
@@ -431,7 +432,8 @@ pub(crate) async fn keep_at(
     let Ok(text) = serde_json::to_string(&sealed) else {
         return refused("that message could not be kept as it came".to_string());
     };
-    if let Err(why) = room.takes(user_id, 0, text.len() as u64).await {
+    let len = text.len();
+    if let Err(why) = room.takes(user_id, 0, len as u64).await {
         tracing::debug!(?why, "a delivery was not taken");
         return full();
     }
@@ -441,14 +443,15 @@ pub(crate) async fn keep_at(
     // no door and is refused back to the sender — never a row for a tenant
     // who is gone (`tenancy::drop_tenant`).
     match sqlx::query(
-        "INSERT INTO held_deliveries (user_id, handle_did, ephemeral_pub, sealed, received_at)
-         SELECT ?, ?, ?, ?, ? WHERE EXISTS (SELECT 1 FROM held_doors WHERE user_id = ?)",
+        "INSERT INTO held_deliveries (user_id, handle_did, ephemeral_pub, sealed, received_at, sealed_len)
+         SELECT ?, ?, ?, ?, ?, ? WHERE EXISTS (SELECT 1 FROM held_doors WHERE user_id = ?)",
     )
     .bind(user_id)
     .bind(handle_did)
     .bind(&sealed.ephemeral_pub)
     .bind(text)
     .bind(received_at as i64)
+    .bind(len as i64)
     .bind(user_id)
     .execute(db)
     .await
