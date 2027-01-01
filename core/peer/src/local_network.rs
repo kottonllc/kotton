@@ -181,8 +181,10 @@ impl Drop for InRoom {
 impl LocalNetwork for Room {
     fn announce(&self, beacon: Beacon) -> anyhow::Result<Announced> {
         let id = self.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        self.listeners.lock().unwrap().retain(|listener| listener.send(beacon.clone()).is_ok());
-        self.beacons.lock().unwrap().push((id, beacon));
+        // In the room first, and then told of: one who is told of a beacon finds it there.
+        let mut listeners = self.listeners.lock().unwrap();
+        self.beacons.lock().unwrap().push((id, beacon.clone()));
+        listeners.retain(|listener| listener.send(beacon.clone()).is_ok());
         Ok(Box::new(InRoom { beacons: Arc::clone(&self.beacons), id }))
     }
 

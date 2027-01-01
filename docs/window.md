@@ -599,7 +599,8 @@ comes up after the ask has ended is looked for at the next unlock.
 are. Only the answer that they are at home has the network asked for their host, once. "Somewhere
 else" asks for the host's line, and the network for nothing. Once a line was given before any ask,
 where they are is not asked again until they begin anew. At an unlock, where this device keeps the
-person's own recovery copy, words that are not theirs are refused before any of these questions.
+person's own recovery copy, words that are not theirs are refused before the person is asked where
+they are, and no ask is made for them.
 
 **The ask is made from the words and holds none of them.** It is announced as the one above is, for
 30 seconds at most, and ends 5 seconds after the first host whose copy the words open. A host at
