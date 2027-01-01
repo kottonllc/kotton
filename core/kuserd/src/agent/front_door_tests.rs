@@ -191,12 +191,13 @@ async fn no_line_of_the_log_holds_what_was_typed_to_get_an_identity_back() {
         ("Welcome", PromptAnswer::AnotherWay),
         ("RecoverWords", PromptAnswer::Words(SecretText::new(fit.replacen("abandon", "zebrra", 1)))),
         ("RecoverWords", PromptAnswer::Words(SecretText::new(fit.as_str()))),
+        ("HostWhere", PromptAnswer::Elsewhere),
         ("HostLine", PromptAnswer::Line(line.to_text())),
         ("NewPassphrase", PromptAnswer::Typed(SecretText::new("hunter2"))),
         ("NewPassphrase", PromptAnswer::Typed(SecretText::new(PASSPHRASE))),
     ] {
         let (id, asked) = window.asked().await;
-        assert!(asked.get(question).is_some(), "{question} was not asked: {asked}");
+        assert!(asked.get(question).is_some() || asked == question, "{question} was not asked: {asked}");
         window.answer(id, answer).await;
     }
     assert!(window.asked().await.1.get("Working").is_some());

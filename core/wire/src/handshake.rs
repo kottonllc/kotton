@@ -12,8 +12,8 @@
 //!   [`THIRD_PAYLOAD_LEN`] bytes whoever sends it: a device, an operator, or one with a claim
 //!   to make. The path cannot tell them apart by its length.
 //! - [`AnswerPayload`]: the payload of the third message where a host answers an ask made on its
-//!   home network, of that one length too. It carries where the host listens there. No frame
-//!   follows it.
+//!   home network, of that one length too. It carries where the host listens there, and the
+//!   host's own key. No frame follows it.
 //! - [`ResponderFrame`]: the responder's first frame, to any initiator that completed the
 //!   handshake. It states the versions the responder speaks, and either that the initiator is
 //!   admitted (with the latest event the responder holds, or none) or the one ask for events,
@@ -25,8 +25,8 @@
 //! - [`split_message`] and [`MessageReader`]: one request, or one answer, across as many
 //!   transport frames as it takes.
 //!
-//! Nothing here names a key. The initiator's static key reaches the responder through the
-//! pattern, never through a payload.
+//! Nothing here but an [`AnswerPayload`] names a key. The initiator's static key reaches the
+//! responder through the pattern, and the one an answer names is that key in its Ed25519 form.
 
 use std::net::{IpAddr, SocketAddr};
 
@@ -234,14 +234,20 @@ impl ThirdPayload {
 // ── The payload of an answer to an ask ────────────────────────────────────────
 
 /// The payload of the handshake's third message where its initiator is a host that answers an
-/// ask on its home network: where it listens there, and nothing else. It names nobody.
+/// ask on its home network: where it listens there, and the host's own key. It names nobody else.
+/// The pattern delivers that key in its Montgomery form, which a key and its negative share; this
+/// is the form a host is kept by. It is the host's word until its reader finds its Montgomery form
+/// to be the key the pattern delivered. A key and its negative have one Montgomery form and one
+/// holder; a reader that seeks no key takes whichever is named.
 ///
 /// On the wire: a first byte 2, which no [`ThirdPayload`] has; the address's length, 4 or 16; 16
 /// bytes that are the address and then zeros; the port as two bytes, most significant first, never
-/// 0; and zeros to [`THIRD_PAYLOAD_LEN`], so every third message is one length.
+/// 0; the key's 32 bytes; and zeros to [`THIRD_PAYLOAD_LEN`], so every third message is one length.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AnswerPayload {
     pub at: SocketAddr,
+    /// The Ed25519 key of the host that answers.
+    pub key: [u8; 32],
 }
 
 impl AnswerPayload {
@@ -259,6 +265,7 @@ impl AnswerPayload {
             }
         }
         out[18..20].copy_from_slice(&self.at.port().to_be_bytes());
+        out[20..52].copy_from_slice(&self.key);
         out
     }
 
@@ -276,10 +283,10 @@ impl AnswerPayload {
         if port == 0 {
             return Err(Malformed::NoPort);
         }
-        if unused.iter().chain(&bytes[20..]).any(|&b| b != 0) {
+        if unused.iter().chain(&bytes[52..]).any(|&b| b != 0) {
             return Err(Malformed::NotZero);
         }
-        Ok(Self { at: SocketAddr::new(ip, port) })
+        Ok(Self { at: SocketAddr::new(ip, port), key: bytes[20..52].try_into().expect("32 bytes") })
     }
 }
 
@@ -676,10 +683,10 @@ mod tests {
     #[test]
     fn an_answers_payload_in_its_bytes() {
         for (at, bytes) in [
-            ("192.168.4.31:7710", format!("0204c0a8041f{}1e1e{}", "00".repeat(12), "00".repeat(86))),
-            ("[fe80::1]:443", format!("0210fe80{}0101bb{}", "00".repeat(13), "00".repeat(86))),
+            ("192.168.4.31:7710", format!("0204c0a8041f{}1e1e{}{}", "00".repeat(12), "a7".repeat(32), "00".repeat(54))),
+            ("[fe80::1]:443", format!("0210fe80{}0101bb{}{}", "00".repeat(13), "a7".repeat(32), "00".repeat(54))),
         ] {
-            let answer = AnswerPayload { at: at.parse().unwrap() };
+            let answer = AnswerPayload { at: at.parse().unwrap(), key: [0xa7; 32] };
             assert_eq!(hex(&answer.encode()), bytes);
             assert_eq!(AnswerPayload::decode(&answer.encode()), Ok(answer));
         }
@@ -689,7 +696,7 @@ mod tests {
     /// not know; and nothing a device sends reads as an answer.
     #[test]
     fn a_device_payload_is_no_answer_and_an_answer_is_no_device_payload() {
-        let answer = AnswerPayload { at: "192.168.4.31:7710".parse().unwrap() }.encode();
+        let answer = AnswerPayload { at: "192.168.4.31:7710".parse().unwrap(), key: [0xa7; 32] }.encode();
         assert_eq!(ThirdPayload::decode(&answer), Err(Malformed::Tag));
         for identity in [None, Some([0xaa; 32])] {
             let device = ThirdPayload { identity, latest: None, versions: Versions::spoken() };
@@ -699,12 +706,12 @@ mod tests {
 
     #[test]
     fn an_answers_payload_out_of_its_one_form_is_refused() {
-        let good = AnswerPayload { at: "192.168.4.31:7710".parse().unwrap() }.encode();
+        let good = AnswerPayload { at: "192.168.4.31:7710".parse().unwrap(), key: [0xa7; 32] }.encode();
         assert_eq!(AnswerPayload::decode(&good[1..]), Err(Malformed::Length));
         for (at, to, why) in [
             (1, 5, Malformed::Tag),
             (6, 1, Malformed::NotZero),
-            (20, 1, Malformed::NotZero),
+            (52, 1, Malformed::NotZero),
             (THIRD_PAYLOAD_LEN - 1, 1, Malformed::NotZero),
         ] {
             let mut bad = good;

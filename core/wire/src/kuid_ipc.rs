@@ -547,12 +547,28 @@ pub enum PlatformPrompt {
     /// empty at first, so what is right need not be typed again; `refused` is what is wrong
     /// with it.
     RecoverWords { words: SecretText, refused: Option<WordsRefusal> },
-    /// The line of the host that keeps their copy, whole, answered as [`PromptAnswer::Line`],
-    /// or [`PromptAnswer::Back`] to the words. `refused` is what is wrong with the line before.
-    HostLine { refused: Option<LineRefusal> },
+    /// After the words: whether the network this computer is on is the person's home. Answered as
+    /// [`PromptAnswer::AtHome`], which asks that network for their host;
+    /// [`PromptAnswer::Elsewhere`], which asks the person for the host's line and the network for
+    /// nothing; or [`PromptAnswer::Back`] to the words. Not asked again once a line was given
+    /// before any ask, nor of a compositor that cannot show it, which is asked for the line.
+    HostWhere,
+    /// The line of the host that keeps their copy, whole, answered as [`PromptAnswer::Line`], or
+    /// [`PromptAnswer::Back`] to the question before it. `refused` is what is wrong with the line
+    /// before. `looked` is why it is asked after [`PromptAnswer::AtHome`]; none where the person
+    /// said they are somewhere else, came back to it, or gave a line that was refused.
+    HostLine {
+        refused: Option<LineRefusal>,
+        #[serde(default)]
+        looked: Option<Looked>,
+    },
+    /// More than one host on the person's home network keeps a copy their words open, or one does
+    /// and the ask reached its bound. None is kept yet. Answered as [`PromptAnswer::Host`], or
+    /// [`PromptAnswer::Back`] to where they are.
+    WhichHost { hosts: Vec<FoundHost> },
     /// A passphrase for this computer, asked for `why_asked` and answered as
     /// [`PromptAnswer::Typed`], once the compositor's form has it twice and the two agree; or
-    /// [`PromptAnswer::Back`] to the host's line.
+    /// [`PromptAnswer::Back`] to what said which host.
     NewPassphrase { why_asked: WhyPassphrase, refused: Option<PassphraseRefusal> },
     /// The daemon is doing something that takes a while. It takes no answer, and the daemon
     /// takes it down.
@@ -589,6 +605,8 @@ impl PlatformPrompt {
             Self::RecoveryOffer => matches!(answer, PromptAnswer::Now | PromptAnswer::Later),
             Self::RecoveryWords { .. } | Self::NoDesk | Self::Recovered { .. } => matches!(answer, PromptAnswer::Seen),
             Self::RecoverWords { .. } => matches!(answer, PromptAnswer::Words(_) | PromptAnswer::Back),
+            Self::HostWhere => matches!(answer, PromptAnswer::AtHome | PromptAnswer::Elsewhere | PromptAnswer::Back),
+            Self::WhichHost { .. } => matches!(answer, PromptAnswer::Host(_) | PromptAnswer::Back),
             Self::HostLine { .. } => matches!(answer, PromptAnswer::Line(_) | PromptAnswer::Back),
             Self::NewPassphrase { .. } => matches!(answer, PromptAnswer::Typed(_) | PromptAnswer::Back),
             Self::Working { .. } => false,
@@ -625,6 +643,27 @@ pub enum LineRefusal {
     NoAddress,
 }
 
+/// Why a [`PlatformPrompt::HostLine`] is asked of a person who is at home.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Looked {
+    /// Their network was asked, and no host there that answered keeps a copy their words open.
+    NothingAnswered,
+    /// No ask was made: this computer holds no private address on a network it can tell.
+    CannotAsk,
+}
+
+/// One host a [`PlatformPrompt::WhichHost`] asks about. It says neither the host's key nor its
+/// line.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FoundHost {
+    /// What answers for it, counted from 1.
+    pub number: u32,
+    /// Where it is on the person's own network, its port beside it.
+    pub address: String,
+    /// Whether its copy of the identity's log is longer than every other's.
+    pub newest: bool,
+}
+
 /// What a [`PlatformPrompt::NewPassphrase`] is asked for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum WhyPassphrase {
@@ -644,6 +683,7 @@ pub enum Doing {
     AskingYourHost,
     BringingThingsBack,
     SettingUpYourHost,
+    LookingForYourHost,
 }
 
 /// Why no drive was made on the host on this computer ([`PlatformPrompt::HostStopped`]).
@@ -732,6 +772,10 @@ pub enum PromptAnswer {
     Again,
     Yes,
     No,
+    AtHome,
+    Elsewhere,
+    /// The host of this number.
+    Host(u32),
 }
 
 /// Replies from `kuid`.
@@ -1421,6 +1465,39 @@ mod tests {
         is(PromptAnswer::No, r#""No""#);
     }
 
+    /// The questions that find a host at home, and their answers, as the window reads and writes
+    /// them.
+    #[test]
+    fn the_questions_about_a_host_at_home_are_these_bytes() {
+        fn is<T: Serialize + serde::de::DeserializeOwned + PartialEq + std::fmt::Debug>(value: T, wire: &str) {
+            assert_eq!(serde_json::to_string(&value).unwrap(), wire);
+            assert_eq!(serde_json::from_str::<T>(wire).unwrap(), value);
+        }
+        is(PlatformPrompt::HostWhere, r#""HostWhere""#);
+        for (looked, said) in [
+            (None, "null"),
+            (Some(Looked::NothingAnswered), r#""NothingAnswered""#),
+            (Some(Looked::CannotAsk), r#""CannotAsk""#),
+        ] {
+            is(PlatformPrompt::HostLine { refused: None, looked }, &format!(r#"{{"HostLine":{{"refused":null,"looked":{said}}}}}"#));
+        }
+        let host = |number, address: &str, newest| FoundHost { number, address: address.into(), newest };
+        is(
+            PlatformPrompt::WhichHost { hosts: vec![host(1, "192.168.4.31:7710", false), host(2, "192.168.4.32:7710", true)] },
+            r#"{"WhichHost":{"hosts":[{"number":1,"address":"192.168.4.31:7710","newest":false},{"number":2,"address":"192.168.4.32:7710","newest":true}]}}"#,
+        );
+        is(PlatformPrompt::Working { doing: Doing::LookingForYourHost }, r#"{"Working":{"doing":"LookingForYourHost"}}"#);
+        is(PromptAnswer::AtHome, r#""AtHome""#);
+        is(PromptAnswer::Elsewhere, r#""Elsewhere""#);
+        is(PromptAnswer::Host(2), r#"{"Host":2}"#);
+    }
+
+    #[test]
+    fn a_host_line_written_before_this_still_reads() {
+        let before: PlatformPrompt = serde_json::from_str(r#"{"HostLine":{"refused":"NotWhole"}}"#).unwrap();
+        assert_eq!(before, PlatformPrompt::HostLine { refused: Some(LineRefusal::NotWhole), looked: None });
+    }
+
     #[test]
     fn home_network_takes_yes_and_no_and_nothing_else() {
         for (kind, answer) in every_answer() {
@@ -1469,7 +1546,9 @@ mod tests {
                 },
                 &["words", "back"],
             ),
-            (PlatformPrompt::HostLine { refused: Some(LineRefusal::AnotherKind) }, &["line", "back"]),
+            (PlatformPrompt::HostWhere, &["at home", "elsewhere", "back"]),
+            (PlatformPrompt::HostLine { refused: Some(LineRefusal::AnotherKind), looked: None }, &["line", "back"]),
+            (PlatformPrompt::WhichHost { hosts: Vec::new() }, &["host", "back"]),
             (
                 PlatformPrompt::NewPassphrase {
                     why_asked: WhyPassphrase::GetItBack,
@@ -1493,10 +1572,11 @@ mod tests {
             (PlatformPrompt::HostStopped { why: HostStop::NotReached }, &["seen", "again"]),
             (PlatformPrompt::HostStopped { why: HostStop::Failed }, &["seen", "again"]),
             (PlatformPrompt::Working { doing: Doing::SettingUpYourHost }, &[]),
+            (PlatformPrompt::Working { doing: Doing::LookingForYourHost }, &[]),
         ]
     }
 
-    fn every_answer() -> [(&'static str, PromptAnswer); 12] {
+    fn every_answer() -> [(&'static str, PromptAnswer); 15] {
         let passphrase = SecretText::new(PASSPHRASE);
         [
             ("typed", PromptAnswer::Typed(passphrase.clone())),
@@ -1511,6 +1591,9 @@ mod tests {
             ("again", PromptAnswer::Again),
             ("yes", PromptAnswer::Yes),
             ("no", PromptAnswer::No),
+            ("at home", PromptAnswer::AtHome),
+            ("elsewhere", PromptAnswer::Elsewhere),
+            ("host", PromptAnswer::Host(1)),
         ]
     }
 

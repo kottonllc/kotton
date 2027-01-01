@@ -3,16 +3,24 @@
 //!
 //! The [front door](super::front_door) leads here from the welcome, for a person who has an
 //! identity and a device that holds nobody, and from the unlock, for one who cannot give their
-//! passphrase. It asks for the words, the line of the host that keeps their copy, and a new
-//! passphrase, each checked here before the next is asked, and dials nobody until it has all
-//! three. Then it is the one recovery every door runs
-//! ([`handlers::user::recover`]). From the unlock it is of the person the unlock asks for, by
-//! their name here, and words that are not theirs get nobody back: refused before any dial
-//! where this device keeps that person's recovery copy, and once the host typed has answered
-//! where it keeps none. From the welcome it has no
-//! name: the words say whose it is, and the host the name it keeps them under. The person is let
-//! in under the passphrase they chose, and once their things are asked for they are told what
-//! came back, and go on to the desk.
+//! passphrase. It asks for the words, which host keeps their copy, and a new passphrase, each
+//! checked here before the next is asked. Then it is the one recovery every door runs
+//! ([`handlers::user::recover`]). From the unlock it is of the person the unlock asks for, by their
+//! name here, and words that are not theirs get nobody back: where this device keeps that person's
+//! recovery copy they are refused before the person is asked where they are, and before any ask or
+//! dial, and where it keeps none, once the host has answered. From the welcome it has no name: the
+//! words say whose it is, and the host the name it keeps them under. The person is let in under the
+//! passphrase they chose, and once their things are asked for they are told what came back, and go
+//! on to the desk.
+//!
+//! **Which host** is what the person says of where they are. At home, the network this computer is
+//! on is asked for the hosts that keep a copy their words open
+//! ([`find`](kotton_device::users::find_at_home::find)): one is the host, and of more the person is
+//! asked which, as they are of one where the ask reached its bound. That ask is made on that answer
+//! alone, and it and the claims it leads to are the only things sent before all three are in hand.
+//! Anywhere else, and where the ask found none, the person gives the host's line. Once a line was
+//! given before any ask, where they are is not asked again, and a window that cannot show that
+//! question is asked for the line, so in neither is an ask ever made.
 //!
 //! What a recovery answers a terminal is a sentence, and the window is told its kind
 //! ([`RecoverStop`]) and never the sentence, which is for the log. The words and the passphrase
@@ -26,12 +34,14 @@
 use std::future::Future;
 use std::time::Duration;
 
+use kotton_device::users::find_at_home::{find, Found, HostAtHome};
+use kotton_device::users::recover::is_refused_here;
 use kotton_sync::engine::AwaitResult;
 use kotton_sys::secret::AttemptLimiting;
 use kotton_wire::ipc::{unasked, OperatedService, SecretText, UserResponse};
 use kotton_wire::line::{Code, InstanceLine};
 use kotton_wire::{
-    Doing, LineRefusal, PassphraseRefusal, PlatformPrompt, PromptAnswer, RecoverStop, UnlockRefusal, WhyPassphrase, WordsRefusal,
+    Doing, FoundHost, LineRefusal, Looked, PassphraseRefusal, PlatformPrompt, PromptAnswer, RecoverStop, UnlockRefusal, WhyPassphrase, WordsRefusal,
 };
 
 use crate::surface_proxy::SurfaceProxy;
@@ -56,7 +66,12 @@ pub(super) enum Walked {
 #[derive(Clone, Copy)]
 enum At {
     Words(Option<WordsRefusal>),
-    Line(Option<LineRefusal>),
+    Where,
+    /// The network is being asked for the host.
+    Looking,
+    Line(Option<LineRefusal>, Option<Looked>),
+    /// More than one was found, or one by an ask that reached its bound.
+    Which,
     Passphrase(Option<PassphraseRefusal>),
     /// All three are in hand.
     Recovering,
@@ -71,7 +86,7 @@ enum NotIn {
 }
 
 impl DeviceDaemon {
-    /// Ask for the words, the host's line and a passphrase, and recover with them.
+    /// Ask for the words, which host it is and a passphrase, and recover with them.
     ///
     /// `whose` is the person the unlock it began at asks for, and whose recovery it is. With
     /// `None` the device held nobody when it began: then each question is up only while that is
@@ -79,11 +94,38 @@ impl DeviceDaemon {
     pub(super) async fn get_it_back(&self, ctx: &AgentContext, whose: Option<&str>) -> Result<Walked, Stopped> {
         let nobody = whose.is_none();
         let (mut words, mut line, mut passphrase) = (SecretText::new(""), String::new(), SecretText::new(""));
+        // Whether where they are is still to be asked, whether the network was, what it found, and
+        // whether the person is asked which of that it is.
+        let (mut asks_where, mut asked_the_network, mut found, mut asks_which) = (true, false, Vec::new(), false);
         let mut at = At::Words(None);
         loop {
+            let window = *self.surface_proxy.attachments().borrow();
             let prompt = match at {
                 At::Words(refused) => PlatformPrompt::RecoverWords { words: words.clone(), refused },
-                At::Line(refused) => PlatformPrompt::HostLine { refused },
+                At::Where if whose.is_some_and(|whose| is_refused_here(&ctx.runtime, whose, words.expose())) => {
+                    at = At::Stopped(RecoverStop::NothingForTheseWords);
+                    continue;
+                }
+                At::Where => PlatformPrompt::HostWhere,
+                At::Looking => {
+                    let looked = working(&self.surface_proxy, Doing::LookingForYourHost, || true, look(self.agent_context(), words.clone()));
+                    let looked = looked.await?.unwrap_or(Found::Nothing(Looked::CannotAsk));
+                    asked_the_network |= looked != Found::Nothing(Looked::CannotAsk);
+                    at = match looked {
+                        Found::Hosts { hosts, at_the_bound } => {
+                            (found, asks_which) = (hosts, at_the_bound);
+                            asks_which |= found.len() > 1;
+                            one_of(&found, 1).filter(|_| !asks_which).map_or(At::Which, |its| {
+                                line = its;
+                                At::Passphrase(None)
+                            })
+                        }
+                        Found::Nothing(why) => At::Line(None, Some(why)),
+                    };
+                    continue;
+                }
+                At::Line(refused, looked) => PlatformPrompt::HostLine { refused, looked },
+                At::Which => PlatformPrompt::WhichHost { hosts: as_asked(&found) },
                 At::Passphrase(refused) => PlatformPrompt::NewPassphrase { why_asked: WhyPassphrase::GetItBack, refused },
                 At::Stopped(why) => PlatformPrompt::RecoverStopped { why },
                 At::Recovering => {
@@ -100,8 +142,16 @@ impl DeviceDaemon {
                 }
             };
             let answer = match nobody {
-                true => self.ask_while_nobody_is_here(ctx, prompt).await?,
-                false => self.ask(prompt).await?,
+                true => self.ask_while_nobody_is_here(ctx, prompt).await,
+                false => self.ask(prompt).await,
+            };
+            let answer = match answer {
+                // The window is there still, and cannot show it.
+                Err(Stopped::CannotAsk) if matches!(at, At::Where | At::Which) && self.still_has(window).await => {
+                    (asks_where, at) = (false, At::Line(None, None));
+                    continue;
+                }
+                answer => answer?,
             };
             if nobody && ctx.users.count() > 0 {
                 return Ok(Walked::Out(None));
@@ -117,26 +167,47 @@ impl DeviceDaemon {
             at = match (at, answer) {
                 (At::Words(_), PromptAnswer::Back) => return Ok(Walked::Out(None)),
                 (At::Words(_), PromptAnswer::Words(typed)) => {
-                    words = typed;
-                    wrong_with_the_words(words.expose()).map_or(At::Line(None), |why| At::Words(Some(why)))
+                    (words, found) = (typed, Vec::new());
+                    let next = if asks_where { At::Where } else { At::Line(None, None) };
+                    wrong_with_the_words(words.expose()).map_or(next, |why| At::Words(Some(why)))
                 }
-                (At::Line(_), PromptAnswer::Line(typed)) => {
-                    line = typed;
-                    wrong_with_the_line(&line).map_or(At::Passphrase(None), |why| At::Line(Some(why)))
-                }
+                (At::Where, PromptAnswer::AtHome) => At::Looking,
+                (At::Where, PromptAnswer::Elsewhere) => At::Line(None, None),
+                (At::Where, PromptAnswer::Back) => At::Words(None),
+                (At::Which, PromptAnswer::Host(number)) => one_of(&found, number).map_or(At::Which, |its| {
+                    line = its;
+                    At::Passphrase(None)
+                }),
+                (At::Which, PromptAnswer::Back) => At::Where,
+                (At::Line(..), PromptAnswer::Line(typed)) => match wrong_with_the_line(&typed) {
+                    Some(why) => At::Line(Some(why), None),
+                    None => {
+                        (line, found) = (typed, Vec::new());
+                        asks_where &= asked_the_network;
+                        At::Passphrase(None)
+                    }
+                },
                 (At::Passphrase(_), PromptAnswer::Typed(typed)) => {
                     passphrase = typed;
                     let weak = is_weak(passphrase.expose()).then_some(PassphraseRefusal::Weak);
                     weak.map_or(At::Recovering, |why| At::Passphrase(Some(why)))
                 }
-                (At::Line(_), PromptAnswer::Back) => At::Words(None),
-                (At::Passphrase(_) | At::Stopped(_), PromptAnswer::Back) => At::Line(None),
+                (At::Line(..), PromptAnswer::Back) if asks_where => At::Where,
+                (At::Line(..), PromptAnswer::Back) => At::Words(None),
+                // To what said which host it is.
+                (At::Passphrase(_), PromptAnswer::Back) if !found.is_empty() => if asks_which { At::Which } else { At::Where },
+                (At::Passphrase(_) | At::Stopped(_), PromptAnswer::Back) => At::Line(None, None),
                 (At::Stopped(RecoverStop::NothingForTheseWords), PromptAnswer::Again) => At::Words(None),
                 (At::Stopped(_), PromptAnswer::Again) => At::Recovering,
                 // No other is of a kind its question takes, so none is handed on.
                 (at, _) => at,
             };
         }
+    }
+
+    /// Whether the window that was the `nth` to come is here still.
+    async fn still_has(&self, nth: u64) -> bool {
+        self.surface_proxy.is_attached().await && *self.surface_proxy.attachments().borrow() == nth
     }
 
     /// Ask for the person's things, and tell them that they are back and what came:
@@ -156,6 +227,32 @@ impl DeviceDaemon {
             PlatformPrompt::Recovered { name, things: pulled.unwrap_or_default(), words_retired, still_coming: pulled.is_none() };
         self.ask_them(ctx, seat, recovered).await.map(drop)
     }
+}
+
+/// Ask the network this computer is on for the hosts that keep a copy `words` open.
+async fn look(ctx: AgentContext, words: SecretText) -> Found {
+    let on = ctx.home_hosts.network(None).await.on;
+    find(&ctx.runtime, words.expose(), on, |up_for| ctx.holding.an_ask_ends(up_for)).await
+}
+
+/// The line of the host of this number among those `found`, as it would be typed.
+fn one_of(found: &[HostAtHome], number: u32) -> Option<String> {
+    let HostAtHome { key, addr, .. } = found.get((number as usize).checked_sub(1)?)?;
+    Some(InstanceLine::new(OperatedService::Vault, &addr.to_string(), *key).ok()?.to_text())
+}
+
+/// The hosts `found`, as the window is told them.
+fn as_asked(found: &[HostAtHome]) -> Vec<FoundHost> {
+    let longest = found.iter().map(|host| host.log_len).max();
+    let is_alone = found.iter().filter(|host| Some(host.log_len) == longest).count() == 1;
+    (1..)
+        .zip(found)
+        .map(|(number, host)| FoundHost {
+            number,
+            address: host.addr.to_string(),
+            newest: is_alone && Some(host.log_len) == longest,
+        })
+        .collect()
 }
 
 /// Do `work`, the window saying that the daemon is `doing` it: it starts once that is up,
@@ -288,5 +385,29 @@ async fn recover(
             tracing::error!(%user_id, "kuserd: they were recovered at the window and could not be let in: {why}");
             Err(NotIn::Shut(refusal))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// **The newest is the host whose copy of the log is longest, where one is**, and a host is
+    /// told the window by its number and its address: the line of the one picked holds its key.
+    #[test]
+    fn the_newest_is_the_one_host_whose_log_is_longest() {
+        let key = |n: u8| ed25519_dalek::SigningKey::from_bytes(&[n; 32]).verifying_key().to_bytes();
+        let host = |n: u8, log_len| HostAtHome { key: key(n), addr: ([192, 168, 4, n], 7710).into(), log_len };
+        let newest = |lens: &[usize]| {
+            let found: Vec<_> = (1..).zip(lens).map(|(n, len)| host(n, *len)).collect();
+            as_asked(&found).into_iter().map(|host| (host.number, host.newest)).collect::<Vec<_>>()
+        };
+        assert_eq!(newest(&[2, 3, 1]), [(1, false), (2, true), (3, false)]);
+        assert_eq!(newest(&[3, 3, 1]), [(1, false), (2, false), (3, false)]);
+
+        let found = [host(1, 2), host(2, 2)];
+        assert_eq!(as_asked(&found)[1].address, "192.168.4.2:7710");
+        assert_eq!(InstanceLine::vault(&one_of(&found, 2).unwrap()).unwrap(), (key(2), found[1].addr));
+        assert_eq!((one_of(&found, 0), one_of(&found, 3)), (None, None));
     }
 }

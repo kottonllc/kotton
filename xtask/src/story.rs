@@ -722,6 +722,9 @@ pub fn window(args: &[String]) {
             Some(PromptAnswer::AnotherWay)
         } else if prompt.get("RecoverWords").is_some_and(|asked| asked["refused"].is_null()) {
             std::fs::read_to_string(paper).ok().map(|words| PromptAnswer::Words(SecretText::new(words)))
+        } else if prompt == "HostWhere" {
+            // This machine shares no link with the host, which is a process of its own.
+            Some(PromptAnswer::Elsewhere)
         } else if prompt.get("HostLine").is_some_and(|asked| asked["refused"].is_null()) {
             line.cloned().map(PromptAnswer::Line)
         } else if prompt.get("NewPassphrase").is_some_and(|asked| asked["refused"].is_null()) {

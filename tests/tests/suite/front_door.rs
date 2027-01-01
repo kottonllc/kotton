@@ -18,7 +18,7 @@ use crate::common::{InstallApprovingAll as _, TestEnv, TEST_PASSPHRASE};
 /// Long enough to say that a question was not asked, or an app not started.
 const A_WHILE: Duration = Duration::from_secs(2);
 
-fn typed(passphrase: &str) -> PromptAnswer {
+pub(crate) fn typed(passphrase: &str) -> PromptAnswer {
     PromptAnswer::Typed(SecretText::new(passphrase))
 }
 
@@ -27,7 +27,7 @@ fn new_identity(name: &str, passphrase: &str) -> PromptAnswer {
 }
 
 /// Who this device holds: each id, and the name beside it.
-fn people(env: &TestEnv) -> Vec<(String, Option<String>)> {
+pub(crate) fn people(env: &TestEnv) -> Vec<(String, Option<String>)> {
     let held = kuserd::device_users::load(&env.base_dir).expect("the device's list reads");
     held.into_iter().map(|(id, record)| (id, record.display_name)).collect()
 }
@@ -577,10 +577,10 @@ async fn closing_the_window_stops_the_daemon() {
 }
 
 /// The passphrase chosen where an identity is got back.
-const NEW_PASSPHRASE: &str = "abandon-ability-able-about-above";
+pub(crate) const NEW_PASSPHRASE: &str = "abandon-ability-able-about-above";
 const NOTE: &[u8] = b"what Ana kept";
 /// A whole set of recovery words that is nobody's here.
-const NOBODYS: &str = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon \
+pub(crate) const NOBODYS: &str = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon \
                        abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon \
                        abandon abandon abandon art";
 
@@ -590,13 +590,13 @@ fn a_line(kind: kotton_wire::ipc::OperatedService, at: &str) -> String {
     kotton_wire::line::InstanceLine::new(kind, at, key).unwrap().to_text()
 }
 
-fn words(words: &str) -> PromptAnswer {
+pub(crate) fn words(words: &str) -> PromptAnswer {
     PromptAnswer::Words(SecretText::new(words))
 }
 
 /// Ana made at the window of `device`, with a file kept at `host`: her words, her id and the
 /// host's line.
-async fn ana_with_a_host(
+pub(crate) async fn ana_with_a_host(
     device: &crate::vault::RunningDevice,
     window: &mut Window,
     host: &crate::vault::RunningVault,
@@ -618,17 +618,18 @@ async fn ana_with_a_host(
 }
 
 /// Answer `id`, and read the next question, which is `want`.
-async fn then(window: &mut Window, id: u64, answer: PromptAnswer, want: Value) -> u64 {
+pub(crate) async fn then(window: &mut Window, id: u64, answer: PromptAnswer, want: Value) -> u64 {
     window.answer(id, answer).await;
     let (id, asked) = window.asked().await;
     assert_eq!(asked, want);
     id
 }
 
-/// Answer the three questions a recovery needs, from the one that asks for the words, and read
-/// that the daemon is working.
+/// Answer the questions a recovery needs, from the one that asks for the words, and read that the
+/// daemon is working. The person is somewhere else than at home.
 async fn all_three(window: &mut Window, id: u64, hers: &str, line: &str) {
-    let id = then(window, id, words(hers), json!({ "HostLine": { "refused": null } })).await;
+    let id = then(window, id, words(hers), json!("HostWhere")).await;
+    let id = then(window, id, PromptAnswer::Elsewhere, host_line(Value::Null, Value::Null)).await;
     let line = PromptAnswer::Line(line.to_owned());
     let id = then(window, id, line, json!({ "NewPassphrase": { "why_asked": "GetItBack", "refused": null } })).await;
     then(window, id, typed(NEW_PASSPHRASE), json!({ "Working": { "doing": "AskingYourHost" } })).await;
@@ -636,7 +637,7 @@ async fn all_three(window: &mut Window, id: u64, hers: &str, line: &str) {
 
 /// Read what follows a recovery that went well, and answer it: `name` is what Ana is called,
 /// and `coming` whether her things are still to come.
-async fn came_back(window: &mut Window, name: &str, things: bool, coming: bool) {
+pub(crate) async fn came_back(window: &mut Window, name: &str, things: bool, coming: bool) {
     assert_eq!(window.asked().await.1, json!({ "Working": { "doing": "BringingThingsBack" } }));
     let (id, asked) = window.asked().await;
     let said = &asked["Recovered"];
@@ -645,8 +646,14 @@ async fn came_back(window: &mut Window, name: &str, things: bool, coming: bool) 
     window.answer(id, PromptAnswer::Seen).await;
 }
 
+/// The question of the host's line, where what was typed before was `refused` and the network was
+/// `looked` through.
+pub(crate) fn host_line(refused: Value, looked: Value) -> Value {
+    json!({ "HostLine": { "refused": refused, "looked": looked } })
+}
+
 /// The question of the words with nothing typed yet.
-fn empty_words() -> Value {
+pub(crate) fn empty_words() -> Value {
     json!({ "RecoverWords": { "words": "", "refused": null } })
 }
 
@@ -684,7 +691,8 @@ async fn a_person_who_lost_their_device_gets_their_identity_back_at_another_wind
     let refused = json!({ "RecoverWords": { "words": no_set, "refused": "DoNotFit" } });
     let mut id = then(&mut window, id, words(&no_set), refused).await;
 
-    id = then(&mut window, id, words(&hers), json!({ "HostLine": { "refused": null } })).await;
+    id = then(&mut window, id, words(&hers), json!("HostWhere")).await;
+    id = then(&mut window, id, PromptAnswer::Elsewhere, host_line(Value::Null, Value::Null)).await;
     let headless = line.rsplit_once("vault:").expect("a host's line").1.to_owned();
     for (given, why) in [
         (a_line(Relay, "http://203.0.113.9:7700"), "AnotherKind"),
@@ -694,7 +702,7 @@ async fn a_person_who_lost_their_device_gets_their_identity_back_at_another_wind
         (format!("my host: {line}"), "NotWhole"),
         (String::new(), "NotWhole"),
     ] {
-        id = then(&mut window, id, PromptAnswer::Line(given), json!({ "HostLine": { "refused": why } })).await;
+        id = then(&mut window, id, PromptAnswer::Line(given), host_line(json!(why), Value::Null)).await;
     }
     let passphrase = |refused: Value| json!({ "NewPassphrase": { "why_asked": "GetItBack", "refused": refused } });
     let id = then(&mut window, id, PromptAnswer::Line(line.clone()), passphrase(Value::Null)).await;
@@ -786,7 +794,7 @@ async fn a_host_nothing_answers_as_is_said_and_every_step_goes_back_to_the_one_b
     assert_eq!(asked, not_reached);
     assert_eq!(env.daemon.runtime().recovery_dials.came("").len(), 2, "one dial each time it was asked");
 
-    let id = then(&mut window, id, PromptAnswer::Back, json!({ "HostLine": { "refused": null } })).await;
+    let id = then(&mut window, id, PromptAnswer::Back, host_line(Value::Null, Value::Null)).await;
     let filled = json!({ "RecoverWords": { "words": NOBODYS, "refused": null } });
     let id = then(&mut window, id, PromptAnswer::Back, filled).await;
     then(&mut window, id, PromptAnswer::Back, json!({ "Welcome": { "refused": null } })).await;
@@ -832,8 +840,9 @@ async fn locked(device: &crate::vault::RunningDevice, window: &mut Window, ana: 
 }
 
 /// **The unlock is of one person, and so is a recovery begun at it.** Somebody else's words, good
-/// ones at the host they name, get nobody back there: there is said to be nothing for them, no
-/// host is dialled, and nobody is put on the device.
+/// ones at the host they name, get nobody back there: there is said to be nothing for them before
+/// where she is is asked, and again however she goes on. No network is asked, no host is dialled,
+/// and nobody is put on the device.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial_test::serial]
 async fn another_persons_words_at_an_unlock_get_nobody_back_and_dial_nobody() {
@@ -850,8 +859,22 @@ async fn another_persons_words_at_an_unlock_get_nobody_back_and_dial_nobody() {
     let (id, _) = locked(&device, &mut window, &ana).await;
 
     let id = then(&mut window, id, PromptAnswer::AnotherWay, empty_words()).await;
-    all_three(&mut window, id, &theirs, &line).await;
-    assert_eq!(window.asked().await.1, json!({ "RecoverStopped": { "why": "NothingForTheseWords" } }));
+    let room = kotton_peer::local_network::Room::new();
+    device.daemon.runtime().use_local_network(std::sync::Arc::new(room.clone()));
+    let mut heard = kotton_peer::local_network::LocalNetwork::hear(&room, "127.0.0.1/8".parse().unwrap());
+    let nothing = || json!({ "RecoverStopped": { "why": "NothingForTheseWords" } });
+    let id = then(&mut window, id, words(&theirs), nothing()).await;
+    let id = then(&mut window, id, PromptAnswer::Back, host_line(Value::Null, Value::Null)).await;
+    let id = then(&mut window, id, PromptAnswer::Back, nothing()).await;
+    let id = then(&mut window, id, PromptAnswer::Back, host_line(Value::Null, Value::Null)).await;
+    let passphrase = json!({ "NewPassphrase": { "why_asked": "GetItBack", "refused": null } });
+    let id = then(&mut window, id, PromptAnswer::Line(line), passphrase).await;
+    then(&mut window, id, typed(NEW_PASSPHRASE), json!({ "Working": { "doing": "AskingYourHost" } })).await;
+    assert_eq!(window.asked().await.1, nothing());
+    // The room gives no word once it is gone: nothing was announced in it.
+    device.daemon.runtime().use_local_network(std::sync::Arc::new(kotton_peer::local_network::Mdns));
+    drop(room);
+    assert_eq!(heard.next().await, None, "the network was asked for a host");
     for who in ["", ana.as_str(), them.as_str()] {
         assert!(device.daemon.runtime().recovery_dials.came(who).is_empty(), "a host was dialled");
     }

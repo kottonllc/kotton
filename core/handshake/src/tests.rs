@@ -915,7 +915,7 @@ fn a_second_ask_is_not_an_admission() {
 #[test]
 fn after_the_third_message_neither_side_has_a_frame_to_send() {
     let (host, asker) = (ed(1), ed(2));
-    let says = AnswerPayload { at: "192.168.4.31:7710".parse().unwrap() };
+    let says = AnswerPayload { at: "192.168.4.31:7710".parse().unwrap(), key: host.verifying_key().to_bytes() };
     let asked = |opening: &[u8]| {
         let Opening::Complete { version, first, .. } = read_opening(opening) else { panic!("whole") };
         Responder::answer_opening(&[mont(&asker)], version, first).unwrap()

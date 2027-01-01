@@ -230,7 +230,7 @@ pub struct Admission {
     /// Recovery public key → the AID a claim by it is answered for: what
     /// `kel_verify::claimable_authorities` returns for a hosted chain, and no other value.
     /// Written by [`Self::learn_chain`] and [`Self::forget`] alone, and read through
-    /// [`Self::authority`].
+    /// [`Self::authority`] and [`Self::claimable`].
     pub(crate) authorities: Arc<RwLock<std::collections::HashMap<[u8; 32], String>>>,
     /// Device key → how it was admitted, pending persistence.
     pub admitted: Arc<RwLock<std::collections::HashMap<[u8; 32], Admitted>>>,
@@ -291,6 +291,11 @@ impl Admission {
     /// any: what both doors read a recovery claim against.
     pub fn authority(&self, reserve_pub: &[u8; 32]) -> Option<String> {
         self.authorities.read().unwrap().get(reserve_pub).cloned()
+    }
+
+    /// The key of each recovery authority a claim is answered to here ([`Self::authority`]).
+    pub fn claimable(&self) -> Vec<[u8; 32]> {
+        self.authorities.read().unwrap().keys().copied().collect()
     }
 
     /// Take the pending admission for `device_pub`, if a door granted one.

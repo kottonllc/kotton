@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! The answer to an ask made on a local network (kotton-protocol's *A device asks the network it is
 //! on where its host is*): the host that recognised the ask calls the asker, and says where it
-//! listens.
+//! listens and which key is its own. An answer is taken only where that key's Montgomery form is
+//! the one the handshake delivered.
 //!
 //! The ask's sixteen bytes are on the front of every datagram, both ways. The asker listens behind
 //! a [`KnockFront`] that holds them ([`KnockFront::hear_answers`]), which drops every other
@@ -30,8 +31,11 @@ use x25519_dalek::{PublicKey, StaticSecret};
 /// What one host answered an ask with.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Answer {
-    /// The key the host proved, in the Montgomery form the handshake delivers.
+    /// The Ed25519 key of the host, whose private half the handshake proved it holds.
     pub key: [u8; 32],
+    /// The form of that key the handshake delivered, which the key's negative shares: one host,
+    /// whichever of the two it names.
+    pub proved: [u8; 32],
     /// Where it says it listens.
     pub at: SocketAddr,
 }
@@ -68,7 +72,6 @@ impl KnockFront {
     /// nothing is given of it.
     pub fn hear_answers(&self, front: Knock, own: &ed25519_dalek::SigningKey, from: Option<[u8; 32]>) -> TransportResult<Answers> {
         let own = ed25519_priv_to_x25519(own);
-        let from = from.as_ref().map(montgomery).transpose()?;
         self.behind(front, |socket| {
             let endpoint = QuicDoorListener::endpoint_on(socket)?;
             let (out, given) = mpsc::channel(4);
@@ -86,9 +89,9 @@ impl KnockFront {
     }
 }
 
-/// Read one connection as an answer, within the waits every door has: `None` where it is none, or
-/// is not `from`'s. Closed on either way.
-async fn read(incoming: quinn::Incoming, place: Place, own: &StaticSecret, from: Option<PublicKey>) -> Option<Answer> {
+/// Read one connection as an answer, within the waits every door has: `None` where it is none,
+/// names a key the handshake did not prove, or is not `from`'s. Closed on either way.
+async fn read(incoming: quinn::Incoming, place: Place, own: &StaticSecret, from: Option<[u8; 32]>) -> Option<Answer> {
     let now = Instant::now();
     let first_by = now + FIRST_FRAME_WAIT;
     let mut stream = stream_of(incoming, first_by).await?;
@@ -99,8 +102,9 @@ async fn read(incoming: quinn::Incoming, place: Place, own: &StaticSecret, from:
         let (responder, second) = Responder::answer_opening(std::slice::from_ref(own), version, first).ok()?;
         send(&mut stream, &second).await.ok()?;
         let third = read_body(&mut stream).await.ok()??;
-        let (key, AnswerPayload { at }) = responder.read_answer(&third).ok()?;
-        from.is_none_or(|from| from == key).then_some(Answer { key: key.to_bytes(), at })
+        let (proved, AnswerPayload { at, key }) = responder.read_answer(&third).ok()?;
+        let is_its_own = montgomery(&key).is_ok_and(|form| form == proved);
+        (is_its_own && from.is_none_or(|from| from == key)).then_some(Answer { key, proved: proved.to_bytes(), at })
     };
     timeout_at(now + ADMIT_WAIT, answer).await.ok()?
 }
@@ -115,6 +119,16 @@ pub async fn answer_ask(
     ask: IntroducedPeer,
     at: SocketAddr,
 ) -> TransportResult<()> {
+    say(own, asker, ip, ask, AnswerPayload { at, key: own.verifying_key().to_bytes() }).await
+}
+
+async fn say(
+    own: &ed25519_dalek::SigningKey,
+    asker: &[u8; 32],
+    ip: IpAddr,
+    ask: IntroducedPeer,
+    says: AnswerPayload,
+) -> TransportResult<()> {
     let failed = |e: std::io::Error| TransportError::ConnectionFailed(format!("answer from {ip}: {e}"));
     let socket = std::net::UdpSocket::bind((ip, 0)).and_then(|socket| IntroducedSocket::new(socket, ask)).map_err(failed)?;
     let asker = montgomery(asker)?;
@@ -122,7 +136,7 @@ pub async fn answer_ask(
     let call = async {
         let mut stream = open_stream_on(Arc::new(socket), ask.addr, FIRST_FRAME_WAIT).await?;
         let (host, opening) =
-            Initiator::open_answer(&ed25519_priv_to_x25519(own), &asker, AnswerPayload { at }).map_err(|_| closed())?;
+            Initiator::open_answer(&ed25519_priv_to_x25519(own), &asker, says).map_err(|_| closed())?;
         to_door(&mut stream, &opening).await?;
         let second = from_door(&mut stream).await?;
         to_door(&mut stream, &host.read_second(&second).map_err(|_| closed())?).await?;
@@ -170,13 +184,49 @@ mod tests {
         let mut heard = front.hear_answers([7; 16], &key(1), Some(pub_of(2))).unwrap();
         answers(3, &front, [7; 16]).await.expect("it was read, and closed on");
         answers(2, &front, [7; 16]).await.expect("it was read, and closed on");
-        let key_of = |n| montgomery(&pub_of(n)).unwrap().to_bytes();
-        assert_eq!(heard.next().await, Some(Answer { key: key_of(2), at: HERE.parse().unwrap() }));
+        let proved = montgomery(&pub_of(2)).unwrap().to_bytes();
+        assert_eq!(heard.next().await, Some(Answer { key: pub_of(2), proved, at: HERE.parse().unwrap() }));
 
         let mut all = front.hear_answers([8; 16], &key(1), None).unwrap();
         for host in [3, 2] {
             answers(host, &front, [8; 16]).await.unwrap();
-            assert_eq!(all.next().await.unwrap().key, key_of(host));
+            assert_eq!(all.next().await.unwrap().key, pub_of(host));
+        }
+    }
+
+    /// **A key the handshake did not prove is no answer**, to an asker that seeks that very key and
+    /// to one that seeks none alike: another host's, and the zeros of a payload that names none.
+    /// Nor is the key sought with its sign turned, whose Montgomery form is the same. An asker that
+    /// seeks none takes the turned one, as the same host under the other key.
+    #[tokio::test]
+    async fn an_answer_that_names_a_key_the_handshake_did_not_prove_is_closed_on() {
+        let front = front();
+        let (own, asker, at) = (key(3), pub_of(1), HERE.parse().unwrap());
+        let mut turned = pub_of(3);
+        turned[31] ^= 0x80;
+        let says = async |key: [u8; 32], token: Knock| {
+            let ask = IntroducedPeer { addr: front.local_addr(), token };
+            say(&own, &asker, "127.0.0.1".parse().unwrap(), ask, AnswerPayload { at, key }).await.expect("it is read, and closed on");
+        };
+        let mut sought = front.hear_answers([7; 16], &key(1), Some(pub_of(2))).unwrap();
+        let mut itself = front.hear_answers([8; 16], &key(1), Some(pub_of(3))).unwrap();
+        let mut all = front.hear_answers([9; 16], &key(1), None).unwrap();
+        for not_its_own in [pub_of(2), [0; 32]] {
+            for token in [[7; 16], [8; 16], [9; 16]] {
+                says(not_its_own, token).await;
+            }
+        }
+        says(turned, [8; 16]).await;
+        says(turned, [9; 16]).await;
+        // Whatever was given before is given first: the next of each is the host's own.
+        answers(2, &front, [7; 16]).await.unwrap();
+        assert_eq!(sought.next().await.unwrap().key, pub_of(2));
+        let other = all.next().await.unwrap();
+        assert_eq!(other.key, turned);
+        assert_eq!(other.proved, montgomery(&pub_of(3)).unwrap().to_bytes());
+        for (heard, token) in [(&mut itself, [8; 16]), (&mut all, [9; 16])] {
+            answers(3, &front, token).await.unwrap();
+            assert_eq!(heard.next().await.unwrap().key, pub_of(3));
         }
     }
 
