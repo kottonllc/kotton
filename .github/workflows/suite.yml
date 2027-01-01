@@ -47,7 +47,7 @@
 #
 # `KOTTON_PAIR_LOCAL_ONLY=1` declares the run same-machine, as `just test` does: every inbound
 # socket binds loopback and no mDNS advertise is made. The story's programs are not given it:
-# they run as a person's do. No test is skipped, retried or allowed to fail here; a case marked
+# they run as a person's do, but for its leg home, which starts its own with it. No test is skipped, retried or allowed to fail here; a case marked
 # ignored in the source stays ignored, as under `cargo test`.
 #
 # `cargo xtask actions-check`, in `just lint`, admits `pull_request` for this file by name and
