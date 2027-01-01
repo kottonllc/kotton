@@ -885,27 +885,27 @@ fn her_things() -> Vec<(&'static str, Vec<u8>)> {
 
 /// What `kotton id add-recovery` printed: one set of words, and the line under them.
 #[derive(Clone)]
-struct Words {
-    phrase: String,
-    line: String,
+pub(crate) struct Words {
+    pub(crate) phrase: String,
+    pub(crate) line: String,
 }
 
 /// A machine a `kotton` process runs on, holding `alice` or about to.
-struct Machine {
-    env: TestEnv,
-    cli: Cli,
+pub(crate) struct Machine {
+    pub(crate) env: TestEnv,
+    pub(crate) cli: Cli,
 }
 
 impl Machine {
     /// A machine that has never held an identity.
-    async fn clean() -> Self {
+    pub(crate) async fn clean() -> Self {
         let env = TestEnv::spawn_cli_reachable().await;
         let cli = Cli::for_env(&env);
         Self { env, cli }
     }
 
     /// `kotton id add-recovery`, read off the printout.
-    fn adds_words(&self) -> Words {
+    pub(crate) fn adds_words(&self) -> Words {
         let out = self.cli.run(&["id", "add-recovery", USER]);
         assert!(out.status.success(), "`kotton id add-recovery` failed.\n{}", said(&out));
         let printout = String::from_utf8_lossy(&out.stdout).to_string();
@@ -917,7 +917,7 @@ impl Machine {
 
     /// `kotton id recover`, at a terminal, given `words` and their line, and Enter at its last
     /// question: this device keeps all of the drive.
-    fn recovers_with(&self, words: &Words) -> crate::common::cli::Session {
+    pub(crate) fn recovers_with(&self, words: &Words) -> crate::common::cli::Session {
         self.cli.run_on_a_terminal(
             &["id", "recover"],
             &[&words.phrase, &words.line, NEW_PASSPHRASE, NEW_PASSPHRASE, ""],
@@ -935,7 +935,7 @@ impl Machine {
 
     /// Every one of [`her_things`], read back here on the session the recovery cached and
     /// compared byte for byte; `recovered`, which brought them, does not say nothing came back.
-    async fn holds_her_things(&self, case: &str, recovered: &crate::common::cli::Session) {
+    pub(crate) async fn holds_her_things(&self, case: &str, recovered: &crate::common::cli::Session) {
         assert!(
             !recovered.transcript.contains("nothing came back"),
             "{case}: a recovery that brought her things says that nothing came back.\n{recovered}"
@@ -960,7 +960,7 @@ impl Machine {
 
 /// `alice`'s machine, holding [`her_things`], and a vault she enrolled; `synced`, whether
 /// `kotton sync` has sent it anything.
-async fn alice_and_her_vault(synced: bool) -> (Machine, crate::vault::RunningVault) {
+pub(crate) async fn alice_and_her_vault(synced: bool) -> (Machine, crate::vault::RunningVault) {
     let (env, cli) = ready().await;
     let vault = crate::vault::spawn_vault("the vault").await;
     let token = env.client.session_token.clone().expect("create_user bound a session");
@@ -1182,10 +1182,10 @@ async fn after_a_rotation_the_vault_answers_the_words_it_was_made_with_and_those
 }
 
 /// **After a drive moves, the words made before the move and the line printed after it recover
-/// everything.** Alice makes her words with two vaults enrolled, then moves `personal`, where
-/// her things live, to the second. `kotton drive move` says the line on her paper has changed
-/// and prints the new one, and `kotton drive list` prints the same line again, with no new
-/// words. Her machine is then gone, and so is the vault she left. A clean machine given the
+/// everything.** Alice makes her words with two vaults enrolled, then moves `personal`, where her
+/// things live, to the second. `kotton drive move` prints the line of the vault the drive is kept
+/// at now and says nothing of paper, and `kotton drive list` prints the same line again, with no
+/// new words. Her machine is then gone, and so is the vault she left. A clean machine given the
 /// words and that line brings back every file.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn after_a_drive_moves_the_words_made_before_and_the_line_printed_after_recover() {
@@ -1210,7 +1210,7 @@ async fn after_a_drive_moves_the_words_made_before_and_the_line_printed_after_re
     let moved = run(&["move", FIRST_DRIVE_NAME, "--to", "vault-2"]);
     let new_line = the_vaults_line(&String::from_utf8_lossy(&moved.stdout));
     assert_eq!(new_line, Some(second_id.line()), "the move did not print the new line.\n{}", said(&moved));
-    assert!(said(&moved).contains("recovery paper has changed"), "{}", said(&moved));
+    assert!(said(&moved).contains("is kept at 'vault-2' now.") && !said(&moved).contains("paper"), "{}", said(&moved));
     let listed = run(&["list"]);
     let printed: Vec<String> = String::from_utf8_lossy(&listed.stdout)
         .lines()
@@ -1238,7 +1238,7 @@ async fn alice_with_words_and_a_joined_device() -> (Machine, Machine, crate::vau
 }
 
 /// A second device that joins `alice` from her machine, in full.
-async fn joins_from(hers: &Machine) -> Machine {
+pub(crate) async fn joins_from(hers: &Machine) -> Machine {
     let joined = Machine::clean().await;
     let token = hers.env.client.session_token.clone().expect("create_user bound a session");
     let mut have = crate::common::connect_when_ready(&hers.env.endpoint, "alice's device").await;

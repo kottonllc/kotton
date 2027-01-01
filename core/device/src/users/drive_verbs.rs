@@ -84,6 +84,18 @@
 //! tree's name: `drive list` on every device shows it as unfinished, and the
 //! next move of that drive to that vault retires it before it starts.
 //!
+//! **Before any object is copied, the other vault serves what lets the person
+//! back in** ([`carry_recovery`]). The person's key log and their sealed
+//! recovery copies, this device's and those the vault the drive is on serves,
+//! are stored at the other vault and read back from it: it must serve the
+//! same log, and every copy byte for byte as one of the two holds it. One that
+//! does not is not moved to, and nothing is retired for it, in a move and in
+//! the finish of a cut-off one alike, so the words made before a move open
+//! what the other vault holds before the first lets go. This device opens no
+//! copy and hands no key, and the vault it leaves is asked to drop neither the
+//! log nor the copies. Where neither holds a copy there is none to carry, and
+//! the move goes on.
+//!
 //! **A retire is idempotent, so its one retry is exact.** A vault answers a
 //! retire of a made drive it no longer keeps with `Ok` (`kvaultd::drives`), so
 //! an ask whose answer was lost and the ask after it agree. The clean-up
@@ -274,6 +286,7 @@ use kotton_wire::ipc::{
     unasked, DriveDescriptor, DriveKeeper, DriveLease, DrivePlace, FirstDrive, Holding, MadeDrive, TenantDrive, UserResponse, VaultPeerRequest, FIRST_DRIVE_ID,
     FIRST_DRIVE_NAME, TENANCY_TREE,
 };
+use kotton_wire::kel::KelEvent;
 use kotton_wire::peer::PairedNode;
 use kotton_wire::note::quoted_cut;
 use serde::{Deserialize, Serialize};
@@ -1480,6 +1493,8 @@ pub trait VaultEnd: Send + Sync {
     async fn write(&self, key: &StorageKey, blob: &[u8]) -> Result<(), String>;
     /// A tenant verb the vault answers `Ok` to, or why not.
     async fn tell(&self, request: VaultPeerRequest) -> Result<(), String>;
+    /// What the vault serves of the person's recovery.
+    async fn recovery(&self, user_id: &str) -> Result<Recovery, String>;
     /// Renew the lease this device holds on the tree (kotton #143), or say
     /// why it is lost. A tree held under no lease has none to renew.
     async fn renew(&self) -> Result<(), String> {
@@ -1531,6 +1546,13 @@ impl VaultEnd for PeerEnd {
                 };
                 Err(format!("{holder} holds the drive there, for {for_secs}s more"))
             }
+            UserResponse::Error { message } | UserResponse::NotPairedAs { message, .. } => Err(vault_answered(&message)),
+            other => Err(format!("the storage answered {}", unasked(&other))),
+        }
+    }
+    async fn recovery(&self, user_id: &str) -> Result<Recovery, String> {
+        match ask(&self.0, VaultPeerRequest::RecoveryFetch { user_id: user_id.to_string() }).await.map_err(|e| e.to_string())? {
+            UserResponse::RecoveryMaterial { kel, bundle, .. } => Ok(Recovery { log: kel, copies: bundle }),
             UserResponse::Error { message } | UserResponse::NotPairedAs { message, .. } => Err(vault_answered(&message)),
             other => Err(format!("the storage answered {}", unasked(&other))),
         }
@@ -1682,15 +1704,65 @@ pub fn refused_events(user_id: &str, name: &str, from: &str, refused: &[NotCanon
     events
 }
 
-/// Copy the drive, check it, name it finished at `to`, then retire it at
-/// `from` — and, if any step before the naming fails, retire the unfinished
-/// tree at `to` (module doc). `to` was made under a name sealed unfinished;
-/// `finished_name` is the drive's name sealed finished for `to_id`. Each key
-/// `from` lists is admitted before anything is read or written under it
-/// ([`admit_listing`]); those refused are handed to `record` then, before
-/// anything is copied, and are in the answer.
+/// What lets a person back in with their words, as one holder has it: their
+/// key log, and their sealed recovery copies, which neither a vault nor this
+/// device opens.
+#[derive(Clone, Default)]
+pub struct Recovery {
+    /// The person's key log.
+    pub log: Vec<KelEvent>,
+    /// Their recovery file as the holder has it, where it has one.
+    pub copies: Option<String>,
+}
+
+impl Recovery {
+    /// This device's own. A log or a file that does not read is an error, never none.
+    fn here(runtime: &DeviceRuntime, user_id: &str) -> io::Result<Self> {
+        let unread = |e| io::Error::other(format!("this device could not read what gets you back in: {e:#}"));
+        Ok(Self {
+            log: kotton_identity::kel_store::load_chain(runtime.base_dir(), user_id).map_err(unread)?,
+            copies: kotton_identity::provisioning::read_recovery_bundle_raw(runtime.base_dir(), user_id).map_err(unread)?,
+        })
+    }
+}
+
+/// **Hand `to` what lets the person back in, and read it back** (module doc):
+/// `mine`, this device's, and what `from` serves. The log is the longer of the
+/// two, which the other must begin: a device is not told of words made at
+/// another after it joined, and the vault is. An `Err` is why `to` may not be
+/// moved to. `Ok` with nothing sent where neither holds a copy.
+async fn carry_recovery(user_id: &str, mine: &Recovery, from: &dyn VaultEnd, to: &dyn VaultEnd) -> Result<(), String> {
+    use kotton_identity::provisioning::{recovery_copies_to_hand, serves_every_copy};
+    let theirs = from.recovery(user_id).await.map_err(|e| format!("what gets you back in could not be read where the drive is: {e}"))?;
+    let (log, begins) = if theirs.log.len() > mine.log.len() { (&theirs.log, &mine.log) } else { (&mine.log, &theirs.log) };
+    if !log.starts_with(begins) {
+        return Err("the storage it is on keeps another history of your keys than this device".to_string());
+    }
+    let held: Vec<&str> = [&mine.copies, &theirs.copies].into_iter().filter_map(|copies| copies.as_deref()).collect();
+    let handed = recovery_copies_to_hand(&held, log).map_err(|e| format!("what gets you back in does not read: {e:#}"))?;
+    let Some(bundle) = handed else { return Ok(()) };
+    let not_kept = |why: &str| format!("the other storage could not keep what gets you back in: {why}");
+    to.tell(VaultPeerRequest::RecoveryStore { user_id: user_id.to_string(), bundle, kel: log.clone() }).await.map_err(|e| not_kept(&e))?;
+    let served = to.recovery(user_id).await.map_err(|e| not_kept(&e))?;
+    let copies_served = served.copies.as_deref().is_some_and(|copies| serves_every_copy(copies, &held, log).unwrap_or(false));
+    if served.log != *log || !copies_served {
+        return Err(not_kept("it does not serve back what it was handed"));
+    }
+    Ok(())
+}
+
+/// Hand `to` what lets the person back in ([`carry_recovery`]), copy the drive,
+/// check it, name it finished at `to`, then retire it at `from` — and, if any
+/// step before the naming fails, retire the unfinished tree at `to` (module
+/// doc). `to` was made under a name sealed unfinished; `finished_name` is the
+/// drive's name sealed finished for `to_id`. Each key `from` lists is admitted
+/// before anything is read or written under it ([`admit_listing`]); those
+/// refused are handed to `record` then, before anything is copied, and are in
+/// the answer.
+#[allow(clippy::too_many_arguments)]
 pub async fn carry_and_settle(
     user_id: &str,
+    mine: &Recovery,
     from: &dyn VaultEnd,
     from_id: MadeDrive,
     to: &dyn VaultEnd,
@@ -1700,6 +1772,7 @@ pub async fn carry_and_settle(
 ) -> Settled {
     let mut refused = Vec::new();
     let carried = async {
+        carry_recovery(user_id, mine, from, to).await?;
         let listed = from.objects().await.map_err(|e| format!("the drive could not be listed: {e}"))?;
         let (wanted, not_canonical) = admit_listing(listed);
         if !not_canonical.is_empty() {
@@ -1747,17 +1820,19 @@ pub async fn carry_and_settle(
     Settled { carried, refused }
 }
 
-/// **Finish a move cut off after it named its copy at `to`**: carry from
-/// `from`, the tree the move left, every object the copy does not list —
-/// what another device's pass wrote there after the copy was made — check that
-/// the copy lists each at the size sent and every key `from` lists, and then
-/// retire `from`. An object both list is left as the copy holds it, since a
-/// pass that synced with the copy may have written it since (module doc).
-/// Keys are admitted as [`carry_and_settle`] admits them. Nothing here
-/// retires the copy, which is named finished already: a failure leaves both
-/// trees as they are, [`Carried::SourceKept`], and the move is run again.
+/// **Finish a move cut off after it named its copy at `to`**: hand `to` what
+/// lets the person back in ([`carry_recovery`]), carry from `from`, the tree
+/// the move left, every object the copy does not list — what another device's
+/// pass wrote there after the copy was made — check that the copy lists each at
+/// the size sent and every key `from` lists, and then retire `from`. An object
+/// both list is left as the copy holds it, since a pass that synced with the
+/// copy may have written it since (module doc). Keys are admitted as
+/// [`carry_and_settle`] admits them. Nothing here retires the copy, which is
+/// named finished already: a failure leaves both trees as they are,
+/// [`Carried::SourceKept`], and the move is run again.
 pub async fn top_up_and_settle(
     user_id: &str,
+    mine: &Recovery,
     from: &dyn VaultEnd,
     from_id: MadeDrive,
     to: &dyn VaultEnd,
@@ -1765,6 +1840,7 @@ pub async fn top_up_and_settle(
 ) -> Settled {
     let mut refused = Vec::new();
     let topped = async {
+        carry_recovery(user_id, mine, from, to).await?;
         let listed = from.objects().await.map_err(|e| format!("the tree it left could not be listed: {e}"))?;
         let (wanted, not_canonical) = admit_listing(listed);
         if !not_canonical.is_empty() {
@@ -2109,6 +2185,7 @@ async fn move_holding(
             ))
         }
     };
+    let mine = Recovery::here(runtime, user_id)?;
     let from_client = dial(runtime, &source_vault.node, user_id).await?;
     // Read again now that it is held: another device's move may have taken it
     // between this device's listing and its lease.
@@ -2183,7 +2260,7 @@ async fn move_holding(
         }
     };
     let Settled { carried, refused: mut not_carried } =
-        carry_and_settle(user_id, &from_end, from_id, &to_end, to_id, finished_name, &record).await;
+        carry_and_settle(user_id, &mine, &from_end, from_id, &to_end, to_id, finished_name, &record).await;
     // The other copies of the drive, as the source was: each held, what it
     // took since topped up into the copy, and retired ([`settle_copies`]).
     let left = if carried == Carried::Moved && !retire_after.is_empty() {
@@ -2286,6 +2363,7 @@ async fn settle_copies(
     holds: &Holds,
 ) -> io::Result<SettledCopies> {
     let bus = runtime.event_bus();
+    let mine = Recovery::here(runtime, user_id)?;
     let names = device_names(runtime, store, user_id).await;
     let mut settled = SettledCopies { refused: Vec::new(), from: String::new(), left: None };
     let mut left = Vec::new();
@@ -2328,7 +2406,7 @@ async fn settle_copies(
                 let _ = bus.publish(event);
             }
         };
-        let Settled { carried, refused } = top_up_and_settle(user_id, &from, id, into, &record).await;
+        let Settled { carried, refused } = top_up_and_settle(user_id, &mine, &from, id, into, &record).await;
         if !refused.is_empty() {
             settled.from = vault.node.id.clone();
         }
@@ -2555,6 +2633,10 @@ mod tests {
         renew_fails: AtomicBool,
         /// The lease each retire it was told named.
         retired_under: Mutex<Vec<Option<DriveLease>>>,
+        /// What it serves of the person's recovery.
+        recovery: Mutex<Recovery>,
+        /// It answers `Ok` to what is stored of it, and keeps what it had.
+        drops_recovery: bool,
     }
 
     impl Fake {
@@ -2601,6 +2683,10 @@ mod tests {
                 self.retired_under.lock().unwrap().push(*lease);
             }
             match request {
+                VaultPeerRequest::RecoveryStore { bundle, kel, .. } if !self.drops_recovery => {
+                    *self.recovery.lock().unwrap() = Recovery { log: kel, copies: Some(bundle) };
+                    Ok(())
+                }
                 VaultPeerRequest::TenantDriveRetire { .. } if self.refuse_retire.load(Ordering::SeqCst) => Err("the storage would not".into()),
                 VaultPeerRequest::TenantDriveRetire { .. } => {
                     self.objects.lock().unwrap().clear();
@@ -2611,6 +2697,9 @@ mod tests {
                 }
                 _ => Ok(()),
             }
+        }
+        async fn recovery(&self, _user_id: &str) -> Result<Recovery, String> {
+            Ok(self.recovery.lock().unwrap().clone())
         }
         async fn renew(&self) -> Result<(), String> {
             match self.renew_fails.load(Ordering::SeqCst) {
@@ -2668,7 +2757,7 @@ mod tests {
     }
 
     async fn settle(from: &Fake, to: &Fake) -> Carried {
-        let settled = carry_and_settle("alice", from, FROM, to, TO, b"finished".to_vec(), &|_| {}).await;
+        let settled = carry_and_settle("alice", &Recovery::default(), from, FROM, to, TO, b"finished".to_vec(), &|_| {}).await;
         assert!(settled.refused.is_empty(), "a source of canonical keys had one refused: {settled:?}");
         settled.carried
     }
@@ -2690,7 +2779,7 @@ mod tests {
             let reads = from.reads.lock().unwrap().len();
             recorded.lock().unwrap().extend(refused.iter().map(|not| (not.key.clone(), reads)));
         };
-        let settled = carry_and_settle("alice", &from, FROM, &to, TO, b"finished".to_vec(), &record).await;
+        let settled = carry_and_settle("alice", &Recovery::default(), &from, FROM, &to, TO, b"finished".to_vec(), &record).await;
         assert_eq!(settled.carried, Carried::Moved, "{settled:?}");
         let refused: Vec<&str> = settled.refused.iter().map(|r| r.key.as_str()).collect();
         assert_eq!(refused, hostile, "each key that is not canonical is refused, and only those");
@@ -2780,6 +2869,100 @@ mod tests {
         assert_eq!(from.told(), ["TenantDriveRetire"]);
     }
 
+    /// A log of alice's that answers each of `words`, a seed each, and one file for each holder
+    /// named in `held` with a copy sealed there under the words it names.
+    fn recoverable(words: &[[u8; 32]], held: &[&[[u8; 32]]]) -> (Vec<KelEvent>, Vec<String>) {
+        use kotton_crypto::kel_verify::{build_inception, kel_recovery_pubkey};
+        use kotton_identity::provisioning::{read_recovery_bundle_raw, write_recovery_bundle};
+        let authority = |seed: &[u8; 32]| kel_recovery_pubkey(&kotton_crypto::kdf::derive_kel_recovery_key(seed, 0));
+        let set: Vec<[u8; 32]> = words.iter().map(authority).collect();
+        let log = vec![build_inception(&ed25519_dalek::SigningKey::from_bytes(&[7; 32]), &set)];
+        let file = |words: &&[[u8; 32]]| {
+            let base = tempfile::TempDir::new().unwrap();
+            for seed in *words {
+                write_recovery_bundle(base.path(), "alice", seed, &[1; 32], &[2; 32]).unwrap();
+            }
+            read_recovery_bundle_raw(base.path(), "alice").unwrap().unwrap()
+        };
+        (log, held.iter().map(file).collect())
+    }
+
+    /// **A new host that does not keep the copy is not moved to**: one that answers `Ok` and serves
+    /// none of it, or another copy under those words than either holder's, is copied nothing and
+    /// named nothing, and the drive stays where it is, whole. Nor is a tree a cut-off move left
+    /// retired for such a host.
+    #[tokio::test]
+    async fn a_new_host_that_does_not_keep_the_copy_is_not_moved_to() {
+        let words = [[3; 32]];
+        let (log, copies) = recoverable(&words, &[&words, &words]);
+        let kept = |at: usize| Recovery { log: log.clone(), copies: Some(copies[at].clone()) };
+        let old = || Fake { recovery: Mutex::new(kept(0)), ..source() };
+        let new = |serves: Recovery| Fake { recovery: Mutex::new(serves), drops_recovery: true, ..Fake::default() };
+        let log_alone = Recovery { log: log.clone(), copies: None };
+        let copies_alone = Recovery { log: vec![], ..kept(0) };
+        for (case, mine) in [("held here", kept(0)), ("held at the old host alone", log_alone.clone())] {
+            for serves in [Recovery::default(), log_alone.clone(), copies_alone.clone(), kept(1)] {
+                let (from, to) = (old(), new(serves.clone()));
+                match carry_and_settle("alice", &mine, &from, FROM, &to, TO, b"finished".to_vec(), &|_| {}).await.carried {
+                    Carried::NotMoved(why) => assert!(why.contains("could not keep what gets you back in"), "{case}: {why}"),
+                    other => panic!("{case}: a host that does not serve the copy back was moved to: {other:?}"),
+                }
+                assert_eq!(to.told(), ["RecoveryStore", "TenantDriveRetire"], "{case}");
+                assert!(from.told().is_empty() && from.reads.lock().unwrap().is_empty(), "{case}: the old host was told or read");
+                assert_eq!(from.keys(), ["p/one", "p/two"], "{case}");
+
+                let (from, to) = (old(), new(serves));
+                let finished = top_up_and_settle("alice", &mine, &from, FROM, &to, &|_| {}).await.carried;
+                assert!(matches!(finished, Carried::SourceKept(_)), "{case}: {finished:?}");
+                assert!(from.told().is_empty(), "{case}: the old host was told {:?}", from.told());
+            }
+        }
+    }
+
+    /// **The copy is at the new host before the drive's copy is named and before the old host
+    /// retires**, from this device or from the old host; a copy the new host had already under the
+    /// same words stands where either holder has it; and copies each holder alone has both go.
+    /// Where nobody holds one the move hands nothing and goes on.
+    #[tokio::test]
+    async fn a_move_hands_over_every_copy_before_the_copy_is_named() {
+        use kotton_identity::provisioning::open_recovery_bundle;
+        let words = [[3; 32], [4; 32]];
+        let (log, copies) = recoverable(&words, &[&words[..1], &words[1..], &words]);
+        let with = |copies: Option<&String>| Recovery { log: log.clone(), copies: copies.cloned() };
+        for (mine, theirs, opens) in [
+            (with(None), with(Some(&copies[2])), &words[..]),
+            (with(Some(&copies[0])), with(None), &words[..1]),
+            (with(Some(&copies[0])), with(Some(&copies[1])), &words[..]),
+            // A joined device, its log behind the host's.
+            (Recovery::default(), with(Some(&copies[2])), &words[..]),
+        ] {
+            let (from, to) = (Fake { recovery: Mutex::new(theirs), ..source() }, Fake::default());
+            let carried = carry_and_settle("alice", &mine, &from, FROM, &to, TO, b"finished".to_vec(), &|_| {}).await.carried;
+            assert_eq!(carried, Carried::Moved);
+            assert_eq!(to.told(), ["RecoveryStore", "TenantDriveName"]);
+            assert_eq!(from.told(), ["TenantDriveRetire"], "the old host was asked for more than the drive's tree");
+            let served = to.recovery.lock().unwrap().clone();
+            assert!(served.log == log);
+            for seed in opens {
+                assert!(open_recovery_bundle(served.copies.as_deref().unwrap(), seed).unwrap().is_some());
+            }
+        }
+
+        // The new host keeps the copy it had, which is the old host's and not this device's.
+        let (one, copies) = recoverable(&words[..1], &[&words[..1], &words[..1]]);
+        let has = |at: usize| Recovery { log: one.clone(), copies: Some(copies[at].clone()) };
+        let from = Fake { recovery: Mutex::new(has(1)), ..source() };
+        let to = Fake { recovery: Mutex::new(has(1)), drops_recovery: true, ..Fake::default() };
+        let carried = carry_and_settle("alice", &has(0), &from, FROM, &to, TO, b"finished".to_vec(), &|_| {}).await.carried;
+        assert_eq!(carried, Carried::Moved);
+
+        // Nobody holds one.
+        let (from, to) = (Fake { recovery: Mutex::new(with(None)), ..source() }, Fake::default());
+        let carried = carry_and_settle("alice", &with(None), &from, FROM, &to, TO, b"finished".to_vec(), &|_| {}).await.carried;
+        assert_eq!(carried, Carried::Moved);
+        assert_eq!(to.told(), ["TenantDriveName"]);
+    }
+
     /// **A destination that lists a key at the wrong size, or not at all,
     /// leaves the drive where it was**: the source is told nothing and keeps
     /// every object, the unfinished tree is retired and never named, and the
@@ -2843,7 +3026,7 @@ mod tests {
         let (key, printed) = a_long_key();
         let from = Fake::holding(&[(key.as_str(), b"x")]);
         let to = Fake { fail_write_of: Some(key.clone()), ..Fake::default() };
-        let settled = top_up_and_settle("alice", &from, FROM, &to, &|_| {}).await;
+        let settled = top_up_and_settle("alice", &Recovery::default(), &from, FROM, &to, &|_| {}).await;
         match settled.carried {
             Carried::SourceKept(why) => assert_eq!(why, format!("writing {printed}: the connection dropped")),
             other => panic!("{other:?}"),
@@ -3008,7 +3191,7 @@ mod tests {
 
         // A top-up that cannot write leaves both trees as they are.
         let failing = Fake { objects: Mutex::new(to.objects.lock().unwrap().clone()), fail_write: Some("p/three"), ..Fake::default() };
-        let settled = top_up_and_settle("alice", &from, FROM, &failing, &|_| {}).await;
+        let settled = top_up_and_settle("alice", &Recovery::default(), &from, FROM, &failing, &|_| {}).await;
         assert!(matches!(&settled.carried, Carried::SourceKept(why) if why.contains("writing `p/three`")), "{settled:?}");
         assert!(from.keys().contains(&"p/three".to_string()), "a failed top-up lost B's write");
         assert!(failing.told().is_empty(), "a failed top-up told the copy {:?}", failing.told());
@@ -3016,7 +3199,7 @@ mod tests {
         // The rerun carries B's write into the copy, keeps A's, and only then
         // retires the tree it left.
         from.refuse_retire.store(false, Ordering::SeqCst);
-        let settled = top_up_and_settle("alice", &from, FROM, &to, &|_| {}).await;
+        let settled = top_up_and_settle("alice", &Recovery::default(), &from, FROM, &to, &|_| {}).await;
         assert_eq!(settled.carried, Carried::Moved, "{settled:?}");
         assert!(from.keys().is_empty(), "the source still keeps personal");
         let mut held = to.objects.lock().unwrap().clone();
