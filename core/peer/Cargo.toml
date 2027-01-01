@@ -75,6 +75,10 @@ windows-sys = { version = "0.61", features = [
     "Win32_Networking_WinSock",
 ] }
 
+# The same on a Mac: `sysctl`, and the layouts of what it copies. Already in the tree.
+[target.'cfg(target_os = "macos")'.dependencies]
+libc = "0.2"
+
 [dev-dependencies]
 # Test-only: the signatures a strict check refuses, for the tests that hold each check.
 kotton-crypto = { path = "../crypto", features = ["test-utils"] }

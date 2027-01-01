@@ -589,9 +589,9 @@ else, and then connects as it always does.
 
 `kotton device hold off` ends the asks with the channel, and a locked person's device makes none.
 
-*Not built:* asking for a host a device holds when a person says to, a device on a Mac, which cannot
-tell its network yet, and finding a host that is on another link or known by a name. A host that
-comes up after the ask has ended is looked for at the next unlock.
+*Not built:* asking for a host a device holds when a person says to, and finding a host that is on
+another link or known by a name. A host that comes up after the ask has ended is looked for at the
+next unlock.
 
 ## Finding the host while an identity is got back
 
@@ -624,11 +624,11 @@ that: not its key, its address or the name it keeps the person under.
 
 `looked` says why the line is asked for straight after the person said they are at home, and is
 `null` every other time: `NothingAnswered`, no host there keeps a copy the words open, or
-`CannotAsk`, this computer holds no private address on a network it can tell, as on a Mac. `refused`
-is what was wrong with the line before. `newest` marks the host whose copy of the identity's log is
-longer than every other's, and none where two are as long. The prompt for the time the network is
-asked is `{"Working":{"doing":"LookingForYourHost"}}`, which takes no answer. `"Back"` from the
-passphrase goes to what said which host it is: where they are, which host, or the line.
+`CannotAsk`, this computer holds no private address on a network it can tell. `refused` is what was
+wrong with the line before. `newest` marks the host whose copy of the identity's log is longer than
+every other's, and none where two are as long. The prompt for the time the network is asked is
+`{"Working":{"doing":"LookingForYourHost"}}`, which takes no answer. `"Back"` from the passphrase
+goes to what said which host it is: where they are, which host, or the line.
 
 A window that cannot show `HostWhere` is asked for the line, and no ask is made. No window draws
 these yet.
