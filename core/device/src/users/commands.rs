@@ -15,7 +15,7 @@
 //! it, which is the test for these.
 //! The runtime is passed by reference; all writes go through its interior-mutable fields.
 
-use kotton_identity::provisioning::{delete_all_user_secrets, resolve_master_secret, resolve_operational_cek, write_recovery_bundle, write_recovery_bundle_after_a_rotation};
+use kotton_identity::provisioning::{delete_all_user_secrets, MadeAt, resolve_master_secret, resolve_operational_cek, write_recovery_bundle, write_recovery_bundle_after_a_rotation};
 use kotton_identity::ProvisioningHost;
 use crate::registry as storage;
 use kotton_peer::devices::DeviceInfo;
@@ -942,7 +942,7 @@ fn add_recovery_phrase_proved_by(
 
     kotton_identity::kel_store::extend(base_dir, user_id, std::slice::from_ref(&event))?;
     // The copies of the random roots this phrase opens, sealed beside the other phrases'.
-    write_recovery_bundle(base_dir, user_id, &seed32, &master_secret, &cek)?;
+    write_recovery_bundle(base_dir, user_id, &seed32, &master_secret, &cek, &MadeAt { identity: &sk, event: &event })?;
 
     Ok(mnemonic)
 }
@@ -1124,7 +1124,9 @@ pub async fn rotate_identity_via_mnemonic(
     let written = try_mnemonic_to_seed32(recovery_key).map_err(|e| anyhow!(e)).and_then(|seed32| {
         let log = kotton_identity::kel_store::load_chain(rt.base_dir(), user_id)?;
         let in_force = kotton_crypto::kel_verify::claimable_authorities(&log);
-        write_recovery_bundle_after_a_rotation(rt.base_dir(), user_id, &seed32, &master_secret, &cek, &in_force)
+        let event = log.last().ok_or_else(|| anyhow!("the key log holds no event"))?;
+        let made = MadeAt { identity: &new_sk, event };
+        write_recovery_bundle_after_a_rotation(rt.base_dir(), user_id, &seed32, &master_secret, &cek, &made, &in_force)
     });
     if let Err(e) = written {
         tracing::warn!(user_id = %user_id, "the key was rotated, and its recovery copy is as it stood: {e:#}");

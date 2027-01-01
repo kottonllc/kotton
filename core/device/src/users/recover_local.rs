@@ -17,8 +17,8 @@ use kotton_common::crypto::kdf_labels;
 use kotton_crypto::OperationalRoots;
 use kotton_identity::kel_store;
 use kotton_identity::provisioning::{
-    keep_delivered_recovery_copies, open_recovery_bundle, read_recovery_bundle, read_recovery_bundle_raw,
-    write_recovery_bundle_after_a_rotation, write_recovery_bundle_raw,
+    keep_delivered_recovery_copies, open_recovery_bundle, own_copies_to_hand, read_recovery_bundle,
+    write_recovery_bundle_after_a_rotation, write_recovery_bundle_raw, MadeAt,
 };
 use kotton_wire::handshake::AskReply;
 use kotton_wire::kel::{Authorization, KelEvent};
@@ -83,7 +83,8 @@ pub async fn install(
             }
             // The copy the section wrote, read under the lock it was written under, for the
             // admissions to hand to each node that keeps one.
-            let copy = read_recovery_bundle_raw(runtime.base_dir(), &user_id).unwrap_or_else(|e| {
+            let identity = kotton_identity::identity_signing_key_for(&user_id, runtime.secrets());
+            let copy = own_copies_to_hand(runtime.base_dir(), &user_id, identity.as_ref()).unwrap_or_else(|e| {
                 tracing::warn!(user_id = %user_id, "the recovery copy could not be read to hand on: {e:#}");
                 None
             });
@@ -324,7 +325,8 @@ async fn section(
     }
     chain.push(rotation.clone());
     let in_force = kotton_crypto::kel_verify::claimable_authorities(&chain);
-    write_recovery_bundle_after_a_rotation(base, user_id, seed32, &roots.master_secret, &roots.cek, &in_force)
+    let made = MadeAt { identity: device_key.signing_key(), event: &rotation };
+    write_recovery_bundle_after_a_rotation(base, user_id, seed32, &roots.master_secret, &roots.cek, &made, &in_force)
         .map_err(|e| rotated("the copy sealed under the phrase could not be written", e, true))?;
     if let Some(admission) = runtime.admission_for(user_id) {
         admission.learn_chain(&chain);
@@ -414,7 +416,7 @@ mod tests {
     };
     use crate::users::recover::{admit, fetch};
     use crate::users::residency::{NoClaims, NoSessions};
-    use kotton_identity::provisioning::{open_vault_under, VAULT_FILE};
+    use kotton_identity::provisioning::{open_vault_under, read_recovery_bundle_raw, VAULT_FILE};
     use kotton_store::runtime::user::UserStore;
 
     /// **A recovery's local section reaches no node.** With every kind of a recovery's dial

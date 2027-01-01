@@ -95,7 +95,11 @@
 //! device holds no words: it compares sealed bytes and opens nothing. It hands
 //! no key, and the vault it leaves is asked to drop neither the log nor the
 //! copies. Where neither holds a copy there is none to carry, and the move
-//! goes on.
+//! goes on. A copy carries the signature the person's identity made where it
+//! was made (`kotton_crypto::recovery_copy`): of the copies the vault serves,
+//! only those the log shows it of are carried, and where one it does not is
+//! the only copy for a set of words, nothing is moved and the person is told
+//! which computer to run the move from.
 //!
 //! **A retire is idempotent, so its one retry is exact.** A vault answers a
 //! retire of a made drive it no longer keeps with `Ok` (`kvaultd::drives`), so
@@ -1718,11 +1722,15 @@ pub struct Recovery {
 
 impl Recovery {
     /// This device's own. A log or a file that does not read is an error, never none.
+    /// Where it holds the identity, the copies it made are signed first. They are read before the
+    /// log, so the log holds the event each was made at.
     fn here(runtime: &DeviceRuntime, user_id: &str) -> io::Result<Self> {
         let unread = |e| io::Error::other(format!("this device could not read what gets you back in: {e:#}"));
+        let identity = kotton_identity::identity_signing_key_for(user_id, runtime.secrets());
+        let copies = kotton_identity::provisioning::own_copies_to_hand(runtime.base_dir(), user_id, identity.as_ref());
         Ok(Self {
+            copies: copies.map_err(unread)?,
             log: kotton_identity::kel_store::load_chain(runtime.base_dir(), user_id).map_err(unread)?,
-            copies: kotton_identity::provisioning::read_recovery_bundle_raw(runtime.base_dir(), user_id).map_err(unread)?,
         })
     }
 }
@@ -1730,30 +1738,39 @@ impl Recovery {
 /// **Hand `to` what lets the person back in, and read it back** (module doc):
 /// `mine`, this device's, and what `from` serves. The log is the longer of the
 /// two, which the other must begin: a device is not told of words made at
-/// another after it joined, and the vault is. An `Err` is why `to` may not be
-/// moved to. `Ok` with nothing sent where neither holds a copy.
+/// another after it joined, and the vault is. Of the copies `from` serves, those
+/// that log does not show the identity signed are not handed on, and where one is
+/// the only copy for a set of words nothing is sent to `to`. An `Err` is why `to`
+/// may not be moved to. `Ok` with nothing sent where neither holds a copy.
 async fn carry_recovery(user_id: &str, mine: &Recovery, from: &dyn VaultEnd, to: &dyn VaultEnd) -> Result<(), String> {
-    use kotton_identity::provisioning::{recovery_copies_to_hand, serves_every_copy};
+    use kotton_identity::provisioning::{recovery_copies_to_hand, serves_every_copy, ToHand};
     let theirs = from.recovery(user_id).await.map_err(|e| format!("what gets you back in could not be read where the drive is: {e}"))?;
     let (log, begins) = if theirs.log.len() > mine.log.len() { (&theirs.log, &mine.log) } else { (&mine.log, &theirs.log) };
     if !log.starts_with(begins) {
         return Err("the storage it is on keeps another history of your keys than this device".to_string());
     }
-    let held: Vec<&str> = [&mine.copies, &theirs.copies].into_iter().filter_map(|copies| copies.as_deref()).collect();
-    let handed = recovery_copies_to_hand(&held, log).map_err(|e| format!("what gets you back in does not read: {e:#}"))?;
-    let Some(bundle) = handed else { return Ok(()) };
+    let (mine, theirs) = (mine.copies.as_deref(), theirs.copies.as_deref());
+    let bundle = match recovery_copies_to_hand(mine, theirs, log).map_err(|e| format!("what gets you back in does not read: {e:#}"))? {
+        ToHand::Nothing => return Ok(()),
+        ToHand::Copies(bundle) => bundle,
+        ToHand::OnlyUnchecked => {
+            return Err(format!(
+                "this computer cannot check what gets you back in, which is kept where the drive is. {RUN_IT_FROM}"
+            ))
+        }
+    };
     let not_kept = |why: &str| format!("the other storage could not keep what gets you back in: {why}");
     to.tell(VaultPeerRequest::RecoveryStore { user_id: user_id.to_string(), bundle, kel: log.clone() }).await.map_err(|e| not_kept(&e))?;
     let served = to.recovery(user_id).await.map_err(|e| not_kept(&e))?;
-    let copies_served = served.copies.as_deref().is_some_and(|copies| serves_every_copy(copies, &held, log).unwrap_or(false));
+    let copies_served = served.copies.as_deref().is_some_and(|copies| serves_every_copy(copies, mine, theirs, log).unwrap_or(false));
     if served.log != *log || !copies_served {
-        return Err(not_kept(
-            "it does not serve back what it was handed. Run the move from the computer where you last made or used \
-             your recovery words",
-        ));
+        return Err(not_kept(&format!("it does not serve back what it was handed. {RUN_IT_FROM}")));
     }
     Ok(())
 }
+
+/// Which computer a move that could not hand on what gets a person back in is run from.
+const RUN_IT_FROM: &str = "Run the move from the computer where you last made or used your recovery words";
 
 /// Hand `to` what lets the person back in ([`carry_recovery`]), copy the drive,
 /// check it, name it finished at `to`, then retire it at `from` — and, if any
@@ -2877,18 +2894,21 @@ mod tests {
     /// named in `held` with a copy sealed there under the words it names.
     fn recoverable(words: &[[u8; 32]], held: &[&[[u8; 32]]]) -> (Vec<KelEvent>, Vec<String>) {
         use kotton_crypto::kel_verify::{build_inception, kel_recovery_pubkey};
-        use kotton_identity::provisioning::{read_recovery_bundle_raw, write_recovery_bundle};
+        use kotton_identity::provisioning::{read_recovery_bundle_raw, write_recovery_bundle, MadeAt};
         let authority = |seed: &[u8; 32]| kel_recovery_pubkey(&kotton_crypto::kdf::derive_kel_recovery_key(seed, 0));
         let set: Vec<[u8; 32]> = words.iter().map(authority).collect();
-        let log = vec![build_inception(&ed25519_dalek::SigningKey::from_bytes(&[7; 32]), &set)];
+        let identity = ed25519_dalek::SigningKey::from_bytes(&[7; 32]);
+        let log = vec![build_inception(&identity, &set)];
+        let made = MadeAt { identity: &identity, event: &log[0] };
         let file = |words: &&[[u8; 32]]| {
             let base = tempfile::TempDir::new().unwrap();
             for seed in *words {
-                write_recovery_bundle(base.path(), "alice", seed, &[1; 32], &[2; 32]).unwrap();
+                write_recovery_bundle(base.path(), "alice", seed, &[1; 32], &[2; 32], &made).unwrap();
             }
             read_recovery_bundle_raw(base.path(), "alice").unwrap().unwrap()
         };
-        (log, held.iter().map(file).collect())
+        let files = held.iter().map(file).collect();
+        (log, files)
     }
 
     /// **A new host that does not keep the copy is not moved to**: one that answers `Ok` and serves
@@ -3002,6 +3022,52 @@ mod tests {
         let carried = carry_and_settle("alice", &with(None), &from, FROM, &to, TO, b"finished".to_vec(), &|_| {}).await.carried;
         assert_eq!(carried, Carried::Moved);
         assert_eq!(to.told(), ["TenantDriveName"]);
+    }
+
+    /// **A move hands on no copy it cannot check.** Where the old host alone has a copy under some
+    /// words and the log does not show that the identity signed it, whether it has no signature or
+    /// another sealed byte, the new host is handed nothing, nothing is copied or retired, and the
+    /// person is told which computer to run the move from. From a computer that holds a copy of its
+    /// own the move goes, and the new host is handed that one.
+    #[tokio::test]
+    async fn a_move_hands_on_no_copy_it_cannot_check() {
+        let words = [[3; 32]];
+        let (log, copies) = recoverable(&words, &[&words, &words]);
+        let with = |copies: Option<String>| Recovery { log: log.clone(), copies };
+        let changed = |change: &dyn Fn(&mut serde_json::Value)| {
+            let mut file: serde_json::Value = serde_json::from_str(&copies[0]).unwrap();
+            file["copies"].as_object_mut().unwrap().values_mut().for_each(change);
+            file.to_string()
+        };
+        let unsigned = changed(&|copy| drop(copy.as_object_mut().unwrap().remove("made")));
+        let altered = changed(&|copy| copy["cek"]["ciphertext"] = "00".repeat(48).into());
+        for (case, theirs) in [("no signature", unsigned), ("another byte", altered)] {
+            let old = || Fake { recovery: Mutex::new(with(Some(theirs.clone()))), ..source() };
+            let says = |why: &str| {
+                assert!(why.contains("cannot check") && why.contains("Run the move from the computer where"), "{case}: {why}");
+            };
+            let (from, to) = (old(), Fake::default());
+            match carry_and_settle("alice", &with(None), &from, FROM, &to, TO, b"finished".to_vec(), &|_| {}).await.carried {
+                Carried::NotMoved(why) => says(&why),
+                other => panic!("{case}: {other:?}"),
+            }
+            assert_eq!(to.told(), ["TenantDriveRetire"], "{case}: the new host was told more than to let go of the empty tree");
+            assert!(from.told().is_empty() && from.reads.lock().unwrap().is_empty(), "{case}");
+            assert_eq!(from.keys(), ["p/one", "p/two"], "{case}");
+
+            let (from, to) = (old(), Fake::default());
+            match top_up_and_settle("alice", &with(None), &from, FROM, &to, &|_| {}).await.carried {
+                Carried::SourceKept(why) => says(&why),
+                other => panic!("{case}: {other:?}"),
+            }
+            assert!(from.told().is_empty() && to.told().is_empty(), "{case}");
+
+            let (from, to) = (old(), Fake::default());
+            let mine = with(Some(copies[1].clone()));
+            let carried = carry_and_settle("alice", &mine, &from, FROM, &to, TO, b"finished".to_vec(), &|_| {}).await.carried;
+            assert_eq!(carried, Carried::Moved, "{case}");
+            assert_eq!(to.recovery.lock().unwrap().copies.as_ref(), Some(&copies[1]), "{case}");
+        }
     }
 
     /// **A destination that lists a key at the wrong size, or not at all,

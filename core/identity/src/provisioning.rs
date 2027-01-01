@@ -135,6 +135,64 @@ struct RecoveryBundle {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     identity_key: Option<RecoveryCopy>,
     cek: CekRecovery,
+    /// Where it was made, signed under the person's identity. A copy made before copies were
+    /// signed has none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    made: Option<Made>,
+}
+
+/// The event of the person's key log a copy was made at, by its digest, and the identity's
+/// signature over the copy, its words and that event (`kotton_crypto::recovery_copy`). Each in
+/// lowercase hex.
+#[derive(Serialize, Deserialize)]
+struct Made {
+    event: String,
+    signature: String,
+}
+
+impl RecoveryBundle {
+    /// The copy as sealed, in the form its signature covers: every member but `made`, each
+    /// object's keys sorted, with no whitespace.
+    fn sealed(&self) -> Result<String> {
+        let mut copy = serde_json::to_value(self)?;
+        copy.as_object_mut().context("a recovery copy is an object")?.remove("made");
+        Ok(serde_json::to_string(&copy)?)
+    }
+
+    /// The copy, filed under `words`, signed as made at `made`.
+    fn signed(mut self, words: &str, made: &MadeAt<'_>) -> Result<Self> {
+        let event = kotton_crypto::kel_verify::digest(made.event);
+        let authority = authority_of(words).context("a recovery copy is filed under no key")?;
+        let signature = kotton_crypto::recovery_copy::sign(&self.sealed()?, &authority, &event, made.identity);
+        self.made = Some(Made { event: hex::encode(event), signature: hex::encode(signature) });
+        Ok(self)
+    }
+
+    /// Whether `log` shows that the person's identity signed this copy under `words`: the key it
+    /// names at the event the copy was made at did. Nothing is opened.
+    fn is_signed(&self, words: &str, log: &[kotton_wire::kel::KelEvent]) -> bool {
+        let (Some(made), Some(authority)) = (&self.made, authority_of(words)) else { return false };
+        let (mut event, mut signature) = ([0; 32], [0; 64]);
+        hex::decode_to_slice(&made.event, &mut event).is_ok()
+            && hex::decode_to_slice(&made.signature, &mut signature).is_ok()
+            && self
+                .sealed()
+                .is_ok_and(|sealed| kotton_crypto::recovery_copy::is_signed(&sealed, &authority, &event, &signature, log))
+    }
+}
+
+/// Copies by the words each is filed under, [`UNKEYED`] for the one that names none.
+type Copies = std::collections::BTreeMap<String, RecoveryBundle>;
+
+/// What stands for words in [`Copies`] and in [`RecoveryBundleSet::taken`] where a copy names none.
+const UNKEYED: &str = "";
+
+/// The authority's key `words` is the hex of, as a copy's signature names it.
+fn authority_of(words: &str) -> Option<[u8; 32]> {
+    if words == UNKEYED {
+        return Some(kotton_crypto::recovery_copy::NO_AUTHORITY);
+    }
+    hex::decode(words).ok()?.try_into().ok()
 }
 
 /// Every phrase's sealed copy of the data roots, keyed by the reserve pubkey
@@ -161,6 +219,10 @@ struct RecoveryBundleSet {
     /// next time that phrase's copy is written under its key.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     legacy: Option<RecoveryBundle>,
+    /// The words of each copy that came from another holder with no signature, [`UNKEYED`] for
+    /// the un-keyed one. It was not made here, so it is not signed here.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    taken: std::collections::BTreeSet<String>,
 }
 
 impl RecoveryBundleSet {
@@ -172,7 +234,7 @@ impl RecoveryBundleSet {
             return Ok(set);
         }
         let legacy = serde_json::from_str(json).context("recovery bundle is neither a keyed set nor a single bundle")?;
-        Ok(Self { copies: std::collections::BTreeMap::new(), legacy: Some(legacy) })
+        Ok(Self { legacy: Some(legacy), ..Self::default() })
     }
 
     /// Keep the copies filed under a member of `in_force`, and the un-keyed one, which names
@@ -180,6 +242,21 @@ impl RecoveryBundleSet {
     fn keep_only(&mut self, in_force: &std::collections::BTreeSet<[u8; 32]>) {
         let keys: std::collections::BTreeSet<String> = in_force.iter().map(hex::encode).collect();
         self.copies.retain(|key, _| keys.contains(key));
+        self.taken.retain(|key| key == UNKEYED || keys.contains(key));
+    }
+
+    /// Every copy by its words, and the words of those taken from another holder.
+    fn by_words(self) -> (Copies, std::collections::BTreeSet<String>) {
+        let mut copies = self.copies;
+        copies.remove(UNKEYED);
+        copies.extend(self.legacy.map(|copy| (UNKEYED.to_owned(), copy)));
+        (copies, self.taken)
+    }
+
+    /// The set [`Self::by_words`] gives these of.
+    fn of(mut copies: Copies, taken: std::collections::BTreeSet<String>) -> Self {
+        let legacy = copies.remove(UNKEYED);
+        Self { copies, legacy, taken }
     }
 }
 
@@ -222,17 +299,26 @@ pub fn recovery_bundle_path(base_dir: &std::path::Path, user_id: &str) -> std::p
     base_dir.join("users").join(user_id).join("recovery.json")
 }
 
+/// Where a recovery copy is made, which its signature says: the identity's key, and the event of
+/// the person's key log the copy is made at, whose key that is.
+pub struct MadeAt<'a> {
+    pub identity: &'a ed25519_dalek::SigningKey,
+    pub event: &'a kotton_wire::kel::KelEvent,
+}
+
 /// Seal recovery copies of the two data roots, `master_secret` and `cek`, under
-/// the mnemonic seed and write them to the user directory. The mnemonic is used only here (and at unseal
-/// during recovery) — never in normal operation.
+/// the mnemonic seed, signed as made at `made`, and write them to the user directory. The mnemonic
+/// is used only here (and at unseal during recovery) — never in normal operation.
 pub fn write_recovery_bundle(
     base_dir: &std::path::Path,
     user_id: &str,
     seed32: &[u8; 32],
     master_secret: &[u8; 32],
     cek: &[u8; 32],
+    made: &MadeAt<'_>,
 ) -> Result<()> {
-    write_copy_beside(base_dir, user_id, seed32, master_secret, cek, None)
+    let copy = sealed_copy_under(seed32, master_secret, cek)?;
+    write_copy_beside(base_dir, user_id, seed32, copy, Some(made), None)
 }
 
 /// [`write_recovery_bundle`], after the recovery rotation those words made is in the key log:
@@ -247,21 +333,26 @@ pub fn write_recovery_bundle_after_a_rotation(
     seed32: &[u8; 32],
     master_secret: &[u8; 32],
     cek: &[u8; 32],
+    made: &MadeAt<'_>,
     in_force: &std::collections::BTreeSet<[u8; 32]>,
 ) -> Result<()> {
-    write_copy_beside(base_dir, user_id, seed32, master_secret, cek, Some(in_force))
+    let copy = sealed_copy_under(seed32, master_secret, cek)?;
+    write_copy_beside(base_dir, user_id, seed32, copy, Some(made), Some(in_force))
 }
 
+/// `made` is `None` in cases alone, which make a copy as it was made before copies were signed.
 fn write_copy_beside(
     base_dir: &std::path::Path,
     user_id: &str,
     seed32: &[u8; 32],
-    master_secret: &[u8; 32],
-    cek: &[u8; 32],
+    mut copy: RecoveryBundle,
+    made: Option<&MadeAt<'_>>,
     in_force: Option<&std::collections::BTreeSet<[u8; 32]>>,
 ) -> Result<()> {
-    let bundle = sealed_copy_under(seed32, master_secret, cek)?;
     let key = authority_key_hex(seed32);
+    if let Some(made) = made {
+        copy = copy.signed(&key, made)?;
+    }
     let _writing = one_write_at_a_time();
     // This phrase's copy goes under its reserve pubkey, beside every other phrase's.
     let mut set = load_recovery_set(base_dir, user_id)?.unwrap_or_default();
@@ -272,20 +363,23 @@ fn write_copy_beside(
         && set.legacy.as_ref().is_some_and(|legacy| unwrap_cek_recovery(&legacy.cek, seed32).is_ok())
     {
         set.legacy = None;
+        set.taken.remove(UNKEYED);
     }
     if let Some(in_force) = in_force {
         set.keep_only(in_force);
     }
-    set.copies.insert(key, bundle);
+    set.taken.remove(&key);
+    set.copies.insert(key, copy);
     write_recovery_set(base_dir, user_id, &set)
 }
 
-/// The two data roots, sealed under a phrase's seed.
+/// The two data roots, sealed under a phrase's seed and not signed.
 fn sealed_copy_under(seed32: &[u8; 32], master_secret: &[u8; 32], cek: &[u8; 32]) -> Result<RecoveryBundle> {
     Ok(RecoveryBundle {
         master_secret: wrap_master_secret_recovery(seed32, master_secret)?,
         identity_key: None,
         cek: wrap_cek_recovery(seed32, cek, 0)?,
+        made: None,
     })
 }
 
@@ -351,8 +445,8 @@ pub fn read_recovery_bundle_raw(
     }
 }
 
-/// Keep the recovery bundle fetched with the log it goes with, verbatim, on a device that
-/// recovers and held no log of the person. What a person's device delivers to a node comes in
+/// Keep the recovery bundle fetched with the log it goes with, each copy as it came, on a device
+/// that recovers and held no log of the person. What a person's device delivers to a node comes in
 /// by [`keep_delivered_recovery_copies`].
 ///
 /// Parsed before it is written so that a node never stores something it would
@@ -363,11 +457,12 @@ pub fn write_recovery_bundle_raw(
     user_id: &str,
     json: &str,
 ) -> Result<()> {
-    // Accept either the keyed set (current) or a legacy single bundle: a node
-    // stores the blob opaquely, and both are valid shapes it may be handed.
-    RecoveryBundleSet::parse(json)?;
+    // Accept either the keyed set (current) or a legacy single bundle: both are valid shapes
+    // it may be handed.
+    let (copies, _) = RecoveryBundleSet::parse(json)?.by_words();
+    let taken = copies.iter().filter(|(_, copy)| copy.made.is_none()).map(|(words, _)| words.clone()).collect();
     let _writing = one_write_at_a_time();
-    write_recovery_file(base_dir, user_id, json)
+    write_recovery_set(base_dir, user_id, &RecoveryBundleSet::of(copies, taken))
 }
 
 /// Keep the recovery copies a person's device delivers, by this node's own log: what the node
@@ -378,10 +473,11 @@ pub fn write_recovery_bundle_raw(
 /// So no delivery drops a copy the log answers for, whatever the device that sent it holds,
 /// and none brings back one the log does not. The un-keyed copy names no words and is kept.
 ///
-/// **Where both hold a copy under one set of words, the kept one stands.** That rests on a
-/// recovery installing the same data roots: every copy of an identity's seals the same two, so
-/// the two copies differ in nothing a person gets back. A change of those roots would have to
-/// change this.
+/// **Where both hold a copy under one set of words, the one the log shows the identity signed
+/// is kept** ([`RecoveryBundle::is_signed`]), and the one this node had where it shows that of
+/// both or of neither. Of two that were signed either does: a recovery installs the same data
+/// roots, so every copy of an identity's seals the same two. A change of those roots would have
+/// to change this. The un-keyed copy is held to the same rule.
 ///
 /// A log that answers nobody says nothing about which copies to keep, so with one, or with
 /// none, the delivery is refused and the file is as it was.
@@ -390,73 +486,159 @@ pub fn keep_delivered_recovery_copies(
     user_id: &str,
     json: &str,
 ) -> Result<()> {
-    let mut set = RecoveryBundleSet::parse(json)?;
+    let delivered = RecoveryBundleSet::parse(json)?;
     let _writing = one_write_at_a_time();
     let log = crate::kel_store::load_chain(base_dir, user_id)
         .context("the key log held here does not read; the copies kept are as they were")?;
     let in_force = kotton_crypto::kel_verify::claimable_authorities(&log);
     anyhow::ensure!(!in_force.is_empty(), "the key log held here answers no recovery words; the copies kept are as they were");
-    let kept = load_recovery_set(base_dir, user_id)?.unwrap_or_default();
-    set.copies.extend(kept.copies);
-    set.legacy = kept.legacy.or(set.legacy);
+    let (mut copies, mut taken) = load_recovery_set(base_dir, user_id)?.unwrap_or_default().by_words();
+    for (words, copy) in delivered.by_words().0 {
+        if copies.get(&words).is_some_and(|had| had.is_signed(&words, &log) || !copy.is_signed(&words, &log)) {
+            continue;
+        }
+        if copy.made.is_none() {
+            taken.insert(words.clone());
+        } else {
+            taken.remove(&words);
+        }
+        copies.insert(words, copy);
+    }
+    let mut set = RecoveryBundleSet::of(copies, taken);
     set.keep_only(&in_force);
     write_recovery_set(base_dir, user_id, &set)
 }
 
-/// The recovery copies a person's device hands a node, out of `held`, each holder's recovery
-/// file as it stands: every copy filed under words `log` answers claims by, the first holder's
-/// where two hold one under the same words, and the un-keyed one. `None` where there is none to
-/// hand, or where the log answers nobody, so that a node would keep none
-/// ([`keep_delivered_recovery_copies`]).
-pub fn recovery_copies_to_hand(held: &[&str], log: &[kotton_wire::kel::KelEvent]) -> Result<Option<String>> {
-    let set = copies_between(held, log)?;
-    if set.copies.is_empty() && set.legacy.is_none() {
-        return Ok(None);
+/// This device's recovery file, as it is handed to a node. Where `identity` is the key the
+/// person's log names now, each copy made here that carries no signature is signed first, at the
+/// log's latest event, and kept so: a copy made before copies were signed is signed once. A copy
+/// that came from another holder is handed as it came ([`RecoveryBundleSet::taken`]). `None`
+/// where there is no file.
+///
+/// Where the signed copies cannot be written here, they are handed as they stood.
+pub fn own_copies_to_hand(
+    base_dir: &std::path::Path,
+    user_id: &str,
+    identity: Option<&ed25519_dalek::SigningKey>,
+) -> Result<Option<String>> {
+    let _writing = one_write_at_a_time();
+    let Some(mut set) = load_recovery_set(base_dir, user_id)? else { return Ok(None) };
+    if let Some(identity) = identity {
+        match signed_where_made(base_dir, user_id, identity) {
+            Ok(Some(signed)) => set = signed,
+            Ok(None) => {}
+            Err(e) => tracing::warn!("the recovery copies made here are handed as they stood, not signed: {e:#}"),
+        }
     }
+    set.taken.clear();
     serde_json::to_string_pretty(&set).context("serialise recovery bundle set").map(Some)
 }
 
-fn copies_between(held: &[&str], log: &[kotton_wire::kel::KelEvent]) -> Result<RecoveryBundleSet> {
-    let in_force = kotton_crypto::kel_verify::claimable_authorities(log);
-    let mut set = RecoveryBundleSet::default();
-    if in_force.is_empty() {
-        return Ok(set);
+/// The recovery file with each copy made here signed, written; `None` where none was to sign.
+/// Its caller holds [`one_write_at_a_time`].
+fn signed_where_made(
+    base_dir: &std::path::Path,
+    user_id: &str,
+    identity: &ed25519_dalek::SigningKey,
+) -> Result<Option<RecoveryBundleSet>> {
+    let (copies, taken) = load_recovery_set(base_dir, user_id)?.unwrap_or_default().by_words();
+    let to_sign = |words: &String, copy: &RecoveryBundle| copy.made.is_none() && !taken.contains(words);
+    if !copies.iter().any(|(words, copy)| to_sign(words, copy)) {
+        return Ok(None);
     }
-    for json in held {
-        let one = RecoveryBundleSet::parse(json)?;
-        for (words, copy) in one.copies {
-            set.copies.entry(words).or_insert(copy);
+    let log = crate::kel_store::load_chain(base_dir, user_id)?;
+    let now = kotton_crypto::kel_verify::resolve_current_key(&log, &kotton_crypto::kel_verify::LocalArbiter, false);
+    let holds_it = now.is_ok_and(|key| key.as_bytes() == &identity.verifying_key().to_bytes());
+    let Some(event) = log.last().filter(|_| holds_it) else { return Ok(None) };
+    let made = MadeAt { identity, event };
+    let copies = copies
+        .into_iter()
+        .map(|(words, copy)| {
+            let copy = if to_sign(&words, &copy) { copy.signed(&words, &made)? } else { copy };
+            Ok((words, copy))
+        })
+        .collect::<Result<_>>()?;
+    let set = RecoveryBundleSet::of(copies, taken);
+    write_recovery_set(base_dir, user_id, &set)?;
+    Ok(Some(set))
+}
+
+/// What a move hands a node of the person's recovery copies ([`recovery_copies_to_hand`]).
+#[derive(Debug, PartialEq, Eq)]
+pub enum ToHand {
+    /// There is none, or the log answers nobody, so that a node would keep none
+    /// ([`keep_delivered_recovery_copies`]).
+    Nothing,
+    /// A recovery file.
+    Copies(String),
+    /// Nothing: for some set of words the only copy is the other holder's, and the log does not
+    /// show that the identity signed it.
+    OnlyUnchecked,
+}
+
+/// The recovery copies a person's device hands a node: of `mine`, its own recovery file, and
+/// `theirs`, the one the node it leaves serves, a copy for each set of words `log` answers claims
+/// by, and the un-keyed one. Of theirs, only those `log` shows the identity signed
+/// ([`RecoveryBundle::is_signed`]), which go before one of this device's it does not show that
+/// of; otherwise this device's goes.
+///
+/// An un-keyed copy of theirs that is unchecked is left where it is, and nothing is refused for
+/// it, where this device keeps copies of its own: a device that keeps any kept the un-keyed one
+/// until it was sealed again under its words.
+pub fn recovery_copies_to_hand(mine: Option<&str>, theirs: Option<&str>, log: &[kotton_wire::kel::KelEvent]) -> Result<ToHand> {
+    let Between { mine, theirs, only_unchecked } = between(mine, theirs, log)?;
+    if only_unchecked {
+        return Ok(ToHand::OnlyUnchecked);
+    }
+    let mut copies = mine;
+    for (words, copy) in theirs {
+        if !copies.get(&words).is_some_and(|own| own.is_signed(&words, log)) {
+            copies.insert(words, copy);
         }
-        set.legacy = set.legacy.or(one.legacy);
     }
-    set.keep_only(&in_force);
-    Ok(set)
+    if copies.is_empty() {
+        return Ok(ToHand::Nothing);
+    }
+    let set = RecoveryBundleSet::of(copies, Default::default());
+    serde_json::to_string_pretty(&set).context("serialise recovery bundle set").map(ToHand::Copies)
+}
+
+/// The copies two holders keep that a move may hand on, each under words the log answers.
+struct Between {
+    mine: Copies,
+    theirs: Copies,
+    /// The other holder alone has a copy under some words, and it is not checked.
+    only_unchecked: bool,
+}
+
+fn between(mine: Option<&str>, theirs: Option<&str>, log: &[kotton_wire::kel::KelEvent]) -> Result<Between> {
+    let in_force = kotton_crypto::kel_verify::claimable_authorities(log);
+    let read = |json: Option<&str>| -> Result<Copies> {
+        let mut set = json.map(RecoveryBundleSet::parse).transpose()?.unwrap_or_default();
+        set.keep_only(&in_force);
+        Ok(if in_force.is_empty() { Copies::new() } else { set.by_words().0 })
+    };
+    let (mine, theirs) = (read(mine)?, read(theirs)?);
+    let (theirs, unchecked): (Copies, Copies) = theirs.into_iter().partition(|(words, copy)| copy.is_signed(words, log));
+    let only_unchecked = unchecked.keys().any(|words| if words == UNKEYED { mine.is_empty() } else { !mine.contains_key(words) });
+    Ok(Between { mine, theirs, only_unchecked })
 }
 
 /// Whether `served`, a node's recovery file, holds a copy for each that [`recovery_copies_to_hand`]
-/// gives of the same `held` and `log`, equal in every byte to one of the holders'. One of them, and
-/// not the one handed: a node that had a copy under those words keeps its own
-/// ([`keep_delivered_recovery_copies`]), which a holder may have been handed too.
-pub fn serves_every_copy(served: &str, held: &[&str], log: &[kotton_wire::kel::KelEvent]) -> Result<bool> {
-    let wanted = copies_between(held, log)?;
-    let served = RecoveryBundleSet::parse(served)?;
-    let held = held.iter().map(|json| RecoveryBundleSet::parse(json)).collect::<Result<Vec<_>>>()?;
-    let text = |copy: Option<&RecoveryBundle>| copy.map(serde_json::to_string).transpose();
-    let one_of = |of: &dyn Fn(&RecoveryBundleSet) -> Result<Option<String>, serde_json::Error>| -> Result<bool> {
-        let Some(got) = of(&served)? else { return Ok(false) };
-        for set in &held {
-            if of(set)?.as_ref() == Some(&got) {
-                return Ok(true);
-            }
-        }
-        Ok(false)
-    };
-    for words in wanted.copies.keys() {
-        if !one_of(&|set| text(set.copies.get(words)))? {
+/// gives of the same `mine`, `theirs` and `log`, equal in every byte to one of the two holders'.
+/// One of them, and not the one handed: a node that had a signed copy under those words keeps its
+/// own ([`keep_delivered_recovery_copies`]), which a holder may have been handed too.
+pub fn serves_every_copy(served: &str, mine: Option<&str>, theirs: Option<&str>, log: &[kotton_wire::kel::KelEvent]) -> Result<bool> {
+    let Between { mine, theirs, .. } = between(mine, theirs, log)?;
+    let served = RecoveryBundleSet::parse(served)?.by_words().0;
+    let text = |copies: &Copies, words: &String| copies.get(words).map(serde_json::to_string).transpose();
+    for words in mine.keys().chain(theirs.keys()) {
+        let got = text(&served, words)?;
+        if got.is_none() || (got != text(&mine, words)? && got != text(&theirs, words)?) {
             return Ok(false);
         }
     }
-    Ok(wanted.legacy.is_none() || one_of(&|set| text(set.legacy.as_ref()))?)
+    Ok(true)
 }
 
 /// Read and unseal the recovery bundle with the mnemonic seed, if present.
@@ -2767,6 +2949,7 @@ mod recovery_set_tests {
             master_secret: wrap_master_secret_recovery(&a, &ms).unwrap(),
             identity_key: None,
             cek: wrap_cek_recovery(&a, &cek, 0).unwrap(),
+            made: None,
         };
         std::fs::write(
             recovery_bundle_path(base, "u"),
@@ -2786,6 +2969,259 @@ mod recovery_set_tests {
         assert_eq!(db.master_secret, ms);
         assert_eq!(da.cek, cek);
         assert_eq!(db.cek, cek);
+    }
+
+    /// The copy as it was made before copies were signed, beside the others in the file.
+    fn write_recovery_bundle(base: &Path, user_id: &str, seed32: &[u8; 32], ms: &[u8; 32], cek: &[u8; 32]) -> Result<()> {
+        write_copy_beside(base, user_id, seed32, sealed_copy_under(seed32, ms, cek)?, None, None)
+    }
+
+    /// The identity the cases below sign under, and its log answering the phrases in `of`.
+    fn her_log(of: &[u8]) -> (ed25519_dalek::SigningKey, Vec<kotton_wire::kel::KelEvent>) {
+        let identity = ed25519_dalek::SigningKey::from_bytes(&[7; 32]);
+        let set: Vec<_> = of.iter().map(|n| authority_of(&authority_key_hex(&seed(*n))).unwrap()).collect();
+        let log = vec![kotton_crypto::kel_verify::build_inception(&identity, &set)];
+        (identity, log)
+    }
+
+    /// A file that holds `copy` under phrase `n`'s words.
+    fn file_of(n: u8, copy: RecoveryBundle) -> String {
+        serde_json::to_string(&RecoveryBundleSet::of(Copies::from([(authority_key_hex(&seed(n)), copy)]), Default::default())).unwrap()
+    }
+
+    /// A copy under phrase `n`, its nonces drawn now.
+    fn unsigned(n: u8) -> RecoveryBundle {
+        sealed_copy_under(&seed(n), &[1; 32], &[2; 32]).unwrap()
+    }
+
+    /// The vector: the identity of seed `07` 32 times, at an event whose digest is `0b` 32 times,
+    /// signs a copy filed under the authority `0c` 32 times. The signature is OpenSSL's over these
+    /// bytes.
+    #[test]
+    fn a_copy_is_signed_where_it_is_made_and_the_signature_covers_every_sealed_byte() {
+        let hex_of = |byte: &str, n: usize| byte.repeat(n);
+        let vector: RecoveryBundle = serde_json::from_value(serde_json::json!({
+            "master_secret": { "version": 1, "nonce": hex_of("a1", 12), "ciphertext": hex_of("a2", 48) },
+            "cek": { "version": 1, "epoch": 0, "nonce": hex_of("b1", 12), "ciphertext": hex_of("b2", 48) },
+        }))
+        .unwrap();
+        let canonical = format!(
+            r#"{{"cek":{{"ciphertext":"{}","epoch":0,"nonce":"{}","version":1}},"master_secret":{{"ciphertext":"{}","nonce":"{}","version":1}}}}"#,
+            hex_of("b2", 48),
+            hex_of("b1", 12),
+            hex_of("a2", 48),
+            hex_of("a1", 12),
+        );
+        let signs = [&b"kotton-recovery-copy-v1\0"[..], &[0x0b; 32], &[0x0c; 32], canonical.as_bytes()].concat();
+        assert_eq!(kotton_crypto::recovery_copy::message(&vector.sealed().unwrap(), &[0x0c; 32], &[0x0b; 32]), signs);
+        let (identity, log) = her_log(&[0xA0, 0xB0]);
+        let signature = kotton_crypto::recovery_copy::sign(&canonical, &[0x0c; 32], &[0x0b; 32], &identity);
+        assert_eq!(hex::encode(signature), SIGNATURE);
+
+        // As the write makes it, and as any other file of it reads.
+        let tmp = tempfile::tempdir().unwrap();
+        let made = MadeAt { identity: &identity, event: &log[0] };
+        super::write_recovery_bundle(tmp.path(), "u", &seed(0xA0), &[1; 32], &[2; 32], &made).unwrap();
+        let words = authority_key_hex(&seed(0xA0));
+        let copy = || load_recovery_set(tmp.path(), "u").unwrap().unwrap().copies.remove(&words).unwrap();
+        assert!(copy().is_signed(&words, &log));
+
+        // Each member of what was sealed, changed in one digit or one number.
+        let as_json = serde_json::to_value(copy()).unwrap();
+        let mut changed = 0;
+        for root in ["master_secret", "cek"] {
+            for (member, value) in as_json[root].as_object().unwrap() {
+                let digits = value.as_str().map_or(1, str::len);
+                for at in 0..digits {
+                    let mut other = as_json.clone();
+                    other[root][member] = match value.as_str() {
+                        Some(text) => {
+                            let digit = if &text[at..=at] == "0" { "1" } else { "0" };
+                            format!("{}{digit}{}", &text[..at], &text[at + 1..]).into()
+                        }
+                        None => (value.as_u64().unwrap() + 1).into(),
+                    };
+                    let other: RecoveryBundle = serde_json::from_value(other).unwrap();
+                    assert!(!other.is_signed(&words, &log), "{root}.{member}, digit {at}");
+                    changed += 1;
+                }
+            }
+        }
+        assert_eq!(changed, 2 * (24 + 96 + 1) + 1, "a member was not read");
+
+        // Another event of the same log, one the log does not hold, and no event.
+        let more = kotton_crypto::kel_verify::build_add_recovery(&log[0], &[[9; 32]], &identity);
+        let longer = [log[0].clone(), more.clone()];
+        assert!(copy().is_signed(&words, &longer));
+        for event in [hex::encode(kotton_crypto::kel_verify::digest(&more)), hex_of("0b", 32), String::new()] {
+            let mut other = copy();
+            other.made.as_mut().unwrap().event = event.clone();
+            assert!(!other.is_signed(&words, &longer), "at event `{event}`");
+        }
+        // Another key, at the event the log holds.
+        let stranger = ed25519_dalek::SigningKey::from_bytes(&[8; 32]);
+        let made = MadeAt { identity: &stranger, event: &log[0] };
+        assert!(!unsigned(0xA0).signed(&words, &made).unwrap().is_signed(&words, &log));
+        assert!(!unsigned(0xA0).is_signed(&words, &log));
+    }
+
+    const SIGNATURE: &str = "a00c597c1364dbabf727d0ce10a26b081253e24340e964bff8e2d1751407a01b431e4ed1b55727886b7d0e1450259866afa906e11a73ee56ca3317f7da090a08";
+
+    /// **A signed copy is of the words it was made for.** Filed under another set's key, or under
+    /// none, it does not check, and a node that holds or is handed it there keeps the other.
+    #[test]
+    fn a_signed_copy_filed_under_another_sets_key_is_refused() {
+        let (identity, log) = her_log(&[0xA0, 0xB0]);
+        let made = MadeAt { identity: &identity, event: &log[0] };
+        let [a, b] = [0xA0, 0xB0].map(|n| authority_key_hex(&seed(n)));
+        let of_a = || unsigned(0xA0).signed(&a, &made).unwrap();
+        assert!(of_a().is_signed(&a, &log));
+        for words in [&b, UNKEYED, "no hex"] {
+            assert!(!of_a().is_signed(words, &log), "under `{words}`");
+        }
+        let of_none = unsigned(0xA0).signed(UNKEYED, &made).unwrap();
+        assert!(of_none.is_signed(UNKEYED, &log) && !of_none.is_signed(&a, &log));
+
+        let of_b = file_of(0xB0, unsigned(0xB0).signed(&b, &made).unwrap());
+        for (kept, delivered) in [(file_of(0xB0, of_a()), &of_b), (of_b.clone(), &file_of(0xB0, of_a()))] {
+            assert_eq!(kept_after(&log, &kept, delivered), serde_json::from_str::<serde_json::Value>(&of_b).unwrap());
+        }
+        assert_eq!(recovery_copies_to_hand(None, Some(&file_of(0xB0, of_a())), &log).unwrap(), ToHand::OnlyUnchecked);
+    }
+
+    /// What a node whose log is `log` and whose file is `kept` keeps after `delivered`, less the
+    /// note of what came unsigned.
+    fn kept_after(log: &[kotton_wire::kel::KelEvent], kept: &str, delivered: &str) -> serde_json::Value {
+        let tmp = tempfile::tempdir().unwrap();
+        crate::kel_store::save_chain(tmp.path(), "u", log).unwrap();
+        write_recovery_file(tmp.path(), "u", kept).unwrap();
+        keep_delivered_recovery_copies(tmp.path(), "u", delivered).unwrap();
+        let mut file: serde_json::Value = serde_json::from_str(&read_recovery_bundle_raw(tmp.path(), "u").unwrap().unwrap()).unwrap();
+        file.as_object_mut().unwrap().remove("taken");
+        file
+    }
+
+    /// **Of two copies under one set of words, a node keeps the one its log shows the identity
+    /// signed**, and the one it had where it shows that of both or of neither. So it does of the
+    /// un-keyed copy.
+    #[test]
+    fn a_host_keeps_the_signed_copy_over_one_it_cannot_check() {
+        let (identity, log) = her_log(&[0xA0]);
+        let made = MadeAt { identity: &identity, event: &log[0] };
+        let stranger = ed25519_dalek::SigningKey::from_bytes(&[8; 32]);
+        let words = authority_key_hex(&seed(0xA0));
+        let keyed = |copy: RecoveryBundle| file_of(0xA0, copy);
+        let bare = |copy: RecoveryBundle| serde_json::to_string(&RecoveryBundleSet { legacy: Some(copy), ..Default::default() }).unwrap();
+        for (words, file) in [(words.as_str(), &keyed as &dyn Fn(RecoveryBundle) -> String), (UNKEYED, &bare)] {
+            let signed = || file(unsigned(0xA0).signed(words, &made).unwrap());
+            let plain = || file(unsigned(0xA0));
+            let by_another = || file(unsigned(0xA0).signed(words, &MadeAt { identity: &stranger, event: &log[0] }).unwrap());
+            for (case, kept, delivered, takes) in [
+                ("unsigned kept, signed delivered", plain(), signed(), true),
+                ("another's signature kept, signed delivered", by_another(), signed(), true),
+                ("signed kept, unsigned delivered", signed(), plain(), false),
+                ("signed kept, another's signature delivered", signed(), by_another(), false),
+                ("both signed", signed(), signed(), false),
+                ("neither signed", plain(), plain(), false),
+                ("neither checked", plain(), by_another(), false),
+            ] {
+                let stands: serde_json::Value = serde_json::from_str(if takes { &delivered } else { &kept }).unwrap();
+                assert_eq!(kept_after(&log, &kept, &delivered), stands, "{case}, under `{words}`");
+            }
+        }
+    }
+
+    /// **A copy signed before the identity rotated still checks, at its event**, and the key the
+    /// rotation installed does not check there. The key it retired does not check after it.
+    #[test]
+    fn a_copy_signed_before_the_identity_rotated_still_checks_at_its_event() {
+        let (before, mut log) = her_log(&[0xA0]);
+        let after = ed25519_dalek::SigningKey::from_bytes(&[8; 32]);
+        log.push(kotton_crypto::kel_verify::rotation_by_phrase(&log, &seed(0xA0), &after, 0).unwrap());
+        let words = authority_key_hex(&seed(0xA0));
+        for (identity, at, checks) in [(&before, 0, true), (&after, 1, true), (&after, 0, false), (&before, 1, false)] {
+            let copy = unsigned(0xA0).signed(&words, &MadeAt { identity, event: &log[at] }).unwrap();
+            assert_eq!(copy.is_signed(&words, &log), checks, "{:?} at event {at}", identity.verifying_key());
+        }
+    }
+
+    /// **A copy made here before copies were signed is signed when it is next handed on, once**, by
+    /// the key the log names now and by no other. One that came from another holder with no
+    /// signature is handed as it came.
+    #[test]
+    fn a_copy_made_here_is_signed_when_it_is_next_handed_on() {
+        let (identity, log) = her_log(&[0xA0, 0xB0]);
+        let [a, b] = [0xA0, 0xB0].map(|n| authority_key_hex(&seed(n)));
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path();
+        assert!(own_copies_to_hand(base, "u", Some(&identity)).unwrap().is_none(), "no file");
+        crate::kel_store::save_chain(base, "u", &log).unwrap();
+        write_recovery_bundle(base, "u", &seed(0xA0), &[1; 32], &[2; 32]).unwrap();
+        keep_delivered_recovery_copies(base, "u", &file_of(0xB0, unsigned(0xB0))).unwrap();
+
+        let handed = |identity: Option<&ed25519_dalek::SigningKey>| {
+            let text = own_copies_to_hand(base, "u", identity).unwrap().unwrap();
+            assert!(!text.contains("taken"), "{text}");
+            let set = RecoveryBundleSet::parse(&text).unwrap();
+            (text, [&a, &b].map(|words| set.copies.get(words).is_some_and(|copy| copy.is_signed(words, &log))))
+        };
+        assert_eq!(handed(None).1, [false, false], "a device that holds no identity signs nothing");
+        assert_eq!(handed(Some(&ed25519_dalek::SigningKey::from_bytes(&[8; 32]))).1, [false, false], "nor does a key the log does not name");
+        let first = handed(Some(&identity));
+        assert_eq!(first.1, [true, false]);
+        // At a later event the copy is the one signed first.
+        let more = kotton_crypto::kel_verify::build_add_recovery(
+            &log[0],
+            &[&a, &b, &authority_key_hex(&seed(0xC0))].map(|words| authority_of(words).unwrap()),
+            &identity,
+        );
+        crate::kel_store::extend(base, "u", &[more]).unwrap();
+        assert!(handed(Some(&identity)).0 == first.0, "it was signed again");
+
+        // A device that recovered: what it was served is not its own, and what it seals is.
+        write_recovery_bundle_raw(base, "u", &file_of(0xB0, unsigned(0xB0))).unwrap();
+        let served = handed(Some(&identity)).0;
+        assert!(!served.contains("made"), "{served}");
+        write_recovery_bundle(base, "u", &seed(0xB0), &[1; 32], &[2; 32]).unwrap();
+        assert!(handed(Some(&identity)).0.contains("made"), "its own is signed");
+    }
+
+    /// **What a move hands on**: this device's copy where the log shows that of it, or where the
+    /// other holder's does not check; the other's where it alone checks; and nothing where the one
+    /// copy for some words is the other's and does not check. Of an un-keyed one of the other's
+    /// that does not check, nothing is handed by a device that keeps no copy.
+    #[test]
+    fn a_move_hands_its_own_copies_and_those_it_has_checked() {
+        let (identity, log) = her_log(&[0xA0, 0xB0]);
+        let made = MadeAt { identity: &identity, event: &log[0] };
+        let signed = |n: u8| file_of(n, unsigned(n).signed(&authority_key_hex(&seed(n)), &made).unwrap());
+        let plain = |n: u8| file_of(n, unsigned(n));
+        let hands = |mine: Option<&str>, theirs: Option<&str>| recovery_copies_to_hand(mine, theirs, &log).unwrap();
+        let same = |handed: ToHand, file: &str| match handed {
+            ToHand::Copies(text) => {
+                let value = |text: &str| serde_json::from_str::<serde_json::Value>(text).unwrap();
+                value(&text) == value(file)
+            }
+            _ => false,
+        };
+        let (mine, theirs, old, other) = (signed(0xA0), signed(0xA0), plain(0xA0), plain(0xA0));
+        assert!(same(hands(Some(&mine), Some(&theirs)), &mine));
+        assert!(same(hands(Some(&old), Some(&theirs)), &theirs));
+        assert!(same(hands(Some(&old), Some(&other)), &old));
+        assert!(same(hands(None, Some(&theirs)), &theirs));
+        assert_eq!(hands(None, Some(&other)), ToHand::OnlyUnchecked);
+        assert_eq!(hands(Some(&signed(0xB0)), Some(&other)), ToHand::OnlyUnchecked, "one set of two");
+        assert_eq!(hands(None, None), ToHand::Nothing);
+        assert_eq!(hands(None, Some(&plain(0xC0))), ToHand::Nothing, "words the log answers no claim by");
+
+        let bare = serde_json::to_string(&unsigned(0xA0)).unwrap();
+        assert_eq!(hands(None, Some(&bare)), ToHand::OnlyUnchecked);
+        assert!(same(hands(Some(&mine), Some(&bare)), &mine));
+
+        // Read back, the other's copy that does not check is not one of the two.
+        let serves = |served: &str, mine, theirs| serves_every_copy(served, mine, theirs, &log).unwrap();
+        assert!(serves(&mine, Some(&mine), Some(&theirs)) && serves(&theirs, Some(&mine), Some(&theirs)));
+        assert!(!serves(&other, Some(&mine), Some(&other)));
     }
 
     /// The first rung of each phrase in `of`, as a log that answers them gives it.
@@ -2813,7 +3249,9 @@ mod recovery_set_tests {
         for n in [0xA0, 0xB0, 0xC0] {
             write_recovery_bundle(base, "u", &seed(n), &ms, &cek).unwrap();
         }
-        write_recovery_bundle_after_a_rotation(base, "u", &seed(0xB0), &ms, &cek, &answers(&[0xA0, 0xB0])).unwrap();
+        let (identity, log) = her_log(&[0xB0]);
+        let made = MadeAt { identity: &identity, event: &log[0] };
+        write_recovery_bundle_after_a_rotation(base, "u", &seed(0xB0), &ms, &cek, &made, &answers(&[0xA0, 0xB0])).unwrap();
         assert_eq!(opens(base), [true, true, false, false]);
         assert_eq!(recovery_authority_count(base, "u"), 2);
         write_recovery_bundle(base, "u", &seed(0xD0), &ms, &cek).unwrap();
@@ -2991,6 +3429,7 @@ mod recovery_set_tests {
             master_secret: wrap_master_secret_recovery(&a, &ms).unwrap(),
             identity_key: None,
             cek: wrap_cek_recovery(&a, &cek, 0).unwrap(),
+            made: None,
         };
         std::fs::write(
             recovery_bundle_path(base, "u"),
@@ -3029,6 +3468,7 @@ mod recovery_set_tests {
             master_secret: wrap_master_secret_recovery(&a, &ms).unwrap(),
             identity_key: None,
             cek: wrap_cek_recovery(&a, &cek, 0).unwrap(),
+            made: None,
         };
         std::fs::write(
             recovery_bundle_path(base, "u"),
@@ -3789,7 +4229,9 @@ mod device_key_tests {
         let (_tmp, host) = host();
         sealed_with_a_device_key(&host).await;
         let roots = open_vault_under(&host, USER, PIN).unwrap();
-        write_recovery_bundle(&host.base, USER, &[5u8; 32], &roots.master_secret, &roots.cek).unwrap();
+        let identity = ed25519_dalek::SigningKey::from_bytes(&roots.identity_key);
+        let made = MadeAt { identity: &identity, event: &kotton_crypto::kel_verify::build_fresh_inception(&identity) };
+        write_recovery_bundle(&host.base, USER, &[5u8; 32], &roots.master_secret, &roots.cek, &made).unwrap();
 
         let json: serde_json::Value = serde_json::from_str(
             &std::fs::read_to_string(recovery_bundle_path(&host.base, USER)).unwrap(),
@@ -3797,7 +4239,7 @@ mod device_key_tests {
         .unwrap();
         for copy in json["copies"].as_object().unwrap().values() {
             let fields: Vec<&String> = copy.as_object().unwrap().keys().collect();
-            assert_eq!(fields, ["cek", "master_secret"], "a recovery copy seals the data roots alone");
+            assert_eq!(fields, ["cek", "made", "master_secret"], "a recovery copy seals the data roots alone, beside its signature");
         }
 
         remove_device_key(&host, USER).unwrap();

@@ -384,7 +384,8 @@ fn words_changed(runtime: &DeviceRuntime, user_id: &str) -> Option<CopyToHand> {
     if let Some(admission) = runtime.admission_for(user_id) {
         admission.learn_chain(&kel);
     }
-    let bundle = kotton_identity::provisioning::read_recovery_bundle_raw(runtime.base_dir(), user_id).ok().flatten()?;
+    let identity = kotton_identity::identity_signing_key_for(user_id, runtime.secrets());
+    let bundle = kotton_identity::provisioning::own_copies_to_hand(runtime.base_dir(), user_id, identity.as_ref()).ok().flatten()?;
     Some(CopyToHand { bundle, kel })
 }
 

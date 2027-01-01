@@ -61,6 +61,34 @@ async fn a_new_host_with_no_copy_and_a_joined_computer() -> (Machine, Machine, R
     (hers, joined, old, words, new, new_id)
 }
 
+/// The copies `old` keeps, each with one byte of it other and signed again by `hers`, which holds
+/// the identity.
+fn another_signed_copy(hers: &Machine, old: &RunningVault) -> String {
+    let runtime = hers.env.daemon.runtime();
+    let identity = kotton_identity::identity_signing_key_for(USER, runtime.secrets()).expect("the identity's key");
+    let mut file: serde_json::Value = serde_json::from_slice(&std::fs::read(copies_at(old)).unwrap()).unwrap();
+    for (words, copy) in file["copies"].as_object_mut().expect("the copies, by words") {
+        let sealed = copy["master_secret"]["ciphertext"].as_str().unwrap();
+        let first = if sealed.starts_with('0') { "1" } else { "0" };
+        copy["master_secret"]["ciphertext"] = format!("{first}{}", &sealed[1..]).into();
+        let bytes = |hex: &str| <[u8; 32]>::try_from(hex::decode(hex).unwrap()).unwrap();
+        let made = copy.as_object_mut().unwrap().remove("made").expect("the premise: the copy is signed");
+        let event = bytes(made["event"].as_str().unwrap());
+        let signature = kotton_crypto::recovery_copy::sign(&copy.to_string(), &bytes(words), &event, &identity);
+        copy["made"] = serde_json::json!({ "event": made["event"], "signature": hex::encode(signature) });
+    }
+    file.to_string()
+}
+
+/// The file at `path` with the signature of each copy left out, as it was before copies were signed.
+fn unsigned(path: &std::path::Path) -> String {
+    let mut file: serde_json::Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    for copy in file["copies"].as_object_mut().expect("the copies, by words").values_mut() {
+        copy.as_object_mut().unwrap().remove("made").expect("the premise: the copy is signed");
+    }
+    file.to_string()
+}
+
 fn moves(machine: &Machine) -> std::process::Output {
     machine.cli.run(&["drive", "--user", USER, "move", FIRST_DRIVE_NAME, "--to", "new-host"])
 }
@@ -141,15 +169,10 @@ async fn a_new_host_that_does_not_keep_the_copy_is_not_moved_to() {
     refuses("a host that cannot store it");
     assert!(at_old().await == whole && trees_at(&new) == before, "the refused move retired or left something");
 
-    // A copy under the same words with one byte other: the host keeps the one it has, and says `Ok`.
+    // Another copy under the same words, which the identity signed too: the host keeps the one it
+    // has, and says `Ok`.
     std::fs::remove_dir(copies_at(&new)).unwrap();
-    let mut other: serde_json::Value = serde_json::from_slice(&std::fs::read(copies_at(&old)).unwrap()).unwrap();
-    for copy in other["copies"].as_object_mut().expect("the copies, by words").values_mut() {
-        let sealed = copy["master_secret"]["ciphertext"].as_str().unwrap();
-        let first = if sealed.starts_with('0') { "1" } else { "0" };
-        copy["master_secret"]["ciphertext"] = format!("{first}{}", &sealed[1..]).into();
-    }
-    std::fs::write(copies_at(&new), other.to_string()).unwrap();
+    std::fs::write(copies_at(&new), another_signed_copy(&hers, &old)).unwrap();
     refuses("a host that serves another");
     assert!(at_old().await == whole && trees_at(&new) == before, "the refused move retired or left something");
 
@@ -163,4 +186,45 @@ async fn a_new_host_that_does_not_keep_the_copy_is_not_moved_to() {
     let recovered = clean.recovers_with(&words);
     assert!(recovered.ok, "the old host no longer answers the words.\n{recovered}");
     clean.holds_her_things("after the refused moves", &recovered).await;
+}
+
+/// **A host that held a copy it cannot check takes the first computer's own.** Every copy is as it
+/// was before copies were signed, and the new host has other bytes under the same words. From the
+/// joined computer, which has no copy, the move is refused and says where to run it, and neither
+/// host's copy changes. From the first computer it goes: the copy is signed there, the new host's
+/// file is the first computer's, and a clean machine recovers with the words from that host alone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_host_that_held_an_unchecked_copy_takes_the_first_computers_own() {
+    let (hers, joined, old, words, new, new_id) = a_new_host_with_no_copy_and_a_joined_computer().await;
+    let hers_at = kotton_identity::provisioning::recovery_bundle_path(&hers.env.base_dir, USER);
+    for path in [&hers_at, &copies_at(&old)] {
+        std::fs::write(path, unsigned(path)).unwrap();
+    }
+    let mut other: serde_json::Value = serde_json::from_slice(&std::fs::read(copies_at(&old)).unwrap()).unwrap();
+    for copy in other["copies"].as_object_mut().unwrap().values_mut() {
+        copy["master_secret"]["ciphertext"] = "00".repeat(48).into();
+    }
+    std::fs::write(copies_at(&new), other.to_string()).unwrap();
+
+    let kept = || [&old, &new].map(|host| (std::fs::read(copies_at(host)).unwrap(), trees_at(host)));
+    let before = kept();
+    let refused = moves(&joined);
+    assert!(!refused.status.success(), "a copy nothing checked was handed on.\n{}", said(&refused));
+    for says in ["was not moved", "is still on", "Run the move from the computer where"] {
+        assert!(said(&refused).contains(says), "the refusal does not say `{says}`.\n{}", said(&refused));
+    }
+    assert!(kept() == before, "the refused move changed a copy or a tree at a host");
+
+    let moved = moves(&hers);
+    assert!(moved.status.success(), "the first computer's move failed.\n{}", said(&moved));
+    let (at_new, own) = (std::fs::read_to_string(copies_at(&new)).unwrap(), std::fs::read_to_string(&hers_at).unwrap());
+    assert_eq!(at_new, own, "the new host's file is not the first computer's");
+    assert!(own.contains("\"made\""), "the first computer did not sign its copy: {own}");
+
+    drop((hers, joined));
+    old.stop().await;
+    let clean = Machine::clean().await;
+    let recovered = clean.recovers_with(&Words { phrase: words.phrase, line: new_id.line() });
+    assert!(recovered.ok, "the words did not recover at the new host.\n{recovered}");
+    clean.holds_her_things("from the new host alone", &recovered).await;
 }
