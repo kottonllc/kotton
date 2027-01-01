@@ -180,7 +180,7 @@ fn main() {
         }
         #[cfg(not(unix))]
         Some("story") => {
-            eprintln!("story: it installs a host with the archive's install.sh, so it runs on unix alone");
+            eprintln!("story: it installs a host with the archive's install.sh, so none of it is walked on Windows, the leg home included");
             std::process::exit(2);
         }
         Some("run::headless") => {

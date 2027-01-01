@@ -170,9 +170,10 @@ fn command(program: &Path, dir: &Path, kept: &Kept, listens: Listens, named: imp
     command
         .env("KOTTON_BASE_DIR", dir)
         .env("KOTTON_PEER_LISTEN_PORT", kept.port.to_string());
+    // `KOTTON_PUBLIC_ADDR` is the address its line names: where it listens, and so where whoever has
+    // the line finds it.
     match listens {
-        Listens::OnThisComputer => command.env("KOTTON_PAIR_LOCAL_ONLY", "1"),
-        // The second is the address its line names.
+        Listens::OnThisComputer => command.env("KOTTON_PAIR_LOCAL_ONLY", "1").env("KOTTON_PUBLIC_ADDR", "127.0.0.1"),
         Listens::At(on) => command.env("KVAULTD_LISTEN_ADDR", on.to_string()).env("KOTTON_PUBLIC_ADDR", on.ip().to_string()),
     };
     command
@@ -181,7 +182,8 @@ fn command(program: &Path, dir: &Path, kept: &Kept, listens: Listens, named: imp
 /// [`command`], to create the host for the operator whose public half is `operator`.
 fn create_command(program: &Path, dir: &Path, kept: &Kept, operator: &str, named: impl Iterator<Item = OsString>) -> Command {
     let mut command = command(program, dir, kept, Listens::OnThisComputer, named);
-    command.arg("create").arg("--state-dir").arg(dir).args(["--operator", operator]);
+    // Made, it listens nowhere yet, and its line says so until it is started.
+    command.env_remove("KOTTON_PUBLIC_ADDR").arg("create").arg("--state-dir").arg(dir).args(["--operator", operator]);
     command
 }
 
@@ -1055,18 +1057,22 @@ mod tests {
     }
 
     /// **The host is started on this computer alone whatever this daemon was started with, and with
-    /// no variable of Kotton's but its own three**: it is given no name for a
-    /// door. What is not Kotton's it keeps.
+    /// no variable of Kotton's but its own four**: it is given no name for a
+    /// door. What is not Kotton's it keeps. Its line is to name this computer, where it listens; that
+    /// of a host that is made and not started names no address.
     #[test]
     fn the_host_is_started_same_machine_only_and_with_no_door_name() {
         let kottons = ["KOTTON_PAIR_LOCAL_ONLY", "KOTTON_SECRETS", "KOTTON_BASE_DIR", "KUSERD_IPC_NAME", "KVAULTD_IPC_NAME", "KUID_X"];
         let named = kottons.iter().chain(&["SystemRoot", "PATH", "XDG_RUNTIME_DIR"]).map(OsString::from);
+        let created = create_command(Path::new("host"), Path::new("state"), &a_host_of("lee"), "a key", named.clone());
+        assert_eq!(environment_of(&created)["KOTTON_PUBLIC_ADDR"], None);
         let command = command(Path::new("host"), Path::new("state"), &a_host_of("lee"), Listens::OnThisComputer, named);
         let mut expected: std::collections::BTreeMap<_, _> = kottons.map(|name| (name.to_owned(), None)).into();
         for (name, value) in [
             ("KOTTON_BASE_DIR", "state"),
             ("KOTTON_PEER_LISTEN_PORT", "7710"),
             ("KOTTON_PAIR_LOCAL_ONLY", "1"),
+            ("KOTTON_PUBLIC_ADDR", "127.0.0.1"),
         ] {
             expected.insert(name.into(), Some(value.into()));
         }

@@ -30,9 +30,15 @@
 //! the window of one that held nothing.
 //! No recovery of the story types a name.
 //!
+//! **Last, the story walks home** ([`walk_home`]): a drive made at a window on a host this
+//! computer runs, with nothing rented and no relay. A second machine adds the drive, ejects it,
+//! adds it again and is lost, and one that held nothing comes back at its window from the words
+//! and the host's line. Every machine is this one computer, so no network is asked for anything,
+//! and the app whose press asks for each card is the suite's, opened from the terminal.
+//!
 //! **Nothing is left**, whatever ends this: [`Guard`].
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::io::{Read as _, Write as _};
 use std::os::unix::fs::PermissionsExt as _;
 use std::os::unix::process::CommandExt as _;
@@ -41,9 +47,10 @@ use std::process::{Child, ChildStdin, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use kotton_pty_drive::Live;
+use kotton_wire::ipc::types::InputEventPayload;
 use kotton_wire::ipc::SecretText;
 use kotton_wire::line::InstanceLine;
-use kotton_wire::{CompositorEvent, FromCompositor, KuidResponse, PromptAnswer};
+use kotton_wire::{CompositorEvent, DriveCardAnswer, DriveHolds, DriveKeeper, FromCompositor, KuidResponse, PromptAnswer};
 
 use crate::release::{said, SYSTEM_PATH};
 use crate::release_server::{
@@ -56,6 +63,9 @@ const PERSON: &str = "alice";
 /// What the person made at the window types there: their name, and a passphrase above the bar.
 const AT_THE_WINDOW: &str = "Ana";
 const WINDOW_PASSPHRASE: &str = "canyon-orbit-velvet-fish-hospital";
+
+/// What they call the drive they make there.
+const DRIVE: &str = "Songs of ours";
 
 /// The folder kept, and the names in it: none is a word a daemon would write of its own.
 const FOLDER: &str = "Harbour-songs-1974";
@@ -106,14 +116,15 @@ pub fn run(workspace_root: &Path, args: &[String]) {
 
 /// Build what the story runs, saying so.
 fn build(workspace_root: &Path) {
-    println!("story: building kotton, kuserd, kvaultd and kotton-relay (--no-build runs them as they are)");
-    let built = Command::new("cargo")
-        .args(["build", "--locked", "--bin", "kotton", "--bin", "kuserd", "--bin", "kvaultd"])
-        .current_dir(workspace_root)
-        .status();
-    if !built.is_ok_and(|s| s.success()) {
-        eprintln!("story: cargo build failed");
-        std::process::exit(1);
+    println!("story: building kotton, kuserd, kvaultd, ksyncd, kotton-runner, an app and kotton-relay (--no-build runs them as they are)");
+    let bins = ["--bin", "kotton", "--bin", "kuserd", "--bin", "kvaultd", "--bin", "ksyncd", "--bin", "kotton-runner"];
+    let app = ["--release", "--target", "wasm32-wasip2", "--manifest-path", "tests/fixtures/files-probe/Cargo.toml"];
+    for what in [&bins[..], &app[..]] {
+        let built = Command::new("cargo").args(["build", "--locked"]).args(what).current_dir(workspace_root).status();
+        if !built.is_ok_and(|s| s.success()) {
+            eprintln!("story: cargo build failed");
+            std::process::exit(1);
+        }
     }
     crate::build_relay(&["--locked".to_string()]);
 }
@@ -123,12 +134,17 @@ struct Programs {
     kotton: PathBuf,
     kuserd: PathBuf,
     kvaultd: PathBuf,
+    ksyncd: PathBuf,
+    runner: PathBuf,
+    /// The suite's app, whose every ask is an argument it is launched with.
+    app: PathBuf,
     relay: PathBuf,
 }
 
 impl Programs {
     fn found() -> Result<Self, String> {
-        let workspace = crate::out::workspace_target().join("debug");
+        let target = crate::out::workspace_target();
+        let workspace = target.join("debug");
         let at = |dir: &Path, name: &str| {
             let path = dir.join(name);
             path.is_file().then_some(path.clone()).ok_or(format!(
@@ -140,6 +156,9 @@ impl Programs {
             kotton: at(&workspace, "kotton")?,
             kuserd: at(&workspace, "kuserd")?,
             kvaultd: at(&workspace, "kvaultd")?,
+            ksyncd: at(&workspace, "ksyncd")?,
+            runner: at(&workspace, "kotton-runner")?,
+            app: at(&target.join("wasm32-wasip2/release"), "kotton_files_probe.wasm")?,
             relay: at(&crate::out::own_target("relay").join("debug"), "kotton-relay")?,
         })
     }
@@ -246,6 +265,22 @@ impl Drop for Guard {
     }
 }
 
+/// Who is at a machine's window.
+enum Sits<'a> {
+    /// Somebody who makes an identity there.
+    New,
+    /// Somebody whose identity comes by a join at the terminal.
+    Joining,
+    /// Somebody who has their words and the line of their host.
+    Back { words: &'a str, line: &'a str },
+}
+
+/// What [`window`] is given in place of a line where somebody is [`Sits::Joining`].
+const JOINING: &str = "--joining";
+
+/// The file the words are on, beside a window.
+const PAPER: &str = "words";
+
 /// One machine of the person's: a directory, with a home in it, and the daemon running there.
 struct Machine {
     name: &'static str,
@@ -269,49 +304,200 @@ impl Machine {
     }
 
     /// [`Machine::new`], where Kotton's window comes up: `kuserd` copied to a folder of its own,
-    /// with a program beside it under the window's name that runs [`window`], a desk that does
-    /// not start, and a display said to be there. Answers the words the window was shown too, or,
-    /// where it is given `lost`, somebody's words and their host's line, once it has them back.
+    /// with a program beside it under the window's name that runs [`window`] for `sits`, a desk
+    /// that does not start, and a display said to be there. `at_home`, what the daemon runs for a
+    /// host, a sync and an app is beside it too, and it is started for this computer alone.
     fn with_a_window(
         guard: &mut Guard,
         programs: &Programs,
         scratch: &Path,
         name: &'static str,
-        lost: Option<(&str, &str)>,
-    ) -> Result<(Self, String), String> {
-        let programs_dir = scratch.join(format!("{name}-programs"));
-        let shown = programs_dir.join("words");
+        sits: Sits,
+        at_home: bool,
+    ) -> Result<Self, String> {
+        let beside = scratch.join(format!("{name}-programs"));
+        let paper = beside.join(PAPER);
         let me = std::env::current_exe().map_err(|e| format!("cannot say where this program is: {e}"))?;
-        let paper = match lost {
-            Some((_, line)) => format!("'{}' '{line}'", shown.display()),
-            None => format!("'{}'", shown.display()),
+        let (words, more) = match sits {
+            Sits::New => (None, String::new()),
+            Sits::Joining => (None, format!(" {JOINING}")),
+            Sits::Back { words, line } => (Some(words), format!(" '{line}'")),
         };
-        let kuid = programs_dir.join("kuid");
-        let desk = programs_dir.join("desk");
+        let runs = format!("#!/bin/sh\nexec '{}' story-window '{}'{more}\n", me.display(), paper.display());
+        let kuid = beside.join("kuid");
+        let desk = beside.join("desk");
         let laid = std::fs::create_dir_all(&desk)
-            .and_then(|()| std::fs::copy(&programs.kuserd, programs_dir.join("kuserd")).map(drop))
-            .and_then(|()| lost.map_or(Ok(()), |(words, _)| std::fs::write(&shown, words)))
-            .and_then(|()| std::fs::write(&kuid, format!("#!/bin/sh\nexec '{}' story-window {paper}\n", me.display())))
+            .and_then(|()| std::fs::copy(&programs.kuserd, beside.join("kuserd")).map(drop))
+            .and_then(|()| words.map_or(Ok(()), |words| std::fs::write(&paper, words)))
+            .and_then(|()| std::fs::write(&kuid, runs))
             .and_then(|()| std::fs::set_permissions(&kuid, std::fs::Permissions::from_mode(0o755)))
-            .and_then(|()| ["app.wasm", "manifest.toml"].iter().try_for_each(|f| std::fs::write(desk.join(f), "stood in for\n")));
-        laid.map_err(|e| format!("cannot lay out {}: {e}", programs_dir.display()))?;
-        let mut command = Command::new(programs_dir.join("kuserd"));
+            .and_then(|()| ["app.wasm", "manifest.toml"].iter().try_for_each(|f| std::fs::write(desk.join(f), "stood in for\n")))
+            .and_then(|()| {
+                let installed = [("kvaultd", &programs.kvaultd), ("ksyncd", &programs.ksyncd), ("kotton-runner", &programs.runner)];
+                let mut installed = installed.iter().filter(|_| at_home);
+                installed.try_for_each(|(name, program)| std::os::unix::fs::symlink(program, beside.join(name)))
+            });
+        laid.map_err(|e| format!("cannot lay out {}: {e}", beside.display()))?;
+        let mut command = Command::new(beside.join("kuserd"));
         command.env("DISPLAY", ":stood-in-for");
-        let machine = Self::started(guard, programs, scratch, name, command)?;
-        if let Some((words, _)) = lost {
-            let back = shown.with_extension("back");
-            return match until(|| back.exists()) {
-                true => Ok((machine, words.to_string())),
-                false => Err(format!("the window was not told that they are back\n{}", machine.log())),
-            };
+        if at_home {
+            command.env("KOTTON_PAIR_LOCAL_ONLY", "1");
         }
+        Self::started(guard, programs, scratch, name, command)
+    }
+
+    /// The paper at this machine's window, or what is kept beside it under `extension`.
+    fn paper(&self, extension: &str) -> PathBuf {
+        self.dir.with_file_name(format!("{}-programs", self.name)).join(PAPER).with_extension(extension)
+    }
+
+    /// The words this machine's window was shown.
+    fn shown_words(&self) -> Result<String, String> {
         let mut words = None;
         until(|| {
-            words = std::fs::read_to_string(&shown).ok().as_deref().and_then(words_on);
+            words = std::fs::read_to_string(self.paper("")).ok().as_deref().and_then(words_on);
             words.is_some()
         });
-        let words = words.ok_or_else(|| format!("the window was shown no words\n{}", machine.log()))?;
-        Ok((machine, words))
+        words.ok_or_else(|| format!("the window was shown no words\n{}", self.log()))
+    }
+
+    /// Wait until this machine's window was told that its person is back.
+    fn is_back(&self) -> Result<(), String> {
+        match until(|| self.paper("back").exists()) {
+            true => Ok(()),
+            false => Err(format!("the window was not told that they are back\n{}\n{}", self.was_asked(), self.log())),
+        }
+    }
+
+    /// Every question and card this machine's window was shown, in order, each as it was worded on
+    /// the wire; one that holds the words, by its name alone.
+    fn asked(&self) -> Vec<serde_json::Value> {
+        let asked = std::fs::read_to_string(self.paper("asked")).unwrap_or_default();
+        // The last line may be half written.
+        asked.lines().filter_map(|line| serde_json::from_str(line).ok()).collect()
+    }
+
+    fn was_asked(&self) -> String {
+        let asked: Vec<String> = self.asked().iter().map(|asked| format!("  {asked}")).collect();
+        format!("--- what the {} machine's window was shown ---\n{}", self.name, asked.join("\n"))
+    }
+
+    /// Wait for the `nth` question or card of kind `name` at this machine's window: what it says.
+    fn is_shown(&self, name: &str, nth: usize) -> Result<serde_json::Value, String> {
+        let mut found = None;
+        until(|| {
+            found = self.asked().iter().filter_map(|asked| asked.get(name)).nth(nth - 1).cloned();
+            found.is_some()
+        });
+        found.ok_or_else(|| format!("the window was not shown {name} {nth} time(s)\n{}\n{}", self.was_asked(), self.log()))
+    }
+
+    /// Wait for the `nth` card that says the drive waits here, under the name its person gave it,
+    /// and whether they came back from it: what it says, in a sentence.
+    fn is_told_it_waits(&self, nth: usize, after_recovery: bool) -> Result<String, String> {
+        let card = self.is_shown("Add", nth)?;
+        if card["name"] != DRIVE || card["after_recovery"] != after_recovery {
+            return Err(format!("the card that adds {DRIVE:?} says something else: {card}"));
+        }
+        Ok(format!("the {} machine's window says that {DRIVE:?}, kept by {}, waits to be added", self.name, card["kept_by"]))
+    }
+
+    /// That this machine's window was asked about no network: it was started for this computer
+    /// alone.
+    fn was_asked_about_no_network(&self) -> Result<(), String> {
+        match self.asked().iter().any(|asked| asked == "HomeNetwork") {
+            true => Err(format!("a machine on no network was asked about one\n{}", self.was_asked())),
+            false => Ok(()),
+        }
+    }
+
+    /// Install an app called `id` that asks for a card of Kotton's at each press, as `asks` says,
+    /// and open it. Nothing was pressed yet.
+    fn opens(&self, programs: &Programs, id: &str, asks: &[&str]) -> Result<(), String> {
+        let dir = self.dir.join(id);
+        let manifest = format!(
+            r#"[app]
+id = "{id}"
+name = "An app of the story's"
+version = "0.1.0"
+kind = "long-lived"
+
+[[capabilities]]
+id = "all"
+type = "vfs-tree"
+drives = "all"
+access = ["read", "write"]
+default = "/"
+"#
+        );
+        std::fs::create_dir_all(&dir)
+            .and_then(|()| std::fs::write(dir.join("manifest.toml"), manifest))
+            .and_then(|()| std::fs::copy(&programs.app, dir.join("app.wasm")))
+            .map_err(|e| format!("cannot lay out {}: {e}", dir.display()))?;
+        self.runs(&["app", "sideload", &dir.display().to_string(), "--approve", "GRANT"], &[])?;
+        self.runs(&[&["app", "launch", id], asks].concat(), &[]).map(drop)
+    }
+
+    /// Press at the app called `id`, which is open: asked for again it is raised, and [`window`]
+    /// strikes a key at a window that is raised.
+    fn presses(&self, id: &str) -> Result<(), String> {
+        self.runs(&["app", "launch", id], &[]).map(drop)
+    }
+
+    /// The packs of files' contents in this machine's own directory, by name. What a host keeps
+    /// here, in a directory of its own, is not among them.
+    fn packs(&self) -> Result<BTreeSet<String>, String> {
+        let env = Self::env(&self.dir);
+        let base = kotton_common::paths::base_dir_in(&|k| env.iter().find(|(n, _)| *n == k).map(|(_, v)| v.clone()))
+            .map_err(|e| e.to_string())?;
+        let (mut dirs, mut packs) = (vec![base], BTreeSet::new());
+        while let Some(dir) = dirs.pop() {
+            // The daemon is up: what is gone since it was listed holds no pack.
+            for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+                let (path, name) = (entry.path(), entry.file_name().to_string_lossy().into_owned());
+                if path.is_dir() {
+                    dirs.extend((name != "host").then_some(path));
+                } else if dir.ends_with("_pack") && name.starts_with("c-") {
+                    packs.insert(name);
+                }
+            }
+        }
+        Ok(packs)
+    }
+
+    /// `kotton <args>`, which writes files of the person's, and a sync: the packs their contents
+    /// went to. What the daemon has to send of its own goes in a sync before, so that none holds
+    /// both.
+    fn sends(&self, args: &[&str]) -> Result<BTreeSet<String>, String> {
+        self.runs(&["sync"], &[])?;
+        let before = self.packs()?;
+        self.runs(args, &[])?;
+        self.runs(&["sync"], &[])?;
+        let made: BTreeSet<String> = self.packs()?.difference(&before).cloned().collect();
+        match made.is_empty() {
+            false => Ok(made),
+            true => Err(format!("`kotton {}` on the {} machine made no pack\n{}", args.join(" "), self.name, self.log())),
+        }
+    }
+
+    /// Wait until every one of `packs` is in this machine's directory, or none is.
+    fn comes_to_hold(&self, packs: &BTreeSet<String>, all: bool) -> Result<(), String> {
+        let mut here = 0;
+        let held = until(|| {
+            here = self.packs().map_or(0, |own| own.intersection(packs).count());
+            here == if all { packs.len() } else { 0 }
+        });
+        if held {
+            return Ok(());
+        }
+        let want = if all { "every" } else { "no" };
+        Err(format!(
+            "waited for {want} pack of the drive's files in the {} machine's directory: {here} of {} are there\n{}\n{}",
+            self.name,
+            packs.len(),
+            self.was_asked(),
+            self.log()
+        ))
     }
 
     fn started(
@@ -660,10 +846,10 @@ fn words_on(card: &str) -> Option<String> {
     card.lines().map(str::trim).find(|l| l.split_whitespace().count() == 24).map(str::to_string)
 }
 
-/// The code in the line `device add` prints: `kotton id join <name> <code>`.
-fn code_in(line: &str) -> Option<String> {
+/// The code in the line `device add` prints for `person`: `kotton id join <name> <code>`.
+fn code_in(line: &str, person: &str) -> Option<String> {
     match line.split_whitespace().collect::<Vec<_>>().as_slice() {
-        [.., "kotton", "id", "join", PERSON, code] => Some((*code).to_string()),
+        [.., "kotton", "id", "join", name, code] if *name == person => Some((*code).to_string()),
         _ => None,
     }
 }
@@ -687,18 +873,24 @@ fn key_in(printed: &str, var: &str) -> Result<String, String> {
         .ok_or(format!("`kotton mint host` printed no {var}\n{printed}"))
 }
 
-/// `cargo xtask story-window <file> [<line>]`: Kotton's window, stood in for. A `kuserd` starts
-/// it and speaks to it over its standard input and output. It answers the welcome with a person,
-/// asks for the recovery words now, writes the words it is shown to `file` as a hand would to
-/// paper, and leaves every other question up. Given a host's line, it answers the welcome as
-/// somebody who has an identity already, with the words `file` holds, that line and a
-/// passphrase, and once it is told they are back it writes what it was told beside `file`.
+/// `cargo xtask story-window <file> [<line> | --joining]`: Kotton's window, stood in for. A
+/// `kuserd` starts it and speaks to it over its standard input and output. It answers the welcome
+/// with a person, asks for the recovery words now, and writes the words it is shown to `file` as a
+/// hand would to paper. Given a host's line, it answers the welcome as somebody who has an
+/// identity already, with the words `file` holds, that line and a passphrase, and once it is told
+/// they are back it writes what it was told beside `file`. With `--joining` it leaves the welcome
+/// up.
+///
+/// It answers the cards about a drive as [`answer_to_the_card`] says, strikes Enter at a window
+/// that is raised, leaves every other question up, and writes each question and card beside
+/// `file`.
 pub fn window(args: &[String]) {
-    let (paper, line) = match args {
-        [paper] => (Path::new(paper), None),
-        [paper, line] => (Path::new(paper), Some(line)),
+    let (paper, line, joining) = match args {
+        [paper] => (Path::new(paper), None, false),
+        [paper, joining] if joining == JOINING => (Path::new(paper), None, true),
+        [paper, line] => (Path::new(paper), Some(line), false),
         _ => {
-            eprintln!("usage: cargo xtask story-window <file> [<line>], which `cargo xtask story` runs");
+            eprintln!("usage: cargo xtask story-window <file> [<line> | {JOINING}], which `cargo xtask story` runs");
             std::process::exit(2);
         }
     };
@@ -709,6 +901,7 @@ pub fn window(args: &[String]) {
         to.write_all(&body)?;
         to.flush()
     };
+    let mut asked = std::fs::File::create(paper.with_extension("asked")).ok();
     let mut len = [0; 4];
     while from.read_exact(&mut len).is_ok() {
         let mut body = vec![0; u32::from_le_bytes(len) as usize];
@@ -716,9 +909,16 @@ pub fn window(args: &[String]) {
         let read = from.read_exact(&mut body).map_err(|e| e.to_string());
         let frame: Result<serde_json::Value, String> = read.and_then(|()| serde_json::from_slice(&body).map_err(|e| e.to_string()));
         let Ok(frame) = frame else { break };
-        let raised = &frame["PromptRaise"];
+        let (raised, card, to_front) = (&frame["PromptRaise"], &frame["DriveCardRaise"], &frame["SurfaceRestore"]);
         let prompt = &raised["prompt"];
-        let answer = if prompt.get("Welcome").is_some() && line.is_some() {
+        for shown in [prompt, &card["card"]].into_iter().filter(|shown| !shown.is_null()) {
+            if let Some(asked) = &mut asked {
+                let _ = writeln!(asked, "{}", without_the_words(shown));
+            }
+        }
+        let answer = if prompt.get("Welcome").is_some() && joining {
+            None
+        } else if prompt.get("Welcome").is_some() && line.is_some() {
             Some(PromptAnswer::AnotherWay)
         } else if prompt.get("RecoverWords").is_some_and(|asked| asked["refused"].is_null()) {
             std::fs::read_to_string(paper).ok().map(|words| PromptAnswer::Words(SecretText::new(words)))
@@ -727,7 +927,10 @@ pub fn window(args: &[String]) {
             Some(PromptAnswer::Elsewhere)
         } else if prompt.get("HostLine").is_some_and(|asked| asked["refused"].is_null()) {
             line.cloned().map(PromptAnswer::Line)
-        } else if prompt.get("NewPassphrase").is_some_and(|asked| asked["refused"].is_null()) {
+        } else if prompt.get("NewPassphrase").is_some_and(|asked| asked["refused"].is_null())
+            // Who joins at the terminal is asked for here before the join has sealed their keys.
+            || prompt.get("Unlock").is_some_and(|asked| asked["refused"].is_null() || asked["refused"] == "Failed")
+         {
             Some(PromptAnswer::Typed(SecretText::new(WINDOW_PASSPHRASE)))
         } else if prompt.get("Recovered").is_some() {
             std::fs::write(paper.with_extension("back"), prompt.to_string()).ok().map(|()| PromptAnswer::Seen)
@@ -735,17 +938,50 @@ pub fn window(args: &[String]) {
             Some(PromptAnswer::NewIdentity { name: AT_THE_WINDOW.into(), passphrase: SecretText::new(WINDOW_PASSPHRASE) })
         } else if prompt == "RecoveryOffer" {
             Some(PromptAnswer::Now)
+        } else if prompt == "HomeNetwork" {
+            Some(PromptAnswer::Yes)
+        } else if prompt.get("HostReady").is_some() {
+            Some(PromptAnswer::Seen)
         } else {
             let words = prompt["RecoveryWords"]["words"].as_str();
             words.filter(|words| std::fs::write(paper, words).is_ok()).map(|_| PromptAnswer::Seen)
         };
-        let told = say(FromCompositor::Response(KuidResponse::SurfaceOk)).and_then(|()| match (raised["id"].as_u64(), answer) {
-            (Some(id), answer @ Some(_)) => say(FromCompositor::Event(CompositorEvent::PromptAnswered { id, answer })),
-            _ => Ok(()),
+        let answered = raised["id"].as_u64().zip(answer).map(|(id, answer)| CompositorEvent::PromptAnswered { id, answer: Some(answer) });
+        let chosen = card["id"].as_u64().map(|id| CompositorEvent::DriveCardAnswered { id, answer: answer_to_the_card(&card["card"]) });
+        let struck = serde_json::from_value(to_front["handle"].clone()).ok().map(|handle| CompositorEvent::SurfaceInputEvent {
+            handle,
+            event: InputEventPayload::Key { key: "Enter".into(), pressed: true, shift: false, ctrl: false, alt: false },
         });
+        let told = say(FromCompositor::Response(KuidResponse::SurfaceOk))
+            .and_then(|()| answered.into_iter().chain(chosen).chain(struck).try_for_each(|event| say(FromCompositor::Event(event))));
         if told.is_err() {
             break;
         }
+    }
+}
+
+/// What the person at [`window`] does on a card about a drive: a new one they name [`DRIVE`] and
+/// have this computer keep; one that waits they add, to keep all of it; one that is added they
+/// eject.
+fn answer_to_the_card(card: &serde_json::Value) -> DriveCardAnswer {
+    let this_computer = |keepers: &Vec<serde_json::Value>| keepers.iter().any(|keeper| keeper == "ThisComputer");
+    if card["New"]["refused"].is_null() && card["New"]["keepers"].as_array().is_some_and(this_computer) {
+        DriveCardAnswer::NamedFor { name: SecretText::new(DRIVE), keeper: DriveKeeper::ThisComputer }
+    } else if card.get("Add").is_some() {
+        DriveCardAnswer::Add(DriveHolds::All)
+    } else if card["Shared"]["can_eject"] == true {
+        DriveCardAnswer::Eject
+    } else {
+        DriveCardAnswer::Closed
+    }
+}
+
+/// A question as it is kept in a record of them: one that holds the person's words, by its name
+/// alone.
+fn without_the_words(asked: &serde_json::Value) -> serde_json::Value {
+    match ["RecoveryWords", "RecoverWords"].into_iter().find(|name| asked.get(name).is_some()) {
+        Some(name) => name.into(),
+        None => asked.clone(),
     }
 }
 
@@ -766,7 +1002,8 @@ fn walk_the_window(
 ) -> Result<(), String> {
     begins("step 9: a person is made at the window, keeps a folder, and enrols a host of their own");
     println!("story:   stood in for: Kotton's window, which another repository draws; what stands in types a name and a passphrase, and copies down the words it is shown");
-    let (made, words) = Machine::with_a_window(guard, programs, scratch, "window", None)?;
+    let made = Machine::with_a_window(guard, programs, scratch, "window", Sits::New, false)?;
+    let words = made.shown_words()?;
     let list = made.runs(&["id", "list"], &[])?;
     let id = listed_name(&list).ok_or(format!("`kotton id list` lists no one person\n{list}"))?;
     made.runs(&["id", "use", &id], &[])?;
@@ -789,13 +1026,152 @@ fn walk_the_window(
     begins("step 10: that machine is lost, and at the window of one that held nothing the words and the host's line alone bring back every file");
     made.lost(guard)?;
     let vaults = line.split_whitespace().last().unwrap_or_default();
-    let back = Machine::with_a_window(guard, programs, scratch, "window-again", Some((&words, vaults)));
-    let (clean, _) = back.map_err(|e| with_host(&host, e))?;
+    let back = Sits::Back { words: &words, line: vaults };
+    let clean = Machine::with_a_window(guard, programs, scratch, "window-again", back, false)?;
+    clean.is_back().map_err(|e| with_host(&host, e))?;
     clean.runs(&["id", "use", &id], &[])?;
     clean.runs(&["id", "unlock", &id], &[WINDOW_PASSPHRASE])?;
     clean.holds(&files).map_err(|e| with_host(&host, e))?;
     clean.lost(guard)?;
     host.stops(guard)
+}
+
+/// The command lines of what runs from under `scratch`, and of the windows kept there: each
+/// program of this leg's machines among them, and nothing of another run.
+fn run_from(scratch: &Path) -> Result<Vec<String>, String> {
+    let out = Command::new("ps").args(["-A", "-ww", "-o", "args="]).output().map_err(|e| format!("cannot run ps: {e}"))?;
+    let under = scratch.display().to_string();
+    let window = format!("story-window {under}");
+    let ours = |line: &&str| line.starts_with(&under) || line.contains(&window);
+    Ok(String::from_utf8_lossy(&out.stdout).lines().filter(ours).map(str::to_string).collect())
+}
+
+/// That the host at home runs, and no program named for a relay does.
+fn no_relay_runs(scratch: &Path) -> Result<(), String> {
+    let runs = run_from(scratch)?;
+    // The listing sees what a daemon of the story started, or it would show no relay either.
+    if !runs.iter().any(|line| line.contains("kvaultd")) {
+        return Err(format!("the host at home is not among what runs:\n  {}", runs.join("\n  ")));
+    }
+    match runs.iter().find(|line| line.contains("relay")) {
+        Some(relay) => Err(format!("a relay runs, and this leg has none: {relay}")),
+        None => Ok(()),
+    }
+}
+
+/// The leg home: a drive made at a window on a host this computer runs, added on a second machine,
+/// ejected and added again there, and back, once that machine is lost, on one that held nothing.
+fn walk_home(guard: &mut Guard, programs: &Programs, scratch: &Path, begins: &mut impl FnMut(&str)) -> Result<(), String> {
+    if cfg!(target_os = "macos") {
+        println!("story: a Mac keeps no host yet, so the leg home is not walked here");
+        return Ok(());
+    }
+    begins("step 11: at a window a person makes a shared drive, which a host on that machine keeps");
+    println!("story:   stood in for: a home network. Every machine here is this one computer, so the host listens on this computer alone and no network is asked for anything");
+    println!("story:   stood in for: the desk, which does not start, so no card is raised over it; the app whose press asks for each card, which is the test suite's");
+    let keeper = Machine::with_a_window(guard, programs, scratch, "home", Sits::New, true)?;
+    let words = keeper.shown_words()?;
+    let list = keeper.runs(&["id", "list"], &[])?;
+    let id = listed_name(&list).ok_or(format!("`kotton id list` lists no one person\n{list}"))?;
+    keeper.runs(&["id", "use", &id], &[])?;
+    keeper.runs(&["id", "unlock", &id], &[WINDOW_PASSPHRASE])?;
+    keeper.opens(programs, "sh.kotton.story-makes", &["new-drive="])?;
+    keeper.presses("sh.kotton.story-makes")?;
+    let ready = keeper.is_shown("HostReady", 1)?;
+    let line = ready["line"].as_str().ok_or(format!("the host is ready and has no line: {ready}"))?;
+    InstanceLine::vault(line).map_err(|e| format!("the host's line names nowhere to reach it: {e}: {line}"))?;
+    // All the person was shown from the welcome on, but that there is no desk: no code, no digits,
+    // and nothing about their network.
+    let asked: Vec<_> = keeper.asked().into_iter().filter(|asked| asked != "NoDesk").collect();
+    let kinds: Vec<&str> = asked.iter().filter_map(|asked| asked.as_str().or_else(|| asked.as_object()?.keys().next().map(String::as_str))).collect();
+    if kinds != ["Welcome", "RecoveryOffer", "RecoveryWords", "New", "Working", "HostReady"] {
+        return Err(format!("the window was shown something else than the cards of a new drive\n{}", keeper.was_asked()));
+    }
+    println!("story:   the window was shown, in order: {}", kinds.join(", "));
+    no_relay_runs(scratch)?;
+
+    let mut files = the_folder();
+    let folder = keeper.home.join(FOLDER);
+    write_all(&folder, &files)?;
+    let folder_arg = folder.display().to_string();
+    let mut packs = keeper.sends(&["keep", &folder_arg])?;
+    keeper.holds(&files)?;
+
+    begins("step 12: a second machine joins at a terminal, is told that the drive waits, adds it, and a change made on each reaches the other");
+    let second = Machine::with_a_window(guard, programs, scratch, "home-second", Sits::Joining, true)?;
+    let mut add = keeper.types(&["device", "add"]);
+    let code = add.shows("a code for the new device", |line| code_in(line, &id))?;
+    let mut join = second.types(&["id", "join", &id, &code]);
+    join.answers(WINDOW_PASSPHRASE)?;
+    join.answers(WINDOW_PASSPHRASE)?;
+    let digits = join.shows("six digits", digits_in)?;
+    join.answers("y")?;
+    add.answers(&digits)?;
+    join.succeeds().map_err(|e| format!("{e}\n{}", second.log()))?;
+    add.succeeds().map_err(|e| format!("{e}\n{}", keeper.log()))?;
+    second.runs(&["sync"], &[])?;
+    second.comes_to_hold(&packs, false)?;
+    second.opens(programs, "sh.kotton.story-adds", &[&format!("add={DRIVE}")])?;
+    second.presses("sh.kotton.story-adds")?;
+    println!("story:   {}", second.is_told_it_waits(1, false)?);
+    second.comes_to_hold(&packs, true)?;
+    second.holds(&files)?;
+
+    let written = Files::from([(FROM_SECOND.to_string(), b"a third line, at last, typed on the other device\n".to_vec())]);
+    write_all(&second.home, &written)?;
+    let from = format!("host:{}", second.home.join(FROM_SECOND).display());
+    packs.extend(second.sends(&["cp", &from, &format!("/{FOLDER}/{FROM_SECOND}")])?);
+    files.extend(written);
+    keeper.runs(&["sync"], &[])?;
+    keeper.holds(&files)?;
+    let changed = Files::from([(TEXT.to_string(), b"the tide goes out, the tide comes in\nand this one is the line I kept\n".to_vec())]);
+    write_all(&folder, &changed)?;
+    packs.extend(keeper.sends(&["keep", &folder_arg])?);
+    files.extend(changed);
+    second.runs(&["sync"], &[])?;
+    second.holds(&files)?;
+    no_relay_runs(scratch)?;
+
+    begins("step 13: the second machine ejects the drive and holds none of its files, and adds it again and holds them");
+    second.opens(programs, "sh.kotton.story-ejects", &[&format!("in={DRIVE}"), "settings="])?;
+    second.presses("sh.kotton.story-ejects")?;
+    second.is_shown("Shared", 1)?;
+    second.runs(&["sync"], &[])?;
+    second.comes_to_hold(&packs, false)?;
+    second.presses("sh.kotton.story-adds")?;
+    second.is_told_it_waits(2, false)?;
+    second.comes_to_hold(&packs, true)?;
+    second.holds(&files)?;
+
+    begins("step 14: the second machine is lost, and at the window of one that held nothing, somewhere else, the words and the host's line bring the drive back");
+    second.was_asked_about_no_network()?;
+    second.lost(guard)?;
+    let clean = Machine::with_a_window(guard, programs, scratch, "home-again", Sits::Back { words: &words, line }, true)?;
+    clean.is_back().map_err(|e| format!("{e}\n{}", keeper.log()))?;
+    clean.runs(&["id", "use", &id], &[])?;
+    clean.runs(&["id", "unlock", &id], &[WINDOW_PASSPHRASE])?;
+    clean.comes_to_hold(&packs, false)?;
+    clean.opens(programs, "sh.kotton.story-adds", &[&format!("add={DRIVE}")])?;
+    clean.presses("sh.kotton.story-adds")?;
+    clean.is_told_it_waits(1, true)?;
+    clean.comes_to_hold(&packs, true)?;
+    clean.holds(&files)?;
+    if !clean.asked().iter().any(|asked| asked == "HostWhere") {
+        return Err(format!("the window was not asked where the person is\n{}", clean.was_asked()));
+    }
+    no_relay_runs(scratch)?;
+    clean.was_asked_about_no_network()?;
+    keeper.was_asked_about_no_network()?;
+    clean.lost(guard)?;
+    keeper.lost(guard)?;
+    let mut left = Ok(Vec::new());
+    match until(|| {
+        left = run_from(scratch);
+        left.as_ref().is_ok_and(Vec::is_empty)
+    }) {
+        true => Ok(()),
+        false => Err(format!("waited for every process of this leg to end, and these run:\n  {}", left?.join("\n  "))),
+    }
 }
 
 fn walk(workspace_root: &Path, programs: &Programs, step: &mut String) -> Result<(), String> {
@@ -859,7 +1235,7 @@ fn walk(workspace_root: &Path, programs: &Programs, step: &mut String) -> Result
     begins("step 5: a second device joins, and a change made on each reaches the other");
     let second = Machine::new(guard, programs, &scratch, "second")?;
     let mut add = first.types(&["device", "add"]);
-    let code = add.shows("a code for the new device", code_in)?;
+    let code = add.shows("a code for the new device", |line| code_in(line, PERSON))?;
     let mut join = second.types(&["id", "join", PERSON, &code]);
     join.answers("")?;
     let digits = join.shows("six digits", digits_in)?;
@@ -937,7 +1313,8 @@ fn walk(workspace_root: &Path, programs: &Programs, step: &mut String) -> Result
         clean.lost(guard)?;
         host.stops(guard)?;
     }
-    walk_the_window(guard, workspace_root, programs, &scratch, &mut begins)
+    walk_the_window(guard, workspace_root, programs, &scratch, &mut begins)?;
+    walk_home(guard, programs, &scratch, &mut begins)
 }
 
 /// Copy `from` to `to`, owners and modes kept.
@@ -965,6 +1342,30 @@ mod tests {
             assert!(finds(&needles, format!("row:{name};").as_bytes()).is_some(), "{name}");
         }
         assert!(finds(&needles, &[0; 4096]).is_none());
+    }
+
+    /// **The person at the window has this computer keep a new drive, adds one that waits and
+    /// ejects one that is added**, and closes a card that offers none of the three.
+    #[test]
+    fn each_card_about_a_drive_is_answered_as_the_leg_home_needs() {
+        let answer = |card: &str| answer_to_the_card(&serde_json::from_str(card).unwrap());
+        let keeps = DriveCardAnswer::NamedFor { name: SecretText::new(DRIVE), keeper: DriveKeeper::ThisComputer };
+        assert_eq!(answer(r#"{"New":{"refused":null,"keepers":["ThisComputer","OnlyThisComputer"]}}"#), keeps);
+        assert_eq!(answer(r#"{"New":{"refused":null,"keepers":["OnlyThisComputer"]}}"#), DriveCardAnswer::Closed);
+        assert_eq!(answer(r#"{"New":{"refused":"Failed","keepers":["ThisComputer"]}}"#), DriveCardAnswer::Closed);
+        assert_eq!(answer(r#"{"Add":{"name":"Letters","kept_by":null}}"#), DriveCardAnswer::Add(DriveHolds::All));
+        assert_eq!(answer(r#"{"Shared":{"name":"Letters","can_eject":true}}"#), DriveCardAnswer::Eject);
+        assert_eq!(answer(r#"{"Shared":{"name":"Letters","can_eject":false}}"#), DriveCardAnswer::Closed);
+    }
+
+    /// **The record of what a window was shown holds no recovery words.**
+    #[test]
+    fn a_question_that_holds_the_words_is_kept_by_its_name_alone() {
+        for name in ["RecoveryWords", "RecoverWords"] {
+            assert_eq!(without_the_words(&serde_json::json!({ name: { "words": "abandon ability" } })), name);
+        }
+        let other = serde_json::json!({ "HostReady": { "line": "a line" } });
+        assert_eq!(without_the_words(&other), other);
     }
 
     /// **The guard stops the groups it was told of and removes the directories, a process its
@@ -995,7 +1396,7 @@ mod tests {
 
     #[test]
     fn a_code_and_six_digits_are_read_off_the_terminal() {
-        assert_eq!(code_in("  kotton id join alice abc-1\r").as_deref(), Some("abc-1"));
+        assert_eq!(code_in("  kotton id join alice abc-1\r", "alice").as_deref(), Some("abc-1"));
         assert_eq!(digits_in("   123 456\r").as_deref(), Some("123456"));
         assert_eq!(digits_in("1234 56"), None);
         assert_eq!(listed_name("  * u09b2\r\n").as_deref(), Some("u09b2"));
