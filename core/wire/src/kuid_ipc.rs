@@ -722,8 +722,7 @@ pub enum RecoverStop {
     /// Nothing answered as the host the line names.
     NotReached,
     /// The host answered, and holds nothing for these words; or they are not the words of the
-    /// person the unlock asks for, which this device finds before it dials where it keeps
-    /// their recovery copy, and after the host typed has answered where it keeps none.
+    /// person the unlock asks for, which is found once the host has answered.
     NothingForTheseWords,
     /// The host does not say which name it keeps the person under, as an older one does not.
     HostSaysNoName,

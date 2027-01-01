@@ -2774,7 +2774,7 @@ mod tests {
 
         /// **A recovery its person's lock is refused takes back the node its fetch
         /// added.** Alice is open and holds her key log, so her recovery's fetch
-        /// dials nobody and adds the line's vault; the device's list of people
+        /// goes on with no host reached and adds the line's vault; the device's list of people
         /// cannot be read when the door asks for her lock. The recovery is refused
         /// saying nothing was changed, and no node is left paired for her.
         #[tokio::test]

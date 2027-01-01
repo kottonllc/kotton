@@ -6,10 +6,11 @@
 //! passphrase. It asks for the words, which host keeps their copy, and a new passphrase, each
 //! checked here before the next is asked. Then it is the one recovery every door runs
 //! ([`handlers::user::recover`]). From the unlock it is of the person the unlock asks for, by their
-//! name here, and words that are not theirs get nobody back: where this device keeps that person's
-//! recovery copy they are refused before the person is asked where they are, and before any ask or
-//! dial, and where it keeps none, once the host has answered. From the welcome it has no name: the
-//! words say whose it is, and the host the name it keeps them under. The person is let in under the
+//! name here, and words that are not theirs get nobody back. The host is asked before they are
+//! refused, since the words may be newer than this device: where it is not reached, that is what is
+//! said. Where it is not and the words open the copy this device keeps, they get the person back by
+//! that. From the welcome it has no name: the words say whose it is, and the host the name it keeps
+//! them under. The person is let in under the
 //! passphrase they chose, and once their things are asked for they are told what came back, and go
 //! on to the desk.
 //!
@@ -35,7 +36,6 @@ use std::future::Future;
 use std::time::Duration;
 
 use kotton_device::users::find_at_home::{find, Found, HostAtHome};
-use kotton_device::users::recover::is_refused_here;
 use kotton_sync::engine::AwaitResult;
 use kotton_sys::secret::AttemptLimiting;
 use kotton_wire::ipc::{unasked, OperatedService, SecretText, UserResponse};
@@ -102,10 +102,6 @@ impl DeviceDaemon {
             let window = *self.surface_proxy.attachments().borrow();
             let prompt = match at {
                 At::Words(refused) => PlatformPrompt::RecoverWords { words: words.clone(), refused },
-                At::Where if whose.is_some_and(|whose| is_refused_here(&ctx.runtime, whose, words.expose())) => {
-                    at = At::Stopped(RecoverStop::NothingForTheseWords);
-                    continue;
-                }
                 At::Where => PlatformPrompt::HostWhere,
                 At::Looking => {
                     let looked = working(&self.surface_proxy, Doing::LookingForYourHost, || true, look(self.agent_context(), words.clone()));
