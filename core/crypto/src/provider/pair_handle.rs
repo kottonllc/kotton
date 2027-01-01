@@ -48,7 +48,9 @@ use ed25519_dalek::SigningKey;
 use hkdf::Hkdf;
 use kotton_wire::did::Did;
 use sha2::Sha256;
+use std::net::{IpAddr, SocketAddr};
 use x25519_dalek::PublicKey as X25519PublicKey;
+use zeroize::Zeroizing;
 
 use super::did::DidKeyMethod;
 use super::x25519::{ed25519_priv_to_x25519, ed25519_pub_to_x25519};
@@ -245,6 +247,75 @@ fn contact_knock(
     hk.expand(&info, &mut knock)
         .map_err(|_| anyhow::anyhow!("contact knock: HKDF expand failed"))?;
     Ok(knock)
+}
+
+/// The label of an ask a device makes for its host (kotton-protocol's *A device asks the network
+/// it is on where its host is*).
+pub const FIND_DEVICE: &[u8] = b"kotton-find-device";
+
+/// The label of an ask made from a recovery authority's key.
+pub const FIND_AUTHORITY: &[u8] = b"kotton-find-authority";
+
+/// One ask on a local network: the name its beacon carries, and what each datagram that answers
+/// it begins with.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct FindName {
+    /// Eight random bytes, then the ask's knock.
+    pub name: [u8; 16],
+    pub front: [u8; 16],
+}
+
+/// What the asks between two parties are made from. Zeroed when dropped.
+pub struct FindKey {
+    shared: Zeroizing<[u8; 32]>,
+    label: &'static [u8],
+}
+
+impl FindKey {
+    /// A device's for its host, and that host's for the device: the exchange of their two keys.
+    /// None where `theirs` is no key, or the exchange is all zeros.
+    pub fn of_device(own: &SigningKey, theirs: &[u8; 32]) -> Option<Self> {
+        let theirs = ed25519_pub_to_x25519(&VerifyingKey::from_bytes(theirs).ok()?);
+        let shared = ed25519_priv_to_x25519(own).diffie_hellman(&theirs);
+        shared.was_contributory().then(|| Self { shared: Zeroizing::new(shared.to_bytes()), label: FIND_DEVICE })
+    }
+
+    /// That of the recovery authority whose key is `shown`.
+    pub fn of_authority(shown: &[u8; 32]) -> Self {
+        Self { shared: Zeroizing::new(*shown), label: FIND_AUTHORITY }
+    }
+
+    /// The ask named by `random`, made in `hour` ([`epoch_at`]) and answered at `at`:
+    ///
+    /// ```text
+    /// knock ‖ front = HKDF-SHA256(salt = random, shared, label ‖ hour_be ‖ ip ‖ port_be)[..24]
+    /// ```
+    pub fn ask(&self, random: [u8; 8], hour: u64, at: SocketAddr) -> FindName {
+        let mut info = self.label.to_vec();
+        info.extend_from_slice(&hour.to_be_bytes());
+        match at.ip() {
+            IpAddr::V4(ip) => info.extend_from_slice(&ip.octets()),
+            IpAddr::V6(ip) => info.extend_from_slice(&ip.octets()),
+        }
+        info.extend_from_slice(&at.port().to_be_bytes());
+        let mut made = [0u8; 24];
+        Hkdf::<Sha256>::new(Some(&random), &self.shared[..])
+            .expand(&info, &mut made)
+            .expect("24 bytes is a length HKDF-SHA256 yields");
+        let (mut name, mut front) = ([0u8; 16], [0u8; 16]);
+        name[..8].copy_from_slice(&random);
+        name[8..].copy_from_slice(&made[..8]);
+        front.copy_from_slice(&made[8..]);
+        FindName { name, front }
+    }
+
+    /// What answers the ask whose beacon is named `name`, where it is one of these made in `hour`
+    /// at `at`.
+    pub fn answers(&self, name: &[u8; 16], hour: u64, at: SocketAddr) -> Option<[u8; 16]> {
+        let random = name[..8].try_into().expect("eight of sixteen");
+        let ask = self.ask(random, hour, at);
+        (ask.name == *name).then_some(ask.front)
+    }
 }
 
 /// Both directions in one place. The shared secret is symmetric; only the
@@ -535,5 +606,57 @@ mod tests {
         let signature = h.signing_key.sign(b"poll");
         let recovered = DidKeyMethod::to_public_key(&h.did).expect("address is a did:key");
         assert!(recovered.verify(b"poll", &signature).is_ok());
+    }
+
+    fn hex16(text: &str) -> [u8; 16] {
+        std::array::from_fn(|i| u8::from_str_radix(&text[2 * i..2 * i + 2], 16).unwrap())
+    }
+
+    /// **The name of an ask, and what fronts its answers, are the protocol's bytes**, made here
+    /// from fixed keys and compared with values made apart from this code: HKDF-SHA256 over the
+    /// exchange of the statics of `core/handshake/vectors/v1.txt`, and over an authority's key.
+    /// The host makes the device's from its own side.
+    #[test]
+    fn the_name_is_the_rfcs_bytes() {
+        let (device, host) = (SigningKey::from_bytes(&[0x11; 32]), SigningKey::from_bytes(&[0x22; 32]));
+        let random = [1, 2, 3, 4, 5, 6, 7, 8];
+        let home: SocketAddr = "192.168.4.31:7710".parse().unwrap();
+        let (name, front) = (hex16("010203040506070850fe11029fdb4e19"), hex16("6022b90d984391cb7d81ab9ffd52cddb"));
+        let devices = FindKey::of_device(&device, &host.verifying_key().to_bytes()).unwrap();
+        let hosts = FindKey::of_device(&host, &device.verifying_key().to_bytes()).unwrap();
+        assert!(devices.ask(random, 500_000, home) == FindName { name, front });
+        assert_eq!(hosts.answers(&name, 500_000, home), Some(front));
+
+        let words = FindKey::of_authority(&[0x77; 32]).ask(random, 500_000, "[fe80::1]:7710".parse().unwrap());
+        assert_eq!(words.name, hex16("010203040506070892e6f1f0af1b12ae"));
+        assert_eq!(words.front, hex16("3eea9007bbb84fb9b31045b59671404b"));
+    }
+
+    /// The name of an ask is one address's, one port's and one hour's, and one pair's.
+    #[test]
+    fn another_hour_another_address_or_another_port_is_another_knock() {
+        let (device, host) = pair();
+        let key = FindKey::of_device(&device, &host.verifying_key().to_bytes()).unwrap();
+        let at: SocketAddr = "192.168.4.31:7710".parse().unwrap();
+        let ask = key.ask([9; 8], 42, at);
+        assert_eq!(key.answers(&ask.name, 42, at), Some(ask.front));
+        for (hour, at) in [(41, "192.168.4.31:7710"), (43, "192.168.4.31:7710"), (42, "192.168.4.32:7710"), (42, "192.168.4.31:7711")] {
+            assert_eq!(key.answers(&ask.name, hour, at.parse().unwrap()), None, "{hour} {at}");
+        }
+        let (other, _) = pair();
+        let others = FindKey::of_device(&host, &other.verifying_key().to_bytes()).unwrap();
+        assert_eq!(others.answers(&ask.name, 42, at), None);
+    }
+
+    /// Bytes that are no key the exchange can be made with make no ask: the identity point, whose
+    /// exchange is all zeros, among them.
+    #[test]
+    fn an_exchange_of_all_zeros_makes_no_name() {
+        let (device, _) = pair();
+        let mut identity = [0u8; 32];
+        identity[0] = 1;
+        for theirs in [identity, [0; 32], [0xff; 32]] {
+            assert!(FindKey::of_device(&device, &theirs).is_none());
+        }
     }
 }

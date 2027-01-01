@@ -9,6 +9,8 @@
 use kotton::SyncDirection;
 use serial_test::serial;
 use kotton_schemas::membership::Posture;
+use kotton_net::transport::quic::OnLink;
+use kotton_peer::local_network::Room;
 use kotton_secret::MemorySecrets;
 use kotton_sys::secret::SecretsStore;
 use kotton_wire::ipc::{UserRequest, UserResponse, VaultPeerRequest, VaultRequest};
@@ -70,13 +72,26 @@ impl VaultOff {
     /// Start it on its directory and under its keys, answering at its port, or at a free one
     /// where that is 0.
     pub(crate) async fn starts(self, label: &str) -> RunningVault {
+        self.starts_told(label, None).await
+    }
+
+    /// Start it as a host at home on `room`, at the address of `on` and a free port.
+    pub(crate) async fn starts_at_home(self, label: &str, on: OnLink, room: &Room) -> RunningVault {
+        VaultOff { op_port: 0, ..self }.starts_told(label, Some((on, room))).await
+    }
+
+    async fn starts_told(self, label: &str, home: Option<(OnLink, &Room)>) -> RunningVault {
         let VaultOff { base, op_port, secrets, shelves, creator } = self;
         let ipc = unique_ipc();
+        let on = home.map(|(on, _)| on);
         let vault = Arc::new(
-            Vault::new_with_shelves(base.path().to_owned(), ipc.clone(), Arc::clone(&secrets), Arc::clone(&shelves))
+            Vault::new_listening_on(base.path().to_owned(), ipc.clone(), Arc::clone(&secrets), Arc::clone(&shelves), on)
                 .await
                 .expect("vault"),
         );
+        if let Some((_, room)) = home {
+            vault.runtime().use_local_network(Arc::new(room.clone()));
+        }
         // A listener that was closed lets its port go a moment after, once its last connection has.
         let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
         while let Err(e) = vault.start_peer_listener_background(op_port).await {
@@ -106,10 +121,15 @@ pub(crate) async fn spawn_vault(label: &str) -> RunningVault {
 
 /// A vault whose pools rest on `shelves` — the landlord's disk, or a bucket.
 async fn spawn_vault_on(label: &str, shelves: Arc<dyn kotton_sys::store::Shelves>) -> RunningVault {
+    a_vault_on(shelves).await.starts(label).await
+}
+
+/// A vault created and not yet started, with no port of its own.
+pub(crate) async fn a_vault_on(shelves: Arc<dyn kotton_sys::store::Shelves>) -> VaultOff {
     let base = tempfile::tempdir().expect("vault base");
     let secrets: Arc<dyn SecretsStore + Send + Sync> = Arc::new(MemorySecrets::new());
     let creator = crate::common::create_vault(base.path()).await;
-    VaultOff { base, op_port: 0, secrets, shelves, creator }.starts(label).await
+    VaultOff { base, op_port: 0, secrets, shelves, creator }
 }
 
 /// A vault standing at the relay at `relay_addr`, told so in process

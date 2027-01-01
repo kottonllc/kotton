@@ -6,7 +6,7 @@
 use kotton_sys::net::{
     Address, Advertiser, Discovery, DiscoveryError, DiscoveryResult, Peer,
 };
-use mdns_sd::{ServiceDaemon, ServiceEvent, ServiceInfo};
+use mdns_sd::{IfKind, ServiceDaemon, ServiceEvent, ServiceInfo};
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex};
@@ -447,9 +447,16 @@ impl Drop for DoorAnnouncement {
 /// device name, version string or hardware-derived address goes out. IPv6 is left off
 /// deliberately: an EUI-64 address is the MAC in another form, and it is the same on
 /// every network the device joins.
+///
+/// It is announced on the interface that holds `ip` and on no other.
 pub fn announce_door(name: &str, ip: std::net::Ipv4Addr, port: u16) -> DiscoveryResult<DoorAnnouncement> {
     let daemon = ServiceDaemon::new()
         .map_err(|e| DiscoveryError::Failed(format!("mDNS daemon: {e}")))?;
+    // The later choice stands where both name an interface, and both are made before the register.
+    daemon
+        .disable_interface(IfKind::All)
+        .and_then(|()| daemon.enable_interface(IfKind::Addr(ip.into())))
+        .map_err(|e| DiscoveryError::Failed(format!("the door's interface: {e}")))?;
     let info = build_door_service_info(name, ip, port)?;
     let fullname = info.get_fullname().to_string();
     daemon

@@ -55,7 +55,7 @@ pub use os_random::OsRandom;
 pub use pair_handle::{
     contact_knock_to_dial, contact_knock_to_open, dm_inbox_handle, dm_inbox_target, door_day, epoch_at,
     lookup_handle, publish_handle, PairHandle, CONTACT_KNOCK_INFO, CONTACT_KNOCK_LEN, DM_INBOX_INFO, DOOR_DAY_SECS,
-    EPOCH_SECS, PAIR_HANDLE_INFO,
+    EPOCH_SECS, FindKey, FindName, FIND_AUTHORITY, FIND_DEVICE, PAIR_HANDLE_INFO,
 };
 pub use pair_handshake::{
     commit as pair_commit, derive_pair_keys, derive_session, hmac_sha256,

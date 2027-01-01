@@ -38,6 +38,7 @@ mod dispatch;
 mod drives_told;
 mod file_host;
 mod front_door;
+mod find_host;
 mod get_it_back;
 mod home_host;
 #[cfg(test)]
@@ -564,6 +565,13 @@ impl DeviceDaemon {
     #[cfg(any(test, feature = "test-support"))]
     pub fn is_on_the_network(&self, here: kotton_peer::home_network::HomeNetworkHere) {
         self.home_hosts.is_on(home_host::Here::Network(here));
+    }
+
+    /// Have each ask for a host end as `told` is, in place of after its time: for a case, which
+    /// waits for no clock.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn asks_end_as(&self, told: Arc<tokio::sync::Notify>) {
+        self.holding.asks_end_as(told);
     }
 
     /// The binary this daemon runs apps with.

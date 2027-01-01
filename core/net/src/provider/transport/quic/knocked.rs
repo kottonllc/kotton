@@ -131,17 +131,23 @@ impl KnockFront {
         responder: &ed25519_dalek::SigningKey,
         admit: [u8; 32],
     ) -> TransportResult<QuicDoorListener> {
+        let door = Door::one(responder, admitting_one(admit));
+        self.behind(knock, |socket| QuicDoorListener::on_socket(socket, super::connection::fixed(door), Openings::default()))
+    }
+
+    /// What `open` makes of the socket that hears `knock`'s datagrams and no other. A knock already
+    /// open is refused.
+    pub(super) fn behind<L>(&self, knock: Knock, open: impl FnOnce(Arc<dyn AsyncUdpSocket>) -> TransportResult<L>) -> TransportResult<L> {
         if self.doors.read().unwrap().contains_key(&knock) {
             return Err(TransportError::ConnectionFailed("a door is already open for this knock".into()));
         }
-        let door = Door::one(responder, admitting_one(admit));
         let (tx, rx) = mpsc::channel(DOOR_QUEUE);
         let socket = DoorSocket {
             socket: Arc::clone(&self.socket),
             knock,
             rx: std::sync::Mutex::new(rx),
         };
-        let listener = QuicDoorListener::on_socket(Arc::new(socket), super::connection::fixed(door), Openings::default())?;
+        let listener = open(Arc::new(socket))?;
         self.doors.write().unwrap().insert(knock, tx);
         Ok(listener)
     }

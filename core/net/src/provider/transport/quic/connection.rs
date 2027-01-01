@@ -381,7 +381,7 @@ impl QuicDoorListener {
         Self::start(Self::endpoint_on(socket)?, doors, openings, Some(Arc::new(session)))
     }
 
-    fn endpoint_on(socket: Arc<dyn AsyncUdpSocket>) -> Result<Endpoint, TransportError> {
+    pub(super) fn endpoint_on(socket: Arc<dyn AsyncUdpSocket>) -> Result<Endpoint, TransportError> {
         Endpoint::new_with_abstract_socket(
             EndpointConfig::default(),
             Some(super::beneath::prefixed_listener_config()?),
@@ -396,7 +396,10 @@ impl QuicDoorListener {
             .local_addr()
             .map_err(|e| TransportError::ConnectionFailed(format!("the listener's address: {e}")))?;
         let (out, admitted) = tokio::sync::mpsc::channel(16);
-        let driver = tokio::spawn(drive(endpoint.clone(), doors, openings, session, out));
+        let driver = tokio::spawn(drive(endpoint.clone(), openings, session.clone(), out.clone(), move |incoming, place| {
+            // The door is asked for once for each connection given a place.
+            answer(incoming, doors(), place, session.clone(), out.clone())
+        }));
         Ok(Self {
             endpoint,
             local_addr,
@@ -435,17 +438,17 @@ impl Drop for QuicDoorListener {
 }
 
 /// A listener for one session: set once its session is admitted.
-type Session = Arc<tokio::sync::watch::Sender<bool>>;
+pub(super) type Session = Arc<tokio::sync::watch::Sender<bool>>;
 
-/// Hand each incoming connection a place, or nothing; answer each that has one on a task of
-/// its own, at the door `doors` gives for it, so one that sends nothing holds no other up.
+/// Hand each incoming connection a place, or nothing; run `answer` for each that has one on a
+/// task of its own, so one that sends nothing holds no other up, until nobody reads `out`.
 /// Once a listener for one session has its session, every connection that arrives is ignored.
-async fn drive(
+pub(super) async fn drive<T, A: std::future::Future<Output = ()> + Send + 'static>(
     endpoint: Endpoint,
-    doors: Doors,
     openings: Openings,
     session: Option<Session>,
-    out: tokio::sync::mpsc::Sender<QuicChannel>,
+    out: tokio::sync::mpsc::Sender<T>,
+    answer: impl Fn(quinn::Incoming, Place) -> A,
 ) {
     while let Some(incoming) = endpoint.accept().await {
         if out.is_closed() {
@@ -466,8 +469,7 @@ async fn drive(
             incoming.ignore();
             continue;
         };
-        // The door is asked for once for each connection given a place.
-        tokio::spawn(answer(incoming, doors(), place, session.clone(), out.clone()));
+        tokio::spawn(answer(incoming, place));
     }
 }
 
@@ -506,6 +508,15 @@ async fn answer(
 async fn admit(incoming: quinn::Incoming, door: Arc<Door>, place: Place) -> Option<QuicChannel> {
     let now = tokio::time::Instant::now();
     let (first_by, admitted_by) = (now + FIRST_FRAME_WAIT, now + ADMIT_WAIT);
+    let stream = stream_of(incoming, first_by).await?;
+    let conn = stream.connection().clone();
+    let inner = RelayedConnection::accept_by(stream, &door, place, first_by, admitted_by).await.ok()?;
+    Some(QuicChannel { conn, inner })
+}
+
+/// The one stream of an incoming connection, opened by `first_by`: `None` where it was not, having
+/// been closed on.
+pub(super) async fn stream_of(incoming: quinn::Incoming, first_by: tokio::time::Instant) -> Option<QuicStream> {
     let connecting = incoming.accept().ok()?;
     // Before TLS completes, a connection let go is closed by QUIC in its own form.
     let Ok(Ok(conn)) = tokio::time::timeout_at(first_by, connecting).await else { return None };
@@ -516,9 +527,7 @@ async fn admit(incoming: quinn::Incoming, door: Arc<Door>, place: Place) -> Opti
             return None;
         }
     };
-    let stream = QuicStream::new(conn.clone(), send, recv);
-    let inner = RelayedConnection::accept_by(stream, &door, place, first_by, admitted_by).await.ok()?;
-    Some(QuicChannel { conn, inner })
+    Some(QuicStream::new(conn, send, recv))
 }
 
 #[cfg(test)]

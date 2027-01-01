@@ -907,3 +907,39 @@ fn a_second_ask_is_not_an_admission() {
     // The ask itself, replayed as the second answer, does not open: the nonce has moved on.
     assert!(channel.read_admitted(&ask[2..]).is_err());
 }
+
+/// **After the third message neither side has a frame to send.** A host answers an ask, to the key
+/// the ask was made for: the asker reads the host's key and where it listens, and both are spent.
+/// Every message is the length a device's is, a payload of either form is refused where the other
+/// is read, and an asker whose key it is not reads nothing.
+#[test]
+fn after_the_third_message_neither_side_has_a_frame_to_send() {
+    let (host, asker) = (ed(1), ed(2));
+    let says = AnswerPayload { at: "192.168.4.31:7710".parse().unwrap() };
+    let asked = |opening: &[u8]| {
+        let Opening::Complete { version, first, .. } = read_opening(opening) else { panic!("whole") };
+        Responder::answer_opening(&[mont(&asker)], version, first).unwrap()
+    };
+    let answers = || {
+        let (host, opening) = Initiator::open_answer(&mont(&host), &mont_pub(&asker), says).unwrap();
+        let (asker, second) = asked(&opening);
+        let third: Vec<u8> = host.read_second(&second[2..]).unwrap();
+        (opening, second, asker, third)
+    };
+    let (opening, second, asker_side, third) = answers();
+    let (key, said): (PublicKey, AnswerPayload) = asker_side.read_answer(&third[2..]).unwrap();
+    assert_eq!((key, said), (mont_pub(&host), says));
+
+    let (device, devices_opening) = Initiator::open(&mont(&host), &mont_pub(&asker), None, None).unwrap();
+    let (asker_side, devices_second) = asked(&devices_opening);
+    let (_, devices_third) = device.read_second(&devices_second[2..]).unwrap();
+    let lengths = [opening.len(), second.len(), third.len()];
+    assert_eq!(lengths, [devices_opening.len(), devices_second.len(), devices_third.len()]);
+    assert_eq!(asker_side.read_answer(&devices_third[2..]).unwrap_err(), Closed::Malformed);
+    let (_, _, door, third) = answers();
+    assert_eq!(door.read_third(&third[2..]).err(), Some(Closed::Malformed));
+
+    let (_, opening) = Initiator::open_answer(&mont(&host), &mont_pub(&ed(3)), says).unwrap();
+    let Opening::Complete { version, first, .. } = read_opening(&opening) else { panic!("whole") };
+    assert_eq!(Responder::answer_opening(&[mont(&asker)], version, first).err(), Some(Closed::Refused));
+}

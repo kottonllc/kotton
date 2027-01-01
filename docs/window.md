@@ -568,6 +568,30 @@ are shown one connection for the length of the unlock.
 that one, and costs only speed. `kotton device hold on` begins it again, and it is on until set off.
 `kotton status` says which hosts this device holds a channel to. The window has no switch for it yet.
 
+## When a host is not where it was
+
+**A device that misses a host asks the network it is on where that host is, and reaches it there with
+nothing typed.** It asks as the channel above finds nothing answering at the address it holds, once
+in an unlock, and once more where the device has been on another network and is back. It asks only on
+the network it last reached that host on, at a private address on its own link, and never for a host
+it reached any other way. Each host is asked for alone. An ask is up for 30 seconds at most.
+
+**An ask holds a name the host alone can tell from noise, and the address the device listens at.** It
+is announced on that link as an open door is, and what hears it is shown that a device there has a
+door open. The name is made for one hour and one address, and no two asks share one.
+
+**A host answers only from its home network**, where it was told its address there. It announces
+nothing. It answers an ask made for it by a device it admits, once, by calling that device to say
+where it listens, and sends nothing to anyone else. The device takes that from the host's own key
+alone, and only an address on its own link. It changes the address it holds for the host and nothing
+else, and then connects as it always does.
+
+`kotton device hold off` ends the asks with the channel, and a locked person's device makes none.
+
+*Not built:* asking while a person gets their identity back, asking when a person says to, a device
+on a Mac, which cannot tell its network yet, and finding a host that is on another link or known by a
+name. A host that comes up after the ask has ended is looked for at the next unlock.
+
 ## Before unlock
 
 **Until a person is unlocked, no app runs.** The welcome, making an identity and unlocking are

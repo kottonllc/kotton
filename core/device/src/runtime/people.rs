@@ -217,7 +217,7 @@ impl DeviceRuntime {
 
     /// `user_id`'s device key as a read answers it now, where it is still readable at this
     /// moment, and `None` where nothing is read, its time has passed, or the read fails.
-    fn live_key_of(&self, user_id: &str) -> Option<DeviceKey> {
+    pub(crate) fn live_key_of(&self, user_id: &str) -> Option<DeviceKey> {
         let held = kotton_peer::DeviceKeys::device_key_of(&self.peoples_keys(), user_id)?;
         held.live_at(kotton_common::time::now_secs()).then_some(held.key)
     }
