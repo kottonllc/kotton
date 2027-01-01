@@ -176,12 +176,17 @@ fn prefix_of(mask: u32) -> Option<u8> {
     (mask.count_ones() == mask.leading_ones()).then_some(mask.leading_ones() as u8)
 }
 
+/// The hardware address a row may hold in place of the real one. A row whose hardware address is this
+/// placeholder names no router.
+const PLACEHOLDER: [u8; 6] = [2, 0, 0, 0, 0, 0];
+
 /// The hardware address in a `sockaddr_dl` of `interface`: its name's length and its address's come
 /// before the two, run together. None where it is not six bytes, or is no one computer's.
 fn six_bytes_on(link: &[u8], interface: u16) -> Option<[u8; 6]> {
     let [_, AF_LINK, a, b, _, name, 6, _, data @ ..] = link else { return None };
     let mac = bytes_at(data, usize::from(*name))?;
-    (u16::from_ne_bytes([*a, *b]) == interface && mac != [0; 6] && mac != [0xff; 6]).then_some(mac)
+    let names_one = ![[0; 6], [0xff; 6], PLACEHOLDER].contains(&mac);
+    (u16::from_ne_bytes([*a, *b]) == interface && names_one).then_some(mac)
 }
 
 #[cfg(test)]
@@ -342,6 +347,7 @@ mod tests {
             ("eight bytes", neighbour(ROUTER, link(EN0, "", &[3; 8]))),
             ("all zero", neighbour(ROUTER, link(EN0, "", &[0; 6]))),
             ("all ones", neighbour(ROUTER, link(EN0, "", &[0xff; 6]))),
+            ("the placeholder", neighbour(ROUTER, link(EN0, "", &[2, 0, 0, 0, 0, 0]))),
             ("not a link", neighbour(ROUTER, inet(ROUTER))),
         ] {
             assert_eq!(here(&Tables { neighbours, ..at_home() }), HomeNetworkHere::default(), "{why}");
