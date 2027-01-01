@@ -214,7 +214,7 @@ mod delivered_copies {
     use super::*;
     use ed25519_dalek::SigningKey;
     use kotton_crypto::kel_verify::{build_add_recovery, build_fresh_inception, kel_recovery_pubkey, rotation_by_phrase, tip_set};
-    use kotton_identity::provisioning::{read_recovery_bundle, read_recovery_bundle_raw, write_recovery_bundle};
+    use kotton_identity::provisioning::{read_recovery_bundle, read_recovery_bundle_raw, write_recovery_bundle, MadeAt};
     use kotton_wire::kel::KelEvent;
 
     /// A node of alice's, and her log as her devices write it.
@@ -258,8 +258,10 @@ mod delivered_copies {
     /// A recovery file that holds a copy under each phrase in `of`.
     fn copies(of: &[u8]) -> String {
         let device = tempfile::tempdir().unwrap();
+        let identity = SigningKey::from_bytes(&KEY);
+        let made = MadeAt { identity: &identity, event: &build_fresh_inception(&identity) };
         for n in of {
-            write_recovery_bundle(device.path(), "alice", &[*n; 32], &[1; 32], &[2; 32]).unwrap();
+            write_recovery_bundle(device.path(), "alice", &[*n; 32], &[1; 32], &[2; 32], &made).unwrap();
         }
         read_recovery_bundle_raw(device.path(), "alice").unwrap().unwrap()
     }

@@ -10,6 +10,7 @@ pub mod provider;
 pub mod app_grant;
 pub mod delivery_ack;
 pub mod reach_note;
+pub mod recovery_copy;
 pub mod schema_signature;
 
 pub use provider::*;

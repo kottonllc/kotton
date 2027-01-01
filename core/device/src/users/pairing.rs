@@ -851,7 +851,7 @@ pub async fn handle_device_add(
     // holding only the phrase can get it back from there. Only the
     // blind posture carries it — see `PairingPayload::BlindRelay`.
     let issuer_recovery_bundle = if matches!(posture, Posture::BlindStorage) {
-        kotton_identity::provisioning::read_recovery_bundle_raw(runtime.base_dir(), &user_id)
+        kotton_identity::provisioning::own_copies_to_hand(runtime.base_dir(), &user_id, Some(&identity_key))
             .unwrap_or_default()
     } else {
         None
@@ -1303,13 +1303,17 @@ pub async fn handle_device_join(
 /// What an admit hands a blind node: the person's log, and their phrase-sealed recovery copy where
 /// they have one. A log that cannot be read fails the admit, and so does none: a blind device is
 /// handed the person's log, and every identity has an inception.
-fn handed_to_a_blind_node(runtime: &DeviceRuntime, user_id: &str) -> io::Result<(Vec<kotton_wire::kel::KelEvent>, Option<String>)> {
+fn handed_to_a_blind_node(
+    runtime: &DeviceRuntime,
+    user_id: &str,
+    identity: &ed25519_dalek::SigningKey,
+) -> io::Result<(Vec<kotton_wire::kel::KelEvent>, Option<String>)> {
     let log = kotton_identity::kel_store::load_chain(runtime.base_dir(), user_id)
         .map_err(|e| io::Error::other(format!("read this person's log to hand: {e:#}")))?;
     if log.is_empty() {
         return Err(io::Error::other(no_log_for_a_blind_device("admit")));
     }
-    let recovery = kotton_identity::provisioning::read_recovery_bundle_raw(runtime.base_dir(), user_id);
+    let recovery = kotton_identity::provisioning::own_copies_to_hand(runtime.base_dir(), user_id, Some(identity));
     Ok((log, recovery.unwrap_or_default()))
 }
 
@@ -1428,7 +1432,7 @@ pub async fn admit_host_here(
     let self_name = crate::config::ops::resolve_device_name(device_db).await;
     let identity_key = load_signing_key(user_id, runtime.secrets())?;
     let (op_key, ends) = issuing_key(runtime, user_id)?;
-    let (log, recovery) = handed_to_a_blind_node(runtime, user_id)?;
+    let (log, recovery) = handed_to_a_blind_node(runtime, user_id, &identity_key)?;
     let sid: [u8; 16] = rand::random();
     let opened = kotton_peer::pairing::open_pair_listener_here(kotton_peer::pairing::Ceremony::IssuerListens).await;
     let (at, listener) = opened.map_err(|e| NotAdmitted::Failed(format!("{e:#}")))?;
@@ -1716,7 +1720,7 @@ pub async fn handle_device_admit(
     let self_name = crate::config::ops::resolve_device_name(&device_db).await;
     let identity_key = load_signing_key(&user_id, secrets)?;
     let (op_key, ends) = issuing_key(&runtime, &user_id)?;
-    let (issuer_kel, issuer_recovery_bundle) = handed_to_a_blind_node(&runtime, &user_id)?;
+    let (issuer_kel, issuer_recovery_bundle) = handed_to_a_blind_node(&runtime, &user_id, &identity_key)?;
     // Admitting an invite never sets this device's relay: a device that has
     // none is offered the relay the vault was met at, by its key, in the
     // ceremony's last frame, and stands there only on the person's yes. A
@@ -2793,8 +2797,9 @@ mod handed_drive_tests {
         let mut after = before.clone();
         after.push(kel::rotation_by_phrase(&before, &[21; 32], &ed25519_dalek::SigningKey::from_bytes(&[8; 32]), 0).unwrap());
         let device = tempfile::tempdir().unwrap();
+        let made = kotton_identity::provisioning::MadeAt { identity: &key, event: &before[2] };
         for n in [20, 21, 22] {
-            write_recovery_bundle(device.path(), "alice", &[n; 32], &[1; 32], &[2; 32]).unwrap();
+            write_recovery_bundle(device.path(), "alice", &[n; 32], &[1; 32], &[2; 32], &made).unwrap();
         }
         let copies = read_recovery_bundle_raw(device.path(), "alice").unwrap().unwrap();
 

@@ -1619,7 +1619,8 @@ async fn a_log_an_earlier_builds_second_add_recovery_wrote_recovers_with_either_
             kotton_identity::kel_store::extend(base, USER, std::slice::from_ref(&event)).unwrap();
             let ms = kotton_identity::provisioning::resolve_master_secret(secrets, USER).unwrap().unwrap();
             let cek = kotton_identity::provisioning::resolve_operational_cek(secrets, USER).unwrap().unwrap();
-            kotton_identity::provisioning::write_recovery_bundle(base, USER, &seed, &ms, &cek).unwrap();
+            let made = kotton_identity::provisioning::MadeAt { identity: &sk, event: &event };
+            kotton_identity::provisioning::write_recovery_bundle(base, USER, &seed, &ms, &cek, &made).unwrap();
             phrases.push(phrase);
         }
         let vault = crate::vault::spawn_vault("the vault").await;
