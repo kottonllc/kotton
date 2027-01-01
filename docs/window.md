@@ -572,9 +572,10 @@ that one, and costs only speed. `kotton device hold on` begins it again, and it 
 
 **A device that misses a host asks the network it is on where that host is, and reaches it there with
 nothing typed.** It asks as the channel above finds nothing answering at the address it holds, once
-in an unlock, and once more where the device has been on another network and is back. It asks only on
-the network it last reached that host on, at a private address on its own link, and never for a host
-it reached any other way. Each host is asked for alone. An ask is up for 30 seconds at most.
+in an unlock, and once more where it has since missed the host on another network and is back. It
+asks only on the network it last reached that host on, at a private address on its own link, and
+never for a host it reached any other way. Each host is asked for alone. An ask is up for 30 seconds
+at most.
 
 **An ask holds a name the host alone can tell from noise, and the address the device listens at.** It
 is announced on that link as an open door is, and what hears it is shown that a device there has a

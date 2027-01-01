@@ -183,7 +183,7 @@ mod tests {
     /// **A beacon under the same name from another address is answered nothing**, and neither is
     /// one that says an address off this host's link.
     #[test]
-    fn a_name_is_one_addresss_and_an_address_off_the_link_is_answered_nothing() {
+    fn a_name_is_one_address_and_an_address_off_the_link_is_answered_nothing() {
         let mut weighing = at_home();
         let (beacon, _) = an_ask(2, 1, HOUR, ASKER);
         for addr in ["192.168.4.41:40000", "192.168.4.40:40001"] {

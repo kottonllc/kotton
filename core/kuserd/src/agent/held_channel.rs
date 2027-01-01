@@ -201,7 +201,8 @@ async fn dial(runtime: &DeviceRuntime, finds: &Finds, storage: Storage) -> anyho
     let at = drives::list(&finds.db, &finds.person).await?.into_iter().find(|d| d.vault_key == storage);
     let mut node = at.ok_or_else(|| anyhow::anyhow!("this device has no record of the storage"))?.node;
     let mut reached = runtime.dialer().connect_itself(&node, &finds.person).await;
-    // Not where the storage answered and did not admit this device, nor where nothing was dialled.
+    // Not where the storage answered and did not admit this device, nor where this person's
+    // key was not read.
     if reached.as_ref().is_err_and(|e| e.is::<NatError>()) {
         if let Some(found) = finds.seek(&storage).await {
             node.addresses = vec![found];

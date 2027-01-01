@@ -67,8 +67,8 @@ mod tests {
     use std::sync::Arc;
 
     /// **An answer off the device's link changes nothing**: under the host's own key it is read and
-    /// the ask stays up, until one that is on the link, which is what the ask comes to. No ask is
-    /// made for a person who is not here.
+    /// the ask stays up, until one that is on the link, which is what the ask comes to. Nor does one
+    /// under another key. No ask is made for a person who is not here.
     #[tokio::test]
     async fn an_answer_off_the_devices_link_changes_nothing() {
         let temp = tempfile::tempdir().unwrap();
@@ -92,6 +92,10 @@ mod tests {
                 let ask = IntroducedPeer { addr: beacon.addr, token };
                 answer_ask(&host, &device, on.ip().into(), ask, at.parse().unwrap())
             };
+            let other = ed25519_dalek::SigningKey::from_bytes(&[32; 32]);
+            let ask = IntroducedPeer { addr: beacon.addr, token };
+            answer_ask(&other, &device, on.ip().into(), ask, "127.0.0.3:7710".parse().unwrap()).await.unwrap();
+            assert_eq!(room.heard().len(), 1, "an answer under another key was taken");
             for off in ["192.168.4.7:7710", "203.0.113.9:7710"] {
                 says(off).await.unwrap();
                 assert_eq!(room.heard().len(), 1, "{off} was taken");
