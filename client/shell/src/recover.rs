@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! Recovery, as both doors run it: the card asked for, and the one `Recover` sent.
 //!
-//! What `id add-recovery` printed is the twenty-four words and, under them, the line
-//! of each vault that keeps a copy ([`crate::commands::recovery_card`]). Recovering is
-//! giving both back: the words are the authority, and the line says which vault holds
-//! what they open. [`ask`] asks for the words at the hidden prompt, then one line,
+//! What `id add-recovery` printed is the twenty-four words
+//! ([`crate::commands::recovery_card`]), and `host file` writes the line of the vault that holds
+//! what they open. Recovering is giving both: the words are the authority, and the line says
+//! which vault to ask. [`ask`] asks for the words at the hidden prompt, then one line,
 //! then a passphrase for this device, all before anything is sent; [`send`] sends
 //! them as one `Recover`, in which the daemon adds the line's vault, proves the words,
 //! rotates onto this device's key, records the vault as the person's drive after the
@@ -27,6 +27,7 @@ use std::fs::File;
 use std::io::{self, Read};
 use std::path::Path;
 
+use kotton_wire::host_file::{self, NotAHostFile};
 use kotton_wire::ipc::{PinScope, PinValue, FIRST_DRIVE_NAME};
 use kotton_wire::line::{InstanceLine, LINE_PREFIX};
 
@@ -39,11 +40,7 @@ use crate::Asking;
 pub const NAME_QUESTION: &str = "the name recovery was set up for, which the host at that line does not say";
 
 /// The question the line is asked with, by either door.
-pub const LINE_QUESTION: &str = "the line under the words (kotton-instance:vault:…), or the path of a file that holds it";
-
-/// The most a file that holds the line may be, in bytes.
-const LINE_FILE_MAX: u64 = 4096;
-
+pub const LINE_QUESTION: &str = "your host file's path, or the host's line (kotton-instance:vault:…)";
 
 /// What the card gives back: the words, the vault's line, and the passphrase chosen
 /// for this device.
@@ -119,29 +116,43 @@ pub fn ask(name: Option<&str>, asking: &mut Asking, said: &mut Vec<Out>) -> io::
 }
 
 /// The host's line, from what was `given` where it is asked for: the line itself, or, where that
-/// does not read as one and names a file, the file's first line that is not blank. Read here, by
-/// the program the person runs, and refused before anything is sent. The path is taken as typed.
+/// does not read as one and names a file, the one line of a host file. Read here, by the program
+/// the person runs, and refused before anything is sent. The path is taken as typed.
 fn line_given(given: &str) -> Result<String, String> {
     let Err(not_a_line) = InstanceLine::vault(given) else { return Ok(given.to_string()) };
-    let path = Path::new(given);
-    if !path.is_file() {
-        return Err(not_a_line);
-    }
     let expected = format!("a small file whose first line is a host's line, which starts with {LINE_PREFIX}:");
-    let mut held = Vec::new();
-    // One byte past the most there may be says the file is over it, whatever its size was said to be.
-    File::open(path)
-        .and_then(|file| file.take(LINE_FILE_MAX + 1).read_to_end(&mut held))
-        .map_err(|e| format!("the file '{given}' could not be read ({e}); recovery takes {expected}"))?;
-    if held.len() as u64 > LINE_FILE_MAX {
-        return Err(format!("the file '{given}' is over 4 KB; recovery takes {expected}"));
+    match host_file_at(given) {
+        None => Err(not_a_line),
+        Some(Ok(line)) => Ok(line),
+        Some(Err(FileRefused::Unread(e))) => Err(format!("the file '{given}' could not be read ({e}); recovery takes {expected}")),
+        Some(Err(FileRefused::Held(NotAHostFile::TooLong))) => Err(format!("the file '{given}' is over 4 KB; recovery takes {expected}")),
+        Some(Err(FileRefused::Held(_))) => {
+            Err(format!("the file '{given}' does not start with a line recovery can use; it takes {expected}"))
+        }
     }
-    let held = String::from_utf8_lossy(&held);
-    let line = held.lines().map(str::trim).find(|line| !line.is_empty()).unwrap_or_default();
-    // What the file holds is not repeated: it may be any file, the words among them.
-    InstanceLine::vault(line)
-        .map(|_| line.to_string())
-        .map_err(|_| format!("the file '{given}' does not start with a line recovery can use; it takes {expected}"))
+}
+
+/// Why no line came of a file a person named.
+#[derive(Debug)]
+pub(crate) enum FileRefused {
+    Unread(io::Error),
+    /// What it is instead, and nothing of what it holds: it may be any file, the words among them.
+    Held(NotAHostFile),
+}
+
+/// The line the host file at `path` holds; `None` where there is no file there.
+pub(crate) fn host_file_at(path: &str) -> Option<Result<String, FileRefused>> {
+    let path = Path::new(path);
+    if !path.is_file() {
+        return None;
+    }
+    // One byte past the most there may be says the file is over it, whatever its size was said to be.
+    let mut held = Vec::new();
+    let read = File::open(path).and_then(|file| file.take(host_file::MAX_BYTES as u64 + 1).read_to_end(&mut held));
+    Some(match read {
+        Ok(_) => host_file::read(&held).map_err(FileRefused::Held),
+        Err(e) => Err(FileRefused::Unread(e)),
+    })
 }
 
 /// Send the card as one `Recover`, which needs no session: for `name`, or for whoever the words
@@ -322,7 +333,7 @@ mod tests {
 
         // At the most a file may be, it is read.
         let mut full = format!("{}\n", line()).into_bytes();
-        full.resize(LINE_FILE_MAX as usize, b'\n');
+        full.resize(host_file::MAX_BYTES, b'\n');
         std::fs::write(&file, full).unwrap();
         assert_eq!(line_given(file.to_str().unwrap()), Ok(line()));
     }
@@ -336,7 +347,7 @@ mod tests {
         let file = dir.path().join("host.txt");
         let given = file.to_str().unwrap();
         let relay = InstanceLine::new(OperatedService::Relay, "http://203.0.113.9:7700", [7; 32]).unwrap().to_text();
-        let over = format!("{}\n{}", line(), " ".repeat(LINE_FILE_MAX as usize));
+        let over = format!("{}\n{}", line(), " ".repeat(host_file::MAX_BYTES));
         for (held, says) in [
             (over.as_str(), "is over 4 KB"),
             (PHRASE, "does not start with a line"),

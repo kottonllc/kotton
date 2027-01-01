@@ -314,7 +314,7 @@ impl KottonClient {
     /// replacing a copy of the replaced key this device kept sealed under an old
     /// one ([`Recovery`]). Read `passphrase` at a terminal, as the phrase is.
     ///
-    /// `vault_line` is the line the recovery card printed under the words
+    /// `vault_line` is the vault's line, as typed or as a host file holds it
     /// (`kotton-instance:vault:<key>@<ip>:<port>`): the daemon adds that vault as
     /// the node to dial unless it is paired already, and records it as the
     /// person's drive once the phrase has proved; a refusal takes back the node

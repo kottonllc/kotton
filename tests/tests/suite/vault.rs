@@ -69,6 +69,27 @@ pub(crate) struct VaultOff {
 }
 
 impl VaultOff {
+    /// Move its folder, all it holds with it, so that the one it was in is gone; and it
+    /// answers at a free port when it starts. Answers the port it was at, held so that nothing
+    /// takes it.
+    pub(crate) fn moves(self) -> (VaultOff, std::net::UdpSocket) {
+        let was_at = self.base.path().to_owned();
+        let to = tempfile::tempdir().expect("another folder");
+        std::fs::remove_dir(to.path()).expect("it is empty");
+        std::fs::rename(&was_at, to.path()).expect("the folder moves");
+        assert!(!was_at.exists());
+        // A listener that was closed lets its port go a moment after.
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        let held = loop {
+            match std::net::UdpSocket::bind(("127.0.0.1", self.op_port)) {
+                Ok(held) => break held,
+                Err(e) => assert!(std::time::Instant::now() < deadline, "the port it was at: {e}"),
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        };
+        (VaultOff { base: to, op_port: 0, ..self }, held)
+    }
+
     /// Start it on its directory and under its keys, answering at its port, or at a free one
     /// where that is 0.
     pub(crate) async fn starts(self, label: &str) -> RunningVault {
@@ -220,7 +241,7 @@ pub(crate) struct VaultIdentity {
 }
 
 impl VaultIdentity {
-    /// The vault's line, as the recovery card prints it under the words:
+    /// The vault's line, as a host file holds it:
     /// `kotton-instance:vault:<key>@<address>`. What `Recover` takes.
     pub(crate) fn line(&self) -> String {
         let key: [u8; 32] = hex::decode(&self.pubkey_hex)

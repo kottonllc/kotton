@@ -1,6 +1,6 @@
 # Try Kotton
 
-Nine lines at a terminal on Linux: install, an identity, a folder kept, a host of your own, a
+Ten lines at a terminal on Linux: install, an identity, a folder kept, a host of your own, a
 second device, and recovery. Each comment says what happens when you press Enter.
 
 ```sh
@@ -36,10 +36,14 @@ kotton enrol <the line the host printed>
 # your things on it one at a time; kotton pin personal whole there keeps them all.
 kotton device add
 
-# Prints twenty-four words and one line, once. Write both on paper.
+# Prints twenty-four words, once. Write them on paper.
 kotton id add-recovery alice
 
-# On a new machine: asks for the words, the line and a passphrase for this
+# Saves a host file in the folder you are in: where your host is, and nothing of
+# you. Keep it with your files, not with your words.
+kotton host file
+
+# On a new machine: asks for the words, the host file and a passphrase for this
 # machine, fetches your identity and the names of your things from the host, and
 # this machine is yours again. kotton pin personal whole there keeps them all.
 kotton id recover
@@ -50,7 +54,7 @@ Every command takes `--help`.
 
 ## On your screen
 
-The nine lines need only a terminal, and no release archive draws Kotton on a screen yet. Where the
+The ten lines need only a terminal, and no release archive draws Kotton on a screen yet. Where the
 compositor `kuid` and the desk are put beside the daemon, on a machine with a display,
 `kotton-start` opens Kotton there too: it asks who you are, or for your passphrase, and then shows
 your desk. The terminal works beside it. **Closing it quits Kotton**: the daemon stops, as Ctrl-C
@@ -96,7 +100,7 @@ KOTTON_OPERATOR_KEY_RELAY=<relay key> KOTTON_OPERATOR_KEY_VAULT=<vault key> sh k
 ```
 
 `<tag>` is a release's tag on the distribution's
-[releases page](https://github.com/kottonllc/kotton-dist/releases), as in the first of the nine
+[releases page](https://github.com/kottonllc/kotton-dist/releases), as in the first of the ten
 lines: a desktop built here knows this repository's tags, not the distribution's, so it
 prints `<tag>` and says where to find one. The keys are 64 hex characters each. The
 secrets never leave your store. A relay and a vault are two instances under two keys even on

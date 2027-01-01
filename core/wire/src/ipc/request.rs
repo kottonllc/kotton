@@ -116,8 +116,8 @@ pub enum UserRequest {
     /// it, and the lock policy set to it, before the answer, so a recovered
     /// device is never held without a sealed copy.
     ///
-    /// `vault_line` is the line the recovery card printed under the words, the
-    /// vault's own (`kotton-instance:vault:<key>@<ip>:<port>`,
+    /// `vault_line` is the vault's line, as typed or as a host file holds it
+    /// (`kotton-instance:vault:<key>@<ip>:<port>`,
     /// [`crate::line::InstanceLine::vault`]). The daemon reads it, adds the vault
     /// as the node to dial unless one is paired under its key already, proves
     /// the phrase, and only then records the vault as the person's drive
@@ -423,6 +423,15 @@ pub enum UserRequest {
     /// on this computer alone; `Some(false)` lets the mark go where it is of this very network;
     /// `None` says nothing and asks how it stands. Answered `HostHome`.
     HostHome { user_id: String, home: Option<bool> },
+    /// Read the line of a host of this person's as this computer reaches it, which a host file
+    /// holds ([`crate::host_file`]): the host under `host_key`, 64 hex, or for `None` the one
+    /// their drives are kept on, refused by name where there are several. Answered `HostLine`.
+    HostLine { user_id: String, host_key: Option<String> },
+    /// Reach a host this computer already has as this person's where `line` says it is. It is
+    /// dialled there, under its key and no other way; once it has admitted this computer the
+    /// address is kept and a pass starts. A key it does not have is dialled nowhere, and nothing
+    /// is added. Answered `HostOpened`.
+    HostOpen { user_id: String, line: String },
     /// The names of the instances of `service` this person operates — the
     /// credentials kept for that kind, in the order kept. Read once by an
     /// operating verb typed with no name (`vault people`, `relay rule
@@ -2791,6 +2800,8 @@ impl UserRequest {
             Self::OperatorMints { user_id } => Some(user_id),
             Self::HostSetUp { user_id } => Some(user_id),
             Self::HostHome { user_id, .. } => Some(user_id),
+            Self::HostLine { user_id, .. } => Some(user_id),
+            Self::HostOpen { user_id, .. } => Some(user_id),
             Self::OperatorHeld { user_id, .. } => Some(user_id),
             Self::OperatorForget { user_id, .. } => Some(user_id),
             Self::AsOperator { user_id, .. } => Some(user_id),
@@ -3060,6 +3071,8 @@ impl UserRequest {
             Self::OperatorMints { .. } => "OperatorMints",
             Self::HostSetUp { .. } => "HostSetUp",
             Self::HostHome { .. } => "HostHome",
+            Self::HostLine { .. } => "HostLine",
+            Self::HostOpen { .. } => "HostOpen",
             Self::OperatorHeld { .. } => "OperatorHeld",
             Self::OperatorForget { .. } => "OperatorForget",
             Self::AsOperator { .. } => "AsOperator",
@@ -3480,6 +3493,9 @@ impl UserRequest {
             | Self::HostSetUp { .. }
             // It says where that process listens.
             | Self::HostHome { .. }
+            // Where a host of the person's is, and a change of it.
+            | Self::HostLine { .. }
+            | Self::HostOpen { .. }
             | Self::OperatorHeld { .. }
             | Self::OperatorForget { .. }
             | Self::AsOperator { .. } => Local,
@@ -4109,12 +4125,17 @@ mod trust_origin_tests {
         );
     }
 
-    /// A host is set up, and told its home network, at the machine, by a session: no browser,
-    /// gateway or peer does either.
+    /// A host is set up, told its home network, read for its line and opened at another address at
+    /// the machine, by a session: no browser, gateway or peer does any of them.
     #[test]
     fn host_set_up_is_said_at_the_machine_alone() {
         let user_id = || "avery".to_owned();
-        for host in [UserRequest::HostSetUp { user_id: user_id() }, UserRequest::HostHome { user_id: user_id(), home: Some(true) }] {
+        for host in [
+            UserRequest::HostSetUp { user_id: user_id() },
+            UserRequest::HostHome { user_id: user_id(), home: Some(true) },
+            UserRequest::HostLine { user_id: user_id(), host_key: None },
+            UserRequest::HostOpen { user_id: user_id(), line: String::new() },
+        ] {
             assert_eq!(host.required_trust(), ConnTrustOrigin::Local);
             assert!(host.requires_session());
             assert_eq!(host.target_user_id(), Some("avery"));
@@ -4677,6 +4698,8 @@ mod target_user_id_tests {
             UserRequest::OperatorMints { user_id: u() },
             UserRequest::HostSetUp { user_id: u() },
             UserRequest::HostHome { user_id: u(), home: None },
+            UserRequest::HostLine { user_id: u(), host_key: None },
+            UserRequest::HostOpen { user_id: u(), line: "kotton-instance:vault:…".into() },
             UserRequest::OperatorHeld { user_id: u(), service: crate::ipc::OperatedService::Vault },
             UserRequest::OperatorForget { user_id: u(), service: crate::ipc::OperatedService::Vault, name: s() },
             UserRequest::OperatorEnrol { user_id: u(), credential: secret() },

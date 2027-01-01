@@ -83,7 +83,7 @@ const USAGE: &str = "usage: id list | id use <name> | id lock | id add-recovery 
 #[async_trait]
 impl Command for IdCommand {
     fn help_text(&self) -> &'static str {
-        "id — your identities: list, switch, lock your vault, set up recovery, rotate, recover\n\nUSAGE:\n  id list            list identities on this device (`*` marks current)\n  id use <name>      switch this session to another identity\n  id lock            close your vault now; your passphrase opens it again\n  id add-recovery    mint a 24-word recovery phrase for this identity, printed once\n                     with the line of each vault that keeps a copy\n  id rotate          retire this identity's key for a new one; asks for the phrase\n                     and your passphrase at hidden prompts\n  id recover         bring this identity back onto this device from the vault that keeps\n                     your data; asks for the phrase, the vault's line and a new passphrase\n                     for this device before it begins, and records that vault as one of yours\n\nWhat you type at a hidden prompt is not shown and is not kept in the shell's history.\nThe other `kotton id` verbs (create, join, rm, login, set-passphrase, bind-device, unlock)\nare answered with the one-shot form to run outside the shell.\n"
+        "id — your identities: list, switch, lock your vault, set up recovery, rotate, recover\n\nUSAGE:\n  id list            list identities on this device (`*` marks current)\n  id use <name>      switch this session to another identity\n  id lock            close your vault now; your passphrase opens it again\n  id add-recovery    mint a 24-word recovery phrase for this identity, printed once\n  id rotate          retire this identity's key for a new one; asks for the phrase\n                     and your passphrase at hidden prompts\n  id recover         bring this identity back onto this device from the vault that keeps\n                     your data; asks for the phrase, the host file and a new passphrase\n                     for this device before it begins, and records that vault as one of yours\n\nWhat you type at a hidden prompt is not shown and is not kept in the shell's history.\nThe other `kotton id` verbs (create, join, rm, login, set-passphrase, bind-device, unlock)\nare answered with the one-shot form to run outside the shell.\n"
     }
 
     async fn execute(&self, args: &[String], state: &mut ShellState) -> Result<CommandOutput> {
@@ -221,7 +221,7 @@ fn nobody_to_ask(verb: &str, what: &str, username: &str) -> CommandOutput {
 }
 
 /// `id add-recovery [<name>]`: mint a recovery phrase for this shell's identity,
-/// commit it, and hand back the phrase and the line of each vault that keeps a copy.
+/// commit it, and hand back the card.
 async fn add_recovery(rest: &[&str], state: &mut ShellState) -> Result<CommandOutput> {
     let username = match this_identity("add-recovery", rest, state) {
         Ok(u) => u,
@@ -377,7 +377,7 @@ async fn recover(rest: &[&str], state: &mut ShellState) -> Result<CommandOutput>
     Ok(CommandOutput::shapes(said))
 }
 
-/// The phrase, and beside it each vault's line, as shapes: the card.
+/// The person's name and their phrase, as shapes: the card.
 ///
 /// Printed once and nowhere kept. The daemon does not store the phrase, and this is
 /// the only moment it exists outside the person's hands — which is why it gets a
@@ -388,27 +388,14 @@ async fn recover(rest: &[&str], state: &mut ShellState) -> Result<CommandOutput>
 /// writes into a file in the person's store. `id add-recovery > notes` must not
 /// leave the only copy of the key in a file that syncs.
 ///
-/// **Recovery takes two things, and the card is both.** The phrase is the
-/// *authority*; the line is the *locator*. A new machine has no peers at all, and
-/// `kotton id recover` fetches the identity and the sealed keys *from a node*, so it
-/// asks for the words and for the line of a vault that keeps a copy, and dials the
-/// vault the line names. The line is the vault's own
-/// (`kotton-instance:vault:<key>@<address>`, [`recovery_line`]): its key, which the
-/// recovering machine holds the vault to, and the address it is dialled at. It is
-/// printed for each node the sealed copy was delivered to, because only a node that
-/// holds the copy can serve a recovery; a vault this desktop operates and keeps
-/// nothing at would be a line that answers nothing.
+/// **The words are all there is to write down.** The phrase is the *authority*: it stands
+/// for as long as the person keeps it, wherever their things are. Where they are is the
+/// *locator*, a host file (`host file`, [`kotton_wire::host_file`]), which a machine that holds
+/// nothing is given beside the words and which can be written again whenever a host is reached
+/// somewhere else. So the card prints no host's line, and says once what writes the file.
 ///
-/// **The address matters more than it looks.** A new machine reaches the vault only
-/// by dialling it directly. The fallback, the relayed circuit,
-/// names the node by a per-pair handle derived from the dialer's own device key, and
-/// a new machine has a new key, so no handle it can derive is one the node holds
-/// (RFC-0083 R4, working as designed). So the card says when a line names a private
-/// address, rather than printing a line that will not answer.
-///
-/// A line is not a secret — it confers nothing and composes into nothing, since no
-/// directory is keyed by the identity — and withholding it does not protect the
-/// person, it strands them.
+/// `copies` is the nodes the sealed copy was delivered to, because only a node that holds it can
+/// serve a recovery: with none, the card says that the words have nowhere to recover from.
 pub fn recovery_card(
     username: &str,
     phrase: &str,
@@ -432,18 +419,19 @@ pub fn recovery_card(
         ));
         return out;
     }
-    out.push(Out::Note(
-        "Write both on paper: the 24 words, and the line under them. They are shown this once.".to_string(),
-    ));
+    out.push(Out::Note("Write these 24 words down. They are shown this once.".to_string()));
     out.push(Out::Reveal(phrase.to_string()));
-    out.extend(copies.iter().flat_map(|node| line_said(node, "keeps a copy")));
-    out.push(Out::Note("On any machine, `kotton id recover` asks for the words and the line, and nothing else of yours.".to_string()));
+    out.push(Out::Hint(
+        "On another machine, `kotton id recover` asks for these words and your host file. `kotton host file` saves \
+         it: keep it with your files, not with your words."
+            .to_string(),
+    ));
     out
 }
 
-/// A vault's line as it is printed for the paper: the line, and a warning where a machine
-/// elsewhere cannot dial the address in it; or, where no address was recorded, that it has
-/// none. `why` says, after the vault's label, what the person keeps the line for.
+/// A vault's line as it is listed: the line, and a warning where a machine elsewhere cannot dial
+/// the address in it; or, where no address was recorded, that it has none. `why` says, after the
+/// vault's label, what the person keeps the line for.
 pub(super) fn line_said(node: &kotton_wire::peer::PairedNode, why: &str) -> Vec<Out> {
     let Some((line, addr)) = recovery_line(node) else {
         return vec![Out::Warn {
@@ -461,22 +449,10 @@ pub(super) fn line_said(node: &kotton_wire::peer::PairedNode, why: &str) -> Vec<
     said
 }
 
-/// The vault's line for a node that keeps a copy, and the address in it:
-/// `kotton-instance:vault:<its key>@<its address>`, the address of kind 2 in the one
-/// writing (kotton-protocol, "An address says its kind, and a key may have more than one"), printed
-/// by the one printer
-/// ([`kotton_wire::line::InstanceLine::to_text`]) and read back by the one parser
-/// `enrol` reads lines with. The key is the one the node presents and was paired
-/// under, the address the first one recorded for it that an address can be: an IPv6
-/// address with a zone is none, since a zone is the recording machine's own and an
-/// address carries none, and is passed over. `None` when no such address was recorded.
+/// The line of the vault `node` is, printed, and the address in it
+/// ([`kotton_wire::host_file::line_of`]). `None` where no address a line can carry was recorded.
 pub fn recovery_line(node: &kotton_wire::peer::PairedNode) -> Option<(String, std::net::SocketAddr)> {
-    node.addresses.iter().find_map(|addr| {
-        let line =
-            kotton_wire::line::InstanceLine::new(kotton_wire::ipc::OperatedService::Vault, &addr.to_string(), node.public_key)
-                .ok()?;
-        Some((line.to_text(), *addr))
-    })
+    kotton_wire::host_file::line_of(node).map(|(line, at)| (line.to_text(), at))
 }
 
 /// Whether an address is one a device somewhere else could dial.
@@ -486,7 +462,7 @@ pub fn recovery_line(node: &kotton_wire::peer::PairedNode) -> Option<(String, st
 /// be. Being wrong the optimistic way prints a warning nobody needed; being wrong
 /// the other way is silence at the moment a person is deciding whether their
 /// recovery plan is real.
-fn is_dialable_from_a_wiped_device(addr: &std::net::SocketAddr) -> bool {
+pub(super) fn is_dialable_from_a_wiped_device(addr: &std::net::SocketAddr) -> bool {
     use std::net::IpAddr;
     match addr.ip() {
         IpAddr::V4(v4) => {
@@ -549,38 +525,27 @@ mod tests {
             .collect()
     }
 
-    /// **The card is the words and one line per vault, and no command.** A new
-    /// machine runs `kotton id recover`, which asks for the words and the line; so
-    /// the card carries the phrase once, then each node's line, and spells none of
-    /// the pieces the one command runs. Every Reveal but the phrase is a line the
-    /// one parser reads as a vault's.
+    /// **The card is the name and the words**, the words printed once and alone to be kept: it
+    /// prints no host's line and no address, whatever is recorded of the hosts that keep a copy,
+    /// and no command line to type. It says once what asks for the words, and what saves where
+    /// the host is.
     #[test]
-    fn the_card_is_the_words_and_one_line_per_vault_and_no_command() {
-        let out = recovery_card(
-            "sam",
-            "the phrase",
-            &[node("blind-vps", "203.0.113.9:7710"), node("home", "192.168.1.4:7710")],
-        );
+    fn the_card_is_the_name_and_the_words_and_no_line() {
+        let nowhere = kotton_wire::peer::PairedNode { addresses: vec![], ..node("attic", "192.0.2.1:7710") };
+        let out = recovery_card("sam", "the phrase", &[node("blind-vps", "203.0.113.9:7710"), node("home", "192.168.1.4:7710"), nowhere]);
         let card = lines(&out);
-        let shown = reveals(&out);
-        assert_eq!(shown[0], "the phrase", "the phrase comes first.\n{}", card.join("\n"));
-        assert_eq!(shown.iter().filter(|r| **r == "the phrase").count(), 1, "the phrase is printed once");
-        let vaults: Vec<&str> = shown[1..].to_vec();
-        assert_eq!(vaults.len(), 2, "one line per node that keeps a copy.\n{}", card.join("\n"));
-        for line in &vaults {
-            let read = kotton_wire::line::InstanceLine::parse(line).unwrap_or_else(|e| panic!("`{line}`: {e}"));
-            assert_eq!(read.kind, kotton_wire::ipc::OperatedService::Vault, "`{line}`");
+        let said = card.join("\n");
+        assert_eq!(card, [
+            "✓ Recovery is set up for 'sam'.",
+            "Write these 24 words down. They are shown this once.",
+            "the phrase",
+            "On another machine, `kotton id recover` asks for these words and your host file. `kotton host file` saves it: \
+             keep it with your files, not with your words.",
+        ]);
+        assert_eq!(reveals(&out), ["the phrase"]);
+        for none in ["kotton-instance", "203.0.113.9", "192.168.1.4", "blind-vps", "paper", "vault"] {
+            assert!(!said.contains(none), "the card says {none:?}.\n{said}");
         }
-        assert!(
-            !card.iter().any(|l| l.starts_with("kotton ") || l.contains("peer add") || l.contains("id login")),
-            "the card spells a piece the one command runs.\n{}",
-            card.join("\n")
-        );
-        assert!(card.iter().any(|l| l.contains("Write both on paper")), "{}", card.join("\n"));
-        assert!(card.iter().any(|l| l.contains("`kotton id recover` asks for the words and the line") && !l.contains("name")), "{}", card.join("\n"));
-        // The private one is said, the public one is not.
-        assert!(card.iter().any(|l| l.contains("192.168.1.4:7710 is a private address")), "{}", card.join("\n"));
-        assert!(!card.iter().any(|l| l.contains("203.0.113.9:7710 is a private")), "{}", card.join("\n"));
     }
 
     /// **A vault's line reads back as the node it was printed from.** The key is the
@@ -597,8 +562,10 @@ mod tests {
 
         let nowhere = kotton_wire::peer::PairedNode { addresses: vec![], ..n };
         assert_eq!(recovery_line(&nowhere), None, "a node with no address has no line");
-        let card = lines(&recovery_card("sam", "the phrase", &[nowhere]));
-        assert!(card.iter().any(|l| l.contains("no address was recorded")), "{}", card.join("\n"));
+        let said = lines(&line_said(&nowhere, "keeps your things"));
+        assert!(said[0].contains("no address was recorded"), "{said:?}");
+        let said = lines(&line_said(&node("home", "192.168.1.4:7710"), "keeps your things"));
+        assert!(said[1].contains("192.168.1.4:7710 is a private address"), "{said:?}");
     }
 
     #[test]

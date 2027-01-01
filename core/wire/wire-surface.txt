@@ -2,7 +2,7 @@
 # Regenerate with `cargo xtask wire-surface`; `cargo xtask wire-check` gates it.
 # Variants sorted by name; fields in declaration order, which is the order
 # serde writes them. See xtask/src/wire_check.rs for why this file exists.
-# variants: 190
+# variants: 192
 AddRecoveryPhrase
     user_id: String
 AppGetBundlePath
@@ -200,6 +200,12 @@ HoldDoors
 HostHome
     user_id: String
     home: Option<bool>
+HostLine
+    user_id: String
+    host_key: Option<String>
+HostOpen
+    user_id: String
+    line: String
 HostSetUp
     user_id: String
 Import

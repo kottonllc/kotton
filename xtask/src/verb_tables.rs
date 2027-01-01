@@ -64,7 +64,7 @@ pub fn tables() -> BTreeMap<String, Vec<(String, Is)>> {
         ]),
     );
     t.insert("device".to_string(), table(&[("admit", Is::Gone("drive enrol".into()))]));
-    t.insert("host".to_string(), table(&[("here", Is::Current), ("home", Is::Current)]));
+    t.insert("host".to_string(), table(&[("here", Is::Current), ("home", Is::Current), ("file", Is::Current), ("open", Is::Current)]));
     t
 }
 

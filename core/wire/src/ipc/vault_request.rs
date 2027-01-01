@@ -142,6 +142,29 @@ pub enum HostNetwork {
     SameMachine,
 }
 
+/// What came of opening a host's line on a computer: whether it is reached there, and where it is
+/// not, why. Nothing is changed but at [`HostOpened::Reached`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum HostOpened {
+    /// The host admitted this computer at the line's address, which is kept for it now.
+    Reached,
+    /// The host admitted this computer there, and that is the address it was kept at already.
+    AsBefore,
+    /// Nothing answered there under the host's key.
+    NoAnswer,
+    /// The host answered there, under its key, and did not take this computer: it did not admit
+    /// it, or the connection ended before it had.
+    NotAdmitted,
+    /// This computer has no host under the line's key. Nothing was dialled.
+    NotHeld,
+    /// The same, and another host of the person's is the one it has at that address.
+    AnotherHostThere,
+    /// The key is one of the person's computers here, and no host's. Nothing was dialled.
+    NotAHost,
+    /// It is not the line of a host a device can reach.
+    NotALine(crate::kuid_ipc::LineRefusal),
+}
+
 /// The status `kvaultd create` exits with where it made nothing because the state already holds a
 /// host of the very operator it was given: one an earlier create made. It prints that host's line.
 pub const CREATED_ALREADY: i32 = 3;

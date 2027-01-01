@@ -58,6 +58,7 @@ pub mod base64_bytes;
 pub mod did;
 pub mod grant;
 pub mod handshake;
+pub mod host_file;
 pub mod ipc;
 pub mod kel;
 /// The log that names devices, in the form before form 1, held to its golden encodings,

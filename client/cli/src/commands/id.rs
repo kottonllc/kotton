@@ -37,9 +37,9 @@ pub enum IdCommand {
     },
     /// Set up recovery: mint a 24-word phrase and commit it as an authority.
     ///
-    /// Prints the twenty-four words and, under them, the line of each vault that
-    /// keeps a copy of your sealed keys, once: write both on paper. `id recover`
-    /// asks for them on any machine. Creation mints no phrase, so this is how an
+    /// Prints the twenty-four words, once: write them on paper. `id recover` asks
+    /// for them on any machine, and for your host file, which `host file` saves
+    /// and which is no part of them. Creation mints no phrase, so this is how an
     /// identity gains a way back in. It can be run more than once: an added phrase
     /// never retires one you already have, and each recovers alone. `id recover`
     /// and `id rotate` keep the words they are given and retire the others, and
@@ -64,9 +64,9 @@ pub enum IdCommand {
         /// Username / identity ID
         username: String,
     },
-    /// Make this machine yours again, from the words and the line `id add-recovery`
-    /// printed. Asks for the twenty-four words at a hidden prompt, the vault's line,
-    /// and a passphrase for this machine, before it begins.
+    /// Make this machine yours again, from the words `id add-recovery` printed and
+    /// your host file. Asks for the twenty-four words at a hidden prompt, the host file's
+    /// path or the host's line, and a passphrase for this machine, before it begins.
     /// Then it fetches your identity and sealed keys from the host the line names,
     /// proves the words against them, files you here under the name the host keeps
     /// you under, makes this

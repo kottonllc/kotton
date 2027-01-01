@@ -275,11 +275,10 @@ pub(crate) fn list_table(nodes: &[PairedNode]) -> Out {
 /// One peer, whole: `peer show <remote>`.
 ///
 /// The first row is the node's line, `kotton-instance:vault:<key>@<address>`, the line
-/// `kotton id recover` asks for, printed by the one function the recovery card prints
-/// it with ([`super::id::recovery_line`]). So the line of a vault that keeps your copy
+/// `kotton id recover` asks for, printed by the one function every line is printed
+/// with ([`super::id::recovery_line`]). So the line of a vault that keeps your copy
 /// can be read again on any device that holds the identity, and reading it makes
-/// nothing: `id add-recovery` would print it too, but only beside new words, a second
-/// authority the committed set keeps for good. A node with no address recorded has no
+/// nothing. A node with no address recorded has no
 /// line, and the row says so.
 ///
 /// `peer list` is a table, and the renderer shrinks a table's widest column to fit
@@ -578,7 +577,7 @@ mod peer_list_tests {
 
     /// `peer show`'s first row is the node's line, the one `kotton id recover` asks
     /// for: it reads back through the parser `enrol` and `id recover` read lines with
-    /// as this node's key and address, and it is the line the recovery card prints for
+    /// as this node's key and address, and it is the line a host file holds for
     /// it, byte for byte. So a device that holds the identity reads the line again
     /// without `id add-recovery`, which would mint new words to print it. A node with
     /// no address recorded has no line, and the row says so rather than printing one.
@@ -594,8 +593,8 @@ mod peer_list_tests {
         assert_eq!(read.kind, kotton_wire::ipc::OperatedService::Vault);
         assert_eq!(read.key, n.public_key);
         assert_eq!(read.hint(), "203.0.113.84:7710");
-        let (card, _) = super::super::id::recovery_line(&n).expect("the card has a line for it");
-        assert_eq!(line, &card, "peer show and the recovery card print one line");
+        let (file, _) = super::super::id::recovery_line(&n).expect("it has a line");
+        assert_eq!(line, &file, "peer show and the host file give one line");
 
         let nowhere = PairedNode { addresses: vec![], ..node("vault", DID) };
         let Out::Record(pairs) = show_record(&nowhere) else {
@@ -609,7 +608,7 @@ mod peer_list_tests {
         );
     }
 
-    /// **`peer show`'s `line` row for a node at an IPv6 address is the recovery card's
+    /// **`peer show`'s `line` row for a node at an IPv6 address is the host file's
     /// line, and reads back as the node's key and address**: byte for byte the line
     /// [`super::super::id::recovery_line`] prints, read by
     /// [`kotton_wire::line::InstanceLine::vault`] as the row's key and first address,
@@ -628,9 +627,9 @@ mod peer_list_tests {
             };
             let (first, line) = &pairs[0];
             assert_eq!(first, "line", "the line is the first row: {pairs:?}");
-            let (card, card_at) = super::super::id::recovery_line(&n).expect("the card has a line for it");
-            assert_eq!(line, &card, "peer show and the recovery card print one line");
-            assert_eq!(card_at, written);
+            let (file, file_at) = super::super::id::recovery_line(&n).expect("it has a line");
+            assert_eq!(line, &file, "peer show and the host file give one line");
+            assert_eq!(file_at, written);
             assert_eq!(kotton_wire::line::InstanceLine::vault(line), Ok((n.public_key, written)), "`{line}`");
 
             let typed = format!("enrol {line}");

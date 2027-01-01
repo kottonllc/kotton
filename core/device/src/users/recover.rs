@@ -83,7 +83,7 @@
 //! as `peer add` writes one; the record of the drive is written under it, by [`install`].
 //!
 //! **The vault the person's line names, and the drive.** The request carries the line
-//! the recovery card printed under the words (`kotton-instance:vault:<key>@<ip>:<port>`),
+//! given beside the words, typed or from a host file (`kotton-instance:vault:<key>@<ip>:<port>`),
 //! and [`fetch`] reads it here, in the daemon, for every door that recovers —
 //! `kotton id recover` and the REPL's `id recover` send the same request:
 //!
