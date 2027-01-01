@@ -556,15 +556,15 @@ pub enum PlatformPrompt {
     /// The line of the host that keeps their copy, whole, answered as [`PromptAnswer::Line`], or
     /// [`PromptAnswer::Back`] to the question before it. `refused` is what is wrong with the line
     /// before. `looked` is why it is asked after [`PromptAnswer::AtHome`]; none where the person
-    /// said they are somewhere else, or came back to it.
+    /// said they are somewhere else, came back to it, or gave a line that was refused.
     HostLine {
         refused: Option<LineRefusal>,
         #[serde(default)]
         looked: Option<Looked>,
     },
-    /// More than one host on the person's home network keeps a copy their words open, and none of
-    /// them is kept yet. Answered as [`PromptAnswer::Host`], or [`PromptAnswer::Back`] to where
-    /// they are.
+    /// More than one host on the person's home network keeps a copy their words open, or one does
+    /// and the ask reached its bound. None is kept yet. Answered as [`PromptAnswer::Host`], or
+    /// [`PromptAnswer::Back`] to where they are.
     WhichHost { hosts: Vec<FoundHost> },
     /// A passphrase for this computer, asked for `why_asked` and answered as
     /// [`PromptAnswer::Typed`], once the compositor's form has it twice and the two agree; or

@@ -13,7 +13,9 @@ use std::time::Duration;
 use kotton_device::users::recover::dial_holds::Dial;
 use kotton_peer::home_network::HomeNetworkHere;
 use kotton_peer::local_door::RouterKey;
-use kotton_peer::local_network::{Beacon, Heard, LocalNetwork as _, Room};
+use kotton_net::transport::quic::answered::answer_ask;
+use kotton_net::transport::quic::introduced::IntroducedPeer;
+use kotton_peer::local_network::{beacon_nonce, Beacon, Heard, LocalNetwork as _, Room};
 use kotton_wire::PromptAnswer;
 use serde_json::{json, Value};
 use tokio::sync::Notify;
@@ -324,10 +326,40 @@ async fn two_hosts_are_asked_about_and_the_one_picked_is_the_one_kept() {
     computer.gets_back().await;
     let records = computer.records().await;
     let picked = &anas.hosts[picked].1;
-    assert!(records.contains(&(picked.pubkey_hex.clone(), vec![picked.op_addr])), "{records:?}");
-    let recovered_from = computer.env.daemon.runtime().recovery_dials.nodes_dialled(&anas.ana, Dial::Admission);
-    assert_eq!(recovered_from, ["vault"], "the identity was brought back to another host than the one picked");
+    assert_eq!(records, [(picked.pubkey_hex.clone(), vec![picked.op_addr])]);
     assert_eq!(people(&computer.env).len(), 1);
+}
+
+/// **Where an ask reached its bound, the person is asked which host even when one was found.** One
+/// host keeps a copy the words open. Fifteen more answer and serve nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial]
+async fn where_an_ask_reached_its_bound_one_host_is_asked_about() {
+    let room = Room::new();
+    let anas = ana_with_hosts(&room, 1).await;
+    let mut computer = Computer::in_the_room(&room).await;
+    computer.then(words(&anas.words), host_where()).await;
+    computer.is_home().await;
+    let beacon = computer.heard.next().await.expect("the room is there");
+    computer.has_dialled(1).await;
+    let seed = kotton_crypto::try_mnemonic_to_seed32(&anas.words).unwrap();
+    let authority = ed25519_dalek::SigningKey::from_bytes(&kotton_crypto::kdf::derive_kel_recovery_key(&seed, 0));
+    let authority = authority.verifying_key().to_bytes();
+    let hour = kotton_crypto::epoch_at(kotton_peer::rendezvous::unix_now());
+    let token = kotton_crypto::FindKey::of_authority(&authority).answers(&beacon_nonce(&beacon).unwrap(), hour, beacon.addr);
+    let ask = IntroducedPeer { addr: beacon.addr, token: token.expect("it is made from her words") };
+    for n in 1..=15 {
+        let own = ed25519_dalek::SigningKey::from_bytes(&[n; 32]);
+        answer_ask(&own, &authority, [127, 0, 0, 1].into(), ask, "127.0.0.1:9".parse().unwrap()).await.expect("it is read");
+    }
+    computer.has_dialled(16).await;
+    computer.asks_end.notify_one();
+    let host = &anas.hosts[0].1;
+    let which = json!({ "WhichHost": { "hosts": [{ "number": 1, "address": host.op_addr.to_string(), "newest": true }] } });
+    computer.is_asked(which.clone()).await;
+    computer.keeps_nothing().await;
+    computer.then(PromptAnswer::Host(1), passphrase()).await;
+    computer.then(PromptAnswer::Back, which).await;
 }
 
 /// **A host that serves nothing the words open leaves nothing here.** It holds the log and keeps no

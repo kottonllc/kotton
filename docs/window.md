@@ -598,12 +598,16 @@ comes up after the ask has ended is looked for at the next unlock.
 **A person at home needs their words and nothing else.** After the words the window asks where they
 are. Only the answer that they are at home has the network asked for their host, once. "Somewhere
 else" asks for the host's line, and the network for nothing. Once a line was given before any ask,
-where they are is not asked again until they begin anew.
+where they are is not asked again until they begin anew. At an unlock, where this device keeps the
+person's own recovery copy, words that are not theirs are refused before any of these questions.
 
 **The ask is made from the words and holds none of them.** It is announced as the one above is, for
 30 seconds at most, and ends 5 seconds after the first host whose copy the words open. A host at
 home answers it where it would answer a recovery by those words, by saying where it listens and its
 key. The keys the ask was made from and is answered under stay in the daemon and go as it ends.
+
+One host found is the host. Of more the person is asked which, and where an ask reached its bound of
+16 they are asked which host even when one was found.
 
 **A host is found once the words have opened the copy it keeps**, and is taken by nothing else. Each
 host that answers from this computer's own link, 16 at most, is asked for the copy on one
@@ -615,15 +619,15 @@ that: not its key, its address or the name it keeps the person under.
 | --- | --- | --- |
 | `"HostWhere"` | whether the person is at home | `"AtHome"`, `"Elsewhere"`, or `"Back"` to the words |
 | `{"HostLine":{"refused":null,"looked":"NothingAnswered"}}` | the host's line, whole | `{"Line":"kotton-instance …"}`, or `"Back"` |
-| `{"WhichHost":{"hosts":[{"number":1,"address":"192.168.4.31:7710","newest":true}, …]}}` | which of more than one host found | `{"Host":1}`, or `"Back"` to where they are |
+| `{"WhichHost":{"hosts":[{"number":1,"address":"192.168.4.31:7710","newest":true}, …]}}` | which host it is, of those found | `{"Host":1}`, or `"Back"` to where they are |
 
-`looked` is `null` where the network was not asked for, or is why the line is asked for all the
-same: `NothingAnswered`, no host there keeps a copy the words open, or `CannotAsk`, this computer
-holds no private address on a network it can tell, as on a Mac. `refused` is what was wrong with the
-line before. `newest` marks the host whose copy of the identity's log is longer than every other's,
-and none where two are as long. The prompt for the time the network is asked is
-`{"Working":{"doing":"LookingForYourHost"}}`, which takes no answer. `"Back"` from the passphrase
-goes to what said which host it is: where they are, which host, or the line.
+`looked` says why the line is asked for straight after the person said they are at home, and is
+`null` every other time: `NothingAnswered`, no host there keeps a copy the words open, or
+`CannotAsk`, this computer holds no private address on a network it can tell, as on a Mac. `refused`
+is what was wrong with the line before. `newest` marks the host whose copy of the identity's log is
+longer than every other's, and none where two are as long. The prompt for the time the network is
+asked is `{"Working":{"doing":"LookingForYourHost"}}`, which takes no answer. `"Back"` from the
+passphrase goes to what said which host it is: where they are, which host, or the line.
 
 A window that cannot show `HostWhere` is asked for the line, and no ask is made. No window draws
 these yet.

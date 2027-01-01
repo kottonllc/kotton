@@ -33,6 +33,9 @@ use x25519_dalek::{PublicKey, StaticSecret};
 pub struct Answer {
     /// The Ed25519 key of the host, whose private half the handshake proved it holds.
     pub key: [u8; 32],
+    /// The form of that key the handshake delivered, which the key's negative shares: one host,
+    /// whichever of the two it names.
+    pub proved: [u8; 32],
     /// Where it says it listens.
     pub at: SocketAddr,
 }
@@ -101,7 +104,7 @@ async fn read(incoming: quinn::Incoming, place: Place, own: &StaticSecret, from:
         let third = read_body(&mut stream).await.ok()??;
         let (proved, AnswerPayload { at, key }) = responder.read_answer(&third).ok()?;
         let is_its_own = montgomery(&key).is_ok_and(|form| form == proved);
-        (is_its_own && from.is_none_or(|from| from == key)).then_some(Answer { key, at })
+        (is_its_own && from.is_none_or(|from| from == key)).then_some(Answer { key, proved: proved.to_bytes(), at })
     };
     timeout_at(now + ADMIT_WAIT, answer).await.ok()?
 }
@@ -181,7 +184,8 @@ mod tests {
         let mut heard = front.hear_answers([7; 16], &key(1), Some(pub_of(2))).unwrap();
         answers(3, &front, [7; 16]).await.expect("it was read, and closed on");
         answers(2, &front, [7; 16]).await.expect("it was read, and closed on");
-        assert_eq!(heard.next().await, Some(Answer { key: pub_of(2), at: HERE.parse().unwrap() }));
+        let proved = montgomery(&pub_of(2)).unwrap().to_bytes();
+        assert_eq!(heard.next().await, Some(Answer { key: pub_of(2), proved, at: HERE.parse().unwrap() }));
 
         let mut all = front.hear_answers([8; 16], &key(1), None).unwrap();
         for host in [3, 2] {
@@ -192,7 +196,8 @@ mod tests {
 
     /// **A key the handshake did not prove is no answer**, to an asker that seeks that very key and
     /// to one that seeks none alike: another host's, and the zeros of a payload that names none.
-    /// Nor is the key sought with its sign turned, whose Montgomery form is the same.
+    /// Nor is the key sought with its sign turned, whose Montgomery form is the same. An asker that
+    /// seeks none takes the turned one, as the same host under the other key.
     #[tokio::test]
     async fn an_answer_that_names_a_key_the_handshake_did_not_prove_is_closed_on() {
         let front = front();
@@ -212,9 +217,13 @@ mod tests {
             }
         }
         says(turned, [8; 16]).await;
+        says(turned, [9; 16]).await;
         // Whatever was given before is given first: the next of each is the host's own.
         answers(2, &front, [7; 16]).await.unwrap();
         assert_eq!(sought.next().await.unwrap().key, pub_of(2));
+        let other = all.next().await.unwrap();
+        assert_eq!(other.key, turned);
+        assert_eq!(other.proved, montgomery(&pub_of(3)).unwrap().to_bytes());
         for (heard, token) in [(&mut itself, [8; 16]), (&mut all, [9; 16])] {
             answers(3, &front, token).await.unwrap();
             assert_eq!(heard.next().await.unwrap().key, pub_of(3));

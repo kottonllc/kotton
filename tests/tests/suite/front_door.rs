@@ -840,8 +840,9 @@ async fn locked(device: &crate::vault::RunningDevice, window: &mut Window, ana: 
 }
 
 /// **The unlock is of one person, and so is a recovery begun at it.** Somebody else's words, good
-/// ones at the host they name, get nobody back there: there is said to be nothing for them, no
-/// host is dialled, and nobody is put on the device.
+/// ones at the host they name, get nobody back there: there is said to be nothing for them before
+/// where she is is asked, and again however she goes on. No network is asked, no host is dialled,
+/// and nobody is put on the device.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial_test::serial]
 async fn another_persons_words_at_an_unlock_get_nobody_back_and_dial_nobody() {
@@ -858,8 +859,22 @@ async fn another_persons_words_at_an_unlock_get_nobody_back_and_dial_nobody() {
     let (id, _) = locked(&device, &mut window, &ana).await;
 
     let id = then(&mut window, id, PromptAnswer::AnotherWay, empty_words()).await;
-    all_three(&mut window, id, &theirs, &line).await;
-    assert_eq!(window.asked().await.1, json!({ "RecoverStopped": { "why": "NothingForTheseWords" } }));
+    let room = kotton_peer::local_network::Room::new();
+    device.daemon.runtime().use_local_network(std::sync::Arc::new(room.clone()));
+    let mut heard = kotton_peer::local_network::LocalNetwork::hear(&room, "127.0.0.1/8".parse().unwrap());
+    let nothing = || json!({ "RecoverStopped": { "why": "NothingForTheseWords" } });
+    let id = then(&mut window, id, words(&theirs), nothing()).await;
+    let id = then(&mut window, id, PromptAnswer::Back, host_line(Value::Null, Value::Null)).await;
+    let id = then(&mut window, id, PromptAnswer::Back, nothing()).await;
+    let id = then(&mut window, id, PromptAnswer::Back, host_line(Value::Null, Value::Null)).await;
+    let passphrase = json!({ "NewPassphrase": { "why_asked": "GetItBack", "refused": null } });
+    let id = then(&mut window, id, PromptAnswer::Line(line), passphrase).await;
+    then(&mut window, id, typed(NEW_PASSPHRASE), json!({ "Working": { "doing": "AskingYourHost" } })).await;
+    assert_eq!(window.asked().await.1, nothing());
+    // The room gives no word once it is gone: nothing was announced in it.
+    device.daemon.runtime().use_local_network(std::sync::Arc::new(kotton_peer::local_network::Mdns));
+    drop(room);
+    assert_eq!(heard.next().await, None, "the network was asked for a host");
     for who in ["", ana.as_str(), them.as_str()] {
         assert!(device.daemon.runtime().recovery_dials.came(who).is_empty(), "a host was dialled");
     }

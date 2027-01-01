@@ -446,6 +446,22 @@ fn node_at_the_line(label: String, key: [u8; 32], addr: std::net::SocketAddr) ->
     })
 }
 
+/// Whether the words of `seed32` are found here to be no authority for `user_id`, whose log here is
+/// `held`: where this device keeps that and a recovery copy of theirs.
+fn are_not_theirs(runtime: &DeviceRuntime, user_id: &str, held: &[KelEvent], seed32: &[u8; 32]) -> Result<bool> {
+    let keeps_a_copy = read_recovery_bundle_raw(runtime.base_dir(), user_id)?.is_some();
+    Ok(!held.is_empty() && keeps_a_copy && !phrase_holds_authority(held, seed32))
+}
+
+/// Whether a recovery of `user_id` by `words` would be refused before any dial, as another's.
+pub fn is_refused_here(runtime: &DeviceRuntime, user_id: &str, words: &str) -> bool {
+    let refused = || {
+        let seed32 = Zeroizing::new(try_mnemonic_to_seed32(words).map_err(|e| anyhow!(e))?);
+        are_not_theirs(runtime, user_id, &kel_store::load_chain(runtime.base_dir(), user_id)?, &seed32)
+    };
+    refused().unwrap_or(false)
+}
+
 /// [`fetch`] for `user_id`.
 async fn fetch_for(
     runtime: &DeviceRuntime,
@@ -462,8 +478,7 @@ async fn fetch_for(
     // under. A device that keeps no copy joined, and its log may be behind the words: the
     // vault's is asked before they are refused.
     let held = kel_store::load_chain(runtime.base_dir(), user_id)?;
-    let keeps_a_copy = read_recovery_bundle_raw(runtime.base_dir(), user_id)?.is_some();
-    if !held.is_empty() && keeps_a_copy && !phrase_holds_authority(&held, &asked.seed32) {
+    if are_not_theirs(runtime, user_id, &held, &asked.seed32)? {
         let said = format!("this recovery phrase is not an authority for '{user_id}'; nothing was changed");
         return Err(stopped(RecoverStop::NothingForTheseWords, said));
     }

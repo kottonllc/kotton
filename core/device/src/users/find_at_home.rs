@@ -18,7 +18,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use kotton_crypto::{epoch_at, FindKey};
-use kotton_net::transport::quic::answered::Answers;
+use kotton_net::transport::quic::answered::{Answer, Answers};
 use kotton_net::transport::quic::knocked::KnockFront;
 use kotton_net::transport::quic::OnLink;
 use kotton_peer::home_network::is_at_home;
@@ -57,8 +57,9 @@ pub struct HostAtHome {
 /// What came of an ask.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Found {
-    /// One or more, by their addresses.
-    Hosts(Vec<HostAtHome>),
+    /// One or more, by their addresses, and whether the ask reached its bound, past which no answer
+    /// is heard.
+    Hosts { hosts: Vec<HostAtHome>, at_the_bound: bool },
     Nothing(Looked),
 }
 
@@ -76,12 +77,12 @@ pub async fn find(runtime: &Arc<DeviceRuntime>, words: &str, on: Option<OnLink>,
             return Found::Nothing(Looked::CannotAsk);
         }
     };
-    let (mut ended, mut asked, mut claims, mut hosts) = (ends(UP_FOR), HashSet::new(), JoinSet::new(), Vec::new());
+    let (mut ended, mut asked, mut claims, mut hosts) = (ends(UP_FOR), Claimed { on, hosts: HashSet::new() }, JoinSet::new(), Vec::new());
     loop {
         tokio::select! {
-            answer = ask.answers.next(), if asked.len() < MOST_HOSTS => {
+            answer = ask.answers.next(), if !asked.at_the_bound() => {
                 let Some(answer) = answer else { break };
-                if is_at_home(on, answer.at.ip()) && asked.insert(answer.key) {
+                if asked.takes(&answer) {
                     claims.spawn(serves(Arc::clone(runtime), answer.key, answer.at, Arc::clone(&seed32)));
                 }
             }
@@ -104,7 +105,25 @@ pub async fn find(runtime: &Arc<DeviceRuntime>, words: &str, on: Option<OnLink>,
     hosts.sort_by_key(|host| host.addr);
     match hosts.is_empty() {
         true => Found::Nothing(Looked::NothingAnswered),
-        false => Found::Hosts(hosts),
+        false => Found::Hosts { hosts, at_the_bound: asked.at_the_bound() },
+    }
+}
+
+/// The hosts one ask makes a claim to, each by the form of its key that the handshake proved.
+struct Claimed {
+    on: OnLink,
+    hosts: HashSet<[u8; 32]>,
+}
+
+impl Claimed {
+    /// Whether to make a claim for `answer`: it says an address on this computer's link, and is the
+    /// first its host gave there.
+    fn takes(&mut self, answer: &Answer) -> bool {
+        is_at_home(self.on, answer.at.ip()) && self.hosts.insert(answer.proved)
+    }
+
+    fn at_the_bound(&self) -> bool {
+        self.hosts.len() >= MOST_HOSTS
     }
 }
 
@@ -206,6 +225,25 @@ mod tests {
         assert_eq!(found, Found::Nothing(Looked::NothingAnswered));
         assert_eq!(dialled(), ["127.0.0.2:9", "127.0.0.4:9"]);
         assert!(room.heard().is_empty());
+    }
+
+    /// **A key and its negative are one host**, which is claimed from once, whichever it named
+    /// first.
+    #[test]
+    fn a_key_and_its_negative_are_one_host() {
+        let host = ed25519_dalek::SigningKey::from_bytes(&[31; 32]).verifying_key().to_bytes();
+        let mut turned = host;
+        turned[31] ^= 0x80;
+        let says = |key: [u8; 32]| {
+            let proved = kotton_crypto::ed25519::VerifyingKey::from_bytes(&key).unwrap();
+            let proved = kotton_crypto::x25519::ed25519_pub_to_x25519(&proved).to_bytes();
+            Answer { key, proved, at: "127.0.0.2:7710".parse().unwrap() }
+        };
+        for (first, then) in [(host, turned), (turned, host)] {
+            let mut claimed = Claimed { on: "127.0.0.1/8".parse().unwrap(), hosts: HashSet::new() };
+            assert!(claimed.takes(&says(first)));
+            assert!(!claimed.takes(&says(then)) && !claimed.takes(&says(first)));
+        }
     }
 
     /// **The keys made for the ask are dropped with it.** What holds them is what hears the

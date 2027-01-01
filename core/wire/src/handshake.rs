@@ -237,7 +237,8 @@ impl ThirdPayload {
 /// ask on its home network: where it listens there, and the host's own key. It names nobody else.
 /// The pattern delivers that key in its Montgomery form, which a key and its negative share; this
 /// is the form a host is kept by. It is the host's word until its reader finds its Montgomery form
-/// to be the key the pattern delivered.
+/// to be the key the pattern delivered. A key and its negative have one Montgomery form and one
+/// holder; a reader that seeks no key takes whichever is named.
 ///
 /// On the wire: a first byte 2, which no [`ThirdPayload`] has; the address's length, 4 or 16; 16
 /// bytes that are the address and then zeros; the port as two bytes, most significant first, never
