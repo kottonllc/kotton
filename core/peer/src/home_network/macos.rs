@@ -126,7 +126,7 @@ mod tests {
         let (gateway, interface) = (after(&route, "gateway:"), after(&route, "interface:"));
         let neighbour = said("/usr/sbin/arp", &["-n", gateway]);
         let mac: Vec<u8> = after(&neighbour, "at").split(':').map(|byte| u8::from_str_radix(byte, 16).unwrap()).collect();
-        let router = RouterKey::of_gateway_mac(mac.try_into().unwrap());
+        let router = RouterKey::of_gateway_mac(mac.try_into().ok().expect("six bytes"));
         assert!(here.router == Some(router), "the router is not the one arp says");
         let addresses = said("/sbin/ifconfig", &[interface]);
         let held = addresses.lines().filter(|line| line.trim_start().starts_with("inet ")).any(|line| {

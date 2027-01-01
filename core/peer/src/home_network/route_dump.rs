@@ -370,6 +370,18 @@ mod tests {
         }
     }
 
+    /// **A network whose address is public is not told**, though its router and its row are there.
+    #[test]
+    fn a_network_whose_address_is_public_is_not_told() {
+        let router = [203, 0, 113, 1];
+        let tables = Tables {
+            routes: route(EN0, DEFAULT, inet(router), vec![]),
+            neighbours: neighbour(router, link(EN0, "", &HOME)),
+            addresses: address(EN0, [203, 0, 113, 31], &[255, 255, 255]),
+        };
+        assert_eq!(here(&tables), HomeNetworkHere::default());
+    }
+
     /// A mask's socket address ends after the last byte that is not zero, and what follows it is
     /// still found.
     #[test]
