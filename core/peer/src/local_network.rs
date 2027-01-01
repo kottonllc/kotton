@@ -137,7 +137,7 @@ impl Mdns {
         }
         Heard(kotton_net::hear_doors(at).map_or_else(
             |e| {
-                tracing::debug!(error = %e, "hearing the doors on a link failed");
+                tracing::warn!(error = %e, "hearing the doors on a link failed");
                 Hears::Nothing
             },
             Hears::Link,
@@ -293,10 +293,11 @@ mod tests {
     }
 
     /// A run that promised to stay on this machine is told of nothing, at once, and holds no
-    /// socket: there is no runtime here for one to belong to, and opening one would panic.
+    /// socket: this machine's own address could be listened at, and with no runtime here for a
+    /// socket to belong to, opening one would panic.
     #[test]
     fn a_local_only_run_hears_nothing_and_opens_no_socket() {
-        let mut heard = Mdns::hear_on("192.168.1.20/24".parse().unwrap(), true);
+        let mut heard = Mdns::hear_on("127.0.0.1/8".parse().unwrap(), true);
         assert!(matches!(heard.0, Hears::Nothing));
         let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
         assert!(std::pin::pin!(heard.next()).poll(&mut cx) == std::task::Poll::Ready(None));

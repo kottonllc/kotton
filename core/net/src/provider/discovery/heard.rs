@@ -94,7 +94,8 @@ mod ears {
 
     impl Ears {
         /// Join the group on the interface that holds `at`. The port is shared with whatever else
-        /// on this machine hears mDNS.
+        /// on this machine hears mDNS. On Unix the socket is bound to the group's address, and
+        /// reads what arrives for the group and nothing else.
         pub(super) fn open(at: Ipv4Addr) -> io::Result<Self> {
             let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
             socket.set_reuse_address(true)?;
@@ -105,7 +106,11 @@ mod ears {
             #[cfg(target_os = "linux")]
             socket.set_multicast_all_v4(false)?;
             socket.set_nonblocking(true)?;
-            socket.bind(&SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, PORT).into())?;
+            #[cfg(unix)]
+            let bound = GROUP;
+            #[cfg(not(unix))]
+            let bound = Ipv4Addr::UNSPECIFIED;
+            socket.bind(&SocketAddrV4::new(bound, PORT).into())?;
             socket.join_multicast_v4(&GROUP, &at)?;
             Ok(Self(tokio::net::UdpSocket::from_std(socket.into())?))
         }
