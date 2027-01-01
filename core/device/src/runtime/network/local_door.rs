@@ -903,6 +903,9 @@ mod tests {
             self.1.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             self.0.look(within)
         }
+        fn hear(&self, at: kotton_net::transport::quic::OnLink) -> kotton_peer::local_network::Heard {
+            self.0.hear(at)
+        }
     }
 
     /// A way made while Bob's door was open dials nothing on the local network once

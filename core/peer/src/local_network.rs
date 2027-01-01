@@ -20,6 +20,9 @@ use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use kotton_net::transport::quic::OnLink;
+use tokio::sync::mpsc;
+
 /// One open door, as the network carries it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Beacon {
@@ -40,6 +43,36 @@ pub trait LocalNetwork: Send + Sync {
     /// Every beacon heard within `within`. May block for that long; callers off a
     /// blocking thread run it on one.
     fn look(&self, within: Duration) -> Vec<Beacon>;
+
+    /// Every beacon announced on the link of `at` from now on, heard at that address. It
+    /// asks the network for none: [`Self::look`] does. Called from within a tokio runtime.
+    fn hear(&self, at: OnLink) -> Heard;
+}
+
+/// The beacons a [`LocalNetwork::hear`] is told of, until it is dropped.
+pub struct Heard(Hears);
+
+enum Hears {
+    /// Nothing, and no socket.
+    Nothing,
+    Link(kotton_net::DoorListener),
+    Room(mpsc::UnboundedReceiver<Beacon>),
+}
+
+impl Heard {
+    /// The next beacon, or none where no more will come: the run stays on this machine, the
+    /// link could not be listened to, or the room is gone. A beacon put on a link more than
+    /// once is given each time.
+    pub async fn next(&mut self) -> Option<Beacon> {
+        match &mut self.0 {
+            Hears::Nothing => None,
+            Hears::Link(doors) => {
+                let (name, addr) = doors.next().await;
+                Some(Beacon { name, addr: addr.into() })
+            }
+            Hears::Room(beacons) => beacons.recv().await,
+        }
+    }
 }
 
 /// The real local network: `_kotton-door._udp` over mDNS, IPv4 only, as the door's
@@ -54,6 +87,10 @@ impl LocalNetwork for Mdns {
 
     fn look(&self, within: Duration) -> Vec<Beacon> {
         Mdns::look_on(within, crate::scope::local_only())
+    }
+
+    fn hear(&self, at: OnLink) -> Heard {
+        Mdns::hear_on(at, crate::scope::local_only())
     }
 }
 
@@ -92,6 +129,20 @@ impl Mdns {
             }
         }
     }
+
+    /// [`LocalNetwork::hear`]: a `local_only` run hears nothing and opens no socket.
+    fn hear_on(at: OnLink, local_only: bool) -> Heard {
+        if local_only {
+            return Heard(Hears::Nothing);
+        }
+        Heard(kotton_net::hear_doors(at).map_or_else(
+            |e| {
+                tracing::warn!(error = %e, "hearing the doors on a link failed");
+                Hears::Nothing
+            },
+            Hears::Link,
+        ))
+    }
 }
 
 /// One machine's local network: every beacon announced into it is heard by every
@@ -100,6 +151,7 @@ impl Mdns {
 #[derive(Debug, Default, Clone)]
 pub struct Room {
     beacons: Arc<Mutex<Vec<(u64, Beacon)>>>,
+    listeners: Arc<Mutex<Vec<mpsc::UnboundedSender<Beacon>>>>,
     next: Arc<std::sync::atomic::AtomicU64>,
 }
 
@@ -129,12 +181,19 @@ impl Drop for InRoom {
 impl LocalNetwork for Room {
     fn announce(&self, beacon: Beacon) -> anyhow::Result<Announced> {
         let id = self.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.listeners.lock().unwrap().retain(|listener| listener.send(beacon.clone()).is_ok());
         self.beacons.lock().unwrap().push((id, beacon));
         Ok(Box::new(InRoom { beacons: Arc::clone(&self.beacons), id }))
     }
 
     fn look(&self, _within: Duration) -> Vec<Beacon> {
         self.heard()
+    }
+
+    fn hear(&self, _at: OnLink) -> Heard {
+        let (listener, beacons) = mpsc::unbounded_channel();
+        self.listeners.lock().unwrap().push(listener);
+        Heard(Hears::Room(beacons))
     }
 }
 
@@ -171,6 +230,7 @@ pub fn beacon_nonce(beacon: &Beacon) -> Option<[u8; 16]> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::future::Future;
 
     /// A room hears what is announced in it, and stops hearing it when the
     /// announcement is dropped.
@@ -208,6 +268,52 @@ mod tests {
         let started = std::time::Instant::now();
         assert!(Mdns::look_on(Duration::from_secs(10), true).is_empty());
         assert!(started.elapsed() < Duration::from_secs(1), "a local-only look browsed");
+    }
+
+    /// A listener is told of each beacon put in the room after it began to listen, once each
+    /// and in order, a withdrawn one included, and of none the room held before. Two
+    /// listeners are each told of all of them.
+    #[tokio::test]
+    async fn a_room_tells_a_listener_each_beacon_once() {
+        let room = Room::new();
+        let at = "192.168.1.20/24".parse().unwrap();
+        let beacon = |port| Beacon { name: door_nonce().1, addr: ([192, 168, 1, 23], port).into() };
+        let (before, first, second) = (beacon(1), beacon(2), beacon(3));
+        let _before = room.announce(before).unwrap();
+        let mut listeners = [room.hear(at), room.hear(at)];
+        drop(room.announce(first.clone()).unwrap());
+        let _second = room.clone().announce(second.clone()).unwrap();
+        drop(room);
+        drop(_before);
+        for heard in &mut listeners {
+            assert_eq!(heard.next().await, Some(first.clone()));
+            assert_eq!(heard.next().await, Some(second.clone()));
+            assert_eq!(heard.next().await, None);
+        }
+    }
+
+    /// A run that promised to stay on this machine is told of nothing, at once, and holds no
+    /// socket: this machine's own address could be listened at, and with no runtime here for a
+    /// socket to belong to, opening one would panic.
+    #[test]
+    fn a_local_only_run_hears_nothing_and_opens_no_socket() {
+        let mut heard = Mdns::hear_on("127.0.0.1/8".parse().unwrap(), true);
+        assert!(matches!(heard.0, Hears::Nothing));
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(std::pin::pin!(heard.next()).poll(&mut cx) == std::task::Poll::Ready(None));
+    }
+
+    /// The real link: a beacon announced over mDNS is heard by a listener that asked for
+    /// nothing.
+    #[tokio::test]
+    #[ignore = "binds the mDNS multicast socket on :5353 — the socket that raises the OS firewall dialog; run with --include-ignored"]
+    async fn a_listener_on_the_link_hears_an_announced_beacon() {
+        let Some(ip) = crate::local_door::lan_ip_here() else { return };
+        let mut heard = Mdns::hear_on(OnLink::new(ip, 24).unwrap(), false);
+        let beacon = Beacon { name: door_nonce().1, addr: std::net::SocketAddr::new(ip.into(), 45_124) };
+        let _held = Mdns::announce_on(beacon.clone(), false).unwrap();
+        let told = async { while heard.next().await.expect("the link is listened to") != beacon {} };
+        tokio::time::timeout(Duration::from_secs(4), told).await.expect("the beacon is heard");
     }
 
     /// The real network, both ways: a beacon announced over mDNS is heard by a

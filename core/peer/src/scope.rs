@@ -33,6 +33,8 @@
 //! - the local-network door ([`crate::local_door`]): the contacts' front, bound on
 //!   [`inbound_bind_ip`], and its beacon, which [`crate::local_network::Mdns`] does not
 //!   put on the network
+//! - the listener for the doors announced on one link, which [`crate::local_network::Mdns`] does
+//!   not open
 //!
 //! # What it cannot reach, and why
 //!
