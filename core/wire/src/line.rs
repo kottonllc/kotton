@@ -297,10 +297,10 @@ impl InstanceLine {
 
     /// Read a vault's line as the vault a recovery dials: its key, and the first of its
     /// addresses of kind 2 whose host is an IP address, `<ip>:<port>`. The one reading of
-    /// the line the recovery card prints, for the daemon that adds and records the vault
-    /// (`kotton_device::users::recover`) and for the doors that ask for it before they send
-    /// anything. Refused, with what is wrong, for anything that is not a line, a relay's
-    /// line, and a line that names no address a device can dial.
+    /// the line a host file holds ([`crate::host_file`]), for the daemon that adds and
+    /// records the vault (`kotton_device::users::recover`) and for the doors that ask for it
+    /// before they send anything. Refused, with what is wrong, for anything that is not a
+    /// line, a relay's line, and a line that names no address a device can dial.
     pub fn vault(text: &str) -> Result<([u8; 32], std::net::SocketAddr), String> {
         let line = Self::parse(text)?;
         if line.kind != OperatedService::Vault {

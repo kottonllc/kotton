@@ -410,9 +410,9 @@ mod tests {
     }
 
     /// **The one command the recovery card names parses, and it needs no name.** The
-    /// card is the words and each vault's line, and names one command to give them to,
-    /// `kotton id recover`, in backticks; it spells none of the pieces that command
-    /// runs. Run through the real tree, the command parses with no name, which is all it
+    /// card is the words, and names one command to give them to, `kotton id recover`, in
+    /// backticks, and one that saves where the host is; it spells none of the pieces
+    /// recovering runs. Run through the real tree, the command parses with no name, which is all it
     /// needs, and with one.
     #[test]
     fn the_one_command_the_recovery_card_names_parses_with_or_without_a_name() {
@@ -442,7 +442,7 @@ mod tests {
             .flat_map(|t| t.split('`').skip(1).step_by(2))
             .filter(|c| c.starts_with("kotton "))
             .collect();
-        assert_eq!(named, vec!["kotton id recover"], "{text:#?}");
+        assert_eq!(named, vec!["kotton id recover", "kotton host file"], "{text:#?}");
         for argv in [vec!["kotton", "id", "recover"], vec!["kotton", "id", "recover", "sam"]] {
             let m = crate::Cli::command()
                 .try_get_matches_from(&argv)

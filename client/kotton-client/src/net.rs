@@ -240,6 +240,29 @@ impl KottonClient {
         }
     }
 
+    /// The line of a host of the person's as this computer reaches it: of the one under `host_key`,
+    /// 64 hex, or with `None` of the one their drives are kept on. The host's label, and the line
+    /// where an address is recorded for it.
+    pub async fn host_line(&mut self, user_id: &str, host_key: Option<&str>) -> io::Result<(String, Option<String>)> {
+        let request = UserRequest::HostLine { user_id: user_id.to_string(), host_key: host_key.map(str::to_string) };
+        match self.client.send(&request).await? {
+            UserResponse::HostLine { host, line, .. } => Ok((host, line)),
+            UserResponse::Error { message } => Err(io::Error::other(message)),
+            got => Err(crate::protocol::unexpected(got)),
+        }
+    }
+
+    /// Reach a host this computer has at the address in `line`, and keep it there once it has
+    /// admitted this computer: the label of what this computer has, and what came of it.
+    pub async fn host_open(&mut self, user_id: &str, line: &str) -> io::Result<(Option<String>, kotton_wire::ipc::HostOpened)> {
+        let request = UserRequest::HostOpen { user_id: user_id.to_string(), line: line.to_string() };
+        match self.client.send(&request).await? {
+            UserResponse::HostOpened { host, came, .. } => Ok((host, came)),
+            UserResponse::Error { message } => Err(io::Error::other(message)),
+            got => Err(crate::protocol::unexpected(got)),
+        }
+    }
+
     /// The names of the instances of `service` this person operates, in the
     /// order kept: what an operating verb typed with no name reads, once, to
     /// say itself to the one there is.

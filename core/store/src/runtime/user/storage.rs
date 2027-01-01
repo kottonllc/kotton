@@ -332,6 +332,29 @@ mod tests {
         assert_eq!(mounts, ["drive-aa", "local"]);
     }
 
+    /// **A folder moved whole opens where it is**: each tree kept under it is found there, with
+    /// what was written to it, and the place it was is not made again.
+    #[tokio::test]
+    async fn a_folder_moved_whole_opens_with_every_tree_in_it() {
+        let temp = tempfile::tempdir().unwrap();
+        let (was, is) = (temp.path().join("was"), temp.path().join("is"));
+        let shelves = crate::LocalShelves(kotton_fs::OsFilesystem);
+        let store = UserStore::create("alice", "did:key:zAlice", was.clone(), UserKeys::keyless(), &shelves).unwrap();
+        store.add_shelf_tree("drive-aa", was.join("drives").join("drive-aa"), &shelves).unwrap();
+        for mount in ["drive-aa", "local"] {
+            store.write_sealed(mount, "x/one", mount.as_bytes()).await.unwrap();
+        }
+        drop(store);
+        std::fs::rename(&was, &is).unwrap();
+
+        let again = UserStore::load("alice", "did:key:zAlice", is.clone(), UserKeys::keyless(), &shelves).await.unwrap();
+        for mount in ["drive-aa", "local"] {
+            assert_eq!(again.read_sealed(mount, "x/one").await.unwrap(), mount.as_bytes());
+        }
+        assert!(again.shelf_mounts().iter().all(|(_, path)| path.starts_with(&is)), "{:?}", again.shelf_mounts());
+        assert!(!was.exists());
+    }
+
     #[test]
     fn test_cannot_add_remote_named_local() {
         let temp = tempfile::tempdir().unwrap();

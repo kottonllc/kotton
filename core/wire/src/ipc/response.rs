@@ -620,6 +620,21 @@ pub enum UserResponse {
         line: String,
         network: crate::ipc::HostNetwork,
     },
+    /// Answer to [`crate::UserRequest::HostLine`]: the host's key, 64 hex; its label here; and its
+    /// line, `None` where no address is recorded for it.
+    HostLine {
+        host_key: String,
+        host: String,
+        line: Option<String>,
+    },
+    /// Answer to [`crate::UserRequest::HostOpen`]: the line's key, 64 hex, empty where it was no
+    /// host's line; the label of what this computer has under that key, or at
+    /// [`crate::ipc::HostOpened::AnotherHostThere`] of the host it has there; and what came of it.
+    HostOpened {
+        host_key: String,
+        host: Option<String>,
+        came: crate::ipc::HostOpened,
+    },
     /// Answer to [`crate::UserRequest::OperatorHeld`]: the name of each
     /// instance of the kind asked for that this person operates, in the order
     /// kept. Empty when they operate none.
@@ -1561,7 +1576,7 @@ variant_names!(UserResponse {
     GatewayEnded, SealedObject,
     SealedNotFound, SealedDomainMismatch, SealedList, RemoteAdded, RemoteList, Ok, Error,
     SyncComplete, NodePaired, NodeList, NodeRelayResult, OperatorMinted, OperatorMints,
-    HostKept, HostHome, OperatorHeld, OperatorForgotten, OperatorEnrolled, OperatorEnrolledLines, RelayRule,
+    HostKept, HostHome, HostLine, HostOpened, OperatorHeld, OperatorForgotten, OperatorEnrolled, OperatorEnrolledLines, RelayRule,
     RelayInvite, Introduced, VaultCapacityResult, TenantDrivesResult, DriveHold, DriveHeld, Told, Drives,
     DriveMoved, Pins, Status, VaultFull, VaultKeepsAlready, NotPairedAs, VaultTenants, InviteDigits,
     TenantDropped, NodeRevoked, PairingComplete, PairAdvertising, PairConnecting, PairConnected,

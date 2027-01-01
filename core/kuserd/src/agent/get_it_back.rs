@@ -39,7 +39,7 @@ use kotton_device::users::recover::is_refused_here;
 use kotton_sync::engine::AwaitResult;
 use kotton_sys::secret::AttemptLimiting;
 use kotton_wire::ipc::{unasked, OperatedService, SecretText, UserResponse};
-use kotton_wire::line::{Code, InstanceLine};
+use kotton_wire::line::InstanceLine;
 use kotton_wire::{
     Doing, FoundHost, LineRefusal, Looked, PassphraseRefusal, PlatformPrompt, PromptAnswer, RecoverStop, UnlockRefusal, WhyPassphrase, WordsRefusal,
 };
@@ -316,15 +316,11 @@ fn wrong_with_the_words(words: &str) -> Option<WordsRefusal> {
 }
 
 /// What is wrong with `line` as the line of a host, read whole, by the reading a recovery
-/// makes of it ([`InstanceLine::vault`]) and of its key; `None` where nothing is.
+/// makes of it ([`kotton_wire::host_file::host_at`]) and of its key; `None` where nothing is.
 fn wrong_with_the_line(line: &str) -> Option<LineRefusal> {
-    match (InstanceLine::vault(line), Code::parse(line)) {
-        (Ok((key, _)), _) => {
-            kotton_crypto::ed25519::VerifyingKey::from_bytes(&key).is_err().then_some(LineRefusal::NotWhole)
-        }
-        (Err(_), Ok(Code::Line(read))) if read.kind == OperatedService::Vault => Some(LineRefusal::NoAddress),
-        (Err(_), Ok(_)) => Some(LineRefusal::AnotherKind),
-        (Err(_), Err(_)) => Some(LineRefusal::NotWhole),
+    match kotton_wire::host_file::host_at(line) {
+        Ok((key, _)) => kotton_crypto::ed25519::VerifyingKey::from_bytes(&key).is_err().then_some(LineRefusal::NotWhole),
+        Err(why) => Some(why),
     }
 }
 

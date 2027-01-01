@@ -88,7 +88,7 @@
 //!   admitted under `Posture::BlindStorage` (`device add` with the blind
 //!   posture flag, `drive enrol <invite>`, an invite pasted at Settings' door);
 //! - **recovery** — the daemon's `Recover` (`kotton_device::users::recover`),
-//!   which takes the line the person's recovery card printed, a vault's
+//!   which takes the line the person gives beside their words, a vault's
 //!   (`OperatedService::Vault`) and saying so, adds that vault as the node to
 //!   dial, and records it only once the phrase has proved. Both doors that
 //!   recover, `kotton id recover` and the REPL's `id recover`, send that one

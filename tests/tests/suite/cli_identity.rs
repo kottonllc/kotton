@@ -253,8 +253,8 @@ async fn the_ceremony_runs_as_separate_processes_at_a_terminal() {
 /// **The M1 demonstration, in one command.**
 ///
 /// A person sets up recovery, writes down what the product told them to write
-/// down — the twenty-four words and the vault's line — and loses everything. A
-/// wiped device is given *only that printout* — no fixture value, no address only
+/// down — the twenty-four words — and saves a host file, and loses everything. A
+/// wiped device is given *only those* — no fixture value, no address only
 /// the harness knew — and `kotton id recover` with no name asks for the name, the
 /// words, the line and a passphrase, and ends with the identity and the person's
 /// things on the machine. Before that, the same command given words that prove
@@ -262,7 +262,7 @@ async fn the_ceremony_runs_as_separate_processes_at_a_terminal() {
 /// that follows starts from a machine as clean as it was.
 ///
 /// The only channel between the two halves is the text `kotton id add-recovery`
-/// printed, read the way a person reads it off paper.
+/// printed, read the way a person reads it off paper, and the file `kotton host file` wrote.
 ///
 /// **What is driven through the library, and why.** Setting up the person's side
 /// — creating the identity, admitting the vault, writing a file — is library work
@@ -453,19 +453,21 @@ async fn recover_from_the_card(someone_else: Option<&str>, door: Door) {
     // ── The one moment the product tells the person anything ─────────────────
     let out = cli.run(&["id", "add-recovery", USER]);
     assert!(out.status.success(), "`kotton id add-recovery` failed.\n{}", said(&out));
-    // The words and the line are payloads, on stdout; the messages — the name among
+    // The words are a payload, on stdout; the messages — the name among
     // them — go where the shell's messages go, which off a terminal is stderr. Read
     // both, the way a person reads a terminal.
     let printout = String::from_utf8_lossy(&out.stdout).to_string();
     let heard = said(&out);
     let phrase = twenty_four_words(&printout)
         .unwrap_or_else(|| panic!("no 24-word phrase in the printout.\n{heard}"));
-    let line = the_vaults_line(&printout).unwrap_or_else(|| {
-        panic!("`add-recovery` printed no vault's line, so a wiped device is told the words and not where to use them.\n{heard}")
-    });
+    assert_eq!(the_vaults_line(&heard), None, "the card prints a host's line, which is no part of the words.\n{heard}");
+    assert!(heard.contains("`kotton host file`"), "the card does not say what saves where the host is.\n{heard}");
+    // Where the words are used: the host file, kept apart from them.
+    let file = the_host_file(&cli, &env.base_dir, None);
+    let line = std::fs::read_to_string(&file).unwrap().trim().to_string();
     assert!(
         !heard.lines().any(|l| l.trim().starts_with("kotton ")),
-        "the card spells a command line to type; the line is the card.\n{heard}"
+        "the card spells a command line to type.\n{heard}"
     );
     // The name, as the card says it. The fixture's `USER` is not used past this
     // point on the new device.
@@ -478,7 +480,7 @@ async fn recover_from_the_card(someone_else: Option<&str>, door: Door) {
     }
 
     // Everything of the person's is gone. From here on, the only things that cross
-    // are the name, the words and the line — all read out of the text above.
+    // are the name and the words, read out of the text above, and the host file's line.
     drop(alice);
     drop(env);
 
@@ -883,7 +885,8 @@ fn her_things() -> Vec<(&'static str, Vec<u8>)> {
     ]
 }
 
-/// What `kotton id add-recovery` printed: one set of words, and the line under them.
+/// What `kotton id add-recovery` printed, one set of words, and what is given beside them: the line
+/// of the host the person's drives are on, as `kotton host file` wrote it then, or a host file's path.
 #[derive(Clone)]
 pub(crate) struct Words {
     pub(crate) phrase: String,
@@ -904,15 +907,22 @@ impl Machine {
         Self { env, cli }
     }
 
-    /// `kotton id add-recovery`, read off the printout.
+    /// `kotton id add-recovery`, read off the printout, and the line in the host file this machine
+    /// writes.
     pub(crate) fn adds_words(&self) -> Words {
         let out = self.cli.run(&["id", "add-recovery", USER]);
         assert!(out.status.success(), "`kotton id add-recovery` failed.\n{}", said(&out));
         let printout = String::from_utf8_lossy(&out.stdout).to_string();
         Words {
             phrase: twenty_four_words(&printout).unwrap_or_else(|| panic!("no words were printed.\n{}", said(&out))),
-            line: the_vaults_line(&printout).unwrap_or_else(|| panic!("no vault's line was printed.\n{}", said(&out))),
+            line: std::fs::read_to_string(the_host_file(&self.cli, &self.env.base_dir, None)).unwrap().trim().to_string(),
         }
+    }
+
+    /// The host file `kotton host file` writes on this machine, of `host` or of the one the
+    /// person's drives are on: where it is.
+    pub(crate) fn writes_host_file(&self, host: Option<&str>) -> std::path::PathBuf {
+        the_host_file(&self.cli, &self.env.base_dir, host)
     }
 
     /// `kotton id recover`, at a terminal, given `words` and their line, and Enter at its last
@@ -1677,6 +1687,21 @@ fn the_vaults_line(printout: &str) -> Option<String> {
         .map(str::trim)
         .find(|l| l.starts_with("kotton-instance:vault:"))
         .map(str::to_string)
+}
+
+/// What `kotton host file` wrote in `folder`, of `host` or of the one the person's drives are on: the
+/// path it said, where there is a host file that holds one line of a host and nothing else.
+fn the_host_file(cli: &Cli, folder: &std::path::Path, host: Option<&str>) -> std::path::PathBuf {
+    let out = cli.run_in(folder, &[&["host", "--user", USER, "file"], host.as_slice()].concat());
+    assert!(out.status.success(), "`kotton host file` failed.\n{}", said(&out));
+    let path = std::path::PathBuf::from(String::from_utf8_lossy(&out.stdout).trim());
+    assert!(path.is_absolute(), "the whole path was not said.\n{}", said(&out));
+    let held = std::fs::read(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+    let line = kotton_wire::host_file::read(&held).expect("it is a host file");
+    assert_eq!(held, format!("{line}\n").into_bytes());
+    let (key, _) = kotton_wire::line::InstanceLine::vault(&line).expect("a host's line");
+    assert!(path.file_name().is_some_and(|name| name == kotton_wire::host_file::name(&key).as_str()), "{}", path.display());
+    path
 }
 
 /// The name the card says recovery was set up for: `… set up for '<name>'.`

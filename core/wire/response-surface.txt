@@ -2,7 +2,7 @@
 # Regenerate with `cargo xtask wire-surface`; `cargo xtask wire-check` gates it.
 # Variants sorted by name; fields in declaration order, which is the order
 # serde writes them. See xtask/src/wire_check.rs for why this file exists.
-# variants: 180
+# variants: 182
 ActiveSession
     user_id: String
 AppBundlePath
@@ -171,6 +171,14 @@ HostHome
 HostKept
     line: String
     made: bool
+HostLine
+    host_key: String
+    host: String
+    line: Option<String>
+HostOpened
+    host_key: String
+    host: Option<String>
+    came: crate::ipc::HostOpened
 IdentityRotated
     new_key_hex: String
     #[serde(default)]

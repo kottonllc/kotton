@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! `kotton id recover`: this machine yours again, from the words and the vault's line.
 //!
-//! What `kotton id add-recovery` printed is the twenty-four words and, under them, the
-//! line of each vault that keeps a copy (`kotton_shell::commands::recovery_card`). This
+//! What `kotton id add-recovery` printed is the twenty-four words
+//! (`kotton_shell::commands::recovery_card`), and `kotton host file` saves the line of the vault
+//! that keeps a copy. This
 //! asks for the card as the REPL's `id recover` does (`kotton_shell::recover::ask`): the words at the hidden prompt, one
 //! line, and a passphrase for this machine, all before it sends anything. Then, on one
 //! connection:
@@ -329,11 +330,11 @@ mod tests {
         assert!(got.expect_err("words that are no phrase").contains("twenty-four words"));
     }
 
-    /// **The card's line reads back as the node it was printed from.** The shell prints
-    /// the line from the node a copy was delivered to; the daemon reads it back as the
-    /// vault to dial, and the two agree on the key and the address.
+    /// **A host file's line reads back as the node it was written from.** It is written from the
+    /// node as this computer reaches it; the daemon reads it back as the vault to dial, and the
+    /// two agree on the key and the address.
     #[test]
-    fn the_cards_line_reads_back_as_the_node_it_was_printed_from() {
+    fn a_host_files_line_reads_back_as_the_node_it_was_written_from() {
         let did = kotton_crypto::DidKeyMethod::from_public_key_bytes(&key()).unwrap();
         let node = kotton_wire::peer::PairedNode {
             id: "blind-vps".to_string(),
@@ -344,15 +345,8 @@ mod tests {
             relay_url: None,
             posture: None,
         };
-        let card = kotton_shell::commands::recovery_card("sam", PHRASE, std::slice::from_ref(&node));
-        let lines: Vec<&str> = card
-            .iter()
-            .filter_map(|o| match o {
-                Out::Reveal(r) if r.as_str() != PHRASE => Some(r.as_str()),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(lines.len(), 1, "one line for the one node: {card:?}");
-        assert_eq!(InstanceLine::vault(lines[0]).expect("the card's line reads"), (node.public_key, node.addresses[0]));
+        let (line, _) = kotton_wire::host_file::line_of(&node).expect("it has an address");
+        let read = kotton_wire::host_file::read(kotton_wire::host_file::write(&line).as_bytes()).expect("the file reads");
+        assert_eq!(InstanceLine::vault(&read).expect("the file's line reads"), (node.public_key, node.addresses[0]));
     }
 }

@@ -162,6 +162,15 @@ impl Cli {
     /// the cleared one: for a command whose behaviour is a variable a person sets
     /// in their shell, such as `KOTTON_USER`.
     pub fn run_with_env(&self, args: &[&str], env: &[(&str, &str)]) -> Output {
+        self.command(args, env).output().expect("run the kotton CLI")
+    }
+
+    /// [`Cli::run`] in `folder`, for a command that writes where it is run.
+    pub fn run_in(&self, folder: &Path, args: &[&str]) -> Output {
+        self.command(args, &[]).current_dir(folder).output().expect("run the kotton CLI")
+    }
+
+    fn command(&self, args: &[&str], env: &[(&str, &str)]) -> Command {
         let mut cmd = Command::new(kotton_bin());
         cmd.args(args)
             .env_clear()
@@ -178,7 +187,7 @@ impl Cli {
             .stderr(Stdio::piped());
         #[cfg(windows)]
         cmd.env("KUSERD_IPC_NAME", &self.pipe);
-        cmd.output().expect("run the kotton CLI")
+        cmd
     }
 }
 

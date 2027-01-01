@@ -844,6 +844,8 @@ kinds! {
     OperatorMints => WritesNothing,
     HostSetUp => RunsToItsEnd("mints the key where none waits, creates the host, then keeps the record"),
     HostHome => RunsToItsEnd("keeps the mark of the network, then starts or stops the host by it"),
+    HostLine => WritesNothing,
+    HostOpen => RunsToItsEnd("dials the host where the line says, then keeps the address and starts a pass"),
     OperatorHeld => WritesNothing,
     OperatorForget => RunsToItsEnd("drops the credential from each place it is kept"),
     OperatorEnrol => RunsToItsEnd("keeps the credential, then tells its instance and keeps what it answered"),
@@ -1782,6 +1784,16 @@ async fn answer_request(
         UserRequest::OperatorMints { user_id } => Ok(super::operator::mints(users, &user_id)),
         UserRequest::HostSetUp { user_id } => Ok(home_hosts.set_up(users, &user_id).await),
         UserRequest::HostHome { user_id, home } => Ok(home_hosts.home(&user_id, home).await),
+        UserRequest::HostLine { user_id, host_key } => {
+            kotton_device::users::host_open::line_at(db, &user_id, host_key.as_deref()).await
+        }
+        UserRequest::HostOpen { user_id, line } => {
+            let (admitted, dialer) = (runtime.set_for(&user_id).unwrap_or_default(), runtime.dialer());
+            let (dialer, person) = (&dialer, user_id.as_str());
+            let dial = |node| async move { dialer.connect_itself(&node, person).await.map(drop) };
+            let passes = || async { drop(sync_engine.enqueue(person).await) };
+            Box::pin(kotton_device::users::host_open::open(db, &admitted, person, &line, dial, passes)).await
+        }
         UserRequest::OperatorHeld { user_id, service } => Ok(super::operator::held_of(users, &user_id, service)),
         UserRequest::OperatorForget { user_id, service, name } => {
             Ok(super::operator::forget(runtime, users, &user_id, service, &name).await)
@@ -3725,6 +3737,7 @@ mod kinds_tests {
             named(|kind| matches!(kind, Kind::RunsToItsEnd(_))),
             BTreeSet::from([
                 "WriteFile", "DeleteFile", "ResolveConflict", "PurgeFile", "OperatorMint", "HostSetUp", "HostHome",
+                "HostOpen",
                 "OperatorForget", "OperatorEnrol", "OperatorEnrolLines", "AsOperator",
                 "DriveCreate", "DriveRename", "DriveMove", "PinSet", "DeviceHold", "WriteSealed", "RemoteAdd", "RemoteRemove",
                 "StorageReload", "SyncMount", "PairNodeEphemeral", "NodeRevoke", "PeerAdd",

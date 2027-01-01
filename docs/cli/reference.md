@@ -221,7 +221,7 @@ Identity management — your identities on this device (list, use, create, recov
 * `add-recovery` — Set up recovery: mint a 24-word phrase and commit it as an authority
 * `login` — Recover an account with a 24-word recovery phrase (prompted, hidden)
 * `rotate` — Rotate your identity key with your recovery phrase (survive key compromise). Your identity (DID) stays the same; the old key stops working. The phrase is prompted (hidden), never taken on the command line
-* `recover` — Make this machine yours again, from the words and the line `id add-recovery` printed. Asks for the twenty-four words at a hidden prompt, the vault's line, and a passphrase for this machine, before it begins. Then it fetches your identity and sealed keys from the host the line names, proves the words against them, files you here under the name the host keeps you under, makes this machine's key yours, seals your keys here under the passphrase, records the vault as one of yours, makes the identity the one this machine acts as, and syncs your things back. Last, it asks how this machine holds the drive it recovered from: Enter keeps all of it here. Words that do not prove the identity are refused: a machine that held nothing of the name holds nothing of it after, unless the refusal names lines to run, in order, to remove what it could not take back; and one that held it keeps it
+* `recover` — Make this machine yours again, from the words `id add-recovery` printed and your host file. Asks for the twenty-four words at a hidden prompt, the host file's path or the host's line, and a passphrase for this machine, before it begins. Then it fetches your identity and sealed keys from the host the line names, proves the words against them, files you here under the name the host keeps you under, makes this machine's key yours, seals your keys here under the passphrase, records the vault as one of yours, makes the identity the one this machine acts as, and syncs your things back. Last, it asks how this machine holds the drive it recovered from: Enter keeps all of it here. Words that do not prove the identity are refused: a machine that held nothing of the name holds nothing of it after, unless the refusal names lines to run, in order, to remove what it could not take back; and one that held it keeps it
 * `set-passphrase` — Set your daily unlock passphrase, so you unlock with it — not your recovery phrase
 * `bind-device` — Bind this identity to this device's hardware, so the vault opens only here
 * `lock` — Lock your vault now — your keys leave memory until your passphrase opens it again
@@ -278,7 +278,7 @@ Remove a user from this device
 
 Set up recovery: mint a 24-word phrase and commit it as an authority.
 
-Prints the twenty-four words and, under them, the line of each vault that keeps a copy of your sealed keys, once: write both on paper. `id recover` asks for them on any machine. Creation mints no phrase, so this is how an identity gains a way back in. It can be run more than once: an added phrase never retires one you already have, and each recovers alone. `id recover` and `id rotate` keep the words they are given and retire the others, and say then how many. The words are proved before they are printed. Named for what it *adds*, not for recovering: `id recover` is the act, and two commands whose names both say "recover" would be one name for the setup and the act.
+Prints the twenty-four words, once: write them on paper. `id recover` asks for them on any machine, and for your host file, which `host file` saves and which is no part of them. Creation mints no phrase, so this is how an identity gains a way back in. It can be run more than once: an added phrase never retires one you already have, and each recovers alone. `id recover` and `id rotate` keep the words they are given and retire the others, and say then how many. The words are proved before they are printed. Named for what it *adds*, not for recovering: `id recover` is the act, and two commands whose names both say "recover" would be one name for the setup and the act.
 
 **Usage:** `Kotton id add-recovery <USERNAME>`
 
@@ -314,7 +314,7 @@ Rotate your identity key with your recovery phrase (survive key compromise). You
 
 ## `Kotton id recover`
 
-Make this machine yours again, from the words and the line `id add-recovery` printed. Asks for the twenty-four words at a hidden prompt, the vault's line, and a passphrase for this machine, before it begins. Then it fetches your identity and sealed keys from the host the line names, proves the words against them, files you here under the name the host keeps you under, makes this machine's key yours, seals your keys here under the passphrase, records the vault as one of yours, makes the identity the one this machine acts as, and syncs your things back. Last, it asks how this machine holds the drive it recovered from: Enter keeps all of it here. Words that do not prove the identity are refused: a machine that held nothing of the name holds nothing of it after, unless the refusal names lines to run, in order, to remove what it could not take back; and one that held it keeps it
+Make this machine yours again, from the words `id add-recovery` printed and your host file. Asks for the twenty-four words at a hidden prompt, the host file's path or the host's line, and a passphrase for this machine, before it begins. Then it fetches your identity and sealed keys from the host the line names, proves the words against them, files you here under the name the host keeps you under, makes this machine's key yours, seals your keys here under the passphrase, records the vault as one of yours, makes the identity the one this machine acts as, and syncs your things back. Last, it asks how this machine holds the drive it recovered from: Enter keeps all of it here. Words that do not prove the identity are refused: a machine that held nothing of the name holds nothing of it after, unless the refusal names lines to run, in order, to remove what it could not take back; and one that held it keeps it
 
 **Usage:** `Kotton id recover [USERNAME]`
 
@@ -911,16 +911,19 @@ yours until a drive is made or moved there.
 
 A move copies every sealed object to the other storage under the same key, and
 retires the drive where it was only once the other storage holds all of it.
-Your other devices follow it at their next sync. A move that fails leaves the
-drive where it was; a copy the other storage would not take back is listed as an
-unfinished move, and moving the drive there again clears it. A move cut off
-after the other storage has the drive is finished by running it again. A key the
+Your other computers follow it at their next sync, once they have the other
+storage's host file (`host file`, `host open`); one with no sync between that
+storage's enrolment and the move is added again (`device add`). A move that
+fails leaves the drive where it was; a copy the other storage would not take
+back is listed as an unfinished move, and moving the drive there again clears
+it. A move cut off after the other storage has the drive is finished by running
+it again. A key the
 storage lists that is not a storage key is refused, not carried, and noted in the
 move's answer; `logs --level warn` names it. `personal` moves like any drive,
-and every device's files follow it there.
+and each device's files follow it there the same way.
 
-A machine that holds nothing of yours recovers with your words and the line of
-the storage your things live on. Before a move copies anything, the other
+A machine that holds nothing of yours recovers with your words and the host file
+of the storage your things live on. Before a move copies anything, the other
 storage is handed the sealed copy your words open, and must serve it back; one
 that does not is not moved to, and the drive stays where it was. So the other
 storage holds every sealed copy the first did. `list` prints the line of each
@@ -1040,6 +1043,15 @@ USAGE:
   host here                set up a host on this computer, or show its line
   host home                say whether the network you are on is your home network:
                            your host is up there and nowhere else
+  host file [<host>]       save where a host is reached, as a host file, in the folder
+                           you are in: its key and its address, and nothing of you
+  host open <file>         reach a host this computer has where its host file says it is
+
+With no <host>, `host file` is for the host your drives are on. Open the file on your
+other computers, or give it with your words to `kotton id recover`.
+
+Exit 0 when done, 1 when refused or the host was not reached, 2 for a line that is not
+one of the above or a file that is no host file.
 ```
 
 ###### **Arguments:**

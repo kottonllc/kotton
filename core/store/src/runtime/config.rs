@@ -82,9 +82,21 @@ impl UserConfig {
             })
             .collect()
     }
+
+    /// Put `placed` in place of each path a shelf mount rests at.
+    fn place(&mut self, placed: impl Fn(&Path) -> Option<std::path::PathBuf>) {
+        for remote in self.remotes.values_mut() {
+            if let RemoteBackend::Local { path } = &mut remote.backend {
+                if let Some(placed) = placed(path) {
+                    *path = placed;
+                }
+            }
+        }
+    }
 }
 
-/// Load user configuration from disk.
+/// Load user configuration from disk. A mount's path that is written relative is under
+/// `base_dir`, wherever that is now ([`save_config`]).
 ///
 /// An absent `config.toml` is not an error — it is a user who has configured
 /// nothing yet, and the default set is what they get.
@@ -92,7 +104,9 @@ pub fn load_config(base_dir: &Path) -> Result<UserConfig> {
     let config_path = base_dir.join("config.toml");
     if config_path.exists() {
         let data = std::fs::read_to_string(&config_path).context("Failed to read config.toml")?;
-        toml::from_str(&data).context("Failed to parse config.toml")
+        let mut config: UserConfig = toml::from_str(&data).context("Failed to parse config.toml")?;
+        config.place(|path| path.is_relative().then(|| base_dir.join(path)));
+        Ok(config)
     } else {
         Ok(UserConfig::default())
     }
@@ -109,10 +123,13 @@ pub fn load_config_to_open(base_dir: &Path) -> Result<UserConfig> {
     Ok(config)
 }
 
-/// Save user configuration to disk.
+/// Save user configuration to disk. A mount that rests under `base_dir` is written relative to
+/// it, so that the folder, moved whole, opens where it is put.
 pub fn save_config(base_dir: &Path, config: &UserConfig) -> Result<()> {
     let config_path = base_dir.join("config.toml");
-    let toml_str = toml::to_string_pretty(config).context("Failed to serialize config")?;
+    let mut config = config.clone();
+    config.place(|path| path.strip_prefix(base_dir).ok().map(Path::to_path_buf));
+    let toml_str = toml::to_string_pretty(&config).context("Failed to serialize config")?;
     std::fs::write(&config_path, toml_str).context("Failed to write config.toml")?;
     Ok(())
 }

@@ -191,7 +191,7 @@ fn refused_said(n: u32) -> String {
     )
 }
 
-/// The line of each storage `drives` live on, one per storage, as the recovery card prints it
+/// The line of each storage `drives` live on, one per storage, as a storage's line is listed
 /// ([`super::id::line_said`]), from the nodes paired here. A move's unfinished tree is not
 /// the drive, so it names no storage.
 fn lines_said(drives: &[DriveDescriptor], nodes: &[PairedNode]) -> Vec<Out> {
@@ -227,11 +227,11 @@ fn list_lines_said(drives: &[DriveDescriptor], nodes: &[PairedNode]) -> Vec<Out>
 fn moved_said(name: &str, to: &str, moved: &kotton::DriveMoved, nodes: &[PairedNode]) -> Vec<Out> {
     let vault = moved.drives.first().and_then(DriveDescriptor::storage).unwrap_or(to);
     let mut out = vec![Out::Confirm {
-        action: format!("drive moved to '{vault}'; your other devices follow it there at their next sync"),
+        action: format!("drive moved to '{vault}'; your other computers reach it there once they have its host file"),
         subject: name.to_string(),
     }];
     out.extend(lines_said(&moved.drives, nodes));
-    out.push(Out::Hint("`drive list` prints the line of each storage your drives live on".to_string()));
+    out.push(Out::Hint("`host file` saves where it is reached, for your other computers".to_string()));
     if moved.keys_refused > 0 {
         out.push(Out::Note(refused_said(moved.keys_refused)));
     }
@@ -416,16 +416,19 @@ yours until a drive is made or moved there.
 
 A move copies every sealed object to the other storage under the same key, and
 retires the drive where it was only once the other storage holds all of it.
-Your other devices follow it at their next sync. A move that fails leaves the
-drive where it was; a copy the other storage would not take back is listed as an
-unfinished move, and moving the drive there again clears it. A move cut off
-after the other storage has the drive is finished by running it again. A key the
+Your other computers follow it at their next sync, once they have the other
+storage's host file (`host file`, `host open`); one with no sync between that
+storage's enrolment and the move is added again (`device add`). A move that
+fails leaves the drive where it was; a copy the other storage would not take
+back is listed as an unfinished move, and moving the drive there again clears
+it. A move cut off after the other storage has the drive is finished by running
+it again. A key the
 storage lists that is not a storage key is refused, not carried, and noted in the
 move's answer; `logs --level warn` names it. `personal` moves like any drive,
-and every device's files follow it there.
+and each device's files follow it there the same way.
 
-A machine that holds nothing of yours recovers with your words and the line of
-the storage your things live on. Before a move copies anything, the other
+A machine that holds nothing of yours recovers with your words and the host file
+of the storage your things live on. Before a move copies anything, the other
 storage is handed the sealed copy your words open, and must serve it back; one
 that does not is not moved to, and the drive stays where it was. So the other
 storage holds every sealed copy the first did. `list` prints the line of each

@@ -437,9 +437,8 @@ async fn deliver_recovery_copy(
     let mut delivered = Vec::new();
     for (at, node) in nodes.into_iter().enumerate() {
         let label = node.id.clone();
-        // Kept because `connect` takes the node by value, and because the whole
-        // row is the answer: a wiped device needs every field of it to reach
-        // this node again, and the recovery card the shell prints carries it.
+        // Kept because `connect` takes the node by value, and the whole row is the
+        // answer.
         let card = node.clone();
         let outcome = async {
             let client = runtime.dialer().connect(node, user_id).await?;

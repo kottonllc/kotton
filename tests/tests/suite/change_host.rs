@@ -4,7 +4,8 @@
 //! Two hosts and two computers of one person. The second computer joined before the new host
 //! existed. A computer that joined enrols no host; the first one enrols the new host and introduces
 //! the second there, so the two are paired once. What the second is not told is where the new host
-//! is: the harness gives it the address. In the cases of a move, the new host was away when the
+//! is: it opens the host file the first wrote, and the harness gives no computer an address. In the
+//! cases of a move, the new host was away when the
 //! words were made, so neither it nor the second computer holds a sealed recovery copy, or the log
 //! since. The move is run from the second computer: what the new host serves came from the old one.
 
@@ -13,6 +14,7 @@ use crate::common::cli::{said, session_file};
 use crate::drive_sync::{sealed_in, trees_at};
 use crate::vault::{RunningVault, VaultIdentity};
 use kotton_wire::ipc::FIRST_DRIVE_NAME;
+use kotton_wire::line::InstanceLine;
 
 const USER: &str = "alice";
 
@@ -31,16 +33,61 @@ async fn a_host_enrolled_later(hers: &Machine) -> (RunningVault, VaultIdentity) 
     (new, new_id)
 }
 
-/// `joined` finds the new host in the person's set at its next pass, and is given its address.
-async fn finds_the_new_host(hers: &Machine, joined: &Machine, new_id: &VaultIdentity) {
-    for machine in [hers, joined] {
-        let synced = machine.cli.run(&["sync", "--user", USER]);
-        assert!(synced.status.success(), "a pass.\n{}", said(&synced));
+/// `kotton sync` on `machine`, which does not fail.
+fn a_pass(machine: &Machine) {
+    let synced = machine.cli.run(&["sync", "--user", USER]);
+    assert!(synced.status.success(), "a pass.\n{}", said(&synced));
+}
+
+/// `kotton host open`, at no terminal: whatever it asked would fail it.
+fn opens(machine: &Machine, file: &std::path::Path) -> std::process::Output {
+    machine.cli.run(&["host", "--user", USER, "open", file.to_str().expect("a test's path is text")])
+}
+
+/// `machine` opens `file` and is told the host is reached at the address in it.
+fn reaches(machine: &Machine, file: &std::path::Path) {
+    let opened = opens(machine, file);
+    let (_, at) = InstanceLine::vault(&std::fs::read_to_string(file).unwrap()).expect("a host's line");
+    assert!(opened.status.success() && said(&opened).contains(&format!("is reached at {at}.")), "{}", said(&opened));
+}
+
+/// A connection to `machine`'s daemon, on the session kept there.
+async fn on(machine: &Machine) -> kotton::KottonClient {
+    let token = std::fs::read_to_string(session_file(&machine.env.base_dir, USER)).expect("the computer's session");
+    let mut client = crate::common::connect_when_ready(&machine.env.endpoint, "her computer").await;
+    client.authenticate(token.trim()).await.expect("present the session");
+    client
+}
+
+/// What is written on either computer is on the other after a pass of each.
+async fn an_edit_passes_each_way(case: &str, one: &Machine, other: &Machine) {
+    for (n, (from, to)) in [(one, other), (other, one)].into_iter().enumerate() {
+        let (name, body) = (format!("{case} {n}.txt"), format!("{case}, the {n}"));
+        on(from).await.write_file(USER, &name, body.as_bytes()).await.expect("write");
+        a_pass(from);
+        a_pass(to);
+        let got = on(to).await.read_file(USER, &name).await.unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert!(got == body.as_bytes(), "{name} came changed");
     }
-    let token = std::fs::read_to_string(session_file(&joined.env.base_dir, USER)).expect("the joined computer's session");
-    let mut second = crate::common::connect_when_ready(&joined.env.endpoint, "the joined computer").await;
-    second.authenticate(token.trim()).await.expect("present the session");
-    second.peer_add(USER, "new-host", &new_id.did, &new_id.pubkey_hex, new_id.op_addr).await.expect("the new host's address");
+}
+
+/// A clean machine given `words` and the host file `file`, by its path, has her things.
+async fn a_clean_machine_recovers(case: &str, words: &Words, file: &[u8]) {
+    let clean = Machine::clean().await;
+    let path = clean.env.base_dir.join("from my other computer.kotton-host");
+    std::fs::write(&path, file).unwrap();
+    let given = Words { phrase: words.phrase.clone(), line: path.to_str().unwrap().to_string() };
+    let recovered = clean.recovers_with(&given);
+    assert!(recovered.ok, "{case}: the words and the host file did not recover.\n{recovered}");
+    clean.holds_her_things(case, &recovered).await;
+}
+
+/// `joined` finds the new host in the person's set at its next pass, and opens the host file
+/// `hers` wrote.
+async fn finds_the_new_host(hers: &Machine, joined: &Machine) {
+    a_pass(hers);
+    a_pass(joined);
+    reaches(joined, &hers.writes_host_file(Some("new-host")));
 }
 
 /// Alice's first computer, a second that joined it, the host her drive is on, the words she made,
@@ -49,7 +96,7 @@ async fn a_new_host_with_no_copy_and_a_joined_computer() -> (Machine, Machine, R
     let (hers, old) = alice_and_her_vault(true).await;
     let joined = joins_from(&hers).await;
     let (new, new_id) = a_host_enrolled_later(&hers).await;
-    finds_the_new_host(&hers, &joined, &new_id).await;
+    finds_the_new_host(&hers, &joined).await;
 
     let away = new.goes_off().await;
     let words = hers.adds_words();
@@ -96,19 +143,19 @@ fn moves(machine: &Machine) -> std::process::Output {
 /// **A host enrolled later admits the computer that joined before it.** The two computers are
 /// paired once, before the host exists. When its enrolment ends, before either computer's next
 /// pass, the host holds a row for the joined computer's key. Given the
-/// address, that computer moves the drive there and syncs with it.
+/// host file, that computer moves the drive there and syncs with it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_host_enrolled_later_admits_the_computer_that_joined_before_it() {
     let (hers, _old) = alice_and_her_vault(true).await;
     let joined = joins_from(&hers).await;
-    let (new, new_id) = a_host_enrolled_later(&hers).await;
+    let (new, _) = a_host_enrolled_later(&hers).await;
     let db = kvaultd::instance::machine_db(&new.base_path);
     let db = std::sync::Arc::new(kotton_device::db::open_machine_db(db).await.expect("the host's database"));
     let theirs = kotton_peer::daemon::db::list_paired_nodes(&db, USER).await.expect("the host's rows");
     let key = joined.env.daemon.runtime().device_did_of(USER).expect("the joined computer's key");
     assert!(theirs.iter().any(|row| row.device_did.to_string() == key), "the host holds no row for {key}: {theirs:?}");
 
-    finds_the_new_host(&hers, &joined, &new_id).await;
+    finds_the_new_host(&hers, &joined).await;
     for args in [vec!["drive", "--user", USER, "move", FIRST_DRIVE_NAME, "--to", "new-host"], vec!["sync", "--user", USER]] {
         let out = joined.cli.run(&args);
         assert!(out.status.success(), "the joined computer's {args:?}.\n{}", said(&out));
@@ -227,4 +274,144 @@ async fn a_host_that_held_an_unchecked_copy_takes_the_first_computers_own() {
     let recovered = clean.recovers_with(&Words { phrase: words.phrase, line: new_id.line() });
     assert!(recovered.ok, "the words did not recover at the new host.\n{recovered}");
     clean.holds_her_things("from the new host alone", &recovered).await;
+}
+
+/// **A second computer opens the host file and syncs with the new host.** The first computer enrols
+/// the new host, and each passes once with the host it has. The second then holds the new one as
+/// its person's, with nowhere to reach it. The first moves the drive there and writes the file; the
+/// second opens it and is asked nothing. An edit passes each way, and again with the old host
+/// stopped.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_second_computer_opens_the_host_file_and_syncs_with_the_new_host() {
+    let (hers, old) = alice_and_her_vault(true).await;
+    let joined = joins_from(&hers).await;
+    let (_new, new_id) = a_host_enrolled_later(&hers).await;
+    a_pass(&hers);
+    a_pass(&joined);
+    let moved = moves(&hers);
+    assert!(moved.status.success(), "the move failed.\n{}", said(&moved));
+    let file = hers.writes_host_file(None);
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), format!("{}\n", new_id.line()), "it is of the host the drive is on now");
+
+    let held = on(&joined).await.list_nodes(USER).await.unwrap().rows;
+    let of_new: Vec<_> = held.iter().filter(|row| hex::encode(row.public_key) == new_id.pubkey_hex).collect();
+    assert!(matches!(of_new[..], [row] if row.addresses.is_empty()), "one row, and no address: {held:?}");
+
+    reaches(&joined, &file);
+    an_edit_passes_each_way("with both hosts up", &hers, &joined).await;
+    old.stop().await;
+    an_edit_passes_each_way("with the old host gone", &hers, &joined).await;
+}
+
+/// **A second computer that had no pass between the enrolment and the move is told to be added
+/// again, and that is what brings it to the new host.** The person's records move with the drive,
+/// so its pass after the move, with the host it has, tells it of no other. The file is then of a
+/// host it does not hold: nothing of it changes. Added again from the first computer, it syncs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_second_computer_with_no_pass_before_the_move_is_added_again() {
+    let (hers, old) = alice_and_her_vault(true).await;
+    let joined = joins_from(&hers).await;
+    let (_new, _) = a_host_enrolled_later(&hers).await;
+    let moved = moves(&hers);
+    assert!(moved.status.success(), "the move failed.\n{}", said(&moved));
+    let file = hers.writes_host_file(None);
+
+    a_pass(&joined);
+    let rows = || async { format!("{:?}", on(&joined).await.list_nodes(USER).await.unwrap().rows) };
+    let before = rows().await;
+    let opened = opens(&joined, &file);
+    assert_eq!(opened.status.code(), Some(1), "{}", said(&opened));
+    for says in ["This computer does not have that host.", "add this computer again from one that uses it"] {
+        assert!(said(&opened).contains(says), "{}", said(&opened));
+    }
+    assert_eq!(rows().await, before);
+
+    let (have, new) = (on(&hers).await, on(&joined).await);
+    let full = kotton_schemas::membership::Posture::Full;
+    drop(crate::common::enroll_streamed_as(have, new, USER, "device-a", "device-b", full).await);
+    old.stop().await;
+    an_edit_passes_each_way("added again", &hers, &joined).await;
+}
+
+/// **A clean machine recovers from the host file and the words made earlier.** The words were made
+/// before the move, and the file is the one the first computer wrote after it. Both computers are
+/// gone and the old host is stopped; every file comes back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_clean_machine_recovers_from_the_host_file_and_the_words_made_earlier() {
+    let (hers, joined, old, words, _new, _) = a_new_host_with_no_copy_and_a_joined_computer().await;
+    let moved = moves(&hers);
+    assert!(moved.status.success(), "the move failed.\n{}", said(&moved));
+    let file = std::fs::read(hers.writes_host_file(None)).unwrap();
+    drop((hers, joined));
+    old.stop().await;
+    a_clean_machine_recovers("after the move", &words, &file).await;
+}
+
+/// **A host whose folder moved is reached again by its file.** It is stopped, its state folder is
+/// moved and it is started at another address: its line shows the key it had. The first computer
+/// opens a file made from that line, and is asked nothing; it writes the file, the second opens it,
+/// and both sync. The words made before recover with it on a clean machine.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_host_whose_folder_moved_is_reached_again_by_its_file() {
+    let (hers, host) = alice_and_her_vault(true).await;
+    let words = hers.adds_words();
+    let joined = joins_from(&hers).await;
+    an_edit_passes_each_way("before", &hers, &joined).await;
+    let (key, was_at) = InstanceLine::vault(&words.line).unwrap();
+
+    let (moved, _nothing_else_is_there) = host.goes_off().await.moves();
+    let moved = moved.starts("the host in its new folder").await;
+    assert_eq!(moved.vault.line().key, key, "the host's line shows another key");
+    let at = std::net::SocketAddr::from(([127, 0, 0, 1], crate::common::peer_port(moved.vault.runtime())));
+    assert_ne!(at, was_at, "the premise: it is at another address");
+
+    let by_hand = hers.env.base_dir.join("my host.txt");
+    let line = InstanceLine::new(kotton_wire::ipc::OperatedService::Vault, &at.to_string(), moved.vault.line().key).unwrap();
+    std::fs::write(&by_hand, line.to_text()).unwrap();
+    reaches(&hers, &by_hand);
+    let file = hers.writes_host_file(None);
+    reaches(&joined, &file);
+    // Opened again, it is reached as it was.
+    reaches(&joined, &file);
+    an_edit_passes_each_way("after", &hers, &joined).await;
+
+    let file = std::fs::read(file).unwrap();
+    drop((hers, joined));
+    a_clean_machine_recovers("after the host's folder moved", &words, &file).await;
+}
+
+/// **A file for a host this computer does not hold changes nothing.** A key it does not have, at an
+/// address the test listens at: its rows are as they were, and the listener hears nothing. Another
+/// key at the address of the host it has is another host's: its rows are as they were.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_file_for_a_host_this_computer_does_not_hold_changes_nothing() {
+    let (hers, _host) = alice_and_her_vault(true).await;
+    let rows = || async { format!("{:?}", on(&hers).await.list_nodes(USER).await.unwrap().rows) };
+    let before = rows().await;
+    let held = InstanceLine::vault(&std::fs::read_to_string(hers.writes_host_file(None)).unwrap()).unwrap();
+    let listener = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+
+    let another = ed25519_dalek::SigningKey::from_bytes(&[5; 32]).verifying_key().to_bytes();
+    let file = hers.env.base_dir.join("host.kotton-host");
+    for (at, says) in [
+        (listener.local_addr().unwrap(), "This computer does not have that host."),
+        (held.1, "this file is another host's. Nothing was changed."),
+    ] {
+        let line = InstanceLine::new(kotton_wire::ipc::OperatedService::Vault, &at.to_string(), another).unwrap();
+        std::fs::write(&file, kotton_wire::host_file::write(&line)).unwrap();
+        let opened = opens(&hers, &file);
+        assert_eq!(opened.status.code(), Some(1), "{}", said(&opened));
+        assert!(said(&opened).contains(says), "{at}: {}", said(&opened));
+        assert_eq!(rows().await, before, "{at}: a row changed");
+    }
+    // The command ends when the daemon is done with the file, so a dial would have been made.
+    let heard = listener.recv_from(&mut [0; 2048]);
+    assert!(heard.as_ref().is_err_and(|e| e.kind() == std::io::ErrorKind::WouldBlock), "the listener heard {heard:?}");
+
+    for (held, says) in [("kotton", "is no host file"), (&"x".repeat(5000), "over 4 KB")] {
+        std::fs::write(&file, held).unwrap();
+        let opened = opens(&hers, &file);
+        assert!(opened.status.code() == Some(2) && said(&opened).contains(says), "{}", said(&opened));
+    }
 }
