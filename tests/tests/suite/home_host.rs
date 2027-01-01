@@ -284,12 +284,14 @@ async fn a_second_setup_makes_no_second_host() {
 }
 
 /// **A Kotton started for this computer alone reads no network**: its host stays as it was set up,
-/// and a yes marks nothing.
+/// and a yes marks nothing. Its line names this computer, where it listens.
 #[tokio::test]
 #[serial]
 async fn a_same_machine_run_reads_no_network_and_keeps_the_host_up() {
     let mut env = alice().await;
     let line = set_up(&mut env).await;
+    let (_, at) = InstanceLine::vault(&line).expect("a line a device can reach it by");
+    assert_eq!(at.ip(), std::net::IpAddr::from([127, 0, 0, 1]));
     let pid = running(&mut env).await.pid;
     assert_eq!(env.client.host_home(USER, Some(true)).await.unwrap(), (line.clone(), HostNetwork::SameMachine));
     assert_eq!(running(&mut env).await.pid, pid);
