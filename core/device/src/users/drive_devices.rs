@@ -35,7 +35,8 @@
 //! **Owed introductions** (kottonllc/kotton#1321) are the same for the other
 //! word: an introduction is owed to each drive until it takes it
 //! (`introductions_owed`), and [`tell_owed`] tells it again. Removing the
-//! device deletes what is owed for it ([`withdraw`]).
+//! device here deletes what is owed for it ([`withdraw`]), and one the person's
+//! set no longer names is not told again ([`named_computers`]).
 //!
 //! **A host enrolled later** is introduced to the person's other computers at
 //! the end of its enrolment ([`introduce_others_to`]), so one that joined
@@ -108,16 +109,13 @@ pub async fn introduce_others_to(
     user_id: &str,
     host: &PairedNode,
 ) -> Told {
-    use kotton_peer::membership::Membership as _;
-    use kotton_schemas::membership::Posture;
     if identity_key(runtime, user_id).is_none() {
         return Told::default();
     }
     let owed = async {
         let now = u64::try_from(kotton_common::time::now_millis()).unwrap_or(0);
-        let members = store.list_members().await.map_err(std::io::Error::other)?;
-        for member in members.iter().filter(|m| m.is_own_device() && m.posture == Some(Posture::Full)) {
-            let Some(computer) = member_as_node(member) else { continue };
+        for member in named_computers(store).await? {
+            let Some(computer) = member_as_node(&member) else { continue };
             owe(db, user_id, std::slice::from_ref(host), &change_for(&computer, TenantDeviceAct::Admit, now)).await?;
         }
         introductions_owed(db, user_id).await
@@ -132,7 +130,40 @@ pub async fn introduce_others_to(
     rows.retain(|o| o.vault_key == host.public_key);
     let signed = sign_owed(user_id, identity_key(runtime, user_id).as_ref(), rows);
     let mut reach = Dialled { runtime, user_id };
-    Box::pin(told_again(db, user_id, signed, &mut reach)).await
+    Box::pin(told_again(db, user_id, Some(store), signed, &mut reach)).await
+}
+
+/// The person's computers as their set names them here now: the only ones a
+/// host is introduced to, at its enrolment and whenever it is told again.
+async fn named_computers(
+    store: &dyn kotton_peer::membership::MemberStore,
+) -> std::io::Result<Vec<kotton_schemas::membership::Member>> {
+    use kotton_peer::membership::Membership as _;
+    use kotton_schemas::membership::Posture;
+    let mut members = store.list_members().await.map_err(std::io::Error::other)?;
+    members.retain(|m| m.is_own_device() && m.posture == Some(Posture::Full));
+    Ok(members)
+}
+
+/// Whether `change` may be told by the person's set: a withdrawal always, and
+/// an introduction while the set names its key among [`named_computers`]. A
+/// set not open here, or that does not read, names nobody this pass.
+async fn set_allows(
+    store: Option<&dyn kotton_peer::membership::MemberStore>,
+    user_id: &str,
+    change: &TenantDeviceChange,
+) -> bool {
+    if change.act == TenantDeviceAct::Withdraw {
+        return true;
+    }
+    let Some(store) = store else { return false };
+    match named_computers(store).await {
+        Ok(named) => named.iter().any(|m| m.public_key == change.public_key),
+        Err(e) => {
+            tracing::warn!(user_id, error = %e, "the person's set did not read, so an introduction owed is not told this pass");
+            false
+        }
+    }
 }
 
 /// Tell each of `user_id`'s drives to admit `device` no longer. It is first
@@ -457,11 +488,28 @@ async fn owed_of(db: &SqlitePool, user_id: &str, act: TenantDeviceAct) -> std::i
 /// introduction's telling is what admits it there again. An introduction on
 /// its way as the device is removed was said before the withdrawal, and a
 /// drive that took the withdrawal first does not take it.
-pub async fn tell_owed(runtime: &DeviceRuntime, db: &Arc<SqlitePool>, user_id: &str) -> Told {
+///
+/// **An introduction is told only while the person's set, `store`, names the
+/// computer** ([`set_allows`]), as at a host's enrolment: read here, so a drive
+/// owed nothing else is not dialled, and again before it is told. Until the
+/// set names it, it stays owed and is passed over. `store` is `None` where
+/// this device has not opened the person's store.
+pub async fn tell_owed(
+    runtime: &DeviceRuntime,
+    store: Option<&dyn kotton_peer::membership::MemberStore>,
+    db: &Arc<SqlitePool>,
+    user_id: &str,
+) -> Told {
     let mut rows = Vec::new();
     for act in [TenantDeviceAct::Withdraw, TenantDeviceAct::Admit] {
         match owed_of(db, user_id, act).await {
-            Ok(owed) => rows.extend(owed),
+            Ok(owed) => {
+                for o in owed {
+                    if set_allows(store, user_id, &o.change).await {
+                        rows.push(o);
+                    }
+                }
+            }
             Err(e) => tracing::warn!(user_id, act = ?act, error = %e, "what is owed to the person's drives does not read"),
         }
     }
@@ -471,7 +519,7 @@ pub async fn tell_owed(runtime: &DeviceRuntime, db: &Arc<SqlitePool>, user_id: &
     // The key is read, used and dropped within this statement.
     let signed = sign_owed(user_id, identity_key(runtime, user_id).as_ref(), rows);
     let mut reach = Dialled { runtime, user_id };
-    Box::pin(told_again(db, user_id, signed, &mut reach)).await
+    Box::pin(told_again(db, user_id, store, signed, &mut reach)).await
 }
 
 /// The changes owed, each with its signature under `identity`, or none
@@ -525,10 +573,19 @@ impl Reach for Dialled<'_> {
     }
 }
 
-/// Whether `o` is still owed as it was read: its row is there and its time is
-/// the one signed. A row that does not read is taken as not owed this pass;
+/// Whether `o` is still owed as it was read: its row is there, its time is the
+/// one signed, and the person's set allows it ([`set_allows`]). A row that
+/// does not read is taken as not owed this pass;
 /// it is read again at the next.
-async fn still_owed(db: &SqlitePool, user_id: &str, o: &Owed) -> bool {
+async fn still_owed(
+    db: &SqlitePool,
+    user_id: &str,
+    store: Option<&dyn kotton_peer::membership::MemberStore>,
+    o: &Owed,
+) -> bool {
+    if !set_allows(store, user_id, &o.change).await {
+        return false;
+    }
     let said: Result<Option<i64>, _> = sqlx::query_scalar(&format!(
         "SELECT said_at_ms FROM {} WHERE user_id = ? AND vault_key = ? AND public_key = ?",
         owed_in(o.change.act)
@@ -549,7 +606,13 @@ async fn still_owed(db: &SqlitePool, user_id: &str, o: &Owed) -> bool {
 
 /// [`tell_owed`] once the changes are read and signed, with `reach` what
 /// reaches a drive.
-async fn told_again<R: Reach>(db: &Arc<SqlitePool>, user_id: &str, signed: Signed, reach: &mut R) -> Told {
+async fn told_again<R: Reach>(
+    db: &Arc<SqlitePool>,
+    user_id: &str,
+    store: Option<&dyn kotton_peer::membership::MemberStore>,
+    signed: Signed,
+    reach: &mut R,
+) -> Told {
     let mut told = Told { holds_identity: signed.holds_identity, ..Told::default() };
     if signed.rows.is_empty() {
         return told;
@@ -587,7 +650,7 @@ async fn told_again<R: Reach>(db: &Arc<SqlitePool>, user_id: &str, signed: Signe
             for (o, signature) in rows {
                 let Some(signature) = signature else { continue };
                 // Read again: a change set aside since is not told.
-                if !still_owed(db, user_id, &o).await {
+                if !still_owed(db, user_id, store, &o).await {
                     tracing::debug!(user_id, drive = %id, "a change owed was set aside during the pass; not told");
                     continue;
                 }
@@ -928,7 +991,7 @@ mod tests {
             }
             _ => Err("not a device change".to_string()),
         });
-        let told = told_again(&db, "alice", signed, &mut drives).await;
+        let told = told_again(&db, "alice", None, signed, &mut drives).await;
         assert_eq!(drives.asked(), vec!["office".to_string()], "a drive that took the withdrawal was told it again");
         assert_eq!(told.took, vec!["office".to_string()], "{told:?}");
         assert_eq!(owed(&db, "alice").await.unwrap(), Vec::new());
@@ -936,7 +999,7 @@ mod tests {
         // A pass after: nothing owed, nobody dialled.
         let signed = sign_owed("alice", Some(&identity), owed(&db, "alice").await.unwrap());
         let mut drives = Drives::answering(|_| Ok(()));
-        let told = told_again(&db, "alice", signed, &mut drives).await;
+        let told = told_again(&db, "alice", None, signed, &mut drives).await;
         assert!(drives.dialled.is_empty(), "a pass with nothing owed dialled a drive: {told:?}");
     }
 
@@ -955,6 +1018,7 @@ mod tests {
         let signature = identity.sign(&change.signed_bytes("alice")).to_bytes().to_vec();
         let drives = drives_of(&db, "alice", &laptop()).await.unwrap();
         forgo(&db, "alice", &laptop().public_key).await.unwrap();
+        let store = a_set_that_names_laptop(dir.path()).await;
 
         let told = told_drives(&db, "alice", drives, change.clone(), signature, Told::default(), |drive, _| {
             async move { if drive.id == "vault" { Ok(()) } else { Err("asleep".to_string()) } }
@@ -972,9 +1036,51 @@ mod tests {
             assert_eq!(*said, change);
             key.verify(&said.signed_bytes("alice"), &signature).map_err(|e| e.to_string())
         });
-        let told = told_again(&db, "alice", sign_owed("alice", Some(&identity), left), &mut drives).await;
+        let told = told_again(&db, "alice", Some(&store), sign_owed("alice", Some(&identity), left), &mut drives).await;
         assert_eq!(drives.asked(), vec!["office".to_string()], "{told:?}");
         assert_eq!(introductions_owed(&db, "alice").await.unwrap(), Vec::new());
+    }
+
+    /// Alice's store, whose set names `laptop`.
+    async fn a_set_that_names_laptop(dir: &std::path::Path) -> kotton_store::runtime::user::UserStore {
+        let keys = kotton_store::runtime::UserKeys::new(Some([7; 32]));
+        let shelves = kotton_store::LocalShelves(kotton_fs::OsFilesystem);
+        let at = dir.join("alice");
+        let store = kotton_store::runtime::user::UserStore::create("alice", "did:key:z6MkAliceDesk", at, keys, &shelves).unwrap();
+        let full = kotton_schemas::membership::Posture::Full;
+        kotton_peer::daemon::nodes::record_own_device_member(&store, &laptop(), full).await.unwrap();
+        store
+    }
+
+    /// **A pass under way does not introduce a computer the set dropped since
+    /// it read it** (kottonllc/kotton#1321). `laptop` is owed to both hosts and
+    /// the first dialled is slow; while it waits, the set stops naming
+    /// `laptop`. Neither host is told of it.
+    #[tokio::test]
+    async fn a_pass_under_way_does_not_introduce_a_computer_the_set_dropped() {
+        use kotton_peer::membership::Membership as _;
+        let dir = tempfile::tempdir().unwrap();
+        let db = alice_with_two_drives(dir.path()).await;
+        let store = a_set_that_names_laptop(dir.path()).await;
+        let identity = ed25519_dalek::SigningKey::from_bytes(&[1u8; 32]);
+        let drives = drives_of(&db, "alice", &laptop()).await.unwrap();
+        forgo(&db, "alice", &laptop().public_key).await.unwrap();
+        assert!(owe(&db, "alice", &drives, &change_for(&laptop(), TenantDeviceAct::Admit, 1_000)).await.unwrap());
+
+        let signed = sign_owed("alice", Some(&identity), introductions_owed(&db, "alice").await.unwrap());
+        let began = Arc::new(tokio::sync::Notify::new());
+        let go_on = Arc::new(tokio::sync::Notify::new());
+        let mut drives = Drives::answering(|_| Ok(()));
+        drives.slow = Some((began.clone(), go_on.clone()));
+        let (told, ()) = tokio::join!(told_again(&db, "alice", Some(&store), signed, &mut drives), async {
+            began.notified().await;
+            for found in store.list_found().await.unwrap() {
+                store.remove_found(&found).await.unwrap();
+            }
+            go_on.notify_one();
+        });
+        assert_eq!(drives.dialled.len(), 2, "{told:?}");
+        assert!(drives.asks.is_empty(), "a computer the set dropped was introduced: {:?}", drives.asks);
     }
 
     /// The person's drives as a pass reaches them in a case: what each was
@@ -1047,7 +1153,7 @@ mod tests {
         let signed = sign_owed("alice", Some(&identity), owed(&db, "alice").await.unwrap());
         let mut drives = Drives::answering(|_| Ok(()));
         drives.asleep.push("office".to_string());
-        let told = told_again(&db, "alice", signed, &mut drives).await;
+        let told = told_again(&db, "alice", None, signed, &mut drives).await;
         let mut dialled = drives.dialled.clone();
         dialled.sort();
         assert_eq!(dialled, vec!["office".to_string(), "vault".to_string()], "a drive was dialled more than once in a pass");
@@ -1080,7 +1186,7 @@ mod tests {
         let go_on = Arc::new(tokio::sync::Notify::new());
         let mut drives = Drives::answering(|_| Ok(()));
         drives.slow = Some((began.clone(), go_on.clone()));
-        let (told, ()) = tokio::join!(told_again(&db, "alice", signed, &mut drives), async {
+        let (told, ()) = tokio::join!(told_again(&db, "alice", None, signed, &mut drives), async {
             began.notified().await;
             forgo(&db, "alice", &laptop().public_key).await.unwrap();
             go_on.notify_one();

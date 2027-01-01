@@ -533,8 +533,11 @@ impl SyncEngine {
     /// next pass, and by each after it until it takes it. Nothing owed dials nothing. What came of
     /// it is logged there and decides nothing about the pass.
     async fn tell_owed(&self, user_id: &str) {
+        // The person's set says which computers a host is still introduced to.
+        let store = self.resources.user_store(user_id);
+        let set = store.as_deref().map(|s| s as &dyn kotton_peer::membership::MemberStore);
         // Boxed: the dial is on the heap, and the pass's future grows by a pointer.
-        let told = Box::pin(kotton_device::users::drive_devices::tell_owed(&self.runtime, &self.db, user_id)).await;
+        let told = Box::pin(kotton_device::users::drive_devices::tell_owed(&self.runtime, set, &self.db, user_id)).await;
         if !told.owed.is_empty() && told.holds_identity {
             tracing::info!(user_id, owed = told.owed.len(), "sync_engine: a device change is still owed to a drive; told again at the next pass");
         }

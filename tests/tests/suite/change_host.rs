@@ -21,14 +21,18 @@ fn copies_at(vault: &RunningVault) -> std::path::PathBuf {
     kotton_identity::provisioning::recovery_bundle_path(&vault.base_path, USER)
 }
 
-/// A new host that `hers` enrols, and that `joined` finds in the person's set at its next pass and
-/// is given the address of.
-async fn a_host_enrolled_later(hers: &Machine, joined: &Machine) -> (RunningVault, VaultIdentity) {
+/// A new host that `hers` enrols.
+async fn a_host_enrolled_later(hers: &Machine) -> (RunningVault, VaultIdentity) {
     let new = crate::vault::spawn_vault("the new host").await;
     let token = hers.env.client.session_token.clone().expect("create_user bound a session");
     let mut alice = crate::common::connect_when_ready(&hers.env.endpoint, "her first computer").await;
     alice.authenticate(&token).await.expect("present the session");
     let (_, new_id) = crate::vault::enrol_vault_from(alice, "device-a", &new, USER, "new-host").await;
+    (new, new_id)
+}
+
+/// `joined` finds the new host in the person's set at its next pass, and is given its address.
+async fn finds_the_new_host(hers: &Machine, joined: &Machine, new_id: &VaultIdentity) {
     for machine in [hers, joined] {
         let synced = machine.cli.run(&["sync", "--user", USER]);
         assert!(synced.status.success(), "a pass.\n{}", said(&synced));
@@ -37,7 +41,6 @@ async fn a_host_enrolled_later(hers: &Machine, joined: &Machine) -> (RunningVaul
     let mut second = crate::common::connect_when_ready(&joined.env.endpoint, "the joined computer").await;
     second.authenticate(token.trim()).await.expect("present the session");
     second.peer_add(USER, "new-host", &new_id.did, &new_id.pubkey_hex, new_id.op_addr).await.expect("the new host's address");
-    (new, new_id)
 }
 
 /// Alice's first computer, a second that joined it, the host her drive is on, the words she made,
@@ -45,7 +48,8 @@ async fn a_host_enrolled_later(hers: &Machine, joined: &Machine) -> (RunningVaul
 async fn a_new_host_with_no_copy_and_a_joined_computer() -> (Machine, Machine, RunningVault, Words, RunningVault, VaultIdentity) {
     let (hers, old) = alice_and_her_vault(true).await;
     let joined = joins_from(&hers).await;
-    let (new, new_id) = a_host_enrolled_later(&hers, &joined).await;
+    let (new, new_id) = a_host_enrolled_later(&hers).await;
+    finds_the_new_host(&hers, &joined, &new_id).await;
 
     let away = new.goes_off().await;
     let words = hers.adds_words();
@@ -62,19 +66,21 @@ fn moves(machine: &Machine) -> std::process::Output {
 }
 
 /// **A host enrolled later admits the computer that joined before it.** The two computers are
-/// paired once, before the host exists. When its enrolment ends the host holds a row for the joined
-/// computer's key, and that computer moves the drive there and syncs with it.
+/// paired once, before the host exists. When its enrolment ends, before either computer's next
+/// pass, the host holds a row for the joined computer's key. Given the
+/// address, that computer moves the drive there and syncs with it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_host_enrolled_later_admits_the_computer_that_joined_before_it() {
     let (hers, _old) = alice_and_her_vault(true).await;
     let joined = joins_from(&hers).await;
-    let (new, _) = a_host_enrolled_later(&hers, &joined).await;
+    let (new, new_id) = a_host_enrolled_later(&hers).await;
     let db = kvaultd::instance::machine_db(&new.base_path);
     let db = std::sync::Arc::new(kotton_device::db::open_machine_db(db).await.expect("the host's database"));
     let theirs = kotton_peer::daemon::db::list_paired_nodes(&db, USER).await.expect("the host's rows");
     let key = joined.env.daemon.runtime().device_did_of(USER).expect("the joined computer's key");
     assert!(theirs.iter().any(|row| row.device_did.to_string() == key), "the host holds no row for {key}: {theirs:?}");
 
+    finds_the_new_host(&hers, &joined, &new_id).await;
     for args in [vec!["drive", "--user", USER, "move", FIRST_DRIVE_NAME, "--to", "new-host"], vec!["sync", "--user", USER]] {
         let out = joined.cli.run(&args);
         assert!(out.status.success(), "the joined computer's {args:?}.\n{}", said(&out));

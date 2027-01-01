@@ -858,6 +858,27 @@ mod enrollment_tests {
             && o.change.act == kotton_wire::ipc::TenantDeviceAct::Withdraw));
     }
 
+    /// **A computer the set no longer names is not told at the retry** (kottonllc/kotton#1321).
+    /// `laptop`'s introduction is owed to a host that did not answer, and the next pass tells that
+    /// host again. Once the set drops `laptop`, as its removal on another computer leaves it, a
+    /// pass dials nobody.
+    #[tokio::test]
+    async fn a_computer_the_set_no_longer_names_is_not_told_at_the_retry() {
+        use kotton_device::users::drive_devices::{introduce, tell_owed, Told};
+        let dir = tempfile::tempdir().unwrap();
+        let (runtime, users, db) = alice_with_a_device_and_an_unreachable_drive(dir.path()).await;
+        let store = users.get("alice").unwrap();
+        let laptop = a_computer_in_the_set(&users, &db, "laptop", 6).await;
+        introduce(&runtime, &db, "alice", &laptop).await;
+        let told = tell_owed(&runtime, Some(store.as_ref()), &db, "alice").await;
+        assert_eq!(told.owed, ["vault"], "the premise: the host is told again while the set names it");
+
+        let found = store.list_found().await.unwrap();
+        let gone = found.iter().find(|f| f.member.public_key == laptop.public_key).expect("laptop's entry");
+        store.remove_found(gone).await.unwrap();
+        assert_eq!(tell_owed(&runtime, Some(store.as_ref()), &db, "alice").await, Told::default());
+    }
+
     /// **A computer that joined introduces nobody** (kottonllc/kotton#1321): without the identity's
     /// key a host is told of no computer, and nothing is owed to it.
     #[tokio::test]
@@ -905,7 +926,7 @@ mod enrollment_tests {
             before,
             "the withdrawal owed did not outlive the restart"
         );
-        let told = kotton_device::users::drive_devices::tell_owed(&runtime, &db, "alice").await;
+        let told = kotton_device::users::drive_devices::tell_owed(&runtime, None, &db, "alice").await;
         assert_eq!(told.drives, vec!["vault".to_string()], "the first pass after the restart did not tell the drive: {told:?}");
         assert_eq!(told.owed, vec!["vault".to_string()], "{told:?}");
         assert!(told.took.is_empty(), "{told:?}");
