@@ -776,6 +776,125 @@ mod enrollment_tests {
         );
     }
 
+    /// The person's computer `id` under `seed` in the synced set, and paired here.
+    async fn a_computer_in_the_set(users: &crate::residency::UserRegistry, db: &Arc<SqlitePool>, id: &str, seed: u8) -> PairedNode {
+        let key = VerifyingKey::from_bytes(&SigningKey::from_bytes(&[seed; 32]).verifying_key().to_bytes()).unwrap();
+        let node = network_db::insert_paired_node(db, id, "alice", &key, "[]", 0, Some(Posture::Full.as_str())).await.unwrap();
+        record_own_device_member(users.get("alice").unwrap().as_ref(), &node, Posture::Full).await.unwrap();
+        node
+    }
+
+    /// A second host, `office`, recorded as enrolling it records it, with no address to dial.
+    async fn a_host_enrolled_later(db: &Arc<SqlitePool>) -> PairedNode {
+        let key = VerifyingKey::from_bytes(&SigningKey::from_bytes(&[10u8; 32]).verifying_key().to_bytes()).unwrap();
+        let blind = Some(Posture::BlindStorage.as_str());
+        let node = network_db::insert_paired_node(db, "office", "alice", &key, "[]", 0, blind).await.unwrap();
+        kotton_peer::daemon::drives::record(db, "alice", key.as_bytes()).await.unwrap();
+        node
+    }
+
+    /// The keys of the computers whose introduction is owed to `host`.
+    async fn introduced_to(host: &PairedNode, db: &Arc<SqlitePool>) -> Vec<[u8; 32]> {
+        let owed = kotton_device::users::drive_devices::introductions_owed(db, "alice").await.unwrap();
+        owed.into_iter().filter(|o| o.vault_key == host.public_key).map(|o| o.change.public_key).collect()
+    }
+
+    /// **A removed computer is introduced to no host** (kottonllc/kotton#1321). `laptop`, `phone`
+    /// and `tablet` are introduced, then `phone` is removed here and `tablet` is gone from the set,
+    /// as another computer's removal leaves it. `desk` is in the set and was introduced by nobody.
+    /// A host enrolled after is introduced to `laptop` alone. It does not answer, so what it was to
+    /// be told is what is owed to it.
+    #[tokio::test]
+    async fn a_removed_computer_is_introduced_to_no_host() {
+        use kotton_device::users::drive_devices::{introduce, introduce_others_to, revoke};
+        let dir = tempfile::tempdir().unwrap();
+        let (runtime, users, db) = alice_with_a_device_and_an_unreachable_drive(dir.path()).await;
+        let store = users.get("alice").unwrap();
+        let laptop = a_computer_in_the_set(&users, &db, "laptop", 6).await;
+        let phone = a_computer_in_the_set(&users, &db, "phone", 7).await;
+        let tablet = a_computer_in_the_set(&users, &db, "tablet", 8).await;
+        a_computer_in_the_set(&users, &db, "desk", 11).await;
+        for computer in [&laptop, &phone, &tablet] {
+            introduce(&runtime, &db, "alice", computer).await;
+        }
+        let asked = kotton_peer::daemon::nodes::Asked::Locally;
+        revoke(&runtime, store.as_ref(), &db, "alice".into(), "phone".into(), asked).await.unwrap();
+        let found = store.list_found().await.unwrap();
+        let gone = found.iter().find(|f| f.member.public_key == tablet.public_key).expect("tablet's entry");
+        store.remove_found(gone).await.unwrap();
+
+        let office = a_host_enrolled_later(&db).await;
+        let told = introduce_others_to(&runtime, store.as_ref(), &db, "alice", &office).await;
+        assert_eq!((told.drives, told.owed), (vec!["office".to_string()], vec!["office".to_string()]));
+        assert_eq!(introduced_to(&office, &db).await, [laptop.public_key]);
+    }
+
+    /// **A withdrawal takes the place of an introduction still owed** (kottonllc/kotton#1321).
+    /// `laptop`'s introduction is owed to both hosts when it is removed: each is owed the
+    /// withdrawal alone.
+    #[tokio::test]
+    async fn a_withdrawal_takes_the_place_of_an_introduction_still_owed() {
+        use kotton_device::users::drive_devices::{introduce, introduce_others_to, owed, revoke};
+        let dir = tempfile::tempdir().unwrap();
+        let (runtime, users, db) = alice_with_a_device_and_an_unreachable_drive(dir.path()).await;
+        let store = users.get("alice").unwrap();
+        let laptop = a_computer_in_the_set(&users, &db, "laptop", 6).await;
+        introduce(&runtime, &db, "alice", &laptop).await;
+        let office = a_host_enrolled_later(&db).await;
+        introduce_others_to(&runtime, store.as_ref(), &db, "alice", &office).await;
+        let vault = network_db::paired_node_named(&db, "alice", "vault").await.unwrap().unwrap();
+        for host in [&vault, &office] {
+            assert_eq!(introduced_to(host, &db).await, [laptop.public_key], "the premise: owed to {}", host.id);
+        }
+
+        let asked = kotton_peer::daemon::nodes::Asked::Locally;
+        revoke(&runtime, store.as_ref(), &db, "alice".into(), "laptop".into(), asked).await.unwrap();
+        for host in [&vault, &office] {
+            assert_eq!(introduced_to(host, &db).await, Vec::<[u8; 32]>::new(), "{}", host.id);
+        }
+        let owed = owed(&db, "alice").await.unwrap();
+        assert_eq!(owed.len(), 2, "{owed:?}");
+        assert!(owed.iter().all(|o| o.change.public_key == laptop.public_key
+            && o.change.act == kotton_wire::ipc::TenantDeviceAct::Withdraw));
+    }
+
+    /// **A computer the set no longer names is not told at the retry** (kottonllc/kotton#1321).
+    /// `laptop`'s introduction is owed to a host that did not answer, and the next pass tells that
+    /// host again. Once the set drops `laptop`, as its removal on another computer leaves it, a
+    /// pass dials nobody.
+    #[tokio::test]
+    async fn a_computer_the_set_no_longer_names_is_not_told_at_the_retry() {
+        use kotton_device::users::drive_devices::{introduce, tell_owed, Told};
+        let dir = tempfile::tempdir().unwrap();
+        let (runtime, users, db) = alice_with_a_device_and_an_unreachable_drive(dir.path()).await;
+        let store = users.get("alice").unwrap();
+        let laptop = a_computer_in_the_set(&users, &db, "laptop", 6).await;
+        introduce(&runtime, &db, "alice", &laptop).await;
+        let told = tell_owed(&runtime, Some(store.as_ref()), &db, "alice").await;
+        assert_eq!(told.owed, ["vault"], "the premise: the host is told again while the set names it");
+
+        let found = store.list_found().await.unwrap();
+        let gone = found.iter().find(|f| f.member.public_key == laptop.public_key).expect("laptop's entry");
+        store.remove_found(gone).await.unwrap();
+        assert_eq!(tell_owed(&runtime, Some(store.as_ref()), &db, "alice").await, Told::default());
+    }
+
+    /// **A computer that joined introduces nobody** (kottonllc/kotton#1321): without the identity's
+    /// key a host is told of no computer, and nothing is owed to it.
+    #[tokio::test]
+    async fn a_computer_that_joined_introduces_nobody() {
+        use kotton_device::users::drive_devices::{introduce, introduce_others_to};
+        let dir = tempfile::tempdir().unwrap();
+        let (runtime, users, db) = alice_with_a_device_and_an_unreachable_drive(dir.path()).await;
+        let laptop = a_computer_in_the_set(&users, &db, "laptop", 6).await;
+        introduce(&runtime, &db, "alice", &laptop).await;
+        runtime.secrets().delete_secret(&kdf_labels::identity_signing_key("alice")).unwrap();
+        let office = a_host_enrolled_later(&db).await;
+        let told = introduce_others_to(&runtime, users.get("alice").unwrap().as_ref(), &db, "alice", &office).await;
+        assert_eq!(told, kotton_device::users::drive_devices::Told::default());
+        assert_eq!(introduced_to(&office, &db).await, Vec::<[u8; 32]>::new());
+    }
+
     /// **The queue outlives a restart** (kottonllc/kotton#977). A withdrawal a
     /// drive missed is in this device's database, not its memory: the database
     /// closed and opened again as a daemon opens it at start
@@ -807,7 +926,7 @@ mod enrollment_tests {
             before,
             "the withdrawal owed did not outlive the restart"
         );
-        let told = kotton_device::users::drive_devices::tell_owed(&runtime, &db, "alice").await;
+        let told = kotton_device::users::drive_devices::tell_owed(&runtime, None, &db, "alice").await;
         assert_eq!(told.drives, vec!["vault".to_string()], "the first pass after the restart did not tell the drive: {told:?}");
         assert_eq!(told.owed, vec!["vault".to_string()], "{told:?}");
         assert!(told.took.is_empty(), "{told:?}");

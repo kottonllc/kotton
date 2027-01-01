@@ -965,6 +965,7 @@ pub async fn handle_device_add(
                         if posture == Posture::BlindStorage {
                             if let Some(store) = users.get(&user_id) {
                                 first_drive_at(&runtime, &store, &db, &user_id, &node).await;
+                                crate::users::drive_devices::introduce_others_to(&runtime, store.as_ref(), &db, &user_id, &node).await;
                             }
                         }
                         UserResponse::PairingComplete {
@@ -1472,7 +1473,9 @@ pub async fn admit_host_here(
         _ => NotAdmitted::Failed(format!("{e:#}")),
     })?;
     let recorded = finalize_enrolled_node(store, db, paired_keys, user_id, Posture::BlindStorage, enrolled).await;
-    recorded.map(drop).map_err(|e| NotAdmitted::Failed(format!("the host kept what it was handed, and was not recorded here: {e}")))
+    let node = recorded.map_err(|e| NotAdmitted::Failed(format!("the host kept what it was handed, and was not recorded here: {e}")))?;
+    crate::users::drive_devices::introduce_others_to(runtime, store, db, user_id, &node).await;
+    Ok(())
 }
 
 /// The vault an admit is held to, and why: the vault whose operator credential
@@ -1819,6 +1822,7 @@ pub async fn handle_device_admit(
                         }
                         if posture == Posture::BlindStorage {
                             first_drive_at(&runtime, &store, &db, &user_id, &node).await;
+                            crate::users::drive_devices::introduce_others_to(&runtime, store.as_ref(), &db, &user_id, &node).await;
                         }
                         UserResponse::PairingComplete {
                             node,
