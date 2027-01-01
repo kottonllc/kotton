@@ -15,6 +15,7 @@
 //! [`connection::dial`], [`beneath`]). Pairing's socket
 //! runs its ceremony on that TLS too, and the ceremony proves each side's key.
 
+pub mod answered;
 pub mod beneath;
 #[cfg(test)]
 mod beneath_tests;

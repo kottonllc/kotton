@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! Which network this computer is on, as the keeper of a host asks it: the router's mark, and the
-//! address the computer holds on that router's network.
+//! Which network this computer is on, as what keeps or seeks a host asks it: the router's mark, and
+//! the address the computer holds on that router's network.
 //!
-//! **For the keeper of a host and nothing else.** [`crate::local_door::network_here`] and
+//! **For the keeper of a host, and for a device that seeks one of its hosts, and nothing else.**
+//! [`crate::local_door::network_here`] and
 //! [`crate::local_door::lan_ip_here`] are what the local-network door, introductions and the
 //! dialler read, and they answer nothing on Windows; this one has a read of its own there
 //! (`windows`). On Linux it is those two. On a Mac it answers nothing.
@@ -11,8 +12,9 @@
 //! told ([`told`]). The read on Linux sends nothing. The one on Windows asks the network for the
 //! router's hardware address where Windows does not hold it, and nothing else.
 
+use std::net::IpAddr;
 #[cfg(any(target_os = "linux", windows, test))]
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::Ipv4Addr;
 
 use kotton_net::transport::quic::OnLink;
 
@@ -57,6 +59,12 @@ pub fn home_network_here(is_home: impl FnOnce(RouterKey) -> bool) -> HomeNetwork
         let _ = is_home;
         HomeNetworkHere::default()
     }
+}
+
+/// Whether `at` is on the link of `on`, at an address no other network carries: a private one, a
+/// link-local one, or this computer's own.
+pub fn is_at_home(on: OnLink, at: IpAddr) -> bool {
+    on.holds(at) && matches!(at, IpAddr::V4(ip) if ip.is_private() || ip.is_link_local() || ip.is_loopback())
 }
 
 /// The network of `router`, on which this computer holds `on`: one that can be told only where that
@@ -149,6 +157,18 @@ mod tests {
             hardware_len: 6,
             state: 4,
         }
+    }
+
+    /// **At home is on this computer's link and at an address no other network carries**: a public
+    /// one is not, though the link holds it.
+    #[test]
+    fn an_address_is_at_home_on_the_link_and_at_a_private_address_alone() {
+        let is = |on: &str, at: &str| is_at_home(on.parse().unwrap(), at.parse().unwrap());
+        assert!(is("192.168.4.31/22", "192.168.7.9"));
+        assert!(!is("192.168.4.31/22", "192.168.8.9"));
+        assert!(!is("172.16.4.31/8", "172.200.0.1"));
+        assert!(is("169.254.4.31/16", "169.254.9.9"));
+        assert!(!is("192.168.4.31/22", "fe80::1"));
     }
 
     /// **What Windows answers of the default route is the router's mark and this computer's address

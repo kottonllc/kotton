@@ -5,7 +5,9 @@
 //! drives on: one connection of its own, under their device key, opened by a direct dial alone
 //! ([`Dialer::connect_itself`](kotton_peer::dialer::Dialer::connect_itself)), on which nothing is
 //! said but the request to be told ([`VaultPeerRequest::BeTold`]). Nothing here goes through a
-//! relay: a storage that is not reached directly is held no channel, and is tried again.
+//! relay: a storage that is not reached directly is held no channel, and is tried again. Where
+//! nothing answers at the address held for it, the network it was last reached on may be asked
+//! where it is ([`super::find_host`]).
 //!
 //! **Answered changed**, the request is made again, and then one ordinary pass runs. **Answered not
 //! changed**, it is made again. A channel that will not open, closes, is refused, or is not
@@ -23,10 +25,12 @@
 //! connection with it. A dial reads their key as it is made, so none is made while they are locked.
 
 use super::drives_told::Before;
+use super::find_host::Finds;
 use super::AgentContext;
 use kotton_device::DeviceRuntime;
 use kotton_peer::channel::PeerChannel;
 use kotton_peer::daemon::drives;
+use kotton_peer::nat::NatError;
 use kotton_sync::engine::{AwaitResult, SyncEngine};
 use kotton_wire::ipc::{StandingState, UserResponse, VaultPeerRequest, NOT_KNOWN};
 use sqlx::{Row, SqlitePool};
@@ -50,7 +54,7 @@ const WAITED: Duration = Duration::from_secs(60);
 const LOOK: Duration = Duration::from_secs(60);
 
 /// A storage, by its key.
-type Storage = [u8; 32];
+pub(super) type Storage = [u8; 32];
 
 /// The channels held here, for everyone who stands.
 #[derive(Clone, Default)]
@@ -64,6 +68,9 @@ struct Inner {
     waiting: Mutex<Vec<(String, Storage)>>,
     /// Changed when a setting is, or a storage may have been added.
     look: tokio::sync::watch::Sender<()>,
+    /// What ends an ask for a host, where a case says it in place of the clock.
+    #[cfg(any(test, feature = "test-support"))]
+    asks_end: Mutex<Option<Arc<tokio::sync::Notify>>>,
 }
 
 /// One request waiting, for as long as this is kept.
@@ -104,6 +111,21 @@ impl Holding {
         self.0.look.send_replace(());
     }
 
+    /// The end of an ask for a host that is not answered, made now: `up_for` from now.
+    pub(super) fn an_ask_ends(&self, up_for: Duration) -> Pin<Box<dyn Future<Output = ()> + Send>> {
+        #[cfg(any(test, feature = "test-support"))]
+        if let Some(told) = self.0.asks_end.lock().unwrap().clone() {
+            return Box::pin(async move { told.notified().await });
+        }
+        Box::pin(tokio::time::sleep(up_for))
+    }
+
+    /// Have each ask for a host from now end as `told` is, in place of when its time has passed.
+    #[cfg(any(test, feature = "test-support"))]
+    pub(super) fn asks_end_as(&self, told: Arc<tokio::sync::Notify>) {
+        *self.0.asks_end.lock().unwrap() = Some(told);
+    }
+
     /// Whether a channel of `person`'s is held to `storage` now: this device reaches it.
     pub(super) fn is_held(&self, person: &str, storage: &Storage) -> bool {
         self.0.waiting.lock().unwrap().iter().any(|(whose, at)| whose == person && at == storage)
@@ -120,6 +142,7 @@ impl Holding {
         let mut look = self.0.look.subscribe();
         let mut tasks = JoinSet::new();
         let mut held: HashMap<Storage, AbortHandle> = HashMap::new();
+        let finds = Arc::new(Finds { ctx: Weak::clone(told), db: Arc::clone(db), person: person.to_string(), asked: Default::default() });
         loop {
             look.borrow_and_update();
             match wanted(db, person).await {
@@ -136,9 +159,10 @@ impl Holding {
                         held.entry(storage).or_insert_with(|| {
                             let (this, told, runtime, db, engine, person) =
                                 (self.clone(), Weak::clone(told), Arc::clone(runtime), Arc::clone(db), Arc::clone(engine), person.to_string());
+                            let finds = Arc::clone(&finds);
                             tasks.spawn(async move {
                                 hold(
-                                    || dial(&runtime, &db, &person, storage),
+                                    || dial(&runtime, &finds, storage),
                                     || pass(&told, &engine, &db, &person),
                                     || this.waits(&person, storage),
                                 )
@@ -171,11 +195,24 @@ async fn until_their_time(runtime: &DeviceRuntime, person: &str) {
     }
 }
 
-/// `person`'s own connection to `storage`, at the address this device has for it now.
-async fn dial(runtime: &DeviceRuntime, db: &Arc<SqlitePool>, person: &str, storage: Storage) -> anyhow::Result<Arc<dyn PeerChannel>> {
-    let at = drives::list(db, person).await?.into_iter().find(|d| d.vault_key == storage);
-    let at = at.ok_or_else(|| anyhow::anyhow!("this device has no record of the storage"))?;
-    runtime.dialer().connect_itself(&at.node, person).await
+/// The person's own connection to `storage`, at the address this device has for it now; and, where
+/// nothing answers there, at the one it is found at ([`Finds::seek`]).
+async fn dial(runtime: &DeviceRuntime, finds: &Finds, storage: Storage) -> anyhow::Result<Arc<dyn PeerChannel>> {
+    let at = drives::list(&finds.db, &finds.person).await?.into_iter().find(|d| d.vault_key == storage);
+    let mut node = at.ok_or_else(|| anyhow::anyhow!("this device has no record of the storage"))?.node;
+    let mut reached = runtime.dialer().connect_itself(&node, &finds.person).await;
+    // Not where the storage answered and did not admit this device, nor where this person's
+    // key was not read.
+    if reached.as_ref().is_err_and(|e| e.is::<NatError>()) {
+        if let Some(found) = finds.seek(&storage).await {
+            node.addresses = vec![found];
+            reached = runtime.dialer().connect_itself(&node, &finds.person).await;
+        }
+    }
+    if let (Ok(_), Some(at)) = (&reached, node.addresses.first()) {
+        finds.reached(&storage, *at).await;
+    }
+    reached
 }
 
 /// One ordinary pass, as the one every 300 seconds: whether anything was found changed, by it or by

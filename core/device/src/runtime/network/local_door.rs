@@ -360,7 +360,8 @@ impl DeviceRuntime {
         *self.local_door.network.write().unwrap() = Some(network);
     }
 
-    fn local_network(&self) -> Arc<dyn LocalNetwork> {
+    /// The local network this device's beacons go on, and those of others are heard on.
+    pub fn local_network(&self) -> Arc<dyn LocalNetwork> {
         self.local_door
             .network
             .read()

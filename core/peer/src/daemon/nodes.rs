@@ -2091,6 +2091,55 @@ mod allowlist_rebuild {
         assert!(network_db::is_pubkey_paired_to_user(&db, &row, "alice").await.unwrap());
     }
 
+    /// **Moving a host writes its address and nothing else**: every other column of its person's
+    /// row for it is as it was, and so is each other row, among them another person's for the same
+    /// host; a host there is no row for gets none. The mark of the network it was reached on is
+    /// kept for that person's row alone.
+    #[tokio::test]
+    async fn only_the_address_is_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let options = sqlx::sqlite::SqliteConnectOptions::new()
+            .filename(dir.path().join("agent.db"))
+            .create_if_missing(true);
+        let db = SqlitePool::connect_with(options).await.unwrap();
+        sqlx::migrate!("../device/migrations").run(&db).await.unwrap();
+        let key = |n| *kotton_crypto::ed25519::verifying_key(&SigningKey::from_bytes(&[n; 32])).as_bytes();
+        let (host, other) = (key(21), key(22));
+        for (id, person, key) in [("home", "alice", host), ("attic", "alice", other), ("home", "bob", host)] {
+            let did = kotton_crypto::DidKeyMethod::spelled_otherwise(&key).to_string();
+            let held = r#"["192.168.4.9:7710","10.0.0.3:7710"]"#;
+            network_db::seed_paired_node_as_stored(&db, id, person, &did, &key, held, 5, None).await.unwrap();
+        }
+        sqlx::query("UPDATE paired_nodes SET relay_url = 'https://relay', posture = 'blind-storage'").execute(&db).await.unwrap();
+        // Every column of every row as SQLite writes it, the address of Alice's host put in place
+        // of what its row holds.
+        let columns: Vec<String> =
+            sqlx::query_scalar("SELECT name FROM pragma_table_info('paired_nodes')").fetch_all(&db).await.unwrap();
+        let rows = |but: Option<&'static str>| {
+            let each = columns.iter().map(|column| match (column.as_str(), but) {
+                ("addresses", Some(at)) => format!("CASE WHEN id = 'home' AND user_id = 'alice' THEN quote('{at}') ELSE quote(addresses) END"),
+                (column, _) => format!("quote({column})"),
+            });
+            let all = format!("SELECT {} FROM paired_nodes ORDER BY user_id, id", each.collect::<Vec<_>>().join(" || ',' || "));
+            let db = db.clone();
+            async move { sqlx::query_scalar::<_, String>(&all).fetch_all(&db).await.unwrap() }
+        };
+
+        let moved = rows(Some(r#"["192.168.4.77:7811"]"#)).await;
+        assert_ne!(rows(None).await, moved);
+        network_db::move_paired_node(&db, "alice", &host, "192.168.4.77:7811".parse().unwrap()).await.unwrap();
+        assert_eq!(rows(None).await, moved);
+        network_db::move_paired_node(&db, "alice", &key(23), "192.168.4.78:1".parse().unwrap()).await.unwrap();
+        assert_eq!(rows(None).await, moved);
+
+        let mark = crate::local_door::RouterKey::of_gateway_mac([1; 6]);
+        assert_eq!(network_db::home_mark(&db, "alice", &host).await.unwrap(), None);
+        network_db::keep_home_mark(&db, "alice", &host, mark).await.unwrap();
+        assert_eq!(network_db::home_mark(&db, "alice", &host).await.unwrap(), Some(mark));
+        assert_eq!(network_db::home_mark(&db, "alice", &other).await.unwrap(), None);
+        assert_eq!(network_db::home_mark(&db, "bob", &host).await.unwrap(), None);
+    }
+
     /// **The allowlist a daemon rebuilds from its store holds only keys the
     /// rule admits**, from every source it is built from. A store can carry a
     /// row whose bytes are not a key: an all-zero row written by the placeholder

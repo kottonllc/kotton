@@ -579,7 +579,7 @@ pub struct Place {
 impl Place {
     /// Give up the opening place for an admitting one; `None` where [`MAX_ADMITTING`] are
     /// held, and the opening place is given up either way.
-    fn advance(self) -> Option<OwnedSemaphorePermit> {
+    pub(super) fn advance(self) -> Option<OwnedSemaphorePermit> {
         drop((self.opening, self.share));
         self.admitting.try_acquire_owned().ok()
     }
@@ -681,7 +681,7 @@ fn did_of(key: &[u8; 32]) -> Result<String, TransportError> {
 }
 
 /// One frame's body, after its two-byte length; `None` where the stream ended before it.
-async fn read_body<R: AsyncRead + Unpin>(r: &mut R) -> Result<Option<Vec<u8>>, TransportError> {
+pub(super) async fn read_body<R: AsyncRead + Unpin>(r: &mut R) -> Result<Option<Vec<u8>>, TransportError> {
     read_body_after(r, None).await
 }
 
@@ -709,7 +709,7 @@ async fn within<T>(
     }
 }
 
-async fn send<W: AsyncWrite + Unpin>(w: &mut W, frame: &[u8]) -> Result<(), TransportError> {
+pub(super) async fn send<W: AsyncWrite + Unpin>(w: &mut W, frame: &[u8]) -> Result<(), TransportError> {
     w.write_all(frame).await.map_err(io_err)?;
     w.flush().await.map_err(io_err)
 }
@@ -717,18 +717,18 @@ async fn send<W: AsyncWrite + Unpin>(w: &mut W, frame: &[u8]) -> Result<(), Tran
 /// The door's next handshake frame, to a dialer. Any end of the stream before the frame is
 /// whole, an I/O error among them, is the circuit closing: the one reading of a refusal,
 /// whether the dialer's leg ends in a close or a reset.
-async fn from_door<R: AsyncRead + Unpin>(r: &mut R) -> Result<Vec<u8>, TransportError> {
+pub(super) async fn from_door<R: AsyncRead + Unpin>(r: &mut R) -> Result<Vec<u8>, TransportError> {
     read_body(r).await.ok().flatten().ok_or_else(closed)
 }
 
 /// A dialer's handshake frame to the door; a stream that has ended is the circuit closing,
 /// as [`from_door`] reads one.
-async fn to_door<W: AsyncWrite + Unpin>(w: &mut W, frame: &[u8]) -> Result<(), TransportError> {
+pub(super) async fn to_door<W: AsyncWrite + Unpin>(w: &mut W, frame: &[u8]) -> Result<(), TransportError> {
     send(w, frame).await.map_err(|_| closed())
 }
 
 /// The version byte and the first frame, read whole and nothing past them.
-async fn read_opening_bytes<R: AsyncRead + Unpin>(r: &mut R) -> std::io::Result<Vec<u8>> {
+pub(super) async fn read_opening_bytes<R: AsyncRead + Unpin>(r: &mut R) -> std::io::Result<Vec<u8>> {
     let mut head = [0u8; 3];
     r.read_exact(&mut head).await?;
     let len = usize::from(u16::from_be_bytes([head[1], head[2]]));

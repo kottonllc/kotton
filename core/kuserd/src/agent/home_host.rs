@@ -376,6 +376,16 @@ impl Keeper {
         Here::Network(read.unwrap_or_default())
     }
 
+    /// The network this computer is on now, for what seeks a host elsewhere on it: nothing where
+    /// this daemon was started for this computer alone. Its address is read only on the router
+    /// `mark`, or on any with none given.
+    pub(super) async fn network(&self, mark: Option<RouterKey>) -> HomeNetworkHere {
+        match self.here(mark.map(|mark| vec![mark.to_hex()])).await {
+            Here::Network(here) => here,
+            Here::SameMachine => HomeNetworkHere::default(),
+        }
+    }
+
     /// Start every host whose setup finished and that is up where this computer is.
     pub(super) async fn start_kept(&self) {
         if let Err(e) = self.look().await {
@@ -441,7 +451,21 @@ impl Keeper {
             to_start.extend(listens.map(|listens| (host, listens)));
         }
         for (host, listens) in to_start {
+            self.is_reached_where_it_listens(host, listens).await;
             self.start(running, host, listens);
+        }
+    }
+
+    /// Point what this computer's own record of `host` says of where it is reached at where it
+    /// `listens`, where its person has admitted it.
+    async fn is_reached_where_it_listens(&self, host: &Kept, listens: Listens) {
+        let (Some(ctx), Some(key)) = (self.0.ctx.get().and_then(Weak::upgrade), host.key()) else { return };
+        let ip = match listens {
+            Listens::OnThisComputer => std::net::Ipv4Addr::LOCALHOST,
+            Listens::At(on) => on.ip(),
+        };
+        if let Err(e) = kotton_peer::daemon::db::move_paired_node(&ctx.db, &host.user_id, &key, (ip, host.port).into()).await {
+            tracing::warn!("where a host kept here is reached could not be written: {e}");
         }
     }
 

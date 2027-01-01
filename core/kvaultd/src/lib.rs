@@ -21,6 +21,7 @@ pub mod devices;
 mod disk;
 pub mod doors;
 pub mod drives;
+mod finding;
 pub mod host;
 pub mod instance;
 pub mod meter;
@@ -50,6 +51,7 @@ use std::io;
 use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::task::JoinSet;
 
 pub struct Vault {
     peer: Arc<PeerContext>,
@@ -61,6 +63,9 @@ pub struct Vault {
     /// is opened until [`Self::shutdown`], so `kvaultd create` cannot write
     /// the operator set under a serving vault (`instance::StateLock`).
     held: std::sync::Mutex<Option<instance::StateLock>>,
+    /// The one task that answers what is asked of this host on its home network ([`finding`]),
+    /// where it has one.
+    finding: std::sync::Mutex<JoinSet<()>>,
 }
 
 impl Vault {
@@ -83,7 +88,7 @@ impl Vault {
         );
         let custody = instance::custody(&base)?;
         let shelves = shelf::from_env()?;
-        Self::open(base, endpoint, custody, shelves).await
+        Self::open(base, endpoint, custody, shelves, listen_on(std::env::var_os("KVAULTD_LISTEN_ADDR").as_deref())?).await
     }
 
     /// A vault at an explicit `base`, with an injected store for its other
@@ -114,9 +119,22 @@ impl Vault {
         secrets: Arc<dyn SecretsStore + Send + Sync>,
         shelves: Arc<dyn kotton_sys::store::Shelves>,
     ) -> io::Result<Self> {
+        Self::new_listening_on(base, endpoint, secrets, shelves, None).await
+    }
+
+    /// [`Self::new_with_shelves`], told to listen at the address of `on` and answer its network, as
+    /// `KVAULTD_LISTEN_ADDR` tells a host, or not told with none.
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn new_listening_on(
+        base: PathBuf,
+        endpoint: IpcEndpoint,
+        secrets: Arc<dyn SecretsStore + Send + Sync>,
+        shelves: Arc<dyn kotton_sys::store::Shelves>,
+        on: Option<OnLink>,
+    ) -> io::Result<Self> {
         let devices = kotton_secret::DeviceStore::for_base_dir(&base);
         let custody = kotton_secret::custody_for_a_case(devices, Some(secrets));
-        Self::open(base, Some(endpoint), custody, shelves).await
+        Self::open(base, Some(endpoint), custody, shelves, on).await
     }
 
     /// The vault: its own key read from the device's store of `base`, which
@@ -130,6 +148,7 @@ impl Vault {
         endpoint: Option<IpcEndpoint>,
         custody: kotton_device::runtime::Custody,
         shelves: Arc<dyn kotton_sys::store::Shelves>,
+        peer_listen_on: Option<OnLink>,
     ) -> io::Result<Self> {
         // No vault exists unowned (RFC-0084 V19): before anything is opened,
         // bound or made, the state must be this process's alone and name an
@@ -140,7 +159,6 @@ impl Vault {
         // checked and never made: one that is not there was never created, and
         // one that is not this user's and closed is refused unchanged
         // (`instance::check_state_dir`). Nothing under it is checked.
-        let peer_listen_on = listen_on(std::env::var_os("KVAULTD_LISTEN_ADDR").as_deref())?;
         instance::check_state_dir(&base)?;
         let held = instance::StateLock::take(&base)?;
         instance::refuse_unless_operated(&base).await?;
@@ -263,6 +281,7 @@ impl Vault {
             endpoint,
             device_db,
             held: std::sync::Mutex::new(Some(held)),
+            finding: Default::default(),
         })
     }
 
@@ -418,6 +437,9 @@ impl Vault {
         if let Some(port) = self.peer.runtime.config().peer_listen_port {
             self.peer.runtime.start_peer_listener(port).await.map_err(io::Error::other)?;
         }
+        if let Some(on) = self.peer.runtime.config().peer_listen_on {
+            self.finding.lock().unwrap().spawn(finding::answer_asks(Arc::clone(&self.peer), on));
+        }
         tracing::info!(
             pools = self.peer.pools.count(),
             default_quota = ?self.peer.meter.default_quota(),
@@ -427,6 +449,7 @@ impl Vault {
     }
 
     pub async fn shutdown(&self) {
+        self.finding.lock().unwrap().abort_all();
         if let Err(e) = self.peer.runtime.shutdown().await {
             tracing::debug!("runtime shutdown: {e}");
         }

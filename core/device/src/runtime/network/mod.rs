@@ -14,6 +14,7 @@
 //! - `peer_listener.rs` — binds the inbound QUIC socket; accept loop is a stub.
 //! - `local_door.rs` — the local-network door: the contacts' socket and beacon, which
 //!   exist only while the person has opened it.
+//! - `find_host.rs` — the ask for one of a person's hosts, made on the network this device is on.
 //! - `introduction.rs` — the listener a relay's introduction opens for one of the
 //!   person's devices, for one session.
 //! - `accept.rs` — the accept loop a door's listener is served by.
@@ -22,5 +23,6 @@ mod accept;
 pub(crate) mod peer_listener;
 /// The local-network door's socket and beacon, which exist only while it is open.
 pub mod local_door;
+mod find_host;
 /// The listener an introduction opens: one device, one address, one token, one session.
 pub mod introduction;

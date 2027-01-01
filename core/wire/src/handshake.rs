@@ -11,6 +11,9 @@
 //!   speaks. Every field has a fixed place and an absent one is zeros, so the payload is
 //!   [`THIRD_PAYLOAD_LEN`] bytes whoever sends it: a device, an operator, or one with a claim
 //!   to make. The path cannot tell them apart by its length.
+//! - [`AnswerPayload`]: the payload of the third message where a host answers an ask made on its
+//!   home network, of that one length too. It carries where the host listens there. No frame
+//!   follows it.
 //! - [`ResponderFrame`]: the responder's first frame, to any initiator that completed the
 //!   handshake. It states the versions the responder speaks, and either that the initiator is
 //!   admitted (with the latest event the responder holds, or none) or the one ask for events,
@@ -24,6 +27,8 @@
 //!
 //! Nothing here names a key. The initiator's static key reaches the responder through the
 //! pattern, never through a payload.
+
+use std::net::{IpAddr, SocketAddr};
 
 use thiserror::Error;
 
@@ -57,6 +62,8 @@ pub enum Malformed {
     NotZero,
     #[error("the version set is empty or names version 0")]
     Versions,
+    #[error("an address has no port")]
+    NoPort,
     #[error("an event is named without the identity it belongs to")]
     EventWithoutIdentity,
     #[error("more events than one frame carries")]
@@ -221,6 +228,58 @@ impl ThirdPayload {
             latest,
             versions,
         })
+    }
+}
+
+// ── The payload of an answer to an ask ────────────────────────────────────────
+
+/// The payload of the handshake's third message where its initiator is a host that answers an
+/// ask on its home network: where it listens there, and nothing else. It names nobody.
+///
+/// On the wire: a first byte 2, which no [`ThirdPayload`] has; the address's length, 4 or 16; 16
+/// bytes that are the address and then zeros; the port as two bytes, most significant first, never
+/// 0; and zeros to [`THIRD_PAYLOAD_LEN`], so every third message is one length.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AnswerPayload {
+    pub at: SocketAddr,
+}
+
+impl AnswerPayload {
+    pub fn encode(&self) -> [u8; THIRD_PAYLOAD_LEN] {
+        let mut out = [0u8; THIRD_PAYLOAD_LEN];
+        out[0] = 2;
+        match self.at.ip() {
+            IpAddr::V4(ip) => {
+                out[1] = 4;
+                out[2..6].copy_from_slice(&ip.octets());
+            }
+            IpAddr::V6(ip) => {
+                out[1] = 16;
+                out[2..18].copy_from_slice(&ip.octets());
+            }
+        }
+        out[18..20].copy_from_slice(&self.at.port().to_be_bytes());
+        out
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self, Malformed> {
+        if bytes.len() != THIRD_PAYLOAD_LEN {
+            return Err(Malformed::Length);
+        }
+        let address: [u8; 16] = bytes[2..18].try_into().expect("16 bytes");
+        let (ip, unused) = match (bytes[0], bytes[1]) {
+            (2, 4) => (IpAddr::from([address[0], address[1], address[2], address[3]]), &address[4..]),
+            (2, 16) => (IpAddr::from(address), &address[16..]),
+            _ => return Err(Malformed::Tag),
+        };
+        let port = u16::from_be_bytes([bytes[18], bytes[19]]);
+        if port == 0 {
+            return Err(Malformed::NoPort);
+        }
+        if unused.iter().chain(&bytes[20..]).any(|&b| b != 0) {
+            return Err(Malformed::NotZero);
+        }
+        Ok(Self { at: SocketAddr::new(ip, port) })
     }
 }
 
@@ -610,6 +669,51 @@ mod tests {
         let mut b = good;
         b[33 + 41] |= 1;
         assert_eq!(ThirdPayload::decode(&b), Err(Malformed::Versions));
+    }
+
+    /// **The golden encoding of an answer's payload**: these bytes, and no others, are it, for an
+    /// address of four bytes and for one of sixteen, in the length every third message has.
+    #[test]
+    fn an_answers_payload_in_its_bytes() {
+        for (at, bytes) in [
+            ("192.168.4.31:7710", format!("0204c0a8041f{}1e1e{}", "00".repeat(12), "00".repeat(86))),
+            ("[fe80::1]:443", format!("0210fe80{}0101bb{}", "00".repeat(13), "00".repeat(86))),
+        ] {
+            let answer = AnswerPayload { at: at.parse().unwrap() };
+            assert_eq!(hex(&answer.encode()), bytes);
+            assert_eq!(AnswerPayload::decode(&answer.encode()), Ok(answer));
+        }
+    }
+
+    /// **A build that does not know an answer closes on it**, as it does on any first byte it does
+    /// not know; and nothing a device sends reads as an answer.
+    #[test]
+    fn a_device_payload_is_no_answer_and_an_answer_is_no_device_payload() {
+        let answer = AnswerPayload { at: "192.168.4.31:7710".parse().unwrap() }.encode();
+        assert_eq!(ThirdPayload::decode(&answer), Err(Malformed::Tag));
+        for identity in [None, Some([0xaa; 32])] {
+            let device = ThirdPayload { identity, latest: None, versions: Versions::spoken() };
+            assert_eq!(AnswerPayload::decode(&device.encode()), Err(Malformed::Tag));
+        }
+    }
+
+    #[test]
+    fn an_answers_payload_out_of_its_one_form_is_refused() {
+        let good = AnswerPayload { at: "192.168.4.31:7710".parse().unwrap() }.encode();
+        assert_eq!(AnswerPayload::decode(&good[1..]), Err(Malformed::Length));
+        for (at, to, why) in [
+            (1, 5, Malformed::Tag),
+            (6, 1, Malformed::NotZero),
+            (20, 1, Malformed::NotZero),
+            (THIRD_PAYLOAD_LEN - 1, 1, Malformed::NotZero),
+        ] {
+            let mut bad = good;
+            bad[at] = to;
+            assert_eq!(AnswerPayload::decode(&bad), Err(why), "byte {at}");
+        }
+        let mut no_port = good;
+        no_port[18..20].fill(0);
+        assert_eq!(AnswerPayload::decode(&no_port), Err(Malformed::NoPort));
     }
 
     #[test]

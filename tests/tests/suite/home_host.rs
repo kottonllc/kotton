@@ -97,9 +97,13 @@ fn sockets(pid: u32) -> Vec<String> {
         .collect()
 }
 
-/// The port of the one address in `bound`, once there is one.
+/// Where a host at home hears what is announced on its link, as the kernel writes it: 224.0.0.251,
+/// port 5353. It is called at nothing but its own address.
+const HEARS: &str = "FB0000E0:14E9";
+
+/// The port of the one address in `bound` that is the host's own, once there is one.
 fn port_of(bound: &[String]) -> Option<u16> {
-    u16::from_str_radix(bound.first()?.split_once(':')?.1, 16).ok()
+    u16::from_str_radix(bound.iter().find(|at| *at != HEARS)?.split_once(':')?.1, 16).ok()
 }
 
 /// Every name on this computer that a socket of `pid`'s is at: a Unix socket's path.
@@ -191,9 +195,10 @@ async fn the_hosts_channel_cannot_be_opened_by_path() {
 }
 
 /// **On another network the host's process is gone and its port is free, and back on the home
-/// network it answers again under the same key**, at that network's address and no other. The
-/// network is handed in, and its address is one that every machine has. Nothing here asks for a
-/// look: the daemon's own timer finds each change.
+/// network it answers again under the same key**, at that network's address and no other. Beside
+/// it the host hears what is announced on that link, and nothing else. The network is handed in,
+/// and its address is one that every machine has. Nothing here asks for a look: the daemon's own
+/// timer finds each change.
 #[tokio::test]
 #[serial]
 async fn on_another_network_the_host_is_gone_and_back_home_it_answers_again() {
@@ -216,7 +221,9 @@ async fn on_another_network_the_host_is_gone_and_back_home_it_answers_again() {
     let at: std::net::SocketAddr = named(&line).hint().parse().expect("its line names its address");
     assert_eq!(at.ip(), std::net::IpAddr::from([127, 0, 0, 1]));
     let pid = running(&mut env).await.pid.expect("it is a process");
-    assert_eq!(bound(pid), [format!("0100007F:{:04X}", at.port())]);
+    let mut bound_at = bound(pid);
+    bound_at.sort();
+    assert_eq!(bound_at, [format!("0100007F:{:04X}", at.port()), HEARS.to_owned()]);
 
     env.daemon.is_on_the_network(elsewhere);
     let gone = tokio::time::timeout(WITHIN, async {
@@ -595,6 +602,30 @@ async fn away_from_home_nothing_is_admitted_and_the_same_press_at_home_finishes(
     let line = alice.is_ready().await;
     answers(&alice.env, &line).await;
     assert_eq!(alice.drives_at_a_host().await, ["personal"]);
+}
+
+/// **This computer's own record of its host says where the host listens**: given another address on
+/// its home network, the host is started there and is recorded there, at the port it had.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn the_record_of_a_host_kept_here_follows_where_it_listens() {
+    let mut alice = AtHerWindow::sits_down().await;
+    alice.env.daemon.is_on_the_network(at_home(1));
+    set_up(&mut alice.env).await;
+    alice.env.client.host_home(USER, Some(true)).await.expect("this is home");
+    alice.presses("Family").await;
+    alice.is_ready().await;
+    let was = alice.nodes().await[0].addresses.clone();
+    assert_eq!(was[0].ip(), std::net::IpAddr::from([127, 0, 0, 1]));
+
+    alice.env.daemon.is_on_the_network(HomeNetworkHere { on: Some("127.0.0.2/8".parse().unwrap()), ..at_home(1) });
+    let now = [std::net::SocketAddr::from(([127, 0, 0, 2], was[0].port()))];
+    let recorded = tokio::time::timeout(WITHIN, async {
+        while alice.nodes().await[0].addresses != now {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    });
+    recorded.await.expect("the record follows the host");
 }
 
 /// **A setup that stopped after the host was admitted is finished by the next press**, with no second

@@ -73,7 +73,7 @@ pub mod seal;
 use std::time::Duration;
 
 use kotton_wire::handshake::{
-    Answer, EventRef, ResponderFrame, ThirdPayload, Versions, MAX_FRAME_LEN, MAX_FRAME_PLAINTEXT,
+    Answer, AnswerPayload, EventRef, ResponderFrame, ThirdPayload, Versions, MAX_FRAME_LEN, MAX_FRAME_PLAINTEXT,
     TAG_LEN, THIRD_PAYLOAD_LEN, VERSION_1,
 };
 use hkdf::Hkdf;
@@ -285,30 +285,29 @@ impl Initiator {
         };
         // Refuse what the responder would refuse, before anything is sent.
         ThirdPayload::decode(&payload.encode()).map_err(|_| Closed::Malformed)?;
-        let own = secret_bytes(own);
-        let prologue = prologue(run.version);
-        let mut hs = builder(&run, &prologue, None)
-            .local_private_key(&own[..])
-            .remote_public_key(responder.as_bytes())
-            .build_initiator()?;
-        let mut out = vec![run.version];
-        out.extend(write(&mut hs, &[])?);
+        let (hs, out) = begin(&run, own, responder)?;
         Ok((Self { hs, run, payload }, out))
+    }
+
+    /// Open a connection as a host that answers an ask, to the key the ask was made for
+    /// (`responder`), as `own`. Returns the bytes to send, as [`Self::open`] does.
+    pub fn open_answer(
+        own: &StaticSecret,
+        responder: &PublicKey,
+        answer: AnswerPayload,
+    ) -> Result<(Answering, Vec<u8>), Closed> {
+        let (hs, out) = begin(&Run::default(), own, responder)?;
+        Ok((Answering { hs, answer }, out))
     }
 
     /// Read the second message's frame body; returns the third message's frame to send.
     pub fn read_second(mut self, second: &[u8]) -> Result<(AwaitingAnswer, Vec<u8>), Closed> {
-        let mut scratch = vec![0u8; MAX_FRAME_LEN];
-        let n = self.hs.read_message(second, &mut scratch)?;
-        if n != 0 {
-            return Err(Closed::Malformed);
-        }
+        let third = third_after(&mut self.hs, second, &self.payload.encode())?;
         // The responder's ephemeral value, the first 32 bytes of the message that just opened.
         let responder_ephemeral: [u8; 32] = second
             .get(..32)
             .and_then(|e| e.try_into().ok())
             .ok_or(Closed::Malformed)?;
-        let third = write(&mut self.hs, &self.payload.encode())?;
         let hash = handshake_hash(&self.hs)?;
         let transport = self.hs.into_transport_mode()?;
         Ok((
@@ -320,6 +319,43 @@ impl Initiator {
             },
             third,
         ))
+    }
+}
+
+/// The initiator's state once it has made the first message, and the bytes that carry it: the
+/// version byte and the first frame.
+fn begin(run: &Run, own: &StaticSecret, responder: &PublicKey) -> Result<(HandshakeState, Vec<u8>), Closed> {
+    let own = secret_bytes(own);
+    let prologue = prologue(run.version);
+    let mut hs = builder(run, &prologue, None)
+        .local_private_key(&own[..])
+        .remote_public_key(responder.as_bytes())
+        .build_initiator()?;
+    let mut out = vec![run.version];
+    out.extend(write(&mut hs, &[])?);
+    Ok((hs, out))
+}
+
+/// Read the second message's frame body, and make the third's frame, which carries `payload`.
+fn third_after(hs: &mut HandshakeState, second: &[u8], payload: &[u8]) -> Result<Vec<u8>, Closed> {
+    let mut scratch = vec![0u8; MAX_FRAME_LEN];
+    if hs.read_message(second, &mut scratch)? != 0 {
+        return Err(Closed::Malformed);
+    }
+    write(hs, payload)
+}
+
+/// An initiator that answers an ask, and has sent the version byte and the first message.
+pub struct Answering {
+    hs: HandshakeState,
+    answer: AnswerPayload,
+}
+
+impl Answering {
+    /// Read the second message's frame body; returns the third message's frame, which is the last
+    /// either side sends. Nothing is left to seal another with.
+    pub fn read_second(mut self, second: &[u8]) -> Result<Vec<u8>, Closed> {
+        third_after(&mut self.hs, second, &self.answer.encode())
     }
 }
 
@@ -511,29 +547,40 @@ impl Responder {
     /// Read the third message's frame body. Returns the initiator's static key, in the form
     /// the pattern delivered it, and its payload, for the caller to answer.
     pub fn read_third(mut self, third: &[u8]) -> Result<Admitting, Closed> {
-        let mut scratch = vec![0u8; MAX_FRAME_LEN];
-        let n = self.hs.read_message(third, &mut scratch)?;
-        if n != THIRD_PAYLOAD_LEN {
-            return Err(Closed::Malformed);
-        }
-        let payload = ThirdPayload::decode(&scratch[..n]).map_err(|_| Closed::Malformed)?;
-        let initiator: [u8; 32] = self
-            .hs
-            .get_remote_static()
-            .and_then(|s| s.try_into().ok())
-            .ok_or(Closed::Malformed)?;
+        let (initiator, payload) = self.third_of(third)?;
+        let payload = ThirdPayload::decode(&payload).map_err(|_| Closed::Malformed)?;
         let hash = handshake_hash(&self.hs)?;
         let transport = self.hs.into_transport_mode()?;
         Ok(Admitting {
             channel: Channel { transport },
             run: self.run,
-            initiator: PublicKey::from(initiator),
+            initiator,
             payload,
             claim: ClaimKey {
                 ephemeral: self.ephemeral,
                 hash,
             },
         })
+    }
+
+    /// Read the third message's frame body as that of a host that answers an ask: the host's
+    /// static key, as [`Self::read_third`] returns one, and what it says. It ends here: nothing is
+    /// left to seal a frame with, so none is sent.
+    pub fn read_answer(mut self, third: &[u8]) -> Result<(PublicKey, AnswerPayload), Closed> {
+        let (initiator, payload) = self.third_of(third)?;
+        Ok((initiator, AnswerPayload::decode(&payload).map_err(|_| Closed::Malformed)?))
+    }
+
+    /// The initiator's static key and its payload's bytes, from the third message's frame body.
+    fn third_of(&mut self, third: &[u8]) -> Result<(PublicKey, Vec<u8>), Closed> {
+        let mut payload = vec![0u8; MAX_FRAME_LEN];
+        let n = self.hs.read_message(third, &mut payload)?;
+        if n != THIRD_PAYLOAD_LEN {
+            return Err(Closed::Malformed);
+        }
+        payload.truncate(n);
+        let initiator = self.hs.get_remote_static().and_then(|s| <[u8; 32]>::try_from(s).ok());
+        Ok((PublicKey::from(initiator.ok_or(Closed::Malformed)?), payload))
     }
 }
 

@@ -39,6 +39,7 @@
 //! revoke failed on Windows, where the event log's commit landed between
 //! `delete_paired_node`'s read and its delete.
 
+use crate::local_door::RouterKey;
 use kotton_wire::did::{Did, DidError};
 use kotton_wire::peer::{EphemeralSession, MountConfig, PairedNode};
 use kotton_wire::GrantEnvelope;
@@ -546,6 +547,45 @@ pub async fn readdress_paired_node_for_key(
     let node = node_of(&node)?;
     tx.commit().await?;
     Ok(Some(node))
+}
+
+/// Point what `user_id` holds for `public_key` at `at` alone, and change nothing else of it; no row
+/// is added. Every row of theirs that holds the key is pointed there.
+pub async fn move_paired_node(db: &SqlitePool, user_id: &str, public_key: &[u8; 32], at: SocketAddr) -> io::Result<()> {
+    sqlx::query("UPDATE paired_nodes SET addresses = ? WHERE user_id = ? AND public_key = ?")
+        .bind(serde_json::to_string(&[at]).map_err(json_err)?)
+        .bind(user_id)
+        .bind(public_key.as_slice())
+        .execute(db)
+        .await
+        .map_err(db_err)?;
+    Ok(())
+}
+
+/// The mark of the network `user_id`'s host `public_key` was last reached on at a private address
+/// ([`keep_home_mark`]), or none where it never was.
+pub async fn home_mark(db: &SqlitePool, user_id: &str, public_key: &[u8; 32]) -> io::Result<Option<RouterKey>> {
+    let mark: Option<Option<String>> =
+        sqlx::query_scalar("SELECT home_mark FROM paired_nodes WHERE user_id = ? AND public_key = ? ORDER BY home_mark IS NULL")
+            .bind(user_id)
+            .bind(public_key.as_slice())
+            .fetch_optional(db)
+            .await
+            .map_err(db_err)?;
+    Ok(mark.flatten().and_then(|mark| RouterKey::from_hex(&mark)))
+}
+
+/// Keep `mark` as that of the network `user_id`'s host `public_key` was last reached on. It goes
+/// with the host's row.
+pub async fn keep_home_mark(db: &SqlitePool, user_id: &str, public_key: &[u8; 32], mark: RouterKey) -> io::Result<()> {
+    sqlx::query("UPDATE paired_nodes SET home_mark = ?1 WHERE user_id = ?2 AND public_key = ?3 AND home_mark IS NOT ?1")
+        .bind(mark.to_hex())
+        .bind(user_id)
+        .bind(public_key.as_slice())
+        .execute(db)
+        .await
+        .map_err(db_err)?;
+    Ok(())
 }
 
 /// Record the relay a paired node told us it reserves at, so the
