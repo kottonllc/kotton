@@ -889,7 +889,7 @@ USAGE:
   drive create <name> --on <storage>   make a drive at a storage of yours
   drive rename <drive> <name>          give a drive this device alone keeps another name
   drive list [--json]                  every drive: its id, where it is kept, its size, which devices keep it whole;
-                                       and the line of each storage they live on, to keep with your recovery words
+                                       and the line of each storage they live on
   drive show <name> [--json]           one drive, on each storage it is kept on
   drive move <name> --to <storage> [--from <storage>]
                                        carry a drive, sealed, to another of your storages
@@ -920,8 +920,11 @@ move's answer; `logs --level warn` names it. `personal` moves like any drive,
 and every device's files follow it there.
 
 A machine that holds nothing of yours recovers with your words and the line of
-the storage your things live on, so a move changes the line and not the words:
-`move` prints the new line, and `list` prints the current ones at any time.
+the storage your things live on. Before a move copies anything, the other
+storage is handed the sealed copy your words open, and must serve it back; one
+that does not is not moved to, and the drive stays where it was. So the other
+storage holds every sealed copy the first did. `list` prints the line of each
+storage at any time.
 
 `enrol` takes the invite a storage's landlord gave you (`vault invite <name>`
 at theirs): this device meets the storage at the invite's relay, and you type

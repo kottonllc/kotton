@@ -403,6 +403,62 @@ pub fn keep_delivered_recovery_copies(
     write_recovery_set(base_dir, user_id, &set)
 }
 
+/// The recovery copies a person's device hands a node, out of `held`, each holder's recovery
+/// file as it stands: every copy filed under words `log` answers claims by, the first holder's
+/// where two hold one under the same words, and the un-keyed one. `None` where there is none to
+/// hand, or where the log answers nobody, so that a node would keep none
+/// ([`keep_delivered_recovery_copies`]).
+pub fn recovery_copies_to_hand(held: &[&str], log: &[kotton_wire::kel::KelEvent]) -> Result<Option<String>> {
+    let set = copies_between(held, log)?;
+    if set.copies.is_empty() && set.legacy.is_none() {
+        return Ok(None);
+    }
+    serde_json::to_string_pretty(&set).context("serialise recovery bundle set").map(Some)
+}
+
+fn copies_between(held: &[&str], log: &[kotton_wire::kel::KelEvent]) -> Result<RecoveryBundleSet> {
+    let in_force = kotton_crypto::kel_verify::claimable_authorities(log);
+    let mut set = RecoveryBundleSet::default();
+    if in_force.is_empty() {
+        return Ok(set);
+    }
+    for json in held {
+        let one = RecoveryBundleSet::parse(json)?;
+        for (words, copy) in one.copies {
+            set.copies.entry(words).or_insert(copy);
+        }
+        set.legacy = set.legacy.or(one.legacy);
+    }
+    set.keep_only(&in_force);
+    Ok(set)
+}
+
+/// Whether `served`, a node's recovery file, holds a copy for each that [`recovery_copies_to_hand`]
+/// gives of the same `held` and `log`, equal in every byte to one of the holders'. One of them, and
+/// not the one handed: a node that had a copy under those words keeps its own
+/// ([`keep_delivered_recovery_copies`]), which a holder may have been handed too.
+pub fn serves_every_copy(served: &str, held: &[&str], log: &[kotton_wire::kel::KelEvent]) -> Result<bool> {
+    let wanted = copies_between(held, log)?;
+    let served = RecoveryBundleSet::parse(served)?;
+    let held = held.iter().map(|json| RecoveryBundleSet::parse(json)).collect::<Result<Vec<_>>>()?;
+    let text = |copy: Option<&RecoveryBundle>| copy.map(serde_json::to_string).transpose();
+    let one_of = |of: &dyn Fn(&RecoveryBundleSet) -> Result<Option<String>, serde_json::Error>| -> Result<bool> {
+        let Some(got) = of(&served)? else { return Ok(false) };
+        for set in &held {
+            if of(set)?.as_ref() == Some(&got) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    };
+    for words in wanted.copies.keys() {
+        if !one_of(&|set| text(set.copies.get(words)))? {
+            return Ok(false);
+        }
+    }
+    Ok(wanted.legacy.is_none() || one_of(&|set| text(set.legacy.as_ref()))?)
+}
+
 /// Read and unseal the recovery bundle with the mnemonic seed, if present.
 ///
 /// Returns [`DataRoots`] rather than a pair of `[u8; 32]`s: two same-typed arrays

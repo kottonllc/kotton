@@ -23,6 +23,7 @@ mod common;
 
 mod app_launch_message;
 mod browser_channel;
+mod change_host;
 mod contact_pairing;
 mod app_lifecycle;
 mod app_long_lived;
