@@ -319,10 +319,12 @@ async fn a_pass_by_the_first_computer_alone_before_the_move_ends_the_same() {
 }
 
 /// The second computer had no pass between the enrolment and the move; the first had one where
-/// `first_passes`.
+/// `first_passes`. A computer that is open passes by itself, so the second is locked from before the
+/// enrolment until after the move.
 async fn is_added_again(first_passes: bool) {
     let (hers, old) = alice_and_her_vault(true).await;
     let joined = joins_from(&hers).await;
+    joined.env.lock_as_a_restart_would(USER).await;
     let (_new, _) = a_host_enrolled_later(&hers).await;
     if first_passes {
         a_pass(&hers);
@@ -331,6 +333,10 @@ async fn is_added_again(first_passes: bool) {
     assert!(moved.status.success(), "the move failed.\n{}", said(&moved));
     let file = hers.writes_host_file(None);
 
+    let mut opening = crate::common::connect_when_ready(&joined.env.endpoint, "her second computer").await;
+    let unlocked = opening.unlock_with_pin(USER, crate::common::TEST_PASSPHRASE).await;
+    assert!(matches!(unlocked, Ok(kotton::PinUnlock::Unlocked)), "her second computer does not open: {unlocked:?}");
+    joined.cli.seed_session(USER, opening.session_token.as_deref().expect("the unlock opened a session"));
     a_pass(&joined);
     let rows = || async { format!("{:?}", on(&joined).await.list_nodes(USER).await.unwrap().rows) };
     let before = rows().await;
