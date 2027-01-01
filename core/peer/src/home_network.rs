@@ -5,21 +5,27 @@
 //! **For the keeper of a host, and for a device that seeks one of its hosts, and nothing else.**
 //! [`crate::local_door::network_here`] and
 //! [`crate::local_door::lan_ip_here`] are what the local-network door, introductions and the
-//! dialler read, and they answer nothing on Windows; this one has a read of its own there
-//! (`windows`). On Linux it is those two. On a Mac it answers nothing.
+//! dialler read, and they answer nothing off Linux. On Linux this one is those two and the route
+//! table's prefix; on Windows it reads the system's own tables (`windows`), and on a Mac the
+//! routing table, by `sysctl` (`macos`, and what it comes to in `route_dump`).
 //!
 //! A home network's address is a private one: a network this computer holds any other on cannot be
-//! told ([`told`]). The read on Linux sends nothing. The one on Windows asks the network for the
-//! router's hardware address where Windows does not hold it, and nothing else.
+//! told ([`told`]). The reads on Linux and on a Mac send nothing, and a router whose hardware
+//! address is not held is no router. The one on Windows asks the network for the router's hardware
+//! address where Windows does not hold it, and nothing else.
 
 use std::net::IpAddr;
-#[cfg(any(target_os = "linux", windows, test))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows, test))]
 use std::net::Ipv4Addr;
 
 use kotton_net::transport::quic::OnLink;
 
 use crate::local_door::RouterKey;
 
+#[cfg(target_os = "macos")]
+mod macos;
+#[cfg(any(target_os = "macos", test))]
+mod route_dump;
 #[cfg(windows)]
 mod windows;
 
@@ -54,7 +60,11 @@ pub fn home_network_here(is_home: impl FnOnce(RouterKey) -> bool) -> HomeNetwork
         let here = windows::read().map_or_else(HomeNetworkHere::default, here_of);
         HomeNetworkHere { on: here.on.filter(|_| here.router.is_some_and(is_home)), ..here }
     }
-    #[cfg(not(any(target_os = "linux", windows)))]
+    #[cfg(target_os = "macos")]
+    {
+        route_dump::here_of_the_tables(macos::dump, is_home)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     {
         let _ = is_home;
         HomeNetworkHere::default()
@@ -69,7 +79,7 @@ pub fn is_at_home(on: OnLink, at: IpAddr) -> bool {
 
 /// The network of `router`, on which this computer holds `on`: one that can be told only where that
 /// is a private address (RFC 1918) or a link-local one.
-#[cfg(any(target_os = "linux", windows, test))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows, test))]
 fn told(router: Option<RouterKey>, on: Option<OnLink>) -> HomeNetworkHere {
     match on.filter(|on| on.ip().is_private() || on.ip().is_link_local()) {
         Some(on) => HomeNetworkHere { router, on: Some(on) },
@@ -78,7 +88,7 @@ fn told(router: Option<RouterKey>, on: Option<OnLink>) -> HomeNetworkHere {
 }
 
 /// `ip` on the network of its first `prefix` bits, where `gateway` is on that network too.
-#[cfg(any(target_os = "linux", windows, test))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows, test))]
 fn on_the_link_of(gateway: Ipv4Addr, ip: Ipv4Addr, prefix: u8) -> Option<OnLink> {
     OnLink::new(ip, prefix).filter(|on| on.holds(IpAddr::V4(gateway)))
 }
