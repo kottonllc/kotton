@@ -1120,13 +1120,18 @@ fn walk_home(guard: &mut Guard, programs: &Programs, scratch: &Path, begins: &mu
     let written = Files::from([(FROM_SECOND.to_string(), b"a third line, at last, typed on the other device\n".to_vec())]);
     write_all(&second.home, &written)?;
     let from = format!("host:{}", second.home.join(FROM_SECOND).display());
-    packs.extend(second.sends(&["cp", &from, &format!("/{FOLDER}/{FROM_SECOND}")])?);
+    // Written over next: its packs then hold nothing of the drive's files as they are, and a device
+    // that adds the drive has no use for them. Every other pack counted holds only what stays, so
+    // the folder is not kept again here: that writes the record of it over too.
+    let written_over = second.sends(&["cp", &from, &format!("/{FOLDER}/{FROM_SECOND}")])?;
     files.extend(written);
     keeper.runs(&["sync"], &[])?;
     keeper.holds(&files)?;
-    let changed = Files::from([(TEXT.to_string(), b"the tide goes out, the tide comes in\nand this one is the line I kept\n".to_vec())]);
-    write_all(&folder, &changed)?;
-    packs.extend(keeper.sends(&["keep", &folder_arg])?);
+    let changed = Files::from([(FROM_SECOND.to_string(), b"a third line, and this one is the line I kept\n".to_vec())]);
+    write_all(&keeper.home, &changed)?;
+    let from = format!("host:{}", keeper.home.join(FROM_SECOND).display());
+    packs.extend(keeper.sends(&["cp", &from, &format!("/{FOLDER}/{FROM_SECOND}")])?);
+    let ever = &packs | &written_over;
     files.extend(changed);
     second.runs(&["sync"], &[])?;
     second.holds(&files)?;
@@ -1137,7 +1142,7 @@ fn walk_home(guard: &mut Guard, programs: &Programs, scratch: &Path, begins: &mu
     second.presses("sh.kotton.story-ejects")?;
     second.is_shown("Shared", 1)?;
     second.runs(&["sync"], &[])?;
-    second.comes_to_hold(&packs, false)?;
+    second.comes_to_hold(&ever, false)?;
     second.presses("sh.kotton.story-adds")?;
     second.is_told_it_waits(2, false)?;
     second.comes_to_hold(&packs, true)?;
@@ -1150,7 +1155,7 @@ fn walk_home(guard: &mut Guard, programs: &Programs, scratch: &Path, begins: &mu
     clean.is_back().map_err(|e| format!("{e}\n{}", keeper.log()))?;
     clean.runs(&["id", "use", &id], &[])?;
     clean.runs(&["id", "unlock", &id], &[WINDOW_PASSPHRASE])?;
-    clean.comes_to_hold(&packs, false)?;
+    clean.comes_to_hold(&ever, false)?;
     clean.opens(programs, "sh.kotton.story-adds", &[&format!("add={DRIVE}")])?;
     clean.presses("sh.kotton.story-adds")?;
     clean.is_told_it_waits(1, true)?;
