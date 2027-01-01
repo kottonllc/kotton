@@ -28,7 +28,8 @@ impl Window {
         Self::open_not_knowing(daemon, None).await
     }
 
-    /// [`Self::open`], for a window that cannot read a request of kind `unknown`, and says so.
+    /// [`Self::open`], for a window that cannot read a request of kind `unknown`, or
+    /// a question of that kind, and says so.
     pub async fn open_not_knowing(daemon: &kuserd::DeviceDaemon, unknown: Option<&'static str>) -> Self {
         let (mut from_daemon, daemon_write) = tokio::io::duplex(1 << 20);
         let (daemon_read, to_daemon) = tokio::io::duplex(1 << 20);
@@ -47,7 +48,7 @@ impl Window {
                     // Before the answer, so that what the daemon does after it finds this kept.
                     every_frame.lock().unwrap().push(String::from_utf8_lossy(&body).into_owned());
                     let frame: serde_json::Value = serde_json::from_slice(&body).expect("a frame is JSON");
-                    let reply = match unknown.filter(|unknown| frame.get(unknown).is_some()) {
+                    let reply = match unknown.filter(|unknown| frame.get(unknown).is_some() || frame["PromptRaise"]["prompt"] == *unknown) {
                         Some(_) => KuidResponse::Error { message: "unknown variant".into() },
                         None => KuidResponse::SurfaceOk,
                     };

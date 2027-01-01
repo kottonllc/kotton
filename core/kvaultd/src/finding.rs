@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! How a host at home answers a device that asks the network where it is (kotton-protocol's *A
+//! How a host at home answers a device that asks the network where it is, and a computer that holds
+//! a person's recovery words and asks for the host that keeps their copy (kotton-protocol's *A
 //! device asks the network it is on where its host is*).
 //!
 //! **Only where it was told its home address** (`KVAULTD_LISTEN_ADDR`): a host started any other
@@ -9,10 +10,11 @@
 //! beacon heard is weighed alone ([`Weighing`]); one that came with another in its packet is not
 //! heard.
 //!
-//! **What is answered is an ask made for a device it admits**, in the hour its clock reads, from an
-//! address on its link, and no name twice. The answer is one connection to the asker, which says
-//! where this host listens and admits nobody. To every other beacon nothing is sent, and no line is
-//! written of it.
+//! **What is answered is an ask made for a device it admits, or for a recovery authority to which
+//! it would answer a claim** ([`Admission::claimable`](kotton_net::transport::Admission)), in the
+//! hour its clock reads, from an address on its link, and no name twice. The answer is one
+//! connection to the asker, which says where this host listens and its own key, and admits nobody.
+//! To every other beacon nothing is sent, and no line is written of it.
 
 use crate::peer::PeerContext;
 use kotton_crypto::ed25519::VerifyingKey;
@@ -27,7 +29,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::task::JoinSet;
 
-/// The most beacons weighed in one second: each costs a derivation for each key admitted.
+/// The most beacons weighed in one second: each costs a derivation for each key an ask
+/// may be made for.
 const MOST_A_SECOND: u32 = 32;
 
 /// Hear from now what is announced on the link of `on`, and answer what is asked of this host,
@@ -47,11 +50,12 @@ pub(crate) fn answer_asks(peer: Arc<PeerContext>, on: OnLink) -> impl Future<Out
             let Ok(operators) = kotton_peer::daemon::db::operator_keys(&peer.db).await else { continue };
             let admitted = runtime.node_set().read().unwrap().clone();
             let devices = admitted.into_iter().filter(|key| !operators.contains(key.as_bytes())).collect();
-            let Some((device, ask)) = weighing.asker(runtime.machine_key(), &devices, &beacon) else { continue };
+            let authorities = runtime.node_admission().claimable();
+            let Some((asker, ask)) = weighing.asker(runtime.machine_key(), &devices, &authorities, &beacon) else { continue };
             let Some(at) = runtime.peer_listen_addr() else { continue };
             let runtime = Arc::clone(runtime);
             answers.spawn(async move {
-                if let Err(e) = answer_ask(runtime.machine_key(), device.as_bytes(), on.ip().into(), ask, at).await {
+                if let Err(e) = answer_ask(runtime.machine_key(), &asker, on.ip().into(), ask, at).await {
                     tracing::debug!(error = %e, "an ask was not answered to its end");
                 }
             });
@@ -96,23 +100,27 @@ impl Weighing {
         self.weighed <= MOST_A_SECOND
     }
 
-    /// Which of `devices` asks with `beacon` for the host whose key is `own`, in the hour it was
-    /// taken in, and how it is answered. Its name is answered from here on.
+    /// The key of `devices` or `authorities` that `beacon` asks under for the host whose key is
+    /// `own`, in the hour it was taken in, and how it is answered. Its name is answered from here
+    /// on.
     fn asker(
         &mut self,
         own: &ed25519_dalek::SigningKey,
         devices: &HashSet<VerifyingKey>,
+        authorities: &[[u8; 32]],
         beacon: &Beacon,
-    ) -> Option<(VerifyingKey, IntroducedPeer)> {
+    ) -> Option<([u8; 32], IntroducedPeer)> {
         let name = beacon_nonce(beacon)?;
         self.keys.retain(|key, _| devices.contains(key));
-        for device in devices {
+        let (hour, addr) = (self.hour, beacon.addr);
+        let of_a_device = devices.iter().find_map(|device| {
             let key = self.keys.entry(*device).or_insert_with(|| FindKey::of_device(own, device.as_bytes()));
-            let Some(token) = key.as_ref().and_then(|key| key.answers(&name, self.hour, beacon.addr)) else { continue };
-            self.answered.insert(name);
-            return Some((*device, IntroducedPeer { addr: beacon.addr, token }));
-        }
-        None
+            Some((*device.as_bytes(), key.as_ref()?.answers(&name, hour, addr)?))
+        });
+        let of_an_authority = || authorities.iter().find_map(|key| Some((*key, FindKey::of_authority(key).answers(&name, hour, addr)?)));
+        let (asker, token) = of_a_device.or_else(of_an_authority)?;
+        self.answered.insert(name);
+        Some((asker, IntroducedPeer { addr, token }))
     }
 }
 
@@ -142,8 +150,8 @@ mod tests {
     }
 
     /// What host 1, which admits devices 2 and 3, makes of `beacon` in `hour`.
-    fn weighs(weighing: &mut Weighing, beacon: &Beacon, hour: u64) -> Option<(VerifyingKey, IntroducedPeer)> {
-        weighing.takes(beacon, hour, Instant::now()).then(|| weighing.asker(&key(1), &devices(&[2, 3]), beacon))?
+    fn weighs(weighing: &mut Weighing, beacon: &Beacon, hour: u64) -> Option<([u8; 32], IntroducedPeer)> {
+        weighing.takes(beacon, hour, Instant::now()).then(|| weighing.asker(&key(1), &devices(&[2, 3]), &[], beacon))?
     }
 
     fn at_home() -> Weighing {
@@ -160,7 +168,7 @@ mod tests {
         for device in [2, 3] {
             let (beacon, front) = an_ask(device, device, HOUR, ASKER);
             let (asker, ask) = weighs(&mut weighing, &beacon, HOUR).expect("it is answered");
-            assert_eq!(asker.as_bytes(), key(device).verifying_key().as_bytes());
+            assert_eq!(asker, key(device).verifying_key().to_bytes());
             assert!(ask == IntroducedPeer { addr: beacon.addr, token: front });
             assert!(weighs(&mut weighing, &beacon, HOUR).is_none(), "a name was answered twice");
         }
@@ -228,11 +236,16 @@ mod tests {
 
     /// Ask `host` in `room` for itself as `device`, and what it may answer with.
     fn asks(host: &crate::Vault, room: &Room, device: &SigningKey) -> (KnockFront, Answers, impl Sized) {
-        let front = KnockFront::bind("127.0.0.1:0".parse().unwrap()).unwrap();
         let key = host.runtime().machine_key_bytes();
+        asks_from(FindKey::of_device(device, &key).unwrap(), host, room, device)
+    }
+
+    /// [`asks`], of an ask made from `find` and answered to `own`.
+    fn asks_from(find: FindKey, host: &crate::Vault, room: &Room, own: &SigningKey) -> (KnockFront, Answers, impl Sized) {
+        let front = KnockFront::bind("127.0.0.1:0".parse().unwrap()).unwrap();
         let hour = epoch_at(kotton_peer::rendezvous::unix_now());
-        let ask = FindKey::of_device(device, &key).unwrap().ask(rand::random(), hour, front.local_addr());
-        let answers = front.hear_answers(ask.front, device, Some(key)).unwrap();
+        let ask = find.ask(rand::random(), hour, front.local_addr());
+        let answers = front.hear_answers(ask.front, own, Some(host.runtime().machine_key_bytes())).unwrap();
         let beacon = room.announce(Beacon { name: hex::encode(ask.name), addr: front.local_addr() }).unwrap();
         (front, answers, beacon)
     }
@@ -251,6 +264,35 @@ mod tests {
         let answer = tokio::time::timeout(Duration::from_secs(20), answers.next()).await.unwrap().unwrap();
         assert_eq!(Some(answer.at), host.runtime().peer_listen_addr());
         assert_eq!((unanswered.counts().admitted(), unanswered.counts().dropped()), (0, 0));
+        host.shutdown().await;
+    }
+
+    /// **An authority a claim would not be answered for is answered nothing**: a later rung of the
+    /// words of a log held here, which that log does not commit, and words of no log held here. The
+    /// one the log commits is answered, with where the host listens and its key, until the host
+    /// holds that log no more. Each ask that is not to be answered is made before one that is.
+    #[tokio::test]
+    async fn an_authority_a_claim_would_not_be_answered_for_is_answered_nothing() {
+        let (host, room, _dirs) = a_host(true).await;
+        let rung = |seed: &[u8; 32], n| SigningKey::from_bytes(&kotton_crypto::kdf::derive_kel_recovery_key(seed, n));
+        let ask = |own: &SigningKey| asks_from(FindKey::of_authority(own.verifying_key().as_bytes()), &host, &room, own);
+        let log = kotton_crypto::kel_verify::build_user_inception(&[5; 32]);
+        let admission = host.runtime().node_admission();
+        admission.learn_chain(std::slice::from_ref(&log));
+        host.runtime().node_set().write().unwrap().extend(devices(&[9]));
+
+        let unanswered = [ask(&rung(&[5; 32], 1)), ask(&rung(&[6; 32], 0))];
+        let (_front, mut answers, _up) = ask(&rung(&[5; 32], 0));
+        let answer = tokio::time::timeout(Duration::from_secs(20), answers.next()).await.unwrap().unwrap();
+        assert_eq!((Some(answer.at), answer.key), (host.runtime().peer_listen_addr(), host.runtime().machine_key_bytes()));
+
+        admission.forget(&log.aid.0);
+        let forgotten = ask(&rung(&[5; 32], 0));
+        let (_front, mut answers, _up) = asks(&host, &room, &key(9));
+        tokio::time::timeout(Duration::from_secs(20), answers.next()).await.unwrap().unwrap();
+        for (front, ..) in unanswered.iter().chain([&forgotten]) {
+            assert_eq!((front.counts().admitted(), front.counts().dropped()), (0, 0));
+        }
         host.shutdown().await;
     }
 

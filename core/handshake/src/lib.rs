@@ -563,9 +563,10 @@ impl Responder {
         })
     }
 
-    /// Read the third message's frame body as that of a host that answers an ask: the host's
-    /// static key, as [`Self::read_third`] returns one, and what it says. It ends here: nothing is
-    /// left to seal a frame with, so none is sent.
+    /// Read the third message's frame body as that of a host that answers an ask: the host's static
+    /// key, as [`Self::read_third`] returns one, and what it says. Whether the key it says is that
+    /// one in its Ed25519 form is the caller's to check. It ends here: nothing is left to seal a
+    /// frame with, so none is sent.
     pub fn read_answer(mut self, third: &[u8]) -> Result<(PublicKey, AnswerPayload), Closed> {
         let (initiator, payload) = self.third_of(third)?;
         Ok((initiator, AnswerPayload::decode(&payload).map_err(|_| Closed::Malformed)?))

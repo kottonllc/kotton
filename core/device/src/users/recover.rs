@@ -1094,7 +1094,7 @@ async fn fetch_material(
             );
             let dialer = dialer.clone().with_recovery_claim(Arc::new(AuthorityClaim(reserve)));
             #[cfg(any(test, feature = "test-support"))]
-            runtime.recovery_dials.at(dial_holds::Dial::Fetch, user_id, &node.id).await;
+            runtime.recovery_dials.showing(dial_holds::Dial::Fetch, user_id, &node.id, device_key.public_bytes()).await;
             let connected = dialer.connect(node.clone(), user_id).await;
             #[cfg(any(test, feature = "test-support"))]
             runtime.recovery_dials.went(dial_holds::Dial::Fetch, user_id, &connected);
@@ -1129,6 +1129,29 @@ async fn fetch_material(
         }
     }
     Err(last_err.unwrap_or_else(|| anyhow!("no paired node served the recovery material")))
+}
+
+/// The authority these words hold at their first rung: what a host knows them by, however many
+/// recoveries they have made ([`CLAIM_RUNGS`]).
+pub(super) fn first_authority(seed32: &[u8; 32]) -> ed25519_dalek::SigningKey {
+    ed25519_dalek::SigningKey::from_bytes(&kotton_crypto::kdf::derive_kel_recovery_key(seed32, 0))
+}
+
+/// How long the log is that the host `key` at `addr` serves for these words, where they prove it
+/// and open the copy beside it, and the host says a name this device can use. One connection, to
+/// that address and no other way, with one claim on it, under a key made for it alone. Nothing of
+/// what was served is kept.
+pub(super) async fn keeps_a_copy(runtime: &DeviceRuntime, key: [u8; 32], addr: std::net::SocketAddr, seed32: &[u8; 32]) -> Result<usize> {
+    let node = node_at_the_line(addr.to_string(), key, addr)?;
+    let once = Arc::new(kotton_identity::provisioning::make_device_key());
+    let dialer = fetch_dialer(runtime, &once, "").with_recovery_claim(Arc::new(AuthorityClaim(first_authority(seed32))));
+    #[cfg(any(test, feature = "test-support"))]
+    runtime.recovery_dials.showing(dial_holds::Dial::Found, "", &node.id, once.public_bytes()).await;
+    let link = dialer.connect_itself(&node, "").await?;
+    let asked = SealedVerb::RecoveryFetch { user_id: String::new() }.to_wire()?;
+    let answer = serde_json::from_slice(&link.request(&asked).await?)?;
+    let (_, (log, _)) = named_by_the_answer(material_in(&node.id, None, answer)?, seed32)?;
+    Ok(log.len())
 }
 
 /// What a node's answer to the recovery fetch gives: the key history and the
@@ -1290,6 +1313,8 @@ pub mod dial_holds {
     pub enum Dial {
         /// A dial of the fetch, for the key log the device does not hold.
         Fetch,
+        /// A dial of a host that answered an ask made from the words, which names nobody.
+        Found,
         /// A dial of the admissions, offering the rotation.
         Admission,
         /// Not a dial: the fetch, returned, before the door takes the person's lock.
@@ -1325,6 +1350,7 @@ pub mod dial_holds {
         armed: Mutex<HashMap<(Dial, String), Arc<Hold>>>,
         came: Mutex<Vec<(String, Dial, Ended)>>,
         nodes: Mutex<Vec<(String, Dial, String)>>,
+        shown: Mutex<Vec<(Dial, [u8; 32])>>,
     }
 
     impl DialHolds {
@@ -1347,6 +1373,17 @@ pub mod dial_holds {
         pub fn nodes_dialled(&self, user_id: &str, dial: Dial) -> Vec<String> {
             let nodes = self.nodes.lock().unwrap();
             nodes.iter().filter(|(who, d, _)| who == user_id && *d == dial).map(|(.., node)| node.clone()).collect()
+        }
+
+        /// The public half of the key each dial of `dial`'s kind had in hand, in order.
+        pub fn keys_shown(&self, dial: Dial) -> Vec<[u8; 32]> {
+            self.shown.lock().unwrap().iter().filter(|(d, _)| *d == dial).map(|(_, key)| *key).collect()
+        }
+
+        /// [`Self::at`], for a dial with the key whose public half is `key` in hand.
+        pub(crate) async fn showing(&self, dial: Dial, user_id: &str, node: &str, key: [u8; 32]) {
+            self.shown.lock().unwrap().push((dial, key));
+            self.at(dial, user_id, node).await;
         }
 
         /// Held where a case armed a hold for `dial`, recording nothing: for a point that is

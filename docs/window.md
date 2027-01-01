@@ -589,9 +589,46 @@ else, and then connects as it always does.
 
 `kotton device hold off` ends the asks with the channel, and a locked person's device makes none.
 
-*Not built:* asking while a person gets their identity back, asking when a person says to, a device
-on a Mac, which cannot tell its network yet, and finding a host that is on another link or known by a
-name. A host that comes up after the ask has ended is looked for at the next unlock.
+*Not built:* asking for a host a device holds when a person says to, a device on a Mac, which cannot
+tell its network yet, and finding a host that is on another link or known by a name. A host that
+comes up after the ask has ended is looked for at the next unlock.
+
+## Finding the host while an identity is got back
+
+**A person at home needs their words and nothing else.** After the words the window asks where they
+are. Only the answer that they are at home has the network asked for their host, once. "Somewhere
+else" asks for the host's line, and the network for nothing. Once a line was given before any ask,
+where they are is not asked again until they begin anew.
+
+**The ask is made from the words and holds none of them.** It is announced as the one above is, for
+30 seconds at most, and ends 5 seconds after the first host whose copy the words open. A host at
+home answers it where it would answer a recovery by those words, by saying where it listens and its
+key. The keys the ask was made from and is answered under stay in the daemon and go as it ends.
+
+**A host is found once the words have opened the copy it keeps**, and is taken by nothing else. Each
+host that answers from this computer's own link, 16 at most, is asked for the copy on one
+connection, under a key made for that connection and never used again. The device's own key is first
+shown to the host the person's passphrase is then chosen for. Nothing is written of any host before
+that: not its key, its address or the name it keeps the person under.
+
+| Prompt, as it is on the pipe | What it asks or says | Answered |
+| --- | --- | --- |
+| `"HostWhere"` | whether the person is at home | `"AtHome"`, `"Elsewhere"`, or `"Back"` to the words |
+| `{"HostLine":{"refused":null,"looked":"NothingAnswered"}}` | the host's line, whole | `{"Line":"kotton-instance …"}`, or `"Back"` |
+| `{"WhichHost":{"hosts":[{"number":1,"address":"192.168.4.31:7710","newest":true}, …]}}` | which of more than one host found | `{"Host":1}`, or `"Back"` to where they are |
+
+`looked` is `null` where the network was not asked for, or is why the line is asked for all the
+same: `NothingAnswered`, no host there keeps a copy the words open, or `CannotAsk`, this computer
+holds no private address on a network it can tell, as on a Mac. `refused` is what was wrong with the
+line before. `newest` marks the host whose copy of the identity's log is longer than every other's,
+and none where two are as long. The prompt for the time the network is asked is
+`{"Working":{"doing":"LookingForYourHost"}}`, which takes no answer. `"Back"` from the passphrase
+goes to what said which host it is: where they are, which host, or the line.
+
+A window that cannot show `HostWhere` is asked for the line, and no ask is made. No window draws
+these yet.
+
+*Not built:* the same at a terminal, and an address typed with no key.
 
 ## Before unlock
 

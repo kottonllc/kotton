@@ -39,6 +39,7 @@ pub use commands::remove_person_secrets;
 pub mod contacts;
 pub mod drive_devices;
 pub mod drive_verbs;
+pub mod find_at_home;
 /// Where this device's access log goes: kept here, or pinned to `personal` (kotton #450).
 pub mod log_pin;
 pub mod pairing;
