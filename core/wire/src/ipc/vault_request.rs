@@ -152,7 +152,8 @@ pub enum HostOpened {
     AsBefore,
     /// Nothing answered there under the host's key.
     NoAnswer,
-    /// The host answered there, under its key, and did not admit this computer.
+    /// The host answered there, under its key, and did not take this computer: it did not admit
+    /// it, or the connection ended before it had.
     NotAdmitted,
     /// This computer has no host under the line's key. Nothing was dialled.
     NotHeld,

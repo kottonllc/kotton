@@ -215,8 +215,8 @@ fn opened_said(host: &str, at: &str, came: HostOpened) -> std::result::Result<St
         HostOpened::Reached | HostOpened::AsBefore => return Ok(format!("'{host}' is reached at {at}.")),
         HostOpened::NoAnswer => format!("'{host}' did not answer at the address in this file. Nothing was changed."),
         HostOpened::NotAdmitted => format!(
-            "'{host}' does not know this computer yet. On a computer of yours that uses '{host}', add this one \
-             (`device add`), then open the file again."
+            "'{host}' answered and did not take this computer. Nothing was changed. Open the file again; if it still \
+             does not, add this computer (`device add`) from one of yours that uses '{host}'."
         ),
         HostOpened::NotHeld => "This computer does not have that host. If it is yours, sync once with a host this \
              computer has, or add this computer again from one that uses it."
@@ -349,7 +349,7 @@ mod tests {
         }
         for (came, says) in [
             (NoAnswer, vec!["'study' did not answer", "Nothing was changed"]),
-            (NotAdmitted, vec!["'study' does not know this computer yet", "`device add`", "open the file again"]),
+            (NotAdmitted, vec!["'study' answered and did not take this computer", "Nothing was changed", "Open the file again", "`device add`"]),
             (NotHeld, vec!["does not have that host", "sync once", "add this computer again"]),
             (AnotherHostThere, vec!["host this computer has at that address is 'study'", "another host's", "Nothing was changed"]),
             (NotAHost, vec!["'study', which is not a host"]),

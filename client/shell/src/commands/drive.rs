@@ -227,11 +227,11 @@ fn list_lines_said(drives: &[DriveDescriptor], nodes: &[PairedNode]) -> Vec<Out>
 fn moved_said(name: &str, to: &str, moved: &kotton::DriveMoved, nodes: &[PairedNode]) -> Vec<Out> {
     let vault = moved.drives.first().and_then(DriveDescriptor::storage).unwrap_or(to);
     let mut out = vec![Out::Confirm {
-        action: format!("drive moved to '{vault}'; your other computers reach it there once they have its host file"),
+        action: format!("drive moved to '{vault}'; open that host's file on your other computers"),
         subject: name.to_string(),
     }];
     out.extend(lines_said(&moved.drives, nodes));
-    out.push(Out::Hint("`host file` saves where it is reached, for your other computers".to_string()));
+    out.push(Out::Hint("`host file` saves the file, and `host open` opens it on each of them".to_string()));
     if moved.keys_refused > 0 {
         out.push(Out::Note(refused_said(moved.keys_refused)));
     }

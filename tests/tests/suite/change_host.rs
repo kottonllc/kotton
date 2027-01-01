@@ -309,9 +309,24 @@ async fn a_second_computer_opens_the_host_file_and_syncs_with_the_new_host() {
 /// host it does not hold: nothing of it changes. Added again from the first computer, it syncs.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_second_computer_with_no_pass_before_the_move_is_added_again() {
+    is_added_again(false).await;
+}
+
+/// **The same holds where the first computer alone had a pass between them.**
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_pass_by_the_first_computer_alone_before_the_move_ends_the_same() {
+    is_added_again(true).await;
+}
+
+/// The second computer had no pass between the enrolment and the move; the first had one where
+/// `first_passes`.
+async fn is_added_again(first_passes: bool) {
     let (hers, old) = alice_and_her_vault(true).await;
     let joined = joins_from(&hers).await;
     let (_new, _) = a_host_enrolled_later(&hers).await;
+    if first_passes {
+        a_pass(&hers);
+    }
     let moved = moves(&hers);
     assert!(moved.status.success(), "the move failed.\n{}", said(&moved));
     let file = hers.writes_host_file(None);
