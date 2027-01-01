@@ -2,11 +2,11 @@
 //! A person's drive moved to another host, and the words they made before it.
 //!
 //! Two hosts and two computers of one person. The second computer joined before the new host
-//! existed. A computer that joined enrols no host, and a host admits a computer its person's first
-//! one introduces at a pairing, so the two computers are paired once more after the first enrols
-//! the new host. The new host was away when the words were made, so neither it nor the second
-//! computer holds a sealed recovery copy, or the log since. The move is run from the second
-//! computer: what the new host serves came from the old host.
+//! existed. A computer that joined enrols no host; the first one enrols the new host and introduces
+//! the second there, so the two are paired once. What the second is not told is where the new host
+//! is: the harness gives it the address. In the cases of a move, the new host was away when the
+//! words were made, so neither it nor the second computer holds a sealed recovery copy, or the log
+//! since. The move is run from the second computer: what the new host serves came from the old one.
 
 use crate::cli_identity::{alice_and_her_vault, joins_from, Machine, Words};
 use crate::common::cli::{said, session_file};
@@ -21,22 +21,31 @@ fn copies_at(vault: &RunningVault) -> std::path::PathBuf {
     kotton_identity::provisioning::recovery_bundle_path(&vault.base_path, USER)
 }
 
+/// A new host that `hers` enrols, and that `joined` finds in the person's set at its next pass and
+/// is given the address of.
+async fn a_host_enrolled_later(hers: &Machine, joined: &Machine) -> (RunningVault, VaultIdentity) {
+    let new = crate::vault::spawn_vault("the new host").await;
+    let token = hers.env.client.session_token.clone().expect("create_user bound a session");
+    let mut alice = crate::common::connect_when_ready(&hers.env.endpoint, "her first computer").await;
+    alice.authenticate(&token).await.expect("present the session");
+    let (_, new_id) = crate::vault::enrol_vault_from(alice, "device-a", &new, USER, "new-host").await;
+    for machine in [hers, joined] {
+        let synced = machine.cli.run(&["sync", "--user", USER]);
+        assert!(synced.status.success(), "a pass.\n{}", said(&synced));
+    }
+    let token = std::fs::read_to_string(session_file(&joined.env.base_dir, USER)).expect("the joined computer's session");
+    let mut second = crate::common::connect_when_ready(&joined.env.endpoint, "the joined computer").await;
+    second.authenticate(token.trim()).await.expect("present the session");
+    second.peer_add(USER, "new-host", &new_id.did, &new_id.pubkey_hex, new_id.op_addr).await.expect("the new host's address");
+    (new, new_id)
+}
+
 /// Alice's first computer, a second that joined it, the host her drive is on, the words she made,
 /// and a second host the first computer enrolled, which was away when she made them.
 async fn a_new_host_with_no_copy_and_a_joined_computer() -> (Machine, Machine, RunningVault, Words, RunningVault, VaultIdentity) {
     let (hers, old) = alice_and_her_vault(true).await;
     let joined = joins_from(&hers).await;
-    let new = crate::vault::spawn_vault("the new host").await;
-    let token = hers.env.client.session_token.clone().expect("create_user bound a session");
-    let mut alice = crate::common::connect_when_ready(&hers.env.endpoint, "her first computer").await;
-    alice.authenticate(&token).await.expect("present the session");
-    let (alice, new_id) = crate::vault::enrol_vault_from(alice, "device-a", &new, USER, "new-host").await;
-    let token = std::fs::read_to_string(session_file(&joined.env.base_dir, USER)).expect("the joined computer's session");
-    let mut second = crate::common::connect_when_ready(&joined.env.endpoint, "the joined computer").await;
-    second.authenticate(token.trim()).await.expect("present the session");
-    let full = kotton_schemas::membership::Posture::Full;
-    let (_, second, _) = crate::common::enroll_streamed_as(alice, second, USER, "device-a", "device-b", full).await;
-    joined.cli.seed_session(USER, second.session_token.as_deref().expect("the pairing left a session"));
+    let (new, new_id) = a_host_enrolled_later(&hers, &joined).await;
 
     let away = new.goes_off().await;
     let words = hers.adds_words();
@@ -50,6 +59,26 @@ async fn a_new_host_with_no_copy_and_a_joined_computer() -> (Machine, Machine, R
 
 fn moves(machine: &Machine) -> std::process::Output {
     machine.cli.run(&["drive", "--user", USER, "move", FIRST_DRIVE_NAME, "--to", "new-host"])
+}
+
+/// **A host enrolled later admits the computer that joined before it.** The two computers are
+/// paired once, before the host exists. When its enrolment ends the host holds a row for the joined
+/// computer's key, and that computer moves the drive there and syncs with it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_host_enrolled_later_admits_the_computer_that_joined_before_it() {
+    let (hers, _old) = alice_and_her_vault(true).await;
+    let joined = joins_from(&hers).await;
+    let (new, _) = a_host_enrolled_later(&hers, &joined).await;
+    let db = kvaultd::instance::machine_db(&new.base_path);
+    let db = std::sync::Arc::new(kotton_device::db::open_machine_db(db).await.expect("the host's database"));
+    let theirs = kotton_peer::daemon::db::list_paired_nodes(&db, USER).await.expect("the host's rows");
+    let key = joined.env.daemon.runtime().device_did_of(USER).expect("the joined computer's key");
+    assert!(theirs.iter().any(|row| row.device_did.to_string() == key), "the host holds no row for {key}: {theirs:?}");
+
+    for args in [vec!["drive", "--user", USER, "move", FIRST_DRIVE_NAME, "--to", "new-host"], vec!["sync", "--user", USER]] {
+        let out = joined.cli.run(&args);
+        assert!(out.status.success(), "the joined computer's {args:?}.\n{}", said(&out));
+    }
 }
 
 /// **The old host keeps the drive until the new one serves the words made earlier.** The move is
