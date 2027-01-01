@@ -665,18 +665,49 @@ pub async fn note_room(db: &SqlitePool, user_id: &str, drive: &str, report: &Kee
 }
 
 /// Keep what a pass of `drive`, by its id, kept back: a row while it kept a pack, and none once it
-/// kept nothing back.
+/// kept nothing back, but where the drive is marked ([`mark_unsent`]), which this leaves as it is.
 pub async fn note_kept_back(db: &SqlitePool, user_id: &str, drive: &str, kept: KeptBack) -> io::Result<()> {
     let noted = if kept.is_none() {
-        sqlx::query("DELETE FROM kept_back WHERE user_id = ? AND drive_id = ?").bind(user_id).bind(drive)
+        sqlx::query("UPDATE kept_back SET not_at_host = 0, not_shown = 0 WHERE user_id = ? AND drive_id = ?").bind(user_id).bind(drive)
     } else {
-        sqlx::query("INSERT OR REPLACE INTO kept_back (user_id, drive_id, not_at_host, not_shown) VALUES (?, ?, ?, ?)")
-            .bind(user_id)
-            .bind(drive)
-            .bind(kept.not_at_host)
-            .bind(kept.not_shown)
+        sqlx::query(
+            "INSERT INTO kept_back (user_id, drive_id, not_at_host, not_shown) VALUES (?, ?, ?, ?) ON CONFLICT (user_id, drive_id) \
+             DO UPDATE SET not_at_host = excluded.not_at_host, not_shown = excluded.not_shown",
+        )
+        .bind(user_id)
+        .bind(drive)
+        .bind(kept.not_at_host)
+        .bind(kept.not_shown)
     };
     noted.execute(db).await.map_err(err)?;
+    drop_an_empty_note(db, user_id, drive).await
+}
+
+/// Mark `drive`, by its id, as one with something not known to be sent to its host, or take the
+/// mark off. It outlasts the daemon, which counts changes in memory alone
+/// (`kotton_sys::store::Changes`). An eject sets it, and the pass with that host that sent
+/// everything and kept nothing back takes it off, unless a change was made while it ran.
+pub async fn mark_unsent(db: &SqlitePool, user_id: &str, drive: &str, unsent: bool) -> io::Result<()> {
+    let marked = if unsent {
+        "INSERT INTO kept_back (user_id, drive_id, not_at_host, not_shown, unsent) VALUES (?, ?, 0, 0, 1) \
+         ON CONFLICT (user_id, drive_id) DO UPDATE SET unsent = 1"
+    } else {
+        "UPDATE kept_back SET unsent = 0 WHERE user_id = ? AND drive_id = ?"
+    };
+    sqlx::query(marked).bind(user_id).bind(drive).execute(db).await.map_err(err)?;
+    drop_an_empty_note(db, user_id, drive).await
+}
+
+/// Whether `drive`, by its id, is marked ([`mark_unsent`]).
+pub async fn is_marked_unsent(db: &SqlitePool, user_id: &str, drive: &str) -> io::Result<bool> {
+    let mark = sqlx::query("SELECT 1 FROM kept_back WHERE user_id = ? AND drive_id = ? AND unsent = 1").bind(user_id).bind(drive);
+    Ok(mark.fetch_optional(db).await.map_err(err)?.is_some())
+}
+
+/// Delete the row of a drive that says nothing any more.
+async fn drop_an_empty_note(db: &SqlitePool, user_id: &str, drive: &str) -> io::Result<()> {
+    let empty = "DELETE FROM kept_back WHERE user_id = ? AND drive_id = ? AND not_at_host = 0 AND not_shown = 0 AND unsent = 0";
+    sqlx::query(empty).bind(user_id).bind(drive).execute(db).await.map_err(err)?;
     Ok(())
 }
 
@@ -1514,6 +1545,35 @@ mod tests {
         assert_eq!(said().await, (unshown, unshown));
         note_kept_back(&f.db, "alice", FIRST_DRIVE_ID, none).await.unwrap();
         assert_eq!(said().await, (none, unshown));
+    }
+
+    /// **The mark that something is unsent stands beside what a pass kept back**: neither clears
+    /// the other, `status` says nothing of the mark, it is for its person and drive alone, and the
+    /// row goes once it says nothing.
+    #[tokio::test]
+    async fn the_unsent_mark_and_what_a_pass_kept_back_clear_apart() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::db::open_machine_db(dir.path().join("agent.db")).await.unwrap();
+        let marked = |person: &'static str, drive: &'static str| is_marked_unsent(&db, person, drive);
+        let rows = || async { sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM kept_back").fetch_one(&db).await.unwrap() };
+        let (none, away) = (KeptBack::default(), KeptBack { not_at_host: 2, not_shown: 1 });
+        for _ in 0..2 {
+            mark_unsent(&db, "alice", "one", true).await.unwrap();
+        }
+        assert_eq!(kept_back(&db, "alice", "one").await.unwrap(), none);
+        assert!(!marked("alice", "two").await.unwrap() && !marked("bob", "one").await.unwrap());
+        for kept in [away, none] {
+            note_kept_back(&db, "alice", "one", kept).await.unwrap();
+            assert_eq!(kept_back(&db, "alice", "one").await.unwrap(), kept);
+            assert!(marked("alice", "one").await.unwrap(), "{kept:?} cleared the mark");
+        }
+        note_kept_back(&db, "alice", "one", away).await.unwrap();
+        mark_unsent(&db, "alice", "one", false).await.unwrap();
+        assert!(!marked("alice", "one").await.unwrap());
+        assert_eq!((kept_back(&db, "alice", "one").await.unwrap(), rows().await), (away, 1));
+        note_kept_back(&db, "alice", "one", none).await.unwrap();
+        mark_unsent(&db, "alice", "one", false).await.unwrap();
+        assert_eq!(rows().await, 0);
     }
 
     /// The record is the claim, field for field — the device and the drive

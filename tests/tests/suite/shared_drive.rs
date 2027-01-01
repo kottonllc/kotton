@@ -279,10 +279,11 @@ fn add_card(keeps_unsent: bool) -> Value {
     json!({ "Add": { "name": FIRST_DRIVE_NAME, "kept_by": "vault", "keeps_unsent": keeps_unsent, "after_recovery": false } })
 }
 
-/// The card of `personal` once it is added, as the window reads it.
+/// The card of `personal` once it is added, as the window reads it, on a device told to hold no
+/// channel.
 fn shared_card(holds: &str, copies: u32, unsent: bool) -> Value {
     json!({ "Shared": {
-        "name": FIRST_DRIVE_NAME, "kept_by": "vault", "on_now": false, "holds": holds, "copies": copies, "can_eject": true, "unsent": unsent,
+        "name": FIRST_DRIVE_NAME, "kept_by": "vault", "on_now": false, "hold_off": true, "holds": holds, "copies": copies, "can_eject": true, "unsent": unsent,
     } })
 }
 
@@ -303,6 +304,19 @@ impl AtBsWindow {
 
     async fn host_is_back(&mut self, off: VaultOff) {
         self.two.host = Some(off.starts("the host, back").await);
+    }
+
+    /// B's daemon stops and starts, she unlocks, and the app that asks to add is open at a new
+    /// window.
+    async fn b_restarts(&mut self) {
+        self.two.b.restarts().await;
+        self.two.on_b = connect_when_ready(&self.two.b.endpoint, "client B, again").await;
+        for client in [&mut self.two.b.client, &mut self.two.on_b] {
+            client.unlock_with_pin(USER, TEST_PASSPHRASE).await.expect("she unlocks B again");
+        }
+        self.window = Window::open(&self.two.b.daemon).await;
+        let args = [("available", ""), ("add", FIRST_DRIVE_NAME)];
+        (self.asker, self.launched) = opened(&mut self.two.b, &mut self.window, ASKER, &args).await;
     }
 
     /// A pass on B with the host away: it is asked for and does not go well.
@@ -503,6 +517,97 @@ async fn ejected_with_the_host_away_nothing_unsent_is_let_go_and_the_next_pass_f
     synced(&mut b.two.on_b, "B").await;
     assert_eq!(b.two.b_holds().await, [true, true]);
     assert_eq!(b.two.on_b.read_file(USER, "/from-b.md").await.expect("read on B"), b"typed on B");
+}
+
+/// **What B still keeps of an ejected drive is said after a restart too.** The host is away from
+/// before the changes until after the card has said it, so nothing but B's own record can. Then the
+/// host is back, and after one pass every change made before the eject is there, and nothing more
+/// is said.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_an_eject_left_unsent_is_said_after_a_restart_and_one_pass_sends_it() {
+    let mut b = AtBsWindow::sits_down().await;
+    b.adds(DriveHolds::All).await;
+    synced(&mut b.two.on_b, "B").await;
+    let settings = b.settings("sh.kotton.test-settings").await;
+    let off = b.host_goes_away().await;
+    b.two.on_b.write_file(USER, "/from-b.md", b"typed on B").await.expect("write on B");
+    b.two.on_b.write_file(USER, NOTE, b"changed on B").await.expect("a change on B");
+    b.two.on_b.delete_file(USER, PHOTO).await.expect("a delete on B");
+    b.ejects(settings, shared_card("All", 3, true)).await;
+
+    b.b_restarts().await;
+    let store = b.two.b.users.get(USER).expect("she is in");
+    let counted = store.get_remote(kotton_common::LOCAL_MOUNT).expect("her tree").changes().expect("it counts").is_any_unsent();
+    assert_eq!(counted, None, "the premise: nothing in memory outlasted the daemon");
+    let id = b.asks_to_add(add_card(true)).await;
+    answers(&b.window, &id, DriveCardAnswer::Closed).await;
+    assert_eq!(b.an_app_is_given().await, it_waits());
+
+    b.host_is_back(off).await;
+    synced(&mut b.two.on_b, "B").await;
+    synced(&mut b.two.on_a, "A").await;
+    for (path, bytes) in [("/from-b.md", &b"typed on B"[..]), (NOTE, b"changed on B")] {
+        assert_eq!(b.two.on_a.read_file(USER, path).await.expect("read on A"), bytes, "{path}");
+    }
+    b.two.on_a.read_file(USER, PHOTO).await.expect_err("what B deleted is still there for A");
+    b.asks_to_add(add_card(false)).await;
+}
+
+/// **An eject whose settings are not removed is an eject**: the apps are told, and a pass is asked
+/// for, which nobody else asks for here.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_eject_whose_pins_do_not_clear_still_tells_the_apps_and_passes() {
+    let mut b = AtBsWindow::sits_down().await;
+    b.adds(DriveHolds::All).await;
+    synced(&mut b.two.on_b, "B").await;
+    assert_eq!(b.two.b_holds().await, [true, true], "the premise: B holds all of it");
+    let settings = b.settings("sh.kotton.test-settings").await;
+    let db = b.two.b.daemon.machine_db();
+    let stays = "CREATE TRIGGER stays BEFORE DELETE ON pin_settings BEGIN SELECT RAISE(ABORT, 'it stays'); END;";
+    sqlx::raw_sql(stays).execute(db.as_ref()).await.expect("no setting is removed");
+    b.ejects(settings, shared_card("All", 3, false)).await;
+    let left: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM pin_settings WHERE scope = 'drive'").fetch_one(db.as_ref()).await.unwrap();
+    assert_eq!(left, 1, "the premise: its setting was not removed");
+    assert_eq!(b.an_app_is_given().await, it_waits());
+    let lets_go = async {
+        while b.two.b_holds().await != [false, false] {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(60), lets_go).await.expect("a pass lets go of it");
+}
+
+/// **A drive's card says whether no channel is held to its host because the person set that off**,
+/// or because the host is not reached.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_drives_card_says_holding_is_off_apart_from_a_host_not_reached() {
+    let mut b = AtBsWindow::sits_down().await;
+    b.adds(DriveHolds::All).await;
+    synced(&mut b.two.on_b, "B").await;
+    let settings = b.settings("sh.kotton.test-settings").await;
+    let _off = b.host_goes_away().await;
+    for hold in [false, true, false] {
+        b.two.on_b.device_hold(USER, hold, None).await.expect("device hold");
+        strikes(&b.window, settings, "Enter").await;
+        let mut card = shared_card("All", 3, false);
+        card["Shared"]["hold_off"] = json!(!hold);
+        let id = b.raised(settings, card).await;
+        answers(&b.window, &id, DriveCardAnswer::Closed).await;
+    }
+}
+
+/// **With nobody to answer, a recovery's last question is not asked**: what is said is how to
+/// answer it, and the drive waits as it did.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn with_nobody_to_answer_a_recovery_says_how_to_add_the_drive() {
+    use kotton_shell::{out::Out, recover::ask_how_held, Asking};
+    let mut two = a_drive_b_has_not_added().await;
+    let mut said = Vec::new();
+    ask_how_held(&mut two.on_b, USER, &mut Asking::Nobody, &mut said).await.expect("it is not asked");
+    let [Out::Note(line)] = &said[..] else { panic!("{said:?}") };
+    let how = "'personal' waits to be added on this device: `kotton pin personal whole` adds it and keeps all of it here.";
+    assert_eq!(line, how);
+    assert_eq!(says_it_keeps(&mut two.on_b).await, None);
 }
 
 /// **A drive learned on a pass nobody asked for is told to the app that holds every drive.** B's

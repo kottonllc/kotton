@@ -13,7 +13,8 @@
 //! device's alone, and a drive no host keeps gives nothing by being added.
 //!
 //! **An answer is taken back** by ejecting the drive on its card ([`remove`]): the drive is then as one
-//! this device has not answered for.
+//! this device has not answered for. Where something of it is not known to be sent, that is marked
+//! beside what a pass kept back ([`super::pins::mark_unsent`]) before the answer goes.
 //!
 //! **A drive not added** is listed for its person and given to no app. A pass keeps its index,
 //! passes changes both ways, and holds none of the person's files that its host holds
