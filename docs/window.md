@@ -503,7 +503,9 @@ keeps all of the drive here, and `WhenNeeded` fetches each file when it is opene
 app's directories at once, before any of its files has arrived. `keeps_unsent` says that this device
 still keeps something of the drive that its host has not shown it holds, as after an eject with the
 host away. Kotton writes that down on this device as the drive is ejected, so it is said after a
-restart too, until a pass has sent everything.
+restart too, until a pass has sent everything. A change made at a terminal to a drive already
+ejected, with nothing unsent at the eject, is kept and sent too, and is said only until the daemon
+restarts.
 
 **After a recovery Kotton asks this itself.** The card is raised over the desk, with no app asking
 and `after_recovery` true, and *Keep all of it* is the choice marked. Until the person answers
@@ -525,8 +527,8 @@ not reached. `copies` is how many places hold all of it. An `Eject` takes the ca
 is no longer added here: it leaves every app's directories at once, whether its host is reached or
 not, and its pins on this device are removed. **Ejecting lets go of nothing.** The next pass sends
 what this device has not sent, and lets go of each thing once the host has shown it holds it; with
-the host away all of it stays. Where `unsent` is true the card says so when Eject is pressed: *Some changes in <drive> haven't reached your host yet. This computer
-keeps them until they do.* It is true while the last pass kept something back, from a change here
+the host away all of it stays. Where `unsent` is true the card says so when Eject is pressed:
+*Some changes in <drive> haven't reached your host yet. This computer keeps them until they do.* It is true while the last pass kept something back, from a change here
 until a pass that began after it has sent it, and until the first pass after an unlock, before which
 it is not known. Added again, the drive is as it was. This holds the clause *a device keeps what its
 person chose*.
