@@ -427,8 +427,9 @@ and every device's files follow it there.
 A machine that holds nothing of yours recovers with your words and the line of
 the storage your things live on. Before a move copies anything, the other
 storage is handed the sealed copy your words open, and must serve it back; one
-that does not is not moved to, and the drive stays where it was. So the words
-you have stand. `list` prints the line of each storage at any time.
+that does not is not moved to, and the drive stays where it was. So the other
+storage holds every sealed copy the first did. `list` prints the line of each
+storage at any time.
 
 `enrol` takes the invite a storage's landlord gave you (`vault invite <name>`
 at theirs): this device meets the storage at the invite's relay, and you type

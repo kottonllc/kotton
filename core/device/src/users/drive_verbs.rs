@@ -90,11 +90,12 @@
 //! are stored at the other vault and read back from it: it must serve the
 //! same log, and every copy byte for byte as one of the two holds it. One that
 //! does not is not moved to, and nothing is retired for it, in a move and in
-//! the finish of a cut-off one alike, so the words made before a move open
-//! what the other vault holds before the first lets go. This device opens no
-//! copy and hands no key, and the vault it leaves is asked to drop neither the
-//! log nor the copies. Where neither holds a copy there is none to carry, and
-//! the move goes on.
+//! the finish of a cut-off one alike, so the other vault serves every copy
+//! this device and the vault it leaves hold before the first lets go. This
+//! device holds no words: it compares sealed bytes and opens nothing. It hands
+//! no key, and the vault it leaves is asked to drop neither the log nor the
+//! copies. Where neither holds a copy there is none to carry, and the move
+//! goes on.
 //!
 //! **A retire is idempotent, so its one retry is exact.** A vault answers a
 //! retire of a made drive it no longer keeps with `Ok` (`kvaultd::drives`), so
@@ -1746,7 +1747,10 @@ async fn carry_recovery(user_id: &str, mine: &Recovery, from: &dyn VaultEnd, to:
     let served = to.recovery(user_id).await.map_err(|e| not_kept(&e))?;
     let copies_served = served.copies.as_deref().is_some_and(|copies| serves_every_copy(copies, &held, log).unwrap_or(false));
     if served.log != *log || !copies_served {
-        return Err(not_kept("it does not serve back what it was handed"));
+        return Err(not_kept(
+            "it does not serve back what it was handed. Run the move from the computer where you last made or used \
+             your recovery words",
+        ));
     }
     Ok(())
 }
@@ -2904,7 +2908,10 @@ mod tests {
             for serves in [Recovery::default(), log_alone.clone(), copies_alone.clone(), kept(1)] {
                 let (from, to) = (old(), new(serves.clone()));
                 match carry_and_settle("alice", &mine, &from, FROM, &to, TO, b"finished".to_vec(), &|_| {}).await.carried {
-                    Carried::NotMoved(why) => assert!(why.contains("could not keep what gets you back in"), "{case}: {why}"),
+                    Carried::NotMoved(why) => {
+                        assert!(why.contains("could not keep what gets you back in"), "{case}: {why}");
+                        assert!(why.contains("Run the move from the computer"), "{case}: {why}");
+                    }
                     other => panic!("{case}: a host that does not serve the copy back was moved to: {other:?}"),
                 }
                 assert_eq!(to.told(), ["RecoveryStore", "TenantDriveRetire"], "{case}");
@@ -2916,6 +2923,40 @@ mod tests {
                 assert!(matches!(finished, Carried::SourceKept(_)), "{case}: {finished:?}");
                 assert!(from.told().is_empty(), "{case}: the old host was told {:?}", from.told());
             }
+        }
+    }
+
+    /// **A log that differs is not moved on**: where the old host's is another history than this
+    /// device's, as long as it, and where the new host serves a longer one than both, the drive
+    /// stays where it is, whole, and the old host is asked to retire nothing.
+    #[tokio::test]
+    async fn a_log_that_differs_is_not_moved_on() {
+        use kotton_crypto::kel_verify::{build_add_recovery, build_inception};
+        let words = [[3; 32]];
+        let (log, copies) = recoverable(&words, &[&words]);
+        let with = |log: &[KelEvent]| Recovery { log: log.to_vec(), copies: Some(copies[0].clone()) };
+        let fork = [build_inception(&ed25519_dalek::SigningKey::from_bytes(&[8; 32]), &[])];
+        let more = build_add_recovery(&log[0], &[[9; 32]], &ed25519_dalek::SigningKey::from_bytes(&[7; 32]));
+        let longer = [log[0].clone(), more];
+        for (case, theirs, served) in [
+            ("the old host's log is a fork", with(&fork), Recovery::default()),
+            ("the new host's log is longer", with(&log), with(&longer)),
+        ] {
+            let ends = || {
+                let from = Fake { recovery: Mutex::new(theirs.clone()), ..source() };
+                (from, Fake { recovery: Mutex::new(served.clone()), drops_recovery: true, ..Fake::default() })
+            };
+            let (from, to) = ends();
+            let carried = carry_and_settle("alice", &with(&log), &from, FROM, &to, TO, b"finished".to_vec(), &|_| {}).await.carried;
+            assert!(matches!(carried, Carried::NotMoved(_)), "{case}: {carried:?}");
+            assert!(from.told().is_empty(), "{case}: the old host was told {:?}", from.told());
+            assert_eq!(from.keys(), ["p/one", "p/two"], "{case}");
+
+            let (from, to) = ends();
+            let finished = top_up_and_settle("alice", &with(&log), &from, FROM, &to, &|_| {}).await.carried;
+            assert!(matches!(finished, Carried::SourceKept(_)), "{case}: {finished:?}");
+            assert!(from.told().is_empty(), "{case}: the old host was told {:?}", from.told());
+            assert_eq!(from.keys(), ["p/one", "p/two"], "{case}");
         }
     }
 
