@@ -510,10 +510,10 @@ pub fn keep_delivered_recovery_copies(
 }
 
 /// This device's recovery file, as it is handed to a node. Where `identity` is the key the
-/// person's log names now, each copy made here that carries no signature is signed first, at the
-/// log's latest event, and kept so: a copy made before copies were signed is signed once. A copy
-/// that came from another holder is handed as it came ([`RecoveryBundleSet::taken`]). `None`
-/// where there is no file.
+/// person's log names now, every unsigned copy held here that is not noted as taken is signed
+/// first, at the log's latest event, and kept so: a copy held since before copies were signed is
+/// signed once. A copy noted as taken from another holder is handed as it came
+/// ([`RecoveryBundleSet::taken`]). `None` where there is no file.
 ///
 /// Where the signed copies cannot be written here, they are handed as they stood.
 pub fn own_copies_to_hand(
