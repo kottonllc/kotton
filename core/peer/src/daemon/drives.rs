@@ -883,7 +883,7 @@ mod tests {
         assert!(!reconcile(&db, "alice", &key(9), &[listed("drive-01", "photos"), listed("drive-02", "work")]).await.unwrap(), "the same listing changed the record");
 
         // "work" moved away: the vault lists it no longer, and what a pass with it kept back goes too.
-        sqlx::query("INSERT INTO kept_back VALUES ('alice', 'id-of-photos', 1, 0), ('alice', 'id-of-work', 1, 0), ('bob', 'id-of-work', 1, 0)")
+        sqlx::query("INSERT INTO kept_back (user_id, drive_id, not_at_host, not_shown) VALUES ('alice', 'id-of-photos', 1, 0), ('alice', 'id-of-work', 1, 0), ('bob', 'id-of-work', 1, 0)")
             .execute(db.as_ref())
             .await
             .unwrap();

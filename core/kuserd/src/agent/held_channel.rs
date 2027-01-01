@@ -289,7 +289,7 @@ async fn ask(link: &dyn PeerChannel) -> Told {
 
 /// The storages `person` keeps drives on that a channel is held to by their setting: a storage's
 /// own row, else the row for every storage, else held.
-async fn wanted(db: &Arc<SqlitePool>, person: &str) -> std::io::Result<Vec<Storage>> {
+pub(super) async fn wanted(db: &Arc<SqlitePool>, person: &str) -> std::io::Result<Vec<Storage>> {
     let rows = sqlx::query("SELECT storage, held FROM hold_settings WHERE user_id = ?").bind(person).fetch_all(db.as_ref()).await;
     let rows: HashMap<Vec<u8>, bool> =
         rows.map_err(std::io::Error::other)?.iter().map(|r| (r.get("storage"), r.get("held"))).collect();

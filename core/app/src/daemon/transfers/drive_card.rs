@@ -368,7 +368,7 @@ pub(super) mod tests {
         /// The card of `drive`, as one a host keeps.
         pub(crate) fn shared(&self, drive: &str) -> Option<DriveCard> {
             self.facts(drive).map(|facts| DriveCard::Shared {
-                name: SecretText::new(facts.name), kept_by: facts.keeper, on_now: true, holds: DriveHolds::All, copies: facts.copies, can_eject: true, unsent: false,
+                name: SecretText::new(facts.name), kept_by: facts.keeper, on_now: true, hold_off: false, holds: DriveHolds::All, copies: facts.copies, can_eject: true, unsent: false,
             })
         }
 
