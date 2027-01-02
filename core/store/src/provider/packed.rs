@@ -1029,32 +1029,37 @@ impl Drop for PackingPaths {
 /// ChaCha20-Poly1305 nonce length for the tombstone seal.
 const NONCE_LEN: usize = 12;
 
-/// Manifest cache: distinguishes "never loaded" from "loaded, store has no
+/// Manifest cache: distinguishes "to be loaded" from "loaded, store has no
 /// superblock yet".
-#[derive(Default)]
 enum CacheState {
-    #[default]
-    Unloaded,
+    /// Nothing is held: nothing was read yet, or a superblock another device
+    /// wrote has landed since. Each time is told apart by its own mark, so that
+    /// a load begun before one landed is not taken for a load after it
+    /// (`PackedObjectStorage::manifest`).
+    Unloaded(Arc<()>),
     Loaded(Option<(u64, Arc<Manifest>)>),
 }
 
-/// Record `state` as the store's committed state in `cache`, and return what
-/// the cache holds after: `state`, unless the cache already holds a later
-/// generation. A commit or a load that finishes after a later commit of the
-/// store has recorded its own never takes the cache back to an earlier one,
-/// so the cache holds the latest commit whatever order their tails run in.
-fn cache_state(
-    cache: &Mutex<CacheState>,
-    state: Option<(u64, Arc<Manifest>)>,
-) -> Option<(u64, Arc<Manifest>)> {
-    let mut cached = cache.lock().unwrap();
-    if let CacheState::Loaded(Some((held, manifest))) = &*cached {
-        if state.as_ref().is_none_or(|(generation, _)| held > generation) {
-            return Some((*held, Arc::clone(manifest)));
-        }
+impl Default for CacheState {
+    fn default() -> Self {
+        Self::Unloaded(Arc::new(()))
     }
-    *cached = CacheState::Loaded(state.clone());
-    state
+}
+
+/// Record `state`, which a commit of the store made, in `cache`, where that
+/// holds an earlier generation. A commit that finishes after a later one of the
+/// store has recorded its own never takes the cache back to an earlier one, so
+/// the cache holds the latest commit whatever order their tails run in. Where
+/// nothing is held, what landed since the commit may be what the store is at:
+/// the next read loads it, and a load begun before this is not kept.
+fn cache_state(cache: &Mutex<CacheState>, state: Option<(u64, Arc<Manifest>)>) {
+    let generation = |state: &Option<(u64, Arc<Manifest>)>| state.as_ref().map(|(generation, _)| *generation);
+    let mut cached = cache.lock().unwrap();
+    match &*cached {
+        CacheState::Unloaded(_) => *cached = CacheState::default(),
+        CacheState::Loaded(held) if generation(held) < generation(&state) => *cached = CacheState::Loaded(state),
+        CacheState::Loaded(_) => {}
+    }
 }
 
 /// What a store needs in order to append history: who it writes as, and the
@@ -1373,20 +1378,26 @@ impl<S: LooseObjectSource + 'static> PackedObjectStorage<S> {
             .map(|c| (c.base_generation(), c.manifest)))
     }
 
-    /// The current manifest, cached after first load.
+    /// The current manifest, cached after first load. One loaded while another
+    /// device's superblock landed may be the state before it, and is loaded
+    /// again: held, it would hide what landed from every read after.
     async fn manifest(&self) -> ObjectStorageResult<Option<(u64, Arc<Manifest>)>> {
-        if let CacheState::Loaded(state) = &*self.manifest_cache.lock().unwrap() {
-            return Ok(state.clone());
+        loop {
+            let asked = match &*self.manifest_cache.lock().unwrap() {
+                CacheState::Loaded(state) => return Ok(state.clone()),
+                CacheState::Unloaded(since) => Arc::clone(since),
+            };
+            let state = self.load_state_from_disk().await?.map(|(gen, m)| (gen, Arc::new(m)));
+            let mut cached = self.manifest_cache.lock().unwrap();
+            if matches!(&*cached, CacheState::Unloaded(since) if Arc::ptr_eq(since, &asked)) {
+                *cached = CacheState::Loaded(state.clone());
+                return Ok(state);
+            }
         }
-        let state = self
-            .load_state_from_disk()
-            .await?
-            .map(|(gen, m)| (gen, Arc::new(m)));
-        Ok(cache_state(&self.manifest_cache, state))
     }
 
     fn invalidate_manifest_cache(&self) {
-        *self.manifest_cache.lock().unwrap() = CacheState::Unloaded;
+        *self.manifest_cache.lock().unwrap() = CacheState::default();
     }
 
     /// Read one chunk by its manifest ref, verifying its digest.
@@ -5444,7 +5455,7 @@ impl<S: LooseObjectSource + 'static> PackedObjectStorage<S> {
     ) -> ObjectStorageResult<()> {
         let on = (generation, &ShelfReading::of_cached_state(), base);
         if let Err(moved) = self.commit_change(writer, on, change, intact).await? {
-            *self.manifest_cache.lock().unwrap() = CacheState::Unloaded;
+            *self.manifest_cache.lock().unwrap() = CacheState::default();
             return Err(moved.refused("conflict resolution", intact));
         }
         Ok(())
@@ -5483,7 +5494,7 @@ impl<S: LooseObjectSource + 'static> PackedObjectStorage<S> {
         let committed_key = match commit_on_base(&self.loose, base_gen, manifest_ref).await? {
             Ok(key) => key,
             Err(moved) => {
-                *self.manifest_cache.lock().unwrap() = CacheState::Unloaded;
+                *self.manifest_cache.lock().unwrap() = CacheState::default();
                 return Err(moved.refused(what, "state left unchanged"));
             }
         };
@@ -5912,7 +5923,7 @@ impl<S: LooseObjectSource + 'static> PackedObjectStorage<S> {
         let (generation, _, committed_key) = match committed {
             Ok(committed) => committed,
             Err(moved) => {
-                *self.manifest_cache.lock().unwrap() = CacheState::Unloaded;
+                *self.manifest_cache.lock().unwrap() = CacheState::default();
                 return Err(moved.refused("restore", intact));
             }
         };
@@ -8229,6 +8240,87 @@ mod tests {
             to.put_sealed(Path::new(&m.key), &blob).await.unwrap();
         }
         to
+    }
+
+    /// A device at its own state, whose backing can be held, and another that
+    /// has all of that and a packed file `theirs.md` of its own since.
+    async fn behind_another_device() -> (StoppingStack, Stop, TestStore) {
+        let (s, stop) = stopping_store();
+        let s = s.with_log("did:kel:zA", K_LOG);
+        for n in 0..3 {
+            s.put(Path::new("mine.md"), &[n]).await.unwrap();
+            s.pack_loose().await.unwrap();
+        }
+        let other = replica_of(&s).await;
+        for n in 0..3 {
+            other.put(Path::new("theirs.md"), &[n]).await.unwrap();
+            other.pack_loose().await.unwrap();
+        }
+        (s, stop, other)
+    }
+
+    /// Give `to` every pack and superblock of `from`'s, as a pass does.
+    async fn lands_on(from: &TestStore, to: &StoppingStack) {
+        for prefix in [PACK_PREFIX, SUPERBLOCK_PREFIX] {
+            for m in from.list_sealed(Path::new(prefix)).await.unwrap() {
+                let blob = from.get_sealed(Path::new(&m.key)).await.unwrap();
+                to.put_sealed(Path::new(&m.key), &blob).await.unwrap();
+            }
+        }
+    }
+
+    /// **What another device wrote is read once it has landed, whatever this
+    /// one was reading as it did.** A first read has listed the superblocks and
+    /// waits on the one that was the latest; the other device's land; the read
+    /// goes on. Every read after answers what landed.
+    #[tokio::test]
+    async fn a_read_under_way_as_a_superblock_lands_hides_nothing_from_the_next() {
+        let (s, stop, other) = behind_another_device().await;
+        // Nothing is held, as at a start, or once another superblock landed.
+        s.invalidate_manifest_cache();
+        stop.hold_read_after(0);
+        let (before, ()) = tokio::join!(s.metadata(Path::new("mine.md")), async {
+            stop.held().await;
+            lands_on(&other, &s).await;
+            stop.release();
+        });
+        before.unwrap();
+        assert_eq!(s.get(Path::new("theirs.md")).await.unwrap().as_ref(), [2]);
+    }
+
+    /// The same where what is under way is a commit: one that has written its
+    /// superblock, and is held as it retires an older one, does not take the
+    /// store back to its own state once another device's has landed.
+    #[tokio::test]
+    async fn a_commit_under_way_as_a_superblock_lands_hides_nothing_from_the_next_read() {
+        let (s, stop, other) = behind_another_device().await;
+        s.metadata(Path::new("mine.md")).await.unwrap();
+        // Its pack, the floor record and its superblock go through, and what it
+        // retires waits.
+        stop.hold_after(3);
+        let (kept, ()) = tokio::join!(s.set_keep_versions(Path::new("mine.md"), true), async {
+            stop.held().await;
+            lands_on(&other, &s).await;
+            stop.release();
+        });
+        kept.unwrap();
+        assert_eq!(s.get(Path::new("theirs.md")).await.unwrap().as_ref(), [2]);
+    }
+
+    /// The same where what commits while a read is under way is this device.
+    #[tokio::test]
+    async fn a_read_under_way_as_this_store_commits_hides_nothing_from_the_next() {
+        let (s, stop, _) = behind_another_device().await;
+        s.put(Path::new("new.md"), b"new").await.unwrap();
+        s.invalidate_manifest_cache();
+        stop.hold_read_after(0);
+        let (before, ()) = tokio::join!(s.metadata(Path::new("mine.md")), async {
+            stop.held().await;
+            s.pack_loose().await.unwrap();
+            stop.release();
+        });
+        before.unwrap();
+        assert_eq!(s.get(Path::new("new.md")).await.unwrap().as_ref(), b"new");
     }
 
     /// What a reader of `key` is answered: its bytes, its size as stat'd, and
