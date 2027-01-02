@@ -168,7 +168,7 @@ The rest is yours and names nobody you keep for: your operators' keys (`operator
 host stands (`reach_set`) and its own settings (`device_config`). A host is built from the parts a
 person's own device is, so its database has that device's tables too, and it writes nothing in them:
 `access_log_pin`, `added_drives`, `app_grant_envelopes`, `app_registry`, `app_roles`, `app_schemas`,
-`drive_replaced`, `drives`, `ephemeral_sessions`, `events`, `extension_registry`,
+`drive_let_go`, `drive_replaced`, `drives`, `ephemeral_sessions`, `events`, `extension_registry`,
 `frost_key_packages`, `frost_orgs`, `frost_signing_contributions`, `frost_signing_sessions`,
 `handler_registry`, `hold_settings`, `imported_grant_envelopes`, `introduced_devices`,
 `introductions_owed`, `kept_back`, `mount_configs`, `org_identities`, `org_members`,

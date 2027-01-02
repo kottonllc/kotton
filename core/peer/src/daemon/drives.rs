@@ -118,7 +118,8 @@
 //! sync pass with the vault. It refines a vault already recorded as a drive,
 //! and is refused for any other, so a listing makes no node a drive; and it
 //! takes the listing whole, so a drive moved away is forgotten here at this
-//! device's next pass — which is how every device follows a drive.
+//! device's next pass — which is how every device follows a drive. Until a vault lists it again
+//! this device records that it was let go of ([`let_go`]).
 //!
 //! Every vault's row arrives at the same place: the vault key is the key of the node row the
 //! drive is reached through, the tenancy is the person's name, and the row's
@@ -288,6 +289,10 @@ pub async fn record(db: &Arc<SqlitePool>, user_id: &str, vault_key: &[u8; 32]) -
 /// forgotten. The one writer of made drives (module doc). Returns whether the
 /// record changed.
 ///
+/// A drive forgotten so, which no other vault lists here, is written down as let go of
+/// ([`let_go`]) in the same transaction, until any vault lists it. What a pass with it kept back
+/// stays noted: it is unsent still.
+///
 /// `listed` is the vault's whole listing, never part of one: a tree left out
 /// is a tree the vault no longer keeps — retired by a `drive move` from it, on
 /// this device or another — and this is how every device follows a drive away
@@ -333,7 +338,7 @@ pub async fn reconcile(
     .map_err(db_err)?;
     let made: Vec<&Listed> = listed.iter().filter(|l| l.tree != TENANCY_TREE).collect();
     let mut changed = false;
-    for (tree, _, id, _) in recorded.iter().filter(|(tree, ..)| !made.iter().any(|l| l.tree == *tree)) {
+    for (tree, _, id, called) in recorded.iter().filter(|(tree, ..)| !made.iter().any(|l| l.tree == *tree)) {
         sqlx::query("DELETE FROM drives WHERE user_id = ? AND vault_key = ? AND tenancy = ? AND tree = ?")
             .bind(user_id)
             .bind(vault_key.as_slice())
@@ -342,13 +347,21 @@ pub async fn reconcile(
             .execute(tx.conn())
             .await
             .map_err(db_err)?;
-        // Nor what a pass with it kept back, once no storage lists it.
-        sqlx::query("DELETE FROM kept_back WHERE user_id = ?1 AND drive_id = ?2 AND NOT EXISTS (SELECT 1 FROM drives WHERE user_id = ?1 AND drive_id = ?2)")
-            .bind(user_id)
-            .bind(id)
-            .execute(tx.conn())
-            .await
-            .map_err(db_err)?;
+        // A record from before ids names no drive.
+        let Some(id) = id else {
+            changed = true;
+            continue;
+        };
+        sqlx::query(
+            "INSERT OR REPLACE INTO drive_let_go (user_id, drive_id, called) SELECT ?1, ?2, ?3 \
+             WHERE NOT EXISTS (SELECT 1 FROM drives WHERE user_id = ?1 AND drive_id = ?2)",
+        )
+        .bind(user_id)
+        .bind(id)
+        .bind(called)
+        .execute(tx.conn())
+        .await
+        .map_err(db_err)?;
         changed = true;
     }
     for Listed { tree, name, id, called } in made {
@@ -373,6 +386,12 @@ pub async fn reconcile(
         .execute(tx.conn())
         .await
         .map_err(db_err)?;
+        sqlx::query("DELETE FROM drive_let_go WHERE user_id = ? AND drive_id = ?")
+            .bind(user_id)
+            .bind(id)
+            .execute(tx.conn())
+            .await
+            .map_err(db_err)?;
         changed = true;
     }
     tx.commit().await?;
@@ -603,6 +622,23 @@ pub async fn replace_begun(db: &Arc<SqlitePool>, user_id: &str, drive: &str) -> 
 pub async fn end_replace(db: &Arc<SqlitePool>, user_id: &str, drive: &str) -> io::Result<()> {
     let row = sqlx::query("DELETE FROM drive_replaced WHERE user_id = ? AND drive_id = ?").bind(user_id).bind(drive);
     row.execute(db.as_ref()).await.map(drop).map_err(db_err)
+}
+
+/// **A drive this device had from a vault that lists it no longer, and that no vault lists to it
+/// since** (migration 0046): another of the person's devices moved it, to a vault this device does not
+/// reach yet. What this device holds of the drive is as it was. This device's own record, and never
+/// sent anywhere.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LetGo {
+    /// [`Drive::called`].
+    pub called: Option<String>,
+}
+
+/// Whether `user_id`'s drive whose id is `drive` is let go of ([`LetGo`]).
+pub async fn let_go(db: &Arc<SqlitePool>, user_id: &str, drive: &str) -> io::Result<Option<LetGo>> {
+    let row = sqlx::query_scalar("SELECT called FROM drive_let_go WHERE user_id = ? AND drive_id = ?");
+    let row: Option<Option<String>> = row.bind(user_id).bind(drive).fetch_optional(db.as_ref()).await.map_err(db_err)?;
+    Ok(row.map(|called| LetGo { called }))
 }
 
 async fn read(db: &Arc<SqlitePool>, user_id: &str, vaults_only: bool) -> io::Result<Vec<Drive>> {
@@ -931,7 +967,7 @@ mod tests {
         assert_eq!(nodes(&db, "alice").await.unwrap().len(), 1);
         assert!(!reconcile(&db, "alice", &key(9), &[listed("drive-01", "photos"), listed("drive-02", "work")]).await.unwrap(), "the same listing changed the record");
 
-        // "work" moved away: the vault lists it no longer, and what a pass with it kept back goes too.
+        // "work" moved away: the vault lists it no longer. What a pass with it kept back is unsent still.
         sqlx::query("INSERT INTO kept_back (user_id, drive_id, not_at_host, not_shown) VALUES ('alice', 'id-of-photos', 1, 0), ('alice', 'id-of-work', 1, 0), ('bob', 'id-of-work', 1, 0)")
             .execute(db.as_ref())
             .await
@@ -940,7 +976,7 @@ mod tests {
         assert_eq!(said(all(&db, "alice").await.unwrap()), [made("local", ""), made("drive-01", "photos")]);
         let noted: Vec<(String, String)> =
             sqlx::query_as("SELECT user_id, drive_id FROM kept_back ORDER BY user_id").fetch_all(db.as_ref()).await.unwrap();
-        assert_eq!(noted, [made("alice", "id-of-photos"), made("bob", "id-of-work")]);
+        assert_eq!(noted, [made("alice", "id-of-photos"), made("alice", "id-of-work"), made("bob", "id-of-work")]);
         // A listing with nothing in it leaves the vault's row.
         reconcile(&db, "alice", &key(9), &[]).await.unwrap();
         assert_eq!(said(all(&db, "alice").await.unwrap()), [made("local", "")]);
@@ -957,6 +993,33 @@ mod tests {
         assert!(network_db::delete_paired_node(&db, "alice", &did(&key(9))).await.unwrap());
         let left: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM drives").fetch_one(db.as_ref()).await.unwrap();
         assert_eq!(left, 0, "revoking the vault left a drive recorded at it");
+    }
+
+    /// **A drive its vault lists no longer is let go of until any vault lists it**, by its own id and
+    /// for its own person, and under the name they gave it. One that another vault lists already is
+    /// not.
+    #[tokio::test]
+    async fn a_drive_its_vault_no_longer_lists_is_let_go_of_until_another_lists_it() {
+        let (_dir, db) = machine_db().await;
+        for (vault, label) in [(key(9), "study"), (key(4), "harbor")] {
+            pair(&db, label, vault, None).await;
+            record(&db, "alice", &vault).await.unwrap();
+        }
+        let listed = |id: &str| Listed { tree: format!("drive-{id}"), name: id.into(), id: id.into(), called: Some(format!("My {id}")) };
+        let gone = |person: &'static str, id: &'static str| {
+            let db = Arc::clone(&db);
+            async move { let_go(&db, person, id).await.unwrap().map(|gone| gone.called) }
+        };
+        reconcile(&db, "alice", &key(9), &[listed("first"), listed("work")]).await.unwrap();
+        assert_eq!(gone("alice", "first").await, None);
+
+        reconcile(&db, "alice", &key(9), &[listed("work")]).await.unwrap();
+        assert_eq!(gone("alice", "first").await, Some(Some("My first".into())));
+        assert_eq!((gone("alice", "work").await, gone("bob", "first").await), (None, None));
+        reconcile(&db, "alice", &key(4), &[listed("first"), listed("work")]).await.unwrap();
+        assert_eq!(gone("alice", "first").await, None, "another vault lists it");
+        reconcile(&db, "alice", &key(9), &[]).await.unwrap();
+        assert_eq!(gone("alice", "work").await, None, "another vault listed it already");
     }
 
     /// `personal` as a vault lists it once a device made it there: a made

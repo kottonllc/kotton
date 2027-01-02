@@ -66,6 +66,8 @@ pub(super) struct Change {
 
 /// Where a change is.
 enum At {
+    /// What is on the record is read, and a change that was cut off goes on.
+    Begins,
     /// What the other host gave is asked for.
     Asks(Option<GivenRefusal>),
     /// A host's line, whose address the person is to see first.
@@ -102,7 +104,7 @@ impl Change {
     /// Ask, and do what is answered, until another host keeps the drive or the person is told why
     /// not. Nothing is asked or said once they have locked.
     pub(super) async fn walk(self) {
-        let mut at = self.left_off().await.map_or(At::Asks(None), At::Moves);
+        let mut at = At::Begins;
         while let Some(next) = self.step(at).await {
             at = next;
         }
@@ -113,6 +115,10 @@ impl Change {
             return None;
         }
         Some(match at {
+            At::Begins => match self.left_off().await {
+                Ok(to) => to.map_or(At::Asks(None), At::Moves),
+                Err(why) => At::Stopped { why, again: Box::new(At::Begins), to: None },
+            },
             At::Asks(refused) => {
                 let kept_by = match self.keeps().await {
                     Some(drive) => self.called(&drive.node).await,
@@ -145,10 +151,16 @@ impl Change {
             At::Moves(to) => {
                 // One that was cut off and cannot go on does not stand in the way of another host,
                 // unless the drive is on this one already.
-                let is_stuck = self.left_off().await == Some(to) && !self.keeps().await.is_some_and(|drive| drive.vault_key == to);
-                if self.is_done(&to).await {
+                let left_off = match self.left_off().await {
+                    Ok(left_off) => left_off,
+                    Err(why) => return Some(At::Stopped { why, again: Box::new(At::Moves(to)), to: Some(to) }),
+                };
+                let is_there = self.keeps().await.is_some_and(|drive| drive.vault_key == to);
+                if is_there && left_off.is_none() {
                     return Some(At::Changed { to, moved: false });
                 }
+                // Nor does a host that does not keep a drive which no host is known here to keep.
+                let is_stuck = (left_off == Some(to) && !is_there) || (left_off.is_none() && self.keeps().await.is_none());
                 let change = self.clone();
                 match self.working(Doing::MovingYourDrive, async move { change.move_to(to).await }).await? {
                     Ok(moved) => At::Changed { to, moved },
@@ -312,19 +324,24 @@ impl Change {
     async fn move_to(&self, to: [u8; 32]) -> Result<bool, Stop> {
         // Let go of at the end, when the apps are told.
         let _ended = drives_told::at_the_end_of_a_ceremony(&self.ctx, &self.person).await;
-        if let Some(replacing) = self.replacing().await {
+        if let Some(replacing) = self.replacing().await? {
             return self.place(to, replacing).await;
         }
         // One still on the record let go of nothing.
         drives::end_replace(&self.ctx.db, &self.person, &self.drive).await.map_err(|e| self.failed(&e))?;
-        let drive = self.keeps().await.ok_or_else(|| self.failed(&"where the drive is was not read"))?;
+        let Some(drive) = self.keeps().await else {
+            // The host it was on let go of it, and the one given answered and does not list it.
+            let moved = drives::let_go(&self.ctx.db, &self.person, &self.drive).await.map_err(|e| self.failed(&e))?;
+            let failed = self.failed(&"no host here is known to keep the drive");
+            return Err(moved.map_or(failed, |_| (HostChangeStop::NotChanged, None)));
+        };
         let new = self.host(&to).await.ok_or((HostChangeStop::NotHeld, None))?;
         let is_resumed = self.begun().await.is_some_and(|begun| begun.to.0 == to);
         if !is_resumed {
             self.hand_on(&drive.node, &new).await?;
             self.pass().await?;
             // Another computer had moved it there, and the host it left says so now.
-            if self.is_done(&to).await {
+            if self.is_done(&to).await? {
                 return Ok(false);
             }
         }
@@ -337,7 +354,7 @@ impl Change {
             Err(e) => tracing::warn!("a move did not finish: {e}"),
         }
         // A move begun to another host was over, and the drive is where the person wants it.
-        if self.is_done(&to).await {
+        if self.is_done(&to).await? {
             return Ok(false);
         }
         // Once the copy is named this computer synchronizes with the new host, and the move stays
@@ -380,7 +397,7 @@ impl Change {
         let was_moved = self.begun().await.is_some_and(|begun| begun.to.0 == to);
         // Where the host that was to replace another is gone too, what is on the record holds until
         // that one is let go of as well, and [`Self::place`] then writes `to` in it.
-        let begins = kept.is_empty() && self.replacing().await.is_none();
+        let begins = kept.is_empty() && self.replacing().await?.is_none();
         let called = self.keeps().await.and_then(|drive| drive.called);
         let lets_go = async {
             if begins {
@@ -403,7 +420,7 @@ impl Change {
             Ok(let_go) => let_go.map_err(|e| self.failed(&e))?,
             Err(why) => return Err(Self::not_carried(why, from.unwrap_or(&old), &new)),
         }
-        if self.is_done(&to).await {
+        if self.is_done(&to).await? {
             return Ok(was_moved);
         }
         Box::pin(self.move_to(to)).await
@@ -542,7 +559,7 @@ impl Change {
     /// host is let go of already, `gone` was only ever given what is here.
     async fn what_is_left(&self, gone: &[u8; 32]) -> Result<(DriveHolds, EarlierWords), Stop> {
         let (ctx, (store, _)) = (&self.ctx, self.store()?);
-        let has_heard = self.replacing().await.is_some()
+        let has_heard = self.replacing().await?.is_some()
             || drives::has_synced(&ctx.db, &self.person, &self.drive, gone).await.map_err(|e| self.failed(&e))?;
         let all = has_heard && store.all_kept_here(kotton_common::LOCAL_MOUNT).await.map_err(|e| self.failed(&e))?;
         let words = match drive_verbs::words_with_a_copy_here(&ctx.runtime, &self.person).map_err(|e| self.failed(&e))? {
@@ -556,21 +573,22 @@ impl Change {
 
     /// Whether this computer synchronizes the drive with the host under `key`, and no change of it is
     /// on the record. One begun to another host is the move's to end, once it has asked each host.
-    async fn is_done(&self, key: &[u8; 32]) -> bool {
-        self.left_off().await.is_none() && self.keeps().await.is_some_and(|drive| drive.vault_key == *key)
+    async fn is_done(&self, key: &[u8; 32]) -> Result<bool, Stop> {
+        Ok(self.left_off().await?.is_none() && self.keeps().await.is_some_and(|drive| drive.vault_key == *key))
     }
 
     /// The host that a change which began here and has not ended is to.
-    async fn left_off(&self) -> Option<[u8; 32]> {
-        match self.replacing().await {
+    async fn left_off(&self) -> Result<Option<[u8; 32]>, Stop> {
+        Ok(match self.replacing().await? {
             Some(replacing) => Some(replacing.to),
             None => self.begun().await.map(|begun| begun.to.0),
-        }
+        })
     }
 
-    /// How this drive is being replaced, where the host it was on is let go of.
-    async fn replacing(&self) -> Option<Replacing> {
-        drives::replace_begun(&self.ctx.db, &self.person, &self.drive).await.ok()?
+    /// How this drive is being replaced, where the host it was on is let go of. A record that does
+    /// not read is not taken for none, which would have a change begin anew and delete it.
+    async fn replacing(&self) -> Result<Option<Replacing>, Stop> {
+        drives::replace_begun(&self.ctx.db, &self.person, &self.drive).await.map_err(|e| self.failed(&e))
     }
 
     /// The move of this drive that began here and has not ended. The first drive's is the one kept.
@@ -779,6 +797,28 @@ mod tests {
         }
         assert_eq!(ana.rows().await, before);
         assert!(drives::replace_begun(&ctx.db, "ana", FIRST_DRIVE_ID).await.unwrap().is_none());
+    }
+
+    /// **A replace whose record does not read stops, and the record stands.** The press asks for no
+    /// host and says that it failed, and a move begun all the same deletes nothing. Once the record
+    /// reads, it is the one the change goes on by.
+    #[tokio::test]
+    async fn a_replace_whose_record_does_not_read_stops_and_leaves_it() {
+        let mut ana = Anas::sits_down().await;
+        let ctx = ana.daemon.agent_context();
+        let replacing = Replacing { gone: key(7), to: key(5), called: Some("Family".into()) };
+        drives::begin_replace(&ctx.db, "ana", FIRST_DRIVE_ID, &replacing).await.unwrap();
+        let gone = |gone: Vec<u8>| sqlx::query("UPDATE drive_replaced SET gone = ?").bind(gone).execute(ctx.db.as_ref());
+        gone(vec![7]).await.unwrap();
+
+        let walk = ana.begins();
+        ana.says(stopped("Failed", None), PromptAnswer::Seen).await;
+        walk.await.unwrap();
+        let moved = Change::of(&ctx, "ana", FIRST_DRIVE_ID).move_to(key(9)).await;
+        assert_eq!(moved, Err((HostChangeStop::Failed, None)));
+
+        gone(key(7).to_vec()).await.unwrap();
+        assert_eq!(drives::replace_begun(&ctx.db, "ana", FIRST_DRIVE_ID).await.unwrap(), Some(replacing));
     }
 
     /// **Nothing is asked once the person locked**, whatever they answer after.

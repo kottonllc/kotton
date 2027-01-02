@@ -461,7 +461,7 @@ has no `keepers` in its bytes, `{"New":{"refused":null}}`, and is answered `Name
 does not read `keepers` draws that card and answers `Named`: a drive of this device's own.
 
 **This computer is listed while no host keeps the person's first drive**, here or elsewhere: a host
-keeps one drive for now, and it is that one. A Mac lists only `OnlyThisComputer`. A `NamedFor` whose
+keeps one drive for now, and it is that one. A drive that its host let go of is kept elsewhere. A Mac lists only `OnlyThisComputer`. A `NamedFor` whose
 keeper can no longer keep it makes nothing, and the card says it failed.
 
 **Choosing this computer makes the drive on the person's host here**, and the press is their yes to
@@ -536,6 +536,18 @@ person chose*.
 **On the computer whose host keeps the drive there is no eject**: `can_eject` is false, and an
 `Eject` sent all the same changes nothing. A name on either card, or one card's answer to the other,
 does nothing, and closing either does nothing. No verb of the terminal ejects a drive.
+
+**A drive that no host is known here to keep has its card still.** Its host let go of it and this
+computer does not reach another that keeps it, or its host is gone and the other does not keep it
+yet. `kept_by` is null there, `on_now`, `hold_off` and `can_eject` are false, and `copies` counts
+only the computers that hold all of it. Everything this computer holds of the drive is here, and
+what it had not sent is sent once a host keeps the drive: `unsent` says so meanwhile. On a computer
+where the drive is not added it is the `Add` card, with `kept_by` null, that stays.
+
+**The one way out of that is a host that lists the drive to this computer**: its host file is given
+in Change host, or the computer is added again by one that has the host. There is no eject until
+then, and "This computer" is not listed for a new drive here. Where no host ever lists the drive
+again, both stay so.
 
 **`"ChangeHost"` is the other answer that card takes**, on every computer, the one whose host keeps
 the drive among them. The card is down, the app is told nothing, and the daemon goes on by itself
@@ -849,7 +861,10 @@ that is left keeps its copy of that, and nothing of the drive.
 person's computers follows by it only where it has the host already, which is one that synchronized
 while the change was going on; any other is told `NotHeld`, and is added again. It is null where
 this computer holds no address for the host. A computer that asked the old host after it let go has
-the drive from no host, and raises no card of it: there the file is opened with `kotton host open`.
+the drive from no host: its card has `kept_by` null, and so has the `ChangeHost` that is asked from
+it, and the file is given there. Nothing is moved, and what that computer had not sent goes to the new
+host at its next pass. The line of a host that answers and does not keep the drive ends in
+`NotChanged` with no `host`, and `"Again"` asks for another.
 
 `why` is `RunItElsewhere`, `NotHeld`, `NotThatHost`, `NoAnswer`, `NotAdmitted`, `DigitsDiffer`,
 `NotTaken`, `OldHostSilent`, `CopyNotKept`, `NotChanged`, `BothHold`, `NotThereYet` or `Failed`;
@@ -857,7 +872,8 @@ the drive from no host, and raises no card of it: there the file is opened with 
 `OldHostSilent` alone. At `BothHold` the new host keeps the drive and `host` still holds its copy. At
 `NotThereYet` the host that was gone is let go of and `host` does not keep the drive yet, or not all
 that this computer holds of it, which is here still. At any other the try moved nothing: the drive is
-where it was, and where a host that was gone was let go of before, no host keeps it yet. A
+where it was, and where a host that was gone was let go of before, no host keeps it yet.
+Where what is on the record of a change does not read, it is `Failed` and the record stands. A
 change that was cut off is finished by the next press of Change host, before anything is asked.
 While the daemon works the window is told `{"Working":{"doing":"ReachingYourHost"}}` or
 `MovingYourDrive`. Nothing is asked or said once the person has locked. Making this computer's own host the new one is not built.
