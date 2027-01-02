@@ -12,22 +12,31 @@
 //! learns of the other host; and the move checks the same again before it copies, and retires the
 //! tree it leaves at its end ([`drive_verbs::move_to`]).
 //!
+//! **Only the person says that a host is gone**, and only of one that did not answer. Where no other
+//! host keeps the drive they are first told what this computer holds of it, which is all that the
+//! other host will be given. The other host then serves back what gets the person back in, and only
+//! after that is the one that is gone let go of ([`drive_verbs::let_go_once_served`]), here and in
+//! the person's set; the drive is made at the other under its id, and one pass carries to it what
+//! this computer holds. What is between the two is on the record
+//! ([`drives::replace_begun`]). Nothing dials the host that is gone again, so nothing it keeps is
+//! merged, and it is not told to drop anything.
+//!
 //! **What was given decides what is dialled.** The line of a host this computer has is dialled once
 //! the person has seen the address in it and said so. The invite of a host is taken by the ceremony
 //! an invite has, with its six digits, and only where the identity's newest key is. Anything else
 //! is refused on the card, and nothing is dialled for it.
 //!
 //! **Nothing resumes by itself.** A move that was cut off is on the record
-//! ([`drives::move_begun`]), and the next press finishes it before it asks anything. What is said
+//! ([`drives::move_begun`]), as a replace is, and the next press finishes it before it asks anything. What is said
 //! of a failure is its kind ([`HostChangeStop`]), read from a type or from what is on the record;
 //! the sentence is for the log. What a host gave is in no line of it.
 
 use std::sync::Arc;
 use std::time::Duration;
 
-use kotton_device::users::drive_verbs::{self, NotCarried};
-use kotton_device::users::{host_open, pairing};
-use kotton_peer::daemon::drives::{self, Drive, MoveBegun};
+use kotton_device::users::drive_verbs::{self, MadeFirst, NotCarried};
+use kotton_device::users::{drive_devices, host_open, pairing};
+use kotton_peer::daemon::drives::{self, Drive, MoveBegun, Replacing};
 use kotton_peer::daemon::{db, nodes};
 use kotton_schemas::membership::Posture;
 use kotton_schemas::FIRST_DRIVE_ID;
@@ -35,7 +44,7 @@ use kotton_sync::engine::AwaitResult;
 use kotton_wire::host_file::host_at;
 use kotton_wire::ipc::{HostOpened, SecretText, UserResponse};
 use kotton_wire::line::InviteCode;
-use kotton_wire::{Doing, GivenRefusal, HostChangeStop, LineRefusal, PairedNode, PlatformPrompt, PromptAnswer};
+use kotton_wire::{Doing, DriveHolds, GivenRefusal, HostChangeStop, LineRefusal, PairedNode, PlatformPrompt, PromptAnswer};
 use tokio::sync::mpsc;
 
 use super::{custody_window::Asking, dispatch, drives_told, get_it_back, AgentContext};
@@ -66,17 +75,21 @@ enum At {
     Takes(SecretText),
     /// To the host under this key, which this computer has.
     Moves([u8; 32]),
+    /// The host under the first key did not answer and is gone, the person says, and the drive is to
+    /// be on the one under the second.
+    Gone([u8; 32], [u8; 32]),
     Changed { to: [u8; 32], moved: bool },
-    Stopped { why: Stop, again: Box<At> },
+    /// `to` is the host the drive was to be on, once that is known.
+    Stopped { why: Stop, again: Box<At>, to: Option<[u8; 32]> },
 }
 
-/// Why a change stopped, and the host that is about, by this computer's name for it.
-type Stop = (HostChangeStop, Option<String>);
+/// Why a change stopped, and the key of the host that is about.
+type Stop = (HostChangeStop, Option<[u8; 32]>);
 
 impl At {
     /// A stop that leads nowhere but to the question.
-    fn stopped(why: HostChangeStop, host: Option<String>) -> Self {
-        Self::Stopped { why: (why, host), again: Box::new(Self::Asks(None)) }
+    fn stopped(why: HostChangeStop) -> Self {
+        Self::Stopped { why: (why, None), again: Box::new(Self::Asks(None)), to: None }
     }
 }
 
@@ -88,7 +101,7 @@ impl Change {
     /// Ask, and do what is answered, until another host keeps the drive or the person is told why
     /// not. Nothing is asked or said once they have locked.
     pub(super) async fn walk(self) {
-        let mut at = self.begun().await.map_or(At::Asks(None), |begun| At::Moves(begun.to.0));
+        let mut at = self.left_off().await.map_or(At::Asks(None), At::Moves);
         while let Some(next) = self.step(at).await {
             at = next;
         }
@@ -121,25 +134,50 @@ impl Change {
                 let (change, given) = (self.clone(), line.clone());
                 match self.working(Doing::ReachingYourHost, async move { change.reach(&given).await }).await? {
                     Ok(key) => At::Moves(key),
-                    Err(why) => At::Stopped { why, again: Box::new(At::Reaches(line)) },
+                    Err(why) => At::Stopped { why, again: Box::new(At::Reaches(line)), to: None },
                 }
             }
             At::Takes(invite) => match self.take(invite).await? {
                 Ok(key) => At::Moves(key),
-                Err(why) => At::stopped(why, None),
+                Err(why) => At::stopped(why),
             },
             At::Moves(to) => {
-                let begun = self.begun().await;
+                // One that was cut off and cannot go on does not stand in the way of another host,
+                // unless the drive is on this one already.
+                let is_stuck = self.left_off().await == Some(to) && !self.keeps().await.is_some_and(|drive| drive.vault_key == to);
                 if self.is_done(&to).await {
                     return Some(At::Changed { to, moved: false });
                 }
                 let change = self.clone();
                 match self.working(Doing::MovingYourDrive, async move { change.move_to(to).await }).await? {
                     Ok(moved) => At::Changed { to, moved },
-                    // One that was cut off and cannot go on does not stand in the way of another
-                    // host.
-                    Err(why) if begun.is_some_and(|begun| begun.to.0 == to) && why.0 != HostChangeStop::BothHold => At::stopped(why.0, why.1),
-                    Err(why) => At::Stopped { why, again: Box::new(At::Moves(to)) },
+                    Err(why) => {
+                        let again = if is_stuck && why.0 != HostChangeStop::BothHold { At::Asks(None) } else { At::Moves(to) };
+                        At::Stopped { why, again: Box::new(again), to: Some(to) }
+                    }
+                }
+            }
+            At::Gone(gone, to) => {
+                let is_told = self.kept_but_by(&gone).await.is_empty();
+                if is_told {
+                    if pairing::newest_identity_key(&self.ctx.runtime, &self.person).is_err() {
+                        return Some(At::stopped(HostChangeStop::RunItElsewhere));
+                    }
+                    let holds = match self.holds_all().await {
+                        Ok(true) => DriveHolds::All,
+                        Ok(false) => DriveHolds::WhenNeeded,
+                        Err(why) => return Some(At::Stopped { why, again: Box::new(At::Gone(gone, to)), to: None }),
+                    };
+                    let host = self.called(&self.host(&gone).await?).await;
+                    match self.asks(PlatformPrompt::HostGone { host, holds }).await? {
+                        PromptAnswer::Yes => {}
+                        _ => return None,
+                    }
+                }
+                let change = self.clone();
+                match self.working(Doing::MovingYourDrive, async move { change.replace(gone, to, is_told).await }).await? {
+                    Ok(moved) => At::Changed { to, moved },
+                    Err(why) => At::Stopped { why, again: Box::new(At::Moves(to)), to: Some(to) },
                 }
             }
             At::Changed { to, moved } => {
@@ -151,10 +189,15 @@ impl Change {
                 let _ = self.asks(PlatformPrompt::HostChanged { kept_by, line, moved }).await;
                 return None;
             }
-            At::Stopped { why: (why, host), again } => {
+            At::Stopped { why: (why, about), again, to } => {
                 tracing::warn!("the host of a drive was not changed: {why:?}");
+                let host = match self.host(&about.unwrap_or_default()).await {
+                    Some(host) => self.called(&host).await,
+                    None => None,
+                };
                 match self.asks(PlatformPrompt::HostChangeStopped { why, host }).await? {
                     PromptAnswer::Again => *again,
+                    PromptAnswer::Gone => At::Gone(about?, to?),
                     _ => return None,
                 }
             }
@@ -168,10 +211,10 @@ impl Change {
         match host_at(text) {
             Ok((key, _)) if self.host(&key).await.is_some() => At::Shows(text.to_owned()),
             Ok(_) if holds_identity => At::Asks(Some(GivenRefusal::OnlySaysWhere)),
-            Ok(_) => At::stopped(HostChangeStop::NotHeld, None),
+            Ok(_) => At::stopped(HostChangeStop::NotHeld),
             Err(LineRefusal::AnotherKind) if matches!(InviteCode::parse(text), Ok(InviteCode::Vault { .. })) => match holds_identity {
                 true => At::Takes(given),
-                false => At::stopped(HostChangeStop::RunItElsewhere, None),
+                false => At::stopped(HostChangeStop::RunItElsewhere),
             },
             Err(_) => At::Asks(Some(GivenRefusal::NotRead)),
         }
@@ -202,11 +245,7 @@ impl Change {
             Ok(refused) => return Err(self.failed(&kotton_wire::ipc::own_daemon_said(&refused))),
             Err(e) => return Err(self.failed(&e)),
         };
-        let host = match self.host(&key).await {
-            Some(host) => self.called(&host).await,
-            None => None,
-        };
-        Err((why, host))
+        Err((why, Some(key)))
     }
 
     /// Take the host whose `invite` this is by the ceremony an invite has, the person comparing its
@@ -273,9 +312,13 @@ impl Change {
     async fn move_to(&self, to: [u8; 32]) -> Result<bool, Stop> {
         // Let go of at the end, when the apps are told.
         let _ended = drives_told::at_the_end_of_a_ceremony(&self.ctx, &self.person).await;
+        if let Some(replacing) = self.replacing().await {
+            return self.place(to, replacing).await;
+        }
         let drive = self.keeps().await.ok_or_else(|| self.failed(&"where the drive is was not read"))?;
         let new = self.host(&to).await.ok_or((HostChangeStop::NotHeld, None))?;
-        if self.begun().await.is_none_or(|begun| begun.to.0 != to) {
+        let is_resumed = self.begun().await.is_some_and(|begun| begun.to.0 == to);
+        if !is_resumed {
             self.hand_on(&drive.node, &new).await?;
             self.pass().await?;
             // Another computer had moved it there, and the host it left says so now.
@@ -300,16 +343,94 @@ impl Change {
         let begun = self.begun().await.filter(|begun| begun.to.0 == to);
         if let (Some(begun), Some(Drive { vault_key, .. })) = (begun, self.keeps().await) {
             if vault_key == to {
-                let old = match self.host(&begun.from.0).await {
-                    Some(old) => self.called(&old).await,
-                    None => None,
-                };
-                return Err((HostChangeStop::BothHold, old));
+                // Asked once more: of one that does not answer, the person may say that it is gone.
+                if let (true, Some(old)) = (is_resumed, self.host(&begun.from.0).await) {
+                    if let Err(silent @ (HostChangeStop::OldHostSilent, _)) = self.hand_on(&old, &new).await {
+                        return Err(silent);
+                    }
+                }
+                return Err((HostChangeStop::BothHold, Some(begun.from.0)));
             }
         }
         // A host that went silent since is told by its kind here.
         self.hand_on(&drive.node, &new).await?;
-        Err((HostChangeStop::NotChanged, self.called(&drive.node).await))
+        Err((HostChangeStop::NotChanged, Some(drive.vault_key)))
+    }
+
+    /// Let go of `gone`, which the person says is gone, once the host under `to` serves back what
+    /// gets them back in, and have that host keep the drive: whether it was this that moved it.
+    /// Where the person `is_told` what this computer holds, no other host needs to keep the drive.
+    async fn replace(&self, gone: [u8; 32], to: [u8; 32], is_told: bool) -> Result<bool, Stop> {
+        // Let go of at the end, when the apps are told.
+        let _ended = drives_told::at_the_end_of_a_ceremony(&self.ctx, &self.person).await;
+        let (ctx, (store, _)) = (&self.ctx, self.store()?);
+        let new = self.host(&to).await.ok_or((HostChangeStop::NotHeld, None))?;
+        let old = self.host(&gone).await.ok_or_else(|| self.failed(&"the host that is gone is not held here"))?;
+        // Whether another host keeps the drive is asked of each, before anything is let go of.
+        let silent = drive_verbs::unanswered_but(&ctx.runtime, &store, &ctx.db, &self.person, &gone).await;
+        if let Some(silent) = silent.map_err(|e| self.failed(&e))? {
+            return Err((HostChangeStop::NoAnswer, Some(silent.public_key)));
+        }
+        let kept = self.kept_but_by(&gone).await;
+        if kept.is_empty() && !is_told {
+            return Err((HostChangeStop::OldHostSilent, Some(gone)));
+        }
+        let was_moved = self.begun().await.is_some_and(|begun| begun.to.0 == to);
+        let called = match self.replacing().await {
+            Some(before) => before.called,
+            None => self.keeps().await.and_then(|drive| drive.called),
+        };
+        let lets_go = async {
+            if kept.is_empty() {
+                let replacing = Replacing { gone, to, called };
+                drives::begin_replace(&ctx.db, &self.person, &self.drive, &replacing).await?;
+            }
+            let (named, asked) = (old.device_did.to_string(), nodes::Asked::Locally);
+            let said = drive_devices::revoke(&ctx.runtime, store.as_ref(), &ctx.db, self.person.clone(), named, asked).await?;
+            if self.host(&gone).await.is_some() {
+                return Err(std::io::Error::other(kotton_wire::ipc::own_daemon_said(&said)));
+            }
+            drives::end_move(&ctx.db, &self.person).await
+        };
+        let from = kept.first().map(|drive| &drive.node);
+        match drive_verbs::let_go_once_served(&ctx.runtime, &self.person, from, &new, lets_go).await {
+            Ok(let_go) => let_go.map_err(|e| self.failed(&e))?,
+            Err(why) => return Err(Self::not_carried(why, from.unwrap_or(&old), &new)),
+        }
+        if self.is_done(&to).await {
+            return Ok(was_moved);
+        }
+        Box::pin(self.move_to(to)).await
+    }
+
+    /// Have the host under `to` keep the drive that no host keeps, as `replacing` says, and carry to
+    /// it what this computer holds.
+    async fn place(&self, to: [u8; 32], replacing: Replacing) -> Result<bool, Stop> {
+        let (ctx, (store, _)) = (&self.ctx, self.store()?);
+        let new = self.host(&to).await.ok_or((HostChangeStop::NotHeld, None))?;
+        if replacing.to != to {
+            // It may have been made there by a change that was cut off.
+            if let Some(before) = self.host(&replacing.to).await {
+                self.hand_on(&before, &new).await?;
+            }
+            let replacing = Replacing { to, ..replacing.clone() };
+            drives::begin_replace(&ctx.db, &self.person, &self.drive, &replacing).await.map_err(|e| self.failed(&e))?;
+        }
+        let made = drive_verbs::make_first_again(&ctx.runtime, &store, &ctx.db, &self.person, &to, replacing.called.as_deref()).await;
+        match made {
+            Ok(MadeFirst::Made) => {}
+            Ok(MadeFirst::Kept) => {
+                drives::end_replace(&ctx.db, &self.person, &self.drive).await.map_err(|e| self.failed(&e))?;
+                return Err((HostChangeStop::NotChanged, self.keeps().await.map(|drive| drive.vault_key)));
+            }
+            not => {
+                tracing::warn!("a drive whose host is gone was not made at another: {not:?}");
+                return Err((HostChangeStop::NotThereYet, Some(to)));
+            }
+        }
+        self.pass().await.map_err(|_| (HostChangeStop::NotThereYet, Some(to)))?;
+        drives::end_replace(&ctx.db, &self.person, &self.drive).await.map_err(|e| self.failed(&e))?;
+        Ok(true)
     }
 
     /// Hand `new` what gets the person back in, and have it serve it back.
@@ -317,16 +438,21 @@ impl Change {
         let Err(why) = drive_verbs::hand_on_what_gets_back_in(&self.ctx.runtime, &self.person, old, new).await else {
             return Ok(());
         };
+        Err(Self::not_carried(why, old, new))
+    }
+
+    /// The stop that `why` is, of what `old` and `new` were asked.
+    fn not_carried(why: NotCarried, old: &PairedNode, new: &PairedNode) -> Stop {
         tracing::warn!("what gets a person back in was not handed on: {why}");
-        Err(match why {
-            NotCarried::FromUnanswered(_) => (HostChangeStop::OldHostSilent, self.called(old).await),
-            NotCarried::ToUnanswered(_) => (HostChangeStop::NoAnswer, self.called(new).await),
-            NotCarried::NotKept(_) => (HostChangeStop::CopyNotKept, self.called(new).await),
+        match why {
+            NotCarried::FromUnanswered(_) => (HostChangeStop::OldHostSilent, Some(old.public_key)),
+            NotCarried::ToUnanswered(_) => (HostChangeStop::NoAnswer, Some(new.public_key)),
+            NotCarried::NotKept(_) => (HostChangeStop::CopyNotKept, Some(new.public_key)),
             NotCarried::OnlyUnchecked => (HostChangeStop::RunItElsewhere, None),
             NotCarried::FromUnread(_) | NotCarried::AnotherHistory | NotCarried::DoesNotRead(_) => {
-                (HostChangeStop::NotChanged, self.called(old).await)
+                (HostChangeStop::NotChanged, Some(old.public_key))
             }
-        })
+        }
     }
 
     /// One whole pass, which leaves the host the drive is on with the person's records as they are
@@ -341,11 +467,7 @@ impl Change {
                 AwaitResult::NotFound => "it is not known".to_owned(),
             };
             tracing::warn!("the pass before a move did not finish: {why}");
-            let old = match self.keeps().await {
-                Some(drive) => self.called(&drive.node).await,
-                None => None,
-            };
-            return Err((HostChangeStop::NotChanged, old));
+            return Err((HostChangeStop::NotChanged, self.keeps().await.map(|drive| drive.vault_key)));
         }
     }
 
@@ -397,10 +519,35 @@ impl Change {
         drives::kept(&self.ctx.db, &self.person).await.ok()?.into_iter().find(|kept| kept.id.as_ref() == Some(&self.drive))
     }
 
-    /// Whether this computer synchronizes the drive with the host under `key`, and no move of it is
+    /// The drive at each host that is known here to keep it, but for `gone`.
+    async fn kept_but_by(&self, gone: &[u8; 32]) -> Vec<Drive> {
+        let kept = drives::kept(&self.ctx.db, &self.person).await.unwrap_or_default();
+        kept.into_iter().filter(|kept| kept.id.as_ref() == Some(&self.drive) && kept.vault_key != *gone).collect()
+    }
+
+    /// Whether this computer holds the content of every file of the drive that it has heard of.
+    async fn holds_all(&self) -> Result<bool, Stop> {
+        let (store, _) = self.store()?;
+        store.all_kept_here(kotton_common::LOCAL_MOUNT).await.map_err(|e| self.failed(&e))
+    }
+
+    /// Whether this computer synchronizes the drive with the host under `key`, and no change of it is
     /// on the record. One begun to another host is the move's to end, once it has asked each host.
     async fn is_done(&self, key: &[u8; 32]) -> bool {
-        self.begun().await.is_none() && self.keeps().await.is_some_and(|drive| drive.vault_key == *key)
+        self.left_off().await.is_none() && self.keeps().await.is_some_and(|drive| drive.vault_key == *key)
+    }
+
+    /// The host that a change which began here and has not ended is to.
+    async fn left_off(&self) -> Option<[u8; 32]> {
+        match self.replacing().await {
+            Some(replacing) => Some(replacing.to),
+            None => self.begun().await.map(|begun| begun.to.0),
+        }
+    }
+
+    /// How this drive is being replaced, where the host it was on is let go of.
+    async fn replacing(&self) -> Option<Replacing> {
+        drives::replace_begun(&self.ctx.db, &self.person, &self.drive).await.ok()?
     }
 
     /// The move of this drive that began here and has not ended. The first drive's is the one kept.
@@ -569,6 +716,39 @@ mod tests {
         walk.await.unwrap();
         assert!(ana.is_dialled(), "the premise: what is sent there is heard");
         assert_eq!(ana.rows().await, before);
+    }
+
+    /// **That a host is gone is offered only after it was silent, and a no lets go of nothing.** Her
+    /// drive is on `study`, which nothing answers for, and a move to `harbor` is on the record. The
+    /// first thing she is told is that `study` did not answer. She says it is gone, is told what this
+    /// computer holds, and says no.
+    #[tokio::test]
+    async fn gone_is_offered_only_after_the_old_host_was_silent() {
+        let mut ana = Anas::sits_down().await;
+        let ctx = ana.daemon.agent_context();
+        let harbor = kotton_crypto::ed25519::VerifyingKey::from_bytes(&key(5)).unwrap();
+        let at = format!("[\"{}\"]", ana.at());
+        db::insert_paired_node(&ctx.db, "harbor", "ana", &harbor, &at, 0, Some("blind-storage")).await.unwrap();
+        for host in [9, 5] {
+            drives::record(&ctx.db, "ana", &key(host)).await.unwrap();
+        }
+        let first = drives::Listed { tree: "drive-09".into(), name: "personal".into(), id: FIRST_DRIVE_ID.into(), called: None };
+        drives::reconcile(&ctx.db, "ana", &key(9), &[first]).await.unwrap();
+        drives::begin_move(&ctx.db, "ana", &MoveBegun { from: (key(9), "drive-09".into()), to: (key(5), "drive-05".into()) }).await.unwrap();
+        let before = ana.rows().await;
+        let walk = ana.begins();
+        let mut said = Vec::new();
+        while said.len() < 2 {
+            let (id, asked) = ana.window.asked().await;
+            if asked.get("Working").is_none() {
+                ana.window.answer(id, if said.is_empty() { PromptAnswer::Gone } else { PromptAnswer::No }).await;
+                said.push(asked);
+            }
+        }
+        walk.await.unwrap();
+        assert_eq!(said, [stopped("OldHostSilent", Some("study")), json!({ "HostGone": { "host": "study", "holds": "All" } })]);
+        assert_eq!(ana.rows().await, before);
+        assert!(drives::replace_begun(&ctx.db, "ana", FIRST_DRIVE_ID).await.unwrap().is_none());
     }
 
     /// **Nothing is asked once the person locked**, whatever they answer after.

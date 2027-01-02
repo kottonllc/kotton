@@ -73,8 +73,8 @@ pub struct DaemonAppHost<'a> {
 
 /// The host that keeps a person's first drive, out of this device's own records.
 struct Kept {
-    /// The host's key.
-    at: [u8; 32],
+    /// The host's key. None where the host it was on is let go of and no other keeps it yet.
+    at: Option<[u8; 32]>,
     /// What this device calls the drive.
     name: String,
     by: RunnerKeeperKind,
@@ -87,7 +87,8 @@ struct Kept {
 }
 
 /// The drives a grant can name for `user_id`, whose open store is `store`: the tree in `data` where
-/// this device records that a storage keeps it and its person has added it here ([`added`]), by what
+/// this device records that a storage keeps it, or that one is to since its host is gone, and its
+/// person has added it here ([`added`]), by what
 /// its person called it if they did, then this device's own in the order they were made.
 /// Empty where the first is not so and there are none of the device's own, no store is open, or
 /// neither could be read. One that is not added is among [`AppHost::waiting_drives`].
@@ -98,11 +99,16 @@ async fn drives_of(
     store: Option<&kotton_store::runtime::user::UserStore>,
 ) -> Vec<NamedDrive> {
     let mut drives = match kotton_peer::daemon::drives::firsts(db, user_id).await {
-        Ok(kept) if kept.is_empty() || !added::is_added(runtime, user_id, FIRST_DRIVE_ID) => Vec::new(),
+        Ok(_) if !added::is_added(runtime, user_id, FIRST_DRIVE_ID) => Vec::new(),
         Ok(kept) => {
-            let first = first_drive();
-            let name = kept.into_iter().find_map(|kept| kept.called).unwrap_or(first.name);
-            vec![NamedDrive { name, ..first }]
+            let replacing = replaced(db, user_id, &kept).await;
+            if kept.is_empty() && replacing.is_none() {
+                Vec::new()
+            } else {
+                let first = first_drive();
+                let called = kept.into_iter().find_map(|kept| kept.called).or(replacing.and_then(|replacing| replacing.called));
+                vec![NamedDrive { name: called.unwrap_or(first.name), ..first }]
+            }
         }
         Err(why) => {
             tracing::warn!("whether a storage keeps a person's shared drive could not be read, so it is not among those an app can be given: {why}");
@@ -115,6 +121,22 @@ async fn drives_of(
         None => {}
     }
     drives
+}
+
+/// How this person's first drive is being given another host, where none keeps it: `kept` is each
+/// that does.
+async fn replaced(
+    db: &Arc<sqlx::SqlitePool>,
+    user_id: &str,
+    kept: &[kotton_peer::daemon::drives::Drive],
+) -> Option<kotton_peer::daemon::drives::Replacing> {
+    if !kept.is_empty() {
+        return None;
+    }
+    kotton_peer::daemon::drives::replace_begun(db, user_id, FIRST_DRIVE_ID).await.unwrap_or_else(|why| {
+        tracing::warn!(%user_id, "whether a drive is being given another host could not be read, so it is not said: {why}");
+        None
+    })
 }
 
 /// What a card says of `why` a drive was not made or renamed on it. The log is told of a failure and of
@@ -376,11 +398,11 @@ impl AppHost for DaemonAppHost<'_> {
         Some(DriveCard::Shared {
             name: SecretText::new(kept.name),
             kept_by: kept.keeper,
-            on_now: kept.is_here || self.holding.is_held(user_id, &kept.at),
-            hold_off: !kept.is_here && self.is_hold_off(user_id, &kept.at).await,
+            on_now: kept.is_here || kept.at.is_some_and(|at| self.holding.is_held(user_id, &at)),
+            hold_off: !kept.is_here && matches!(kept.at, Some(at) if self.is_hold_off(user_id, &at).await),
             holds: if kept.whole_here { DriveHolds::All } else { DriveHolds::WhenNeeded },
             copies: kept.copies,
-            can_eject: !kept.is_here,
+            can_eject: !kept.is_here && kept.at.is_some(),
             // Where no pass has sent anything since the store was opened, it is not known to be sent.
             unsent: self.keeps_unsent(user_id, &store, drive).await.unwrap_or(true),
         })
@@ -441,6 +463,9 @@ impl DaemonAppHost<'_> {
         if kept.is_here {
             return Err("the host on this computer keeps it".into());
         }
+        if kept.at.is_none() {
+            return Err("no host keeps it yet".into());
+        }
         if self.keeps_unsent(user_id, &store, drive).await.unwrap_or(true) {
             kotton_device::users::pins::mark_unsent(self.db, user_id, drive, true).await.map_err(|e| e.to_string())?;
         }
@@ -491,32 +516,38 @@ impl DaemonAppHost<'_> {
     /// The storage that keeps this person's first drive, whose it is and what it is called, and how
     /// many places hold all of the drive: it, and each device that keeps the drive whole. The
     /// host on this computer is this computer, and what the two hold is one place. `None`
-    /// where no storage does. All of it out of this device's own records.
+    /// where no storage does and none is to. All of it out of this device's own records.
     async fn first_drive_is_kept(
         &self,
         user_id: &str,
         store: &kotton_store::runtime::user::UserStore,
     ) -> Result<Option<Kept>, String> {
         let firsts = kotton_peer::daemon::drives::firsts(self.db, user_id).await.map_err(|e| e.to_string())?;
-        if firsts.is_empty() {
+        let replacing = replaced(self.db, user_id, &firsts).await;
+        if firsts.is_empty() && replacing.is_none() {
             return Ok(None);
         }
-        let Some(at) = kotton_peer::daemon::drives::first(self.db, user_id).await.map_err(|e| e.to_string())? else {
+        let at = kotton_peer::daemon::drives::first(self.db, user_id).await.map_err(|e| e.to_string())?;
+        if at.is_none() && replacing.is_none() {
             return Err("two storages say they keep it, and its person has not chosen".to_string());
-        };
+        }
         let (_, records) = super::dispatch::resident_with_records(self.runtime, self.users, self.record_stores, user_id)?;
         let me = self.runtime.device_public_key(user_id);
         let read = kotton_device::users::pins::Read::now(self.runtime, &records, store, self.db, user_id, me.as_ref());
-        let mut whole = read.await.map_err(|e| e.to_string())?.whole_on(at.id.as_deref());
-        let is_here = self.home_hosts.keeps_for(user_id).await == Some(at.vault_key);
+        let mut whole = read.await.map_err(|e| e.to_string())?.whole_on(Some(FIRST_DRIVE_ID));
+        let is_here = at.is_some() && self.home_hosts.keeps_for(user_id).await == at.as_ref().map(|at| at.vault_key);
         // What its person set, which this device claims in the drive at its next pass.
         let settings = kotton_device::users::pins::settings(self.db, user_id).await.map_err(|e| e.to_string())?;
         let whole_here = kotton_device::users::pins::keeps_whole(&settings, kotton_wire::ipc::FIRST_DRIVE_NAME);
         whole.retain(|device| !is_here || device != kotton_device::users::pins::THIS_DEVICE);
-        let copies = u32::try_from(whole.len()).unwrap_or(u32::MAX).saturating_add(1);
-        let name = firsts.into_iter().find_map(|first| first.called).unwrap_or(first_drive().name);
-        let (by, keeper) = self.host_is_called(user_id, store, &at.node).await?;
-        Ok(Some(Kept { at: at.vault_key, name, by, keeper, copies, is_here, whole_here }))
+        let copies = u32::try_from(whole.len()).unwrap_or(u32::MAX).saturating_add(u32::from(at.is_some()));
+        let called = firsts.into_iter().find_map(|first| first.called).or(replacing.and_then(|replacing| replacing.called));
+        let name = called.unwrap_or(first_drive().name);
+        let (by, keeper) = match &at {
+            Some(at) => self.host_is_called(user_id, store, &at.node).await?,
+            None => (RunnerKeeperKind::Host, None),
+        };
+        Ok(Some(Kept { at: at.map(|at| at.vault_key), name, by, keeper, copies, is_here, whole_here }))
     }
 
     /// Whose the host `node` is, and what this device calls it, where it has a name for it: this
