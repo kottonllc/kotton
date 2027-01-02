@@ -6,12 +6,14 @@
 //! taken shows nothing, and the app is told nothing either way.
 //!
 //! What the person does on the card is what acts ([`Ask::run`]): a name they give makes a drive, on
-//! this device alone or on the host on this computer as they say on the card, or
-//! renames the one that was resolved when the ask was taken, for the person the app was started for.
-//! A drive a host keeps is added from its card and from no other, and is ejected from its card.
-//! The card that adds one is raised by Kotton itself after a recovery ([`Ask::after_a_recovery`]).
-//! The compositor is told which drive by its name and the size of its files, and is never told its id.
-//! What came of it the app learns as every app that holds the drive does, by its drives having changed.
+//! this device alone or on the host on this computer as they say on the card, or renames the one
+//! that was resolved when the ask was taken, for the person the app was started for. A drive a host
+//! keeps is added from its card and from no other, and is ejected from its card. That another host
+//! is to keep it is said there too, and is the daemon's own to go on with: the app is not told, and
+//! its window may close. The card that adds one is raised by Kotton itself after a recovery
+//! ([`Ask::after_a_recovery`]). The compositor is told which drive by its name and the size of its
+//! files, and is never told its id. What came of it the app learns as every app that holds the
+//! drive does, by its drives having changed.
 //!
 //! A name goes to the drive's own record, and to no line of the log.
 
@@ -220,7 +222,7 @@ impl Ask {
     }
 
     /// Do the one thing the person says on a card that `says` it is of a drive a host keeps: add it
-    /// from the card that adds one, and eject it from the drive's own.
+    /// from the card that adds one, and eject it or change its host from the drive's own.
     async fn hosted(mut self, host: &dyn AppHost, says: &DriveCard, drive: &str, mut card: Up, changed: mpsc::UnboundedSender<Drives>) {
         let answer = tokio::select! {
             biased;
@@ -230,6 +232,12 @@ impl Ask {
         let holds = match (says, answer) {
             (DriveCard::Add { .. }, Some(DriveCardAnswer::Add(holds))) => Some(holds),
             (DriveCard::Shared { .. }, Some(DriveCardAnswer::Eject)) => None,
+            (DriveCard::Shared { .. }, Some(DriveCardAnswer::ChangeHost)) => {
+                if self.is_there(host).await {
+                    host.change_host(&self.person, drive).await;
+                }
+                return;
+            }
             // The card is down already.
             (_, Some(DriveCardAnswer::Closed | DriveCardAnswer::NotShown) | None) => return,
             _ => {
@@ -287,6 +295,7 @@ pub(super) mod tests {
         KeptHere(String),
         Added(String, DriveHolds),
         Ejected(String),
+        ChangesHost(String),
     }
 
     /// A person's drives, and a compositor whose card is answered by [`Hand::person`].
@@ -363,6 +372,10 @@ pub(super) mod tests {
         pub(crate) fn eject(&self, drive: &str) -> bool {
             self.note(Did::Ejected(drive.into()));
             true
+        }
+
+        pub(crate) fn change_host(&self, drive: &str) {
+            self.note(Did::ChangesHost(drive.into()));
         }
 
         /// The card of `drive`, as one a host keeps.
@@ -575,6 +588,29 @@ pub(super) mod tests {
                 assert_eq!(answered(&desk, ask, answer.clone()).await, [Did::TookDown], "{answer:?}");
             }
             assert_eq!(answered(&desk, ask, DriveCardAnswer::Closed).await, []);
+        }
+    }
+
+    /// **The card of a drive a host keeps takes Change host, and the app is told nothing**: the
+    /// daemon is handed the drive by its id, and the card is not touched again. No other card takes
+    /// it.
+    #[tokio::test]
+    async fn a_hosted_drives_card_takes_change_host_and_the_app_is_told_nothing() {
+        let desk = one_waits();
+        let open = Open::on(&desk).await;
+        let ask = asks(&desk, &open, &every_drive(), OF_THE_HOSTS).unwrap();
+        let card = desk.hand.shared(FIRST_DRIVE_ID).unwrap();
+        let (changed, mut changes) = mpsc::unbounded_channel();
+        tokio::join!(ask.work(&desk, changed), async {
+            assert_eq!(desk.hand.until(1).await, [Did::Raised(open.window, card)]);
+            desk.hand.answers(DriveCardAnswer::ChangeHost);
+        });
+        assert_eq!(desk.hand.did()[1..], [Did::ChangesHost(FIRST_DRIVE_ID.into())]);
+        assert!(changes.recv().await.is_none(), "the apps are told of a change");
+
+        assert_eq!(answered(&desk, ADD, DriveCardAnswer::ChangeHost).await, [Did::TookDown]);
+        for ask in [NEW, SETTINGS] {
+            assert_eq!(answered(&at_her_desk(Hand::default()), ask, DriveCardAnswer::ChangeHost).await, []);
         }
     }
 

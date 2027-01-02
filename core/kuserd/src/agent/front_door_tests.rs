@@ -104,7 +104,7 @@ impl Window {
     }
 
     /// The next question asked, read as JSON: the daemon's request type has one reader.
-    async fn asked(&mut self) -> (u64, serde_json::Value) {
+    pub(super) async fn asked(&mut self) -> (u64, serde_json::Value) {
         let next = async {
             loop {
                 let mut len = [0u8; 4];

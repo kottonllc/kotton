@@ -271,6 +271,12 @@ pub trait AppHost: Send + Sync {
         false
     }
 
+    /// Have another host keep `drive`, by its id, for this person. Which host, and what comes of
+    /// it, is asked and said on cards of the daemon's own, past this answer and past the app.
+    async fn change_host(&self, user_id: &str, drive: &str) {
+        let _ = (user_id, drive);
+    }
+
     /// The binary that runs an app — the sandbox, as a process.
     ///
     /// Stated once by the host: the daemon finds it beside its own executable at

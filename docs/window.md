@@ -537,6 +537,10 @@ person chose*.
 `Eject` sent all the same changes nothing. A name on either card, or one card's answer to the other,
 does nothing, and closing either does nothing. No verb of the terminal ejects a drive.
 
+**`"ChangeHost"` is the other answer that card takes**, on every computer, the one whose host keeps
+the drive among them. The card is down, the app is told nothing, and the daemon goes on by itself
+with [the cards about changing a host](#the-cards-about-changing-a-host).
+
 A compositor that does not know the two cards answers that it could not show one, and nothing
 changes.
 
@@ -813,6 +817,46 @@ chosen to keep a new drive.
 `Failed`; `"Again"` is taken for each but `NotHome` and `NotYourHost`. The prompt for the time a
 host is being set up is `{"Working":{"doing":"SettingUpYourHost"}}`, which takes no answer. A press
 that ends once the person has locked says nothing and asks nothing.
+
+## The cards about changing a host
+
+**Five prompts give a drive another host.** The daemon raises them once the person chose Change host
+on the drive's own card, on a task of its own: closing the app's window ends nothing. No app raises
+one or is told of it.
+
+| Prompt, as it is on the pipe | What it asks or says | Answered |
+| --- | --- | --- |
+| `{"ChangeHost":{"kept_by":"Study","refused":null}}` | what the other host gave; `refused` is `NotRead` or `OnlySaysWhere`, of what was given before | `{"HostGiven":"…"}` or `"Back"` |
+| `{"HostAt":{"host":"Harbor","address":"203.0.113.9:7710"}}` | whether to connect there, which is where the line given says the host is, and, where that host does not keep the drive, to move the drive to it: no later card asks | `"Yes"` or `"No"` |
+| `{"HostDigits":{"digits":"798095"}}` | whether the host shows the same six digits; a yes takes the host and moves the drive to it | `"Yes"` or `"No"` |
+| `{"HostChanged":{"kept_by":"Harbor","line":"kotton-instance …","moved":true}}` | that host keeps the drive | `"Seen"` |
+| `{"HostChangeStopped":{"why":"OldHostSilent","host":"Study"}}` | the host was not changed, or not wholly | `"Seen"`, or `"Again"` |
+
+**What is given decides what is dialled.** The line of a host this computer has is shown as an
+address and dialled after the yes. That yes also moves the drive where the host does not keep it
+already; where it does, nothing is moved and `moved` is false. The invite of a host is taken by the ceremony an invite has, on the computer that
+holds the identity's key and on no other. For anything else the card comes back with `refused`, and
+nothing is dialled. What was given may be an invite, which lets its holder in, so it is in no line
+of the log.
+
+**The host the drive is on lets go last.** The other host is handed what gets the person back in and
+serves it back before anything is copied; the words made before the change recover from it. The host
+that is left keeps its copy of that, and nothing of the drive.
+
+**`line` is what a host file holds.** It says where the host is and lets nobody in. Another of the
+person's computers follows by it only where it has the host already, which is one that synchronized
+while the change was going on; any other is told `NotHeld`, and is added again. It is null where
+this computer holds no address for the host. A computer that asked the old host after it let go has
+the drive from no host, and raises no card of it: there the file is opened with `kotton host open`.
+
+`why` is `RunItElsewhere`, `NotHeld`, `NotThatHost`, `NoAnswer`, `NotAdmitted`, `DigitsDiffer`,
+`NotTaken`, `OldHostSilent`, `CopyNotKept`, `NotChanged`, `BothHold` or `Failed`; `"Again"` is taken
+for `NoAnswer` and for each from `OldHostSilent` on. The drive is where it was for each but
+`BothHold`, where the new host keeps it and `host` still holds its copy. A change that was cut off
+is finished by the next press of Change host, before anything is asked. While the daemon works the
+window is told `{"Working":{"doing":"ReachingYourHost"}}` or `MovingYourDrive`. Nothing is asked or
+said once the person has locked. Replacing a host that is gone, and making this computer's own host
+the new one, are not built.
 
 ## Built today
 

@@ -1788,11 +1788,7 @@ async fn answer_request(
             kotton_device::users::host_open::line_at(db, &user_id, host_key.as_deref()).await
         }
         UserRequest::HostOpen { user_id, line } => {
-            let (admitted, dialer) = (runtime.set_for(&user_id).unwrap_or_default(), runtime.dialer());
-            let (dialer, person) = (&dialer, user_id.as_str());
-            let dial = |node| async move { dialer.connect_itself(&node, person).await.map(drop) };
-            let passes = || async { drop(sync_engine.enqueue(person).await) };
-            Box::pin(kotton_device::users::host_open::open(db, &admitted, person, &line, dial, passes)).await
+            Box::pin(host_opened(runtime, db, sync_engine, &user_id, &line)).await
         }
         UserRequest::OperatorHeld { user_id, service } => Ok(super::operator::held_of(users, &user_id, service)),
         UserRequest::OperatorForget { user_id, service, name } => {
@@ -3634,6 +3630,22 @@ async fn answer_request(
 }
 
 // (load_nat_config moved to kotton_device::config::db)
+
+/// Reach the host `line` is of where it says, for `person`
+/// ([`kotton_device::users::host_open::open`]).
+pub(super) async fn host_opened(
+    runtime: &kotton_device::DeviceRuntime,
+    db: &std::sync::Arc<sqlx::SqlitePool>,
+    sync_engine: &std::sync::Arc<kotton_sync::engine::SyncEngine>,
+    person: &str,
+    line: &str,
+) -> std::io::Result<UserResponse> {
+    let (admitted, dialer) = (runtime.set_for(person).unwrap_or_default(), runtime.dialer());
+    let dialer = &dialer;
+    let dial = |node| async move { dialer.connect_itself(&node, person).await.map(drop) };
+    let passes = || async { drop(sync_engine.enqueue(person).await) };
+    kotton_device::users::host_open::open(db, &admitted, person, line, dial, passes).await
+}
 
 /// `user_id`'s resident store and record store, or the sentence saying
 /// which is missing — for the verbs over the person's drives and pins, which

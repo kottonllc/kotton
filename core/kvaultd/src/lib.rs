@@ -110,6 +110,16 @@ impl Vault {
         self.peer.waiting.waiting()
     }
 
+    /// Pause the next retire of a drive here before it has done anything. The first receiver fires
+    /// when one is asked for; sending on the second lets it go on, and dropping it has
+    /// this host refuse every retire from then until it is started again.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn pause_next_retire(&self) -> (tokio::sync::oneshot::Receiver<()>, tokio::sync::oneshot::Sender<()>) {
+        let ((reached, at), (go, release)) = (tokio::sync::oneshot::channel(), tokio::sync::oneshot::channel());
+        *self.peer.trees.retire_pauses.lock().unwrap() = Some((reached, release));
+        (at, go)
+    }
+
     /// [`Self::new_with_base_and_secrets`] with its pools on `shelves`, as
     /// [`Self::new`] takes them from the environment.
     #[cfg(any(test, feature = "test-support"))]

@@ -156,7 +156,7 @@ pub(crate) async fn a_vault_on(shelves: Arc<dyn kotton_sys::store::Shelves>) -> 
 /// A vault standing at the relay at `relay_addr`, told so in process
 /// (`common::relay::stand_at`) — where `docs/use/` has its operator's desktop
 /// tell it.
-async fn spawn_vault_at(relay_addr: &str, label: &str) -> RunningVault {
+pub(crate) async fn spawn_vault_at(relay_addr: &str, label: &str) -> RunningVault {
     let vault = spawn_vault(label).await;
     crate::common::relay::stand_at(&vault.vault, relay_addr).await;
     vault
@@ -5431,9 +5431,18 @@ async fn an_invite_for(
     vault: &RunningVault,
     pool: &str,
 ) -> (String, tokio::task::JoinHandle<kotton_wire::peer::PairedNode>, tokio::sync::watch::Receiver<Option<u32>>) {
+    an_invite_called(vault, pool, "vault").await
+}
+
+/// [`an_invite_for`], the vault giving its name as `called`.
+pub(crate) async fn an_invite_called(
+    vault: &RunningVault,
+    pool: &str,
+    called: &str,
+) -> (String, tokio::task::JoinHandle<kotton_wire::peer::PairedNode>, tokio::sync::watch::Receiver<Option<u32>>) {
     let door = connect_when_ready(&vault.ipc, "vault door").await;
     let mut rx_v = door
-        .device_invite_stream(pool, 120, Some("vault"), None)
+        .device_invite_stream(pool, 120, Some(called), None)
         .await
         .expect("device_invite_stream");
     let invite = match within("the vault's invite", rx_v.recv()).await {

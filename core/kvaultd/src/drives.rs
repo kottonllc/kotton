@@ -136,6 +136,12 @@ pub struct Trees {
     locks: std::sync::Mutex<HashMap<(String, String), TreeLock>>,
     leases: std::sync::Mutex<HashMap<(String, Held), Lease>>,
     lasts: Duration,
+    /// Where a test holds the next retire ([`crate::Vault::pause_next_retire`]).
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) retire_pauses: std::sync::Mutex<Option<(tokio::sync::oneshot::Sender<()>, tokio::sync::oneshot::Receiver<()>)>>,
+    /// Whether that test let none go on.
+    #[cfg(any(test, feature = "test-support"))]
+    refuses_retires: std::sync::atomic::AtomicBool,
     /// A test's clock: frozen at `base`, and moved on only by [`Self::pass`],
     /// so no lease test reads the time that really passes.
     #[cfg(test)]
@@ -185,6 +191,10 @@ impl Trees {
             locks: Default::default(),
             leases: Default::default(),
             lasts,
+            #[cfg(any(test, feature = "test-support"))]
+            retire_pauses: Default::default(),
+            #[cfg(any(test, feature = "test-support"))]
+            refuses_retires: Default::default(),
             #[cfg(test)]
             base: Instant::now(),
             #[cfg(test)]
@@ -195,6 +205,16 @@ impl Trees {
     fn of(&self, user_id: &str, tree: &str) -> TreeLock {
         let mut held = self.locks.lock().unwrap();
         held.entry((user_id.to_string(), tree.to_string())).or_default().clone()
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    async fn retire_goes_on(&self) -> bool {
+        let pause = self.retire_pauses.lock().unwrap().take();
+        if let Some((reached, release)) = pause {
+            let _ = reached.send(());
+            self.refuses_retires.store(release.await.is_err(), std::sync::atomic::Ordering::SeqCst);
+        }
+        !self.refuses_retires.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// This vault's monotonic clock; a test's own, frozen, under test.
@@ -538,6 +558,10 @@ pub async fn retire(ctx: &PeerContext, user_id: &str, caller: &str, drive: MadeD
         return Ok(refused(format!("this vault keeps no pool for '{user_id}'")));
     };
     let tree = drive.tree();
+    #[cfg(any(test, feature = "test-support"))]
+    if !ctx.trees.retire_goes_on().await {
+        return Ok(refused("a test refused this retire"));
+    }
     // Every write into the drive in flight finishes first, and none starts
     // until the tree is gone ([`Trees`]); a write still being reassembled is
     // dropped, so its next part finds no tree and is refused.

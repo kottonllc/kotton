@@ -39,6 +39,7 @@ mod drives_told;
 mod file_host;
 mod front_door;
 mod find_host;
+mod change_host;
 mod get_it_back;
 mod home_host;
 #[cfg(test)]
