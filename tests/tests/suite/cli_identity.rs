@@ -33,7 +33,11 @@ const NOT_THEIRS: &str = "abandon abandon abandon abandon abandon abandon abando
 /// Create `USER` on a CLI-reachable daemon and give a child process the session a
 /// person would have after `id create` or `id unlock`.
 async fn ready() -> (TestEnv, Cli) {
-    let mut env = TestEnv::spawn_cli_reachable().await;
+    ready_on(TestEnv::spawn_cli_reachable().await).await
+}
+
+/// [`ready`], on `env`, which a `kotton` process can find.
+async fn ready_on(mut env: TestEnv) -> (TestEnv, Cli) {
     env.client
         .create_user(USER, TEST_PASSPHRASE)
         .await
@@ -971,7 +975,12 @@ impl Machine {
 /// `alice`'s machine, holding [`her_things`], and a vault she enrolled; `synced`, whether
 /// `kotton sync` has sent it anything.
 pub(crate) async fn alice_and_her_vault(synced: bool) -> (Machine, crate::vault::RunningVault) {
-    let (env, cli) = ready().await;
+    alice_and_her_vault_on(TestEnv::spawn_cli_reachable().await, synced).await
+}
+
+/// [`alice_and_her_vault`], her machine being `env`.
+pub(crate) async fn alice_and_her_vault_on(env: TestEnv, synced: bool) -> (Machine, crate::vault::RunningVault) {
+    let (env, cli) = ready_on(env).await;
     let vault = crate::vault::spawn_vault("the vault").await;
     let token = env.client.session_token.clone().expect("create_user bound a session");
     let mut alice = crate::common::connect_when_ready(&env.endpoint, "alice's device").await;
@@ -1064,7 +1073,7 @@ async fn words_made_after_a_recovery_recover_and_so_do_the_words_it_was_made_wit
 /// Which of `sets` the vault answers for `alice`: each named by whether a claim by its first
 /// rung, the one a clean machine makes, is answered for her, and whether the copy the vault
 /// keeps opens under it.
-fn answered_by(vault: &crate::vault::RunningVault, sets: &[&Words]) -> Vec<(bool, bool)> {
+pub(crate) fn answered_by(vault: &crate::vault::RunningVault, sets: &[&Words]) -> Vec<(bool, bool)> {
     sets.iter()
         .map(|words| {
             let seed = kotton_crypto::try_mnemonic_to_seed32(&words.phrase).expect("the words are a phrase");
@@ -1075,7 +1084,7 @@ fn answered_by(vault: &crate::vault::RunningVault, sets: &[&Words]) -> Vec<(bool
         .collect()
 }
 
-const IN_FORCE: (bool, bool) = (true, true);
+pub(crate) const IN_FORCE: (bool, bool) = (true, true);
 const NOT_IN_FORCE: (bool, bool) = (false, false);
 
 /// A clean machine given `words` that are not in force is refused by the vault itself: it is
@@ -1249,7 +1258,12 @@ async fn alice_with_words_and_a_joined_device() -> (Machine, Machine, crate::vau
 
 /// A second device that joins `alice` from her machine, in full.
 pub(crate) async fn joins_from(hers: &Machine) -> Machine {
-    let joined = Machine::clean().await;
+    joins_from_on(hers, TestEnv::spawn_cli_reachable().await).await
+}
+
+/// [`joins_from`], the second device being `env`.
+pub(crate) async fn joins_from_on(hers: &Machine, env: TestEnv) -> Machine {
+    let joined = Machine { cli: Cli::for_env(&env), env };
     let token = hers.env.client.session_token.clone().expect("create_user bound a session");
     let mut have = crate::common::connect_when_ready(&hers.env.endpoint, "alice's device").await;
     have.authenticate(&token).await.expect("present the session");

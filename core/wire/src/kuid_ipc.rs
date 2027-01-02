@@ -414,6 +414,9 @@ pub enum DriveCardAnswer {
     Add(DriveHolds),
     /// To [`DriveCard::Shared`]: the drive is no longer added on this device. The card is down.
     Eject,
+    /// To [`DriveCard::Shared`]: another host is to keep the drive. The card is down, and what
+    /// follows is asked as [`PlatformPrompt::ChangeHost`].
+    ChangeHost,
     /// Cancel, Done or Escape. The card is down.
     Closed,
     /// No card was shown, or it went with its window.
@@ -601,6 +604,28 @@ pub enum PlatformPrompt {
     /// No drive was made. Answered as [`PromptAnswer::Seen`], or [`PromptAnswer::Again`] where
     /// [`HostStop::again`].
     HostStopped { why: HostStop },
+    /// Which host is to keep a drive that `kept_by` keeps now. Answered as
+    /// [`PromptAnswer::HostGiven`], or [`PromptAnswer::Back`], which changes nothing. `refused` is
+    /// what is wrong with what was given before. Nothing was dialled for it.
+    ChangeHost { kept_by: Option<String>, refused: Option<GivenRefusal> },
+    /// Where a host's line says the host is, shown before anything is dialled there. `host` is
+    /// what this device calls the host. Answered as [`PromptAnswer::Yes`], which dials it, or
+    /// [`PromptAnswer::No`], which dials nothing and changes nothing.
+    HostAt { host: Option<String>, address: String },
+    /// The six digits this device derived with the host it is taking, for the person to hold
+    /// against the host's own. Answered as [`PromptAnswer::Yes`] or [`PromptAnswer::No`]; after
+    /// a no the host was handed nothing.
+    HostDigits { digits: String },
+    /// `kept_by` keeps the drive. `line` is that host's line as this device reaches it, which a
+    /// host file holds: it says where the host is and lets nobody in, so it brings another of the
+    /// person's devices there only where that device has the host already, as one that synced while
+    /// the host was changed has. It is none where this device holds no address for the host.
+    /// `moved` is false where the host kept the drive already. Answered as [`PromptAnswer::Seen`].
+    HostChanged { kept_by: Option<String>, line: Option<String>, moved: bool },
+    /// The host was not changed, or not wholly. `host` is the one `why` is about, where it is about
+    /// one. Answered as [`PromptAnswer::Seen`], or [`PromptAnswer::Again`] where
+    /// [`HostChangeStop::again`].
+    HostChangeStopped { why: HostChangeStop, host: Option<String> },
 }
 
 impl PlatformPrompt {
@@ -620,8 +645,14 @@ impl PlatformPrompt {
             Self::NewPassphrase { .. } => matches!(answer, PromptAnswer::Typed(_) | PromptAnswer::Back),
             Self::Working { .. } => false,
             Self::RecoverStopped { .. } => matches!(answer, PromptAnswer::Again | PromptAnswer::Back),
-            Self::HomeNetwork => matches!(answer, PromptAnswer::Yes | PromptAnswer::No),
-            Self::HostReady { .. } => matches!(answer, PromptAnswer::Seen),
+            Self::HomeNetwork | Self::HostAt { .. } | Self::HostDigits { .. } => matches!(answer, PromptAnswer::Yes | PromptAnswer::No),
+            Self::HostReady { .. } | Self::HostChanged { .. } => matches!(answer, PromptAnswer::Seen),
+            Self::ChangeHost { .. } => matches!(answer, PromptAnswer::HostGiven(_) | PromptAnswer::Back),
+            Self::HostChangeStopped { why, .. } => match answer {
+                PromptAnswer::Seen => true,
+                PromptAnswer::Again => why.again(),
+                _ => false,
+            },
             Self::HostStopped { why } => match answer {
                 PromptAnswer::Seen => true,
                 PromptAnswer::Again => why.again(),
@@ -693,6 +724,8 @@ pub enum Doing {
     BringingThingsBack,
     SettingUpYourHost,
     LookingForYourHost,
+    ReachingYourHost,
+    MovingYourDrive,
 }
 
 /// Why no drive was made on the host on this computer ([`PlatformPrompt::HostStopped`]).
@@ -721,6 +754,55 @@ impl HostStop {
         match self {
             Self::NotStarted | Self::CannotTellNetwork | Self::DigitsDiffer | Self::NotReached | Self::Failed => true,
             Self::NotHome | Self::NotYourHost => false,
+        }
+    }
+}
+
+/// What is wrong with what a [`PlatformPrompt::ChangeHost`] was answered with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum GivenRefusal {
+    /// It is nothing a host gives.
+    NotRead,
+    /// It is the line of a host this device does not have: it says where, and lets nobody in.
+    OnlySaysWhere,
+}
+
+/// Why a host was not changed ([`PlatformPrompt::HostChangeStopped`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum HostChangeStop {
+    /// Another of the person's devices changes it: the one that holds the identity's key, which
+    /// takes a host, and which alone can check every copy of what gets the person back in.
+    RunItElsewhere,
+    /// This device does not have that host, and does not hold the identity's key to take it.
+    NotHeld,
+    /// What answered there is another host, or is no host.
+    NotThatHost,
+    /// The new host did not answer.
+    NoAnswer,
+    /// The host answered, and does not know this device.
+    NotAdmitted,
+    /// The person did not say that the digits are the same.
+    DigitsDiffer,
+    /// The host was not taken. The daemon's log says why.
+    NotTaken,
+    /// The host that keeps the drive did not answer. Nothing was changed.
+    OldHostSilent,
+    /// The new host does not serve back what gets the person back in. The drive is where it was.
+    CopyNotKept,
+    /// The drive is where it was. The daemon's log says why.
+    NotChanged,
+    /// The new host keeps the drive, and the old one still holds its copy.
+    BothHold,
+    /// The daemon could not finish. Its log says why.
+    Failed,
+}
+
+impl HostChangeStop {
+    /// Whether the card offers to try once more: where the same, tried again, can end otherwise.
+    pub fn again(self) -> bool {
+        match self {
+            Self::NoAnswer | Self::OldHostSilent | Self::CopyNotKept | Self::NotChanged | Self::BothHold | Self::Failed => true,
+            Self::RunItElsewhere | Self::NotHeld | Self::NotThatHost | Self::NotAdmitted | Self::DigitsDiffer | Self::NotTaken => false,
         }
     }
 }
@@ -762,7 +844,8 @@ pub enum UnlockRefusal {
 /// What the person answered a [`PlatformPrompt`] with.
 ///
 /// Which kind a prompt takes is [`PlatformPrompt::takes`]. What a person typed to unlock,
-/// and their words, are each a [`SecretText`], so a `{:?}` of either prints `<redacted>`.
+/// their words, and what a host gave them are each a [`SecretText`], so a `{:?}` of any prints
+/// `<redacted>`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PromptAnswer {
     Typed(SecretText),
@@ -784,6 +867,8 @@ pub enum PromptAnswer {
     Elsewhere,
     /// The host of this number.
     Host(u32),
+    /// What a host gave its person: its line, or its invite, which lets its holder in.
+    HostGiven(SecretText),
 }
 
 /// Replies from `kuid`.
@@ -1416,6 +1501,7 @@ mod tests {
             (DriveCardAnswer::Add(DriveHolds::All), r#"{"Add":"All"}"#),
             (DriveCardAnswer::Add(DriveHolds::WhenNeeded), r#"{"Add":"WhenNeeded"}"#),
             (DriveCardAnswer::Eject, r#""Eject""#),
+            (DriveCardAnswer::ChangeHost, r#""ChangeHost""#),
         ] {
             assert_eq!(serde_json::to_string(&answer).unwrap(), wire);
             assert_eq!(serde_json::from_str::<DriveCardAnswer>(wire).unwrap(), answer);
@@ -1500,6 +1586,73 @@ mod tests {
         is(PromptAnswer::Host(2), r#"{"Host":2}"#);
     }
 
+    /// Every stop of a change of host, and whether its card offers to try again.
+    const CHANGE_STOPS: [(HostChangeStop, &str, bool); 12] = [
+        (HostChangeStop::RunItElsewhere, "RunItElsewhere", false),
+        (HostChangeStop::NotHeld, "NotHeld", false),
+        (HostChangeStop::NotThatHost, "NotThatHost", false),
+        (HostChangeStop::NoAnswer, "NoAnswer", true),
+        (HostChangeStop::NotAdmitted, "NotAdmitted", false),
+        (HostChangeStop::DigitsDiffer, "DigitsDiffer", false),
+        (HostChangeStop::NotTaken, "NotTaken", false),
+        (HostChangeStop::OldHostSilent, "OldHostSilent", true),
+        (HostChangeStop::CopyNotKept, "CopyNotKept", true),
+        (HostChangeStop::NotChanged, "NotChanged", true),
+        (HostChangeStop::BothHold, "BothHold", true),
+        (HostChangeStop::Failed, "Failed", true),
+    ];
+
+    /// The cards of a change of host and the answer that is theirs, as the window reads and writes
+    /// them.
+    #[test]
+    fn the_cards_of_a_change_of_host_are_these_bytes() {
+        fn is<T: Serialize + serde::de::DeserializeOwned + PartialEq + std::fmt::Debug>(value: T, wire: &str) {
+            assert_eq!(serde_json::to_string(&value).unwrap(), wire);
+            assert_eq!(serde_json::from_str::<T>(wire).unwrap(), value);
+        }
+        let study = || Some("Study".to_string());
+        is(PlatformPrompt::ChangeHost { kept_by: study(), refused: None }, r#"{"ChangeHost":{"kept_by":"Study","refused":null}}"#);
+        for (refused, said) in [(GivenRefusal::NotRead, "NotRead"), (GivenRefusal::OnlySaysWhere, "OnlySaysWhere")] {
+            is(
+                PlatformPrompt::ChangeHost { kept_by: None, refused: Some(refused) },
+                &format!(r#"{{"ChangeHost":{{"kept_by":null,"refused":"{said}"}}}}"#),
+            );
+        }
+        is(
+            PlatformPrompt::HostAt { host: study(), address: "203.0.113.9:7710".into() },
+            r#"{"HostAt":{"host":"Study","address":"203.0.113.9:7710"}}"#,
+        );
+        is(PlatformPrompt::HostDigits { digits: "042095".into() }, r#"{"HostDigits":{"digits":"042095"}}"#);
+        is(
+            PlatformPrompt::HostChanged { kept_by: study(), line: Some("kotton-instance abc".into()), moved: true },
+            r#"{"HostChanged":{"kept_by":"Study","line":"kotton-instance abc","moved":true}}"#,
+        );
+        for (why, said, _) in CHANGE_STOPS {
+            is(
+                PlatformPrompt::HostChangeStopped { why, host: study() },
+                &format!(r#"{{"HostChangeStopped":{{"why":"{said}","host":"Study"}}}}"#),
+            );
+        }
+        for (doing, said) in [(Doing::ReachingYourHost, "ReachingYourHost"), (Doing::MovingYourDrive, "MovingYourDrive")] {
+            is(PlatformPrompt::Working { doing }, &format!(r#"{{"Working":{{"doing":"{said}"}}}}"#));
+        }
+        is(PromptAnswer::HostGiven(SecretText::new("abc")), r#"{"HostGiven":"abc"}"#);
+    }
+
+    #[test]
+    fn a_change_of_host_takes_its_own_answers_and_no_other() {
+        for (why, said, again) in CHANGE_STOPS {
+            let stopped = PlatformPrompt::HostChangeStopped { why, host: None };
+            for (kind, answer) in every_answer() {
+                assert_eq!(stopped.takes(&answer), kind == "seen" || (again && kind == "again"), "{said} and {kind}");
+            }
+        }
+        for (prompt, _) in every_prompt() {
+            let given = PromptAnswer::HostGiven(SecretText::new("abc"));
+            assert_eq!(prompt.takes(&given), matches!(prompt, PlatformPrompt::ChangeHost { .. }), "{prompt:?}");
+        }
+    }
+
     #[test]
     fn a_host_line_written_before_this_still_reads() {
         let before: PlatformPrompt = serde_json::from_str(r#"{"HostLine":{"refused":"NotWhole"}}"#).unwrap();
@@ -1581,10 +1734,14 @@ mod tests {
             (PlatformPrompt::HostStopped { why: HostStop::Failed }, &["seen", "again"]),
             (PlatformPrompt::Working { doing: Doing::SettingUpYourHost }, &[]),
             (PlatformPrompt::Working { doing: Doing::LookingForYourHost }, &[]),
+            (PlatformPrompt::ChangeHost { kept_by: None, refused: Some(GivenRefusal::NotRead) }, &["host given", "back"]),
+            (PlatformPrompt::HostAt { host: None, address: "203.0.113.9:7710".into() }, &["yes", "no"]),
+            (PlatformPrompt::HostDigits { digits: "798095".into() }, &["yes", "no"]),
+            (PlatformPrompt::HostChanged { kept_by: None, line: None, moved: true }, &["seen"]),
         ]
     }
 
-    fn every_answer() -> [(&'static str, PromptAnswer); 15] {
+    fn every_answer() -> [(&'static str, PromptAnswer); 16] {
         let passphrase = SecretText::new(PASSPHRASE);
         [
             ("typed", PromptAnswer::Typed(passphrase.clone())),
@@ -1602,6 +1759,7 @@ mod tests {
             ("at home", PromptAnswer::AtHome),
             ("elsewhere", PromptAnswer::Elsewhere),
             ("host", PromptAnswer::Host(1)),
+            ("host given", PromptAnswer::HostGiven(SecretText::new(PASSPHRASE))),
         ]
     }
 
@@ -1614,8 +1772,8 @@ mod tests {
         }
     }
 
-    /// **Nothing on this channel that carries a passphrase or the words prints them**,
-    /// bare or in the frame it crosses in, and each is on the wire as written.
+    /// **Nothing on this channel that carries a passphrase, the words or what a host gave prints
+    /// it**, bare or in the frame it crosses in, and each is on the wire as written.
     #[test]
     fn no_prompt_or_answer_prints_the_secret_it_carries() {
         fn hides<T: std::fmt::Debug + Serialize>(value: &T, secret: &str) {
@@ -1636,7 +1794,7 @@ mod tests {
         for (kind, answer) in every_answer() {
             let framed =
                 FromCompositor::Event(CompositorEvent::PromptAnswered { id: 1, answer: Some(answer.clone()) });
-            if matches!(kind, "typed" | "new" | "words") {
+            if matches!(kind, "typed" | "new" | "words" | "host given") {
                 hides(&answer, PASSPHRASE);
                 hides(&framed, PASSPHRASE);
             }

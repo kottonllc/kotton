@@ -9,6 +9,8 @@
 //! words were made, so neither it nor the second computer holds a sealed recovery copy, or the log
 //! since. The move is run from the second computer: what the new host serves came from the old one.
 
+mod window;
+
 use crate::cli_identity::{alice_and_her_vault, joins_from, Machine, Words};
 use crate::common::cli::{said, session_file};
 use crate::drive_sync::{sealed_in, trees_at};

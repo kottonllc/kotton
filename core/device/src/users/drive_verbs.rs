@@ -1742,31 +1742,75 @@ impl Recovery {
 /// that log does not show the identity signed are not handed on, and where one is
 /// the only copy for a set of words nothing is sent to `to`. An `Err` is why `to`
 /// may not be moved to. `Ok` with nothing sent where neither holds a copy.
-async fn carry_recovery(user_id: &str, mine: &Recovery, from: &dyn VaultEnd, to: &dyn VaultEnd) -> Result<(), String> {
+async fn carry_recovery(user_id: &str, mine: &Recovery, from: &dyn VaultEnd, to: &dyn VaultEnd) -> Result<(), NotCarried> {
     use kotton_identity::provisioning::{recovery_copies_to_hand, serves_every_copy, ToHand};
-    let theirs = from.recovery(user_id).await.map_err(|e| format!("what gets you back in could not be read where the drive is: {e}"))?;
+    let theirs = from.recovery(user_id).await.map_err(NotCarried::FromUnread)?;
     let (log, begins) = if theirs.log.len() > mine.log.len() { (&theirs.log, &mine.log) } else { (&mine.log, &theirs.log) };
     if !log.starts_with(begins) {
-        return Err("the storage it is on keeps another history of your keys than this device".to_string());
+        return Err(NotCarried::AnotherHistory);
     }
     let (mine, theirs) = (mine.copies.as_deref(), theirs.copies.as_deref());
-    let bundle = match recovery_copies_to_hand(mine, theirs, log).map_err(|e| format!("what gets you back in does not read: {e:#}"))? {
+    let bundle = match recovery_copies_to_hand(mine, theirs, log).map_err(|e| NotCarried::DoesNotRead(format!("{e:#}")))? {
         ToHand::Nothing => return Ok(()),
         ToHand::Copies(bundle) => bundle,
-        ToHand::OnlyUnchecked => {
-            return Err(format!(
-                "this computer cannot check what gets you back in, which is kept where the drive is. {RUN_IT_FROM}"
-            ))
-        }
+        ToHand::OnlyUnchecked => return Err(NotCarried::OnlyUnchecked),
     };
-    let not_kept = |why: &str| format!("the other storage could not keep what gets you back in: {why}");
-    to.tell(VaultPeerRequest::RecoveryStore { user_id: user_id.to_string(), bundle, kel: log.clone() }).await.map_err(|e| not_kept(&e))?;
-    let served = to.recovery(user_id).await.map_err(|e| not_kept(&e))?;
+    to.tell(VaultPeerRequest::RecoveryStore { user_id: user_id.to_string(), bundle, kel: log.clone() }).await.map_err(NotCarried::NotKept)?;
+    let served = to.recovery(user_id).await.map_err(NotCarried::NotKept)?;
     let copies_served = served.copies.as_deref().is_some_and(|copies| serves_every_copy(copies, mine, theirs, log).unwrap_or(false));
     if served.log != *log || !copies_served {
-        return Err(not_kept(&format!("it does not serve back what it was handed. {RUN_IT_FROM}")));
+        return Err(NotCarried::NotKept(format!("it does not serve back what it was handed. {RUN_IT_FROM}")));
     }
     Ok(())
+}
+
+/// Why what lets a person back in was not handed on ([`carry_recovery`],
+/// [`hand_on_what_gets_back_in`]). Each holds the sentence its cause was said in.
+#[derive(Debug, PartialEq, Eq)]
+pub enum NotCarried {
+    /// Where the drive is did not answer, and nothing was handed on.
+    FromUnanswered(String),
+    /// It was not read where the drive is.
+    FromUnread(String),
+    /// Where the drive is keeps a log that is not this device's, longer or shorter.
+    AnotherHistory,
+    DoesNotRead(String),
+    /// The one copy for a set of words is one this device cannot check.
+    OnlyUnchecked,
+    /// The other does not keep it, or does not serve it back.
+    NotKept(String),
+    /// The other did not answer, and was handed nothing.
+    ToUnanswered(String),
+}
+
+impl std::fmt::Display for NotCarried {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::FromUnread(why) => write!(f, "what gets you back in could not be read where the drive is: {why}"),
+            Self::AnotherHistory => f.write_str("the storage it is on keeps another history of your keys than this device"),
+            Self::DoesNotRead(why) => write!(f, "what gets you back in does not read: {why}"),
+            Self::OnlyUnchecked => {
+                write!(f, "this computer cannot check what gets you back in, which is kept where the drive is. {RUN_IT_FROM}")
+            }
+            Self::NotKept(why) => write!(f, "the other storage could not keep what gets you back in: {why}"),
+            Self::FromUnanswered(why) | Self::ToUnanswered(why) => f.write_str(why),
+        }
+    }
+}
+
+/// Hand the vault `to` what lets the person back in, from this device and the vault `from`, and
+/// read it back ([`carry_recovery`]), each dialled for it: what a move does before it copies
+/// anything, done ahead of one so that what stops it is told by its kind.
+pub async fn hand_on_what_gets_back_in(
+    runtime: &DeviceRuntime,
+    user_id: &str,
+    from: &PairedNode,
+    to: &PairedNode,
+) -> Result<(), NotCarried> {
+    let mine = Recovery::here(runtime, user_id).map_err(|e| NotCarried::DoesNotRead(e.to_string()))?;
+    let from = dial(runtime, from, user_id).await.map_err(|e| NotCarried::FromUnanswered(e.to_string()))?;
+    let to = dial(runtime, to, user_id).await.map_err(|e| NotCarried::ToUnanswered(e.to_string()))?;
+    carry_recovery(user_id, &mine, &PeerEnd(from, None), &PeerEnd(to, None)).await
 }
 
 /// Which computer a move that could not hand on what gets a person back in is run from.
@@ -1793,7 +1837,7 @@ pub async fn carry_and_settle(
 ) -> Settled {
     let mut refused = Vec::new();
     let carried = async {
-        carry_recovery(user_id, mine, from, to).await?;
+        carry_recovery(user_id, mine, from, to).await.map_err(|why| why.to_string())?;
         let listed = from.objects().await.map_err(|e| format!("the drive could not be listed: {e}"))?;
         let (wanted, not_canonical) = admit_listing(listed);
         if !not_canonical.is_empty() {
@@ -1861,7 +1905,7 @@ pub async fn top_up_and_settle(
 ) -> Settled {
     let mut refused = Vec::new();
     let topped = async {
-        carry_recovery(user_id, mine, from, to).await?;
+        carry_recovery(user_id, mine, from, to).await.map_err(|why| why.to_string())?;
         let listed = from.objects().await.map_err(|e| format!("the tree it left could not be listed: {e}"))?;
         let (wanted, not_canonical) = admit_listing(listed);
         if !not_canonical.is_empty() {
@@ -2944,6 +2988,42 @@ mod tests {
                 assert!(from.told().is_empty(), "{case}: the old host was told {:?}", from.told());
             }
         }
+    }
+
+    /// **What stops the copy is told by its kind**, and says what a move says of it: a new host
+    /// that serves nothing back, or another copy, did not keep it; a copy this device cannot check
+    /// is not handed on; and a log that is another history is not followed. A host that keeps it
+    /// stops nothing.
+    #[tokio::test]
+    async fn a_host_that_does_not_serve_it_back_says_which_kind() {
+        let words = [[3; 32]];
+        let (log, copies) = recoverable(&words, &[&words, &words]);
+        let with = |copies: Option<String>| Recovery { log: log.clone(), copies };
+        let kept = |at: usize| with(Some(copies[at].clone()));
+        let end = |recovery: Recovery, drops_recovery| Fake { recovery: Mutex::new(recovery), drops_recovery, ..Fake::default() };
+        for served in [Recovery::default(), kept(1)] {
+            let why = carry_recovery("alice", &kept(0), &end(kept(0), false), &end(served, true)).await.unwrap_err();
+            assert!(matches!(why, NotCarried::NotKept(_)), "{why:?}");
+            assert!(why.to_string().starts_with("the other storage could not keep what gets you back in: "), "{why}");
+        }
+
+        let mut unsigned: serde_json::Value = serde_json::from_str(&copies[0]).unwrap();
+        unsigned["copies"].as_object_mut().unwrap().values_mut().for_each(|copy| drop(copy.as_object_mut().unwrap().remove("made")));
+        let fork = vec![kotton_crypto::kel_verify::build_inception(&ed25519_dalek::SigningKey::from_bytes(&[8; 32]), &[])];
+        for (theirs, kind, says) in [
+            (with(Some(unsigned.to_string())), NotCarried::OnlyUnchecked, "Run the move from the computer where"),
+            (Recovery { log: fork, copies: None }, NotCarried::AnotherHistory, "another history of your keys"),
+        ] {
+            let to = end(Recovery::default(), false);
+            let why = carry_recovery("alice", &with(None), &end(theirs, false), &to).await.unwrap_err();
+            assert!(why.to_string().contains(says), "{why}");
+            assert_eq!(why, kind);
+            assert!(to.told().is_empty(), "the other was told {:?}", to.told());
+        }
+
+        let to = end(Recovery::default(), false);
+        assert_eq!(carry_recovery("alice", &kept(0), &end(kept(0), false), &to).await, Ok(()));
+        assert_eq!(to.told(), ["RecoveryStore"]);
     }
 
     /// **A log that differs is not moved on**: where the old host's is another history than this

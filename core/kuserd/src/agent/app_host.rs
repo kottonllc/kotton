@@ -393,6 +393,10 @@ impl AppHost for DaemonAppHost<'_> {
     async fn eject_drive(&self, user_id: &str, drive: &str) -> bool {
         self.did(user_id, "ejected", self.eject(user_id, drive).await)
     }
+
+    async fn change_host(&self, user_id: &str, drive: &str) {
+        self.home_hosts.change_host(user_id, drive);
+    }
 }
 
 impl DaemonAppHost<'_> {
@@ -511,21 +515,34 @@ impl DaemonAppHost<'_> {
         whole.retain(|device| !is_here || device != kotton_device::users::pins::THIS_DEVICE);
         let copies = u32::try_from(whole.len()).unwrap_or(u32::MAX).saturating_add(1);
         let name = firsts.into_iter().find_map(|first| first.called).unwrap_or(first_drive().name);
-        let kept = |by, keeper: String| {
-            let keeper = Some(keeper).filter(|keeper| !keeper.trim().is_empty());
-            Ok(Some(Kept { at: at.vault_key, name, by, keeper, copies, is_here, whole_here }))
+        let (by, keeper) = self.host_is_called(user_id, store, &at.node).await?;
+        Ok(Some(Kept { at: at.vault_key, name, by, keeper, copies, is_here, whole_here }))
+    }
+
+    /// Whose the host `node` is, and what this device calls it, where it has a name for it: this
+    /// device's own name for the host it keeps, the name a host `user_id` operates is held under,
+    /// or the one the host was paired by.
+    pub(super) async fn host_is_called(
+        &self,
+        user_id: &str,
+        store: &kotton_store::runtime::user::UserStore,
+        node: &kotton_wire::PairedNode,
+    ) -> Result<(RunnerKeeperKind, Option<String>), String> {
+        let theirs = || {
+            let held = super::operator::held(store).map_err(|e| format!("{e:#}"))?;
+            Ok::<_, String>(held.into_iter().find_map(|kept| match kept.operates {
+                kotton_peer::operator::Operates::Vault { vault, .. } if vault == node.public_key => Some(kept.name),
+                _ => None,
+            }))
         };
-        if is_here {
-            return kept(RunnerKeeperKind::OwnComputer, kotton_device::config::ops::resolve_device_name(self.device_db).await);
-        }
-        let theirs = super::operator::held(store).map_err(|e| format!("{e:#}"))?.into_iter().find_map(|kept| match kept.operates {
-            kotton_peer::operator::Operates::Vault { vault, .. } if vault == at.vault_key => Some(kept.name),
-            _ => None,
-        });
-        match theirs {
-            Some(name) => kept(RunnerKeeperKind::OwnComputer, name),
-            None => kept(RunnerKeeperKind::Host, at.node.id.clone()),
-        }
+        let (by, name) = if self.home_hosts.keeps_for(user_id).await == Some(node.public_key) {
+            (RunnerKeeperKind::OwnComputer, kotton_device::config::ops::resolve_device_name(self.device_db).await)
+        } else if let Some(name) = theirs()? {
+            (RunnerKeeperKind::OwnComputer, name)
+        } else {
+            (RunnerKeeperKind::Host, node.id.clone())
+        };
+        Ok((by, Some(name).filter(|name| !name.trim().is_empty())))
     }
 }
 

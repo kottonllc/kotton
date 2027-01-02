@@ -58,6 +58,7 @@ use tokio::process::{Child, Command};
 use tokio::sync::{broadcast, watch};
 use tokio::task::JoinHandle;
 
+use super::change_host::Change;
 use super::{drives_told, get_it_back, give_up, liveness, note_failure, operator, AgentContext, SidecarState, SidecarStates};
 use crate::residency::UserRegistry;
 use crate::surface_proxy::SurfaceProxy;
@@ -209,6 +210,8 @@ struct Inner {
     ctx: OnceLock<Weak<AgentContext>>,
     /// Those whose first drive is being made on their host ([`Keeper::share`]).
     sharing: std::sync::Mutex<HashSet<String>>,
+    /// Whose drives are being given another host, each by its id ([`Keeper::change_host`]).
+    changing: std::sync::Mutex<HashSet<(String, String)>>,
     /// Set once, when the daemon stops: a setup under way ends, and none begins.
     stopping: watch::Sender<bool>,
     /// Those that run, by person. Held for the whole of a setup, a start and a stop, so there is
@@ -330,6 +333,7 @@ impl Keeper {
             told: Default::default(),
             ctx: OnceLock::new(),
             sharing: Default::default(),
+            changing: Default::default(),
             stopping: watch::Sender::new(false),
             running: Default::default(),
         }))
@@ -635,6 +639,21 @@ impl Keeper {
         tokio::spawn(async move {
             keeper.show(&ctx, &user_id, &name).await;
             keeper.0.sharing.lock().unwrap().remove(&user_id);
+        });
+    }
+
+    /// Have `drive`, by its id, kept for `user_id` by the host they say, on a task of its own as
+    /// [`Self::share`] is: closing the app's window ends nothing. One at a time for each drive.
+    pub(super) fn change_host(&self, user_id: &str, drive: &str) {
+        let Some(ctx) = self.0.ctx.get().and_then(Weak::upgrade) else { return };
+        let whose = (user_id.to_owned(), drive.to_owned());
+        if !self.0.changing.lock().unwrap().insert(whose.clone()) {
+            return;
+        }
+        let keeper = self.clone();
+        tokio::spawn(async move {
+            Change::of(&ctx, &whose.0, &whose.1).walk().await;
+            keeper.0.changing.lock().unwrap().remove(&whose);
         });
     }
 

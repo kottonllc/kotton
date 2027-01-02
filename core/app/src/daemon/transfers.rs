@@ -1195,6 +1195,9 @@ mod tests {
         async fn eject_drive(&self, _: &str, drive: &str) -> bool {
             self.hand.eject(drive)
         }
+        async fn change_host(&self, _: &str, drive: &str) {
+            self.hand.change_host(drive);
+        }
         fn keys_loaded(&self, _: &str) -> bool {
             !self.hand.locked.load(std::sync::atomic::Ordering::Relaxed)
         }
