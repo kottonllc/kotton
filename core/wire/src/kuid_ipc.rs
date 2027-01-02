@@ -609,12 +609,14 @@ pub enum PlatformPrompt {
     /// what is wrong with what was given before. Nothing was dialled for it.
     ChangeHost { kept_by: Option<String>, refused: Option<GivenRefusal> },
     /// Where a host's line says the host is, shown before anything is dialled there. `host` is
-    /// what this device calls the host. Answered as [`PromptAnswer::Yes`], which dials it, or
+    /// what this device calls the host. Answered as [`PromptAnswer::Yes`], which dials it and,
+    /// where that host does not keep the drive, moves the drive to it with nothing more asked, or
     /// [`PromptAnswer::No`], which dials nothing and changes nothing.
     HostAt { host: Option<String>, address: String },
     /// The six digits this device derived with the host it is taking, for the person to hold
-    /// against the host's own. Answered as [`PromptAnswer::Yes`] or [`PromptAnswer::No`]; after
-    /// a no the host was handed nothing.
+    /// against the host's own. Answered as [`PromptAnswer::Yes`], after which the host is taken and
+    /// the drive moved to it with nothing more asked, or [`PromptAnswer::No`], after which the host
+    /// was handed nothing.
     HostDigits { digits: String },
     /// `kept_by` keeps the drive. `line` is that host's line as this device reaches it, which a
     /// host file holds: it says where the host is and lets nobody in, so it brings another of the

@@ -130,7 +130,7 @@ impl Change {
             },
             At::Moves(to) => {
                 let begun = self.begun().await;
-                if begun.is_none() && self.keeps_at(&to).await {
+                if self.is_done(&to).await {
                     return Some(At::Changed { to, moved: false });
                 }
                 let change = self.clone();
@@ -138,7 +138,7 @@ impl Change {
                     Ok(moved) => At::Changed { to, moved },
                     // One that was cut off and cannot go on does not stand in the way of another
                     // host.
-                    Err(why) if begun.is_some() && why.0 != HostChangeStop::BothHold => At::stopped(why.0, why.1),
+                    Err(why) if begun.is_some_and(|begun| begun.to.0 == to) && why.0 != HostChangeStop::BothHold => At::stopped(why.0, why.1),
                     Err(why) => At::Stopped { why, again: Box::new(At::Moves(to)) },
                 }
             }
@@ -267,17 +267,19 @@ impl Change {
     }
 
     /// Move the drive to the host under `to`, or finish the move there that was cut off: whether it
-    /// was this that moved it.
+    /// was this that moved it. A move begun to another host is no part of this one: [`drive_verbs`]
+    /// ends its record where every host answers and one alone keeps the drive, and where two do it
+    /// refuses this move until that one is finished.
     async fn move_to(&self, to: [u8; 32]) -> Result<bool, Stop> {
         // Let go of at the end, when the apps are told.
         let _ended = drives_told::at_the_end_of_a_ceremony(&self.ctx, &self.person).await;
         let drive = self.keeps().await.ok_or_else(|| self.failed(&"where the drive is was not read"))?;
         let new = self.host(&to).await.ok_or((HostChangeStop::NotHeld, None))?;
-        if self.begun().await.is_none() {
+        if self.begun().await.is_none_or(|begun| begun.to.0 != to) {
             self.hand_on(&drive.node, &new).await?;
             self.pass().await?;
             // Another computer had moved it there, and the host it left says so now.
-            if self.keeps_at(&to).await {
+            if self.is_done(&to).await {
                 return Ok(false);
             }
         }
@@ -288,6 +290,10 @@ impl Change {
             Ok(UserResponse::DriveMoved { .. }) => return Ok(true),
             Ok(refused) => tracing::warn!("{}", kotton_wire::ipc::own_daemon_said(&refused)),
             Err(e) => tracing::warn!("a move did not finish: {e}"),
+        }
+        // A move begun to another host was over, and the drive is where the person wants it.
+        if self.is_done(&to).await {
+            return Ok(false);
         }
         // Once the copy is named this computer synchronizes with the new host, and the move stays
         // on the record until the old one has let go.
@@ -391,9 +397,10 @@ impl Change {
         drives::kept(&self.ctx.db, &self.person).await.ok()?.into_iter().find(|kept| kept.id.as_ref() == Some(&self.drive))
     }
 
-    /// Whether this computer synchronizes the drive with the host under `key`.
-    async fn keeps_at(&self, key: &[u8; 32]) -> bool {
-        self.keeps().await.is_some_and(|drive| drive.vault_key == *key)
+    /// Whether this computer synchronizes the drive with the host under `key`, and no move of it is
+    /// on the record. One begun to another host is the move's to end, once it has asked each host.
+    async fn is_done(&self, key: &[u8; 32]) -> bool {
+        self.begun().await.is_none() && self.keeps().await.is_some_and(|drive| drive.vault_key == *key)
     }
 
     /// The move of this drive that began here and has not ended. The first drive's is the one kept.

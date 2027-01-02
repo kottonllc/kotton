@@ -457,3 +457,66 @@ async fn a_change_cut_off_after_the_host_was_taken_goes_on_with_its_line() {
     assert_eq!(sits.is_done("harbor", true).await, line);
     assert!(drives_at(&old).is_empty(), "the old host keeps {:?}", drives_at(&old));
 }
+
+/// **After a change that was cut off mid-copy, another host can be given, and every step is run for
+/// it.** The daemon stops while the first host has an unfinished copy. That host is off at the next
+/// press, which says so, and then the person gives another's invite. The record of the first change
+/// does not stand for the second: before its copying the old host is given a pass, so a second
+/// computer that passes with it then has the new host, and follows there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn another_host_given_after_a_change_cut_off_mid_copy_has_every_step_run_for_it() {
+    let (mut hers, mut sits, old) = at_her_window().await;
+    let joined = joins(&hers).await;
+    let (first, _) = a_host_enrolled_later(&hers).await;
+    let words = hers.adds_words();
+
+    let (listed, copies) = hers.env.runtime.test_hooks.pause_next_move_after_listing();
+    let (gives_up, goes_on) = first.vault.pause_next_retire();
+    sits.gives(Some("vault"), &line_of(&first)).await;
+    sits.says_yes_to("new-host", &line_of(&first)).await;
+    listed.await.expect("the move has listed every host");
+    // The copy stops after its tree was made there, and the tree is there when the daemon stops.
+    std::fs::remove_file(copies_at(&first)).expect("the first host was handed the copy");
+    std::fs::create_dir(copies_at(&first)).expect("stand in the way of the copy");
+    copies.send(()).expect("the move waits");
+    gives_up.await.expect("the move has begun there");
+    drop(sits);
+    hers.env.restarts().await;
+    drop(goes_on);
+    let begun = kotton_peer::daemon::drives::move_begun(&hers.env.daemon.machine_db(), USER).await.unwrap();
+    assert!(begun.is_some_and(|begun| begun.to.0 == first.vault.line().key), "the premise: it is on the record");
+    std::fs::remove_dir(copies_at(&first)).unwrap();
+    let off = first.goes_off().await;
+    // The stopped daemon let go of no lease, and a lease at a host ends with the host.
+    let old = old.goes_off().await.starts("the old host").await;
+
+    let mut sits = opens_again(&mut hers).await;
+    sits.presses().await;
+    let (id, asked) = sits.asked().await;
+    assert_eq!(asked, json!({ "HostChangeStopped": { "why": "NoAnswer", "host": "new-host" } }));
+    let _first = off.starts("the first host").await;
+    sits.window.answer(id, PromptAnswer::Again).await;
+
+    let (_relay, relay) = crate::common::relay::spawn().await;
+    let new = spawn_vault_at(&relay, "harbor").await;
+    let (invite, _confirms, mut printed) = an_invite_called(&new, USER, "harbor").await;
+    let (listed, copies) = hers.env.runtime.test_hooks.pause_next_move_after_listing();
+    sits.says(asks(Some("vault"), Value::Null), PromptAnswer::HostGiven(SecretText::new(invite))).await;
+    let (id, asked) = sits.asked().await;
+    let at_the_host = printed.wait_for(Option::is_some).await.expect("the host prints them").unwrap();
+    assert_eq!(asked, json!({ "HostDigits": { "digits": format!("{at_the_host:06}") } }));
+    sits.window.answer(id, PromptAnswer::Yes).await;
+    listed.await.expect("the move has listed every host");
+    a_pass(&joined);
+    let held = on(&joined).await.list_nodes(USER).await.unwrap().rows;
+    assert!(held.iter().any(|row| row.public_key == new.vault.line().key), "the second computer was not told of it: {held:?}");
+    copies.send(()).expect("the move waits");
+    let line = sits.is_done("harbor", true).await;
+    assert!(drives_at(&old).is_empty(), "the old host keeps {:?}", drives_at(&old));
+
+    let file = hers.writes_host_file(None);
+    reaches(&joined, &file);
+    an_edit_passes_each_way("at the second host given", &hers, &joined).await;
+    drop((sits, hers, joined));
+    a_clean_machine_recovers("from the second host given", &words, line.as_bytes()).await;
+}

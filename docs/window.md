@@ -827,14 +827,14 @@ one or is told of it.
 | Prompt, as it is on the pipe | What it asks or says | Answered |
 | --- | --- | --- |
 | `{"ChangeHost":{"kept_by":"Study","refused":null}}` | what the other host gave; `refused` is `NotRead` or `OnlySaysWhere`, of what was given before | `{"HostGiven":"…"}` or `"Back"` |
-| `{"HostAt":{"host":"Harbor","address":"203.0.113.9:7710"}}` | whether to connect there, which is where the line given says the host is | `"Yes"` or `"No"` |
-| `{"HostDigits":{"digits":"798095"}}` | whether the host shows the same six digits | `"Yes"` or `"No"` |
+| `{"HostAt":{"host":"Harbor","address":"203.0.113.9:7710"}}` | whether to connect there, which is where the line given says the host is, and, where that host does not keep the drive, to move the drive to it: no later card asks | `"Yes"` or `"No"` |
+| `{"HostDigits":{"digits":"798095"}}` | whether the host shows the same six digits; a yes takes the host and moves the drive to it | `"Yes"` or `"No"` |
 | `{"HostChanged":{"kept_by":"Harbor","line":"kotton-instance …","moved":true}}` | that host keeps the drive | `"Seen"` |
 | `{"HostChangeStopped":{"why":"OldHostSilent","host":"Study"}}` | the host was not changed, or not wholly | `"Seen"`, or `"Again"` |
 
 **What is given decides what is dialled.** The line of a host this computer has is shown as an
-address and dialled after the yes, and where that host keeps the drive already nothing is moved and
-`moved` is false. The invite of a host is taken by the ceremony an invite has, on the computer that
+address and dialled after the yes. That yes also moves the drive where the host does not keep it
+already; where it does, nothing is moved and `moved` is false. The invite of a host is taken by the ceremony an invite has, on the computer that
 holds the identity's key and on no other. For anything else the card comes back with `refused`, and
 nothing is dialled. What was given may be an invite, which lets its holder in, so it is in no line
 of the log.
