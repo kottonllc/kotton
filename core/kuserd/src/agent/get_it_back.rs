@@ -6,10 +6,11 @@
 //! passphrase. It asks for the words, which host keeps their copy, and a new passphrase, each
 //! checked here before the next is asked. Then it is the one recovery every door runs
 //! ([`handlers::user::recover`]). From the unlock it is of the person the unlock asks for, by their
-//! name here, and words that are not theirs get nobody back: where this device keeps that person's
-//! recovery copy they are refused before the person is asked where they are, and before any ask or
-//! dial, and where it keeps none, once the host has answered. From the welcome it has no name: the
-//! words say whose it is, and the host the name it keeps them under. The person is let in under the
+//! name here, and words that are not theirs get nobody back. The host is asked before they are
+//! refused, since the words may be newer than this device: where it is not reached, that is what is
+//! said. Where it is not and the words open the copy this device keeps, they get the person back by
+//! that, and they are told that it was from this computer alone. From the welcome it has no name: the words say whose it is, and the host the name it keeps
+//! them under. The person is let in under the
 //! passphrase they chose, and once their things are asked for they are told what came back, and go
 //! on to the desk.
 //!
@@ -35,7 +36,6 @@ use std::future::Future;
 use std::time::Duration;
 
 use kotton_device::users::find_at_home::{find, Found, HostAtHome};
-use kotton_device::users::recover::is_refused_here;
 use kotton_sync::engine::AwaitResult;
 use kotton_sys::secret::AttemptLimiting;
 use kotton_wire::ipc::{unasked, OperatedService, SecretText, UserResponse};
@@ -45,7 +45,7 @@ use kotton_wire::{
 };
 
 use crate::surface_proxy::SurfaceProxy;
-use super::front_door::{closes_of, unlock, Seat, Stopped, ASKED_AGAIN_AFTER};
+use super::front_door::{closes_of, unlock, CameBack, Seat, Stopped, ASKED_AGAIN_AFTER};
 use super::{handlers, AgentContext, DeviceDaemon};
 use crate::device_users;
 
@@ -102,10 +102,6 @@ impl DeviceDaemon {
             let window = *self.surface_proxy.attachments().borrow();
             let prompt = match at {
                 At::Words(refused) => PlatformPrompt::RecoverWords { words: words.clone(), refused },
-                At::Where if whose.is_some_and(|whose| is_refused_here(&ctx.runtime, whose, words.expose())) => {
-                    at = At::Stopped(RecoverStop::NothingForTheseWords);
-                    continue;
-                }
                 At::Where => PlatformPrompt::HostWhere,
                 At::Looking => {
                     let looked = working(&self.surface_proxy, Doing::LookingForYourHost, || true, look(self.agent_context(), words.clone()));
@@ -210,9 +206,8 @@ impl DeviceDaemon {
         self.surface_proxy.is_attached().await && *self.surface_proxy.attachments().borrow() == nth
     }
 
-    /// Ask for the person's things, and tell them that they are back and what came:
-    /// `words_retired` is how many other sets of their words stopped working.
-    pub(super) async fn bring_things_back(&self, ctx: &AgentContext, seat: &Seat, words_retired: u32) -> Result<(), Stopped> {
+    /// Ask for the person's things, and tell them that they are back, how, and what came.
+    pub(super) async fn bring_things_back(&self, ctx: &AgentContext, seat: &Seat, CameBack { words_retired, alone }: CameBack) -> Result<(), Stopped> {
         let (engine, user_id) = (std::sync::Arc::clone(&ctx.sync_engine), seat.user_id.clone());
         let syncing = async move {
             let begun = engine.is_syncing(&user_id);
@@ -224,7 +219,7 @@ impl DeviceDaemon {
         let listed = device_users::load(&ctx.base).ok().and_then(|mut listed| listed.remove(&seat.user_id));
         let name = listed.and_then(|record| record.display_name).unwrap_or_default();
         let recovered =
-            PlatformPrompt::Recovered { name, things: pulled.unwrap_or_default(), words_retired, still_coming: pulled.is_none() };
+            PlatformPrompt::Recovered { name, things: pulled.unwrap_or_default(), words_retired, still_coming: pulled.is_none(), alone };
         self.ask_them(ctx, seat, recovered).await.map(drop)
     }
 }
@@ -363,8 +358,8 @@ async fn recover(
         line.trim().to_owned(),
     )
     .await;
-    let (user_id, words_retired) = match recovered {
-        Ok(UserResponse::Recovered { user_id: Some(user_id), words_retired, .. }) => (user_id, words_retired),
+    let (user_id, came_back) = match recovered {
+        Ok(UserResponse::Recovered { user_id: Some(user_id), words_retired, alone, .. }) => (user_id, CameBack { words_retired, alone }),
         Ok(other) => {
             tracing::error!("kuserd: a recovery asked for at the window answered {}", unasked(&other));
             return Err(NotIn::Stopped(RecoverStop::Failed));
@@ -376,7 +371,7 @@ async fn recover(
     };
     let closes = closes_of(ctx, &user_id);
     match unlock(ctx, &user_id, passphrase.expose()).await {
-        Ok(token) => Ok(Seat { user_id, token, closes, offer_words: false, came_back: Some(words_retired) }),
+        Ok(token) => Ok(Seat { user_id, token, closes, offer_words: false, came_back: Some(came_back) }),
         Err((refusal, why)) => {
             tracing::error!(%user_id, "kuserd: they were recovered at the window and could not be let in: {why}");
             Err(NotIn::Shut(refusal))

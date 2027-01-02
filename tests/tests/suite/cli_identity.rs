@@ -1563,11 +1563,57 @@ async fn a_device_that_holds_a_copy_ahead_of_the_vaults_log_recovers_and_syncs()
     assert_eq!(after.expect("read after.txt"), b"written after");
 }
 
+/// **A joined device that holds a copy her words open recovers with no host answering.** Her
+/// first machine is gone and the host is stopped; the copy is put on the second by hand, as her
+/// first machine held it. Words that prove nothing are refused there and nothing changes. Her own
+/// are asked of the host, which is not reached, and get her in by the log and the copy held: one
+/// rotation onto the device's own key, her files read, and the passphrase she chose opens her and
+/// the one before it does not. The host, started again, is offered the rotation by her next sync
+/// and stands on it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_joined_device_that_holds_a_copy_recovers_with_no_host_answering() {
+    let (hers, joined, vault, a) = alice_with_words_and_a_joined_device().await;
+    let synced = joined.cli.run(&["sync", "--user", USER]);
+    assert!(synced.status.success(), "the joined device's sync.\n{}", said(&synced));
+    let copy_on = |machine: &Machine| kotton_identity::provisioning::recovery_bundle_path(&machine.env.base_dir, USER);
+    std::fs::copy(copy_on(&hers), copy_on(&joined)).expect("her first machine holds a copy");
+    drop(hers);
+    let off = vault.goes_off().await;
+    let (before, log) = (as_it_stands(&joined).await, kotton_identity::kel_store::load_chain(&joined.env.base_dir, USER).unwrap());
+
+    let refused = joined.is_given(&Words { phrase: NOT_THEIRS.to_string(), line: a.line.clone() });
+    assert!(!refused.ok && refused.transcript.contains("nothing was changed"), "words that prove nothing.\n{refused}");
+    assert_eq!(as_it_stands(&joined).await, before, "a refusal changed something");
+
+    let recovered = joined.recovers_with(&a);
+    // The command fails for the sync it could not finish, and says she is back.
+    let said_to_her = recovered.transcript.split_whitespace().collect::<Vec<_>>().join(" ");
+    for says in ["'alice' is yours again on this device. You were recovered from this computer alone: your host did not answer", "The host 'vault' did not take the recovery: it was not reached.", "the sync did not finish"] {
+        assert!(said_to_her.contains(says), "the words did not recover by the copy held, or `{says}` is not said.\n{recovered}");
+    }
+    let stands = kotton_identity::kel_store::load_chain(&joined.env.base_dir, USER).unwrap();
+    assert!(stands.starts_with(&log) && stands.len() == log.len() + 1, "the log it held and one rotation");
+    let own = *joined.env.daemon.runtime().device_public_key(USER).expect("her key on the device").as_bytes();
+    assert_eq!(stands.last().unwrap().key_state.group_key, own, "the log names another key than the device's own");
+    let mut conn = joined.reads_her_things("with no host answering").await;
+    for (passphrase, opens) in [(TEST_PASSPHRASE, false), (NEW_PASSPHRASE, true)] {
+        let opened = matches!(conn.unlock_with_pin(USER, passphrase).await, Ok(kotton::PinUnlock::Unlocked));
+        assert_eq!(opened, opens, "`{passphrase}` after the recovery");
+    }
+    joined.cli.seed_session(USER, conn.session_token.as_deref().expect("the unlock opened a session"));
+
+    let vault = off.starts("the vault").await;
+    let synced = joined.cli.run(&["sync", "--user", USER]);
+    assert!(synced.status.success(), "the sync once the host is back.\n{}", said(&synced));
+    assert_eq!(kotton_identity::kel_store::load_chain(&vault.base_path, USER).unwrap(), stands, "the host stands on the recovery");
+}
+
 /// **A recovery a joined device refuses changes nothing on it.** Words that prove nothing, a
 /// line at an address nobody answers, and a vault that is off are each refused, saying nothing
 /// was changed; where nobody answers, the refusal names the host asked, by its label and
-/// address, and words her log does not commit are told only that no vault answered for them. After each her key log, sealed copy, registry, nodes and drives are as they were,
-/// no recovery copy is there, and her files read on the session she had.
+/// address, and words her log does not commit are told only that no host answered for them. After
+/// each her key log, sealed copy, registry, nodes and drives are as they were, no recovery copy is
+/// there, and her files read on the session she had.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_refused_recovery_on_a_joined_device_changes_nothing_and_names_the_host_asked() {
     let (hers, joined, vault, a) = alice_with_words_and_a_joined_device().await;
@@ -1585,7 +1631,7 @@ async fn a_refused_recovery_on_a_joined_device_changes_nothing_and_names_the_hos
     let mut vault = Some(vault);
     let label = "'vault'".to_string();
     for (case, phrase, line, names) in [
-        ("words that prove nothing", NOT_THEIRS, a.line.clone(), vec!["does not name a vault that answered for these words".to_string()]),
+        ("words that prove nothing", NOT_THEIRS, a.line.clone(), vec!["does not name a host that answered for these words".to_string()]),
         ("a line where nobody answers", a.phrase.as_str(), elsewhere, vec![label.clone(), nobody.to_string()]),
         ("the vault is off", a.phrase.as_str(), a.line.clone(), vec![label, at.to_string()]),
     ] {

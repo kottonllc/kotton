@@ -179,11 +179,13 @@ pub fn words_retired(name: &str, retired: u32) -> Option<Out> {
 }
 
 /// What a person is told beside a recovery's success: the words it retired ([`words_retired`]),
-/// and each of their nodes that did not take it, in the daemon's words.
+/// that it was from this computer alone, where it was, and each of their nodes that did not take
+/// it, in the daemon's words.
 pub fn beside(name: &str, recovered: &kotton::Recovery) -> Vec<Out> {
-    let not_taken = (!recovered.not_taken.is_empty())
-        .then(|| Out::Note(format!("'{name}' is yours again on this device. {}", recovered.not_taken.join(" "))));
-    words_retired(name, recovered.words_retired).into_iter().chain(not_taken).collect()
+    let alone = recovered.alone.then_some("You were recovered from this computer alone: your host did not answer for these words.");
+    let said: Vec<&str> = alone.into_iter().chain(recovered.not_taken.iter().map(String::as_str)).collect();
+    let said = (!said.is_empty()).then(|| Out::Note(format!("'{name}' is yours again on this device. {}", said.join(" "))));
+    words_retired(name, recovered.words_retired).into_iter().chain(said).collect()
 }
 
 /// What a person is told where a recovery's sync brought nothing back, with the likely reason:
@@ -391,7 +393,8 @@ mod tests {
         }
     }
 
-    /// **What did not take a recovery is said beside the success**, as the daemon said it, and
+    /// **What did not take a recovery is said beside the success**, as the daemon said it, and so
+    /// is that it was from this computer alone;
     /// nothing is said where every node took it.
     #[test]
     fn a_node_that_did_not_take_a_recovery_is_said_beside_the_success() {
@@ -401,14 +404,25 @@ mod tests {
             new_key_hex: String::new(),
             sealed_copy_removed: false,
             words_retired: 0,
+            alone: false,
             drive_not_recorded: None,
             not_taken: Vec::new(),
             first_drive: None,
         };
         assert!(beside("sam", &recovered).is_empty());
-        recovered.not_taken = vec!["The vault 'vault' did not take the recovery.".to_string()];
+        recovered.not_taken = vec!["The host 'vault' did not take the recovery.".to_string()];
         let [Out::Note(said)] = &beside("sam", &recovered)[..] else { panic!("one note") };
-        assert_eq!(said, "'sam' is yours again on this device. The vault 'vault' did not take the recovery.");
+        assert_eq!(said, "'sam' is yours again on this device. The host 'vault' did not take the recovery.");
+
+        // Recovered from here alone, that comes first, and is said where the host took it since.
+        recovered.alone = true;
+        let alone = "'sam' is yours again on this device. You were recovered from this computer alone: your host did not \
+                     answer for these words.";
+        for after in [" The host 'vault' did not take the recovery.", ""] {
+            let [Out::Note(said)] = &beside("sam", &recovered)[..] else { panic!("one note") };
+            assert_eq!(said, &format!("{alone}{after}"));
+            recovered.not_taken.clear();
+        }
     }
 
     /// **A retired set is told and counted, and none is not.** What comes back empty says so

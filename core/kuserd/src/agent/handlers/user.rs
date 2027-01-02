@@ -735,6 +735,7 @@ pub(crate) async fn recover(
                 new_key_hex: done.new_key_hex,
                 sealed_copy_removed: done.sealed_copy_removed,
                 words_retired: done.words_retired,
+                alone: done.alone,
                 drive_not_recorded: done.drive_not_recorded,
                 not_taken: done.not_taken,
                 first_drive: done.first_drive,

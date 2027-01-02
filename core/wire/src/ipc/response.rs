@@ -206,6 +206,11 @@ pub enum UserResponse {
         /// retired: it commits the words it was made with, and no others.
         #[serde(default)]
         words_retired: u32,
+        /// Whether the recovery was from this device alone: its host gave no log of the person's
+        /// for the words, and the log and the copy held here recovered them. Left off the wire
+        /// where it was not.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        alone: bool,
         /// Why the vault the request's line names was not recorded as the
         /// person's drive, when the phrase proved and the record could not be
         /// written; absent when it is recorded. The identity is recovered

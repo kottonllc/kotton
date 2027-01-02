@@ -34,9 +34,11 @@ use std::sync::Arc;
 /// checked against it again. Where the fetch carries a log and a copy for a device that holds
 /// a log, the longer of the two logs is taken where one is the other's beginning and the
 /// recovery is refused where they part; the words are proved in it, the copy opened and the
-/// rotation tried before anything is written, and the recovery is refused where the vault lacks
+/// rotation tried before anything is written. The copy opened is the one the device keeps, or the
+/// one served where the words open none here; there the recovery is refused where the vault lacks
 /// more events than one connection carries to it with the rotation. The log is then kept, and,
-/// once the rotation is written, the copies fetched, beside what the device has. It reads what attempts are limited to here again, and holds the
+/// once the rotation is written, the copies fetched where the words open one, beside what the
+/// device has. It reads what attempts are limited to here again, and holds the
 /// passphrase to the bar that sets, refusing with nothing written where it falls short. Then,
 /// in this order: where the device holds no key log of the name, a claim of it is removed,
 /// or, where it holds no record of the name, every row it keeps under the name but the line's
@@ -69,6 +71,7 @@ pub async fn install(
     // Read again by the section once it has removed a claim of the name.
     let mut held_nothing = holds_nothing_of(runtime, &fetched.user_id);
     let mut rotated = false;
+    let alone = fetched.material.is_none();
     match section(runtime, users, sessions, claims, db, &mut fetched, &mut held_nothing, &mut rotated).await {
         Ok(Section { did, rotation, sealed_copy_removed, words_retired, first_drive }) => {
             let new_key_hex = hex::encode(fetched.device_key.public_bytes());
@@ -89,7 +92,7 @@ pub async fn install(
                 None
             });
             let vault_key = vault.as_ref().map(|v| *v.key());
-            Ok(Installed { user_id, did, new_key_hex, rotation, vault_key, copy, nodes, sealed_copy_removed, words_retired, drive_not_recorded, first_drive })
+            Ok(Installed { user_id, did, new_key_hex, rotation, vault_key, copy, nodes, sealed_copy_removed, words_retired, alone, drive_not_recorded, first_drive })
         }
         Err(refused) => {
             let (user_id, vault) = wiped(fetched);
@@ -173,16 +176,29 @@ async fn section(
             if !phrase_holds_authority(longer, seed32) {
                 return Err(anyhow!("this recovery phrase is not an authority for '{user_id}'; {}", unchanged()));
             }
-            let bundle = bundle.ok_or_else(|| anyhow!("no recovery copy of '{user_id}' was served; {}", unchanged()))?;
-            opened = open_recovery_bundle(&bundle, seed32)
-                .map_err(|e| anyhow!("the recovery copy served does not open: {e:#}; {}", unchanged()))?;
-            if opened.is_none() {
-                return Err(anyhow!("no recovery copy of '{user_id}' served opens under these words; {}", unchanged()));
-            }
+            // The copy opened is the one kept here, and the one served where that does not open.
+            let here = read_recovery_bundle(base, user_id, seed32).unwrap_or(None);
+            let opens_here = here.is_some();
+            let served_opens = match &bundle {
+                Some(bundle) => open_recovery_bundle(bundle, seed32).map_err(|e| anyhow!("the recovery copy served does not open: {e:#}")),
+                None => Err(anyhow!("no recovery copy of '{user_id}' was served")),
+            };
+            opened = match (here, served_opens) {
+                (here, Ok(Some(roots))) => {
+                    served_copies = bundle;
+                    here.or(Some(roots))
+                }
+                (Some(roots), _) => Some(roots),
+                (None, Ok(None)) => {
+                    return Err(anyhow!("no recovery copy of '{user_id}' served opens under these words; {}", unchanged()))
+                }
+                (None, Err(e)) => return Err(anyhow!("{e:#}; {}", unchanged())),
+            };
             let trial = would_recover(longer, seed32)
                 .map_err(|e| anyhow!("these words would not recover '{user_id}' ({e:#}); {}", unchanged()))?;
             let not_seen = &longer[served.len()..];
-            if !not_seen.is_empty() && !one_connection_carries(not_seen, trial) {
+            // A copy kept here recovers this device whether or not the vault can take it now.
+            if !opens_here && !not_seen.is_empty() && !one_connection_carries(not_seen, trial) {
                 return Err(anyhow!(
                     "this device holds {} events of '{user_id}''s key history that the vault the line names has \
                      not seen, more than one connection carries to it, so the vault could not take this \
@@ -191,7 +207,6 @@ async fn section(
                     unchanged()
                 ));
             }
-            served_copies = Some(bundle);
             kel_store::write_whole(base, user_id, longer)?
         }
         (Some((fetched_log, bundle)), true) if !fetched.beside_a_held_log => {
@@ -420,9 +435,9 @@ mod tests {
     use kotton_store::runtime::user::UserStore;
 
     /// **A recovery's local section reaches no node.** With every kind of a recovery's dial
-    /// held for alice, `install` returns for a device that holds her key log, and no dial came
-    /// to the hold; the admissions that follow it come to the hold. A dial made other than
-    /// through those points is held off by
+    /// held for alice once her fetch is done, `install` returns for a device that holds her key
+    /// log, and no dial came to the hold; the admissions that follow it come to the hold. A dial
+    /// made other than through those points is held off by
     /// `the_local_sections_source_names_no_connection`, in `recover`'s cases.
     #[tokio::test]
     async fn a_recoverys_local_section_dials_nobody() {
@@ -430,10 +445,11 @@ mod tests {
         let (rt, phrase) = a_device_that_kept_its_sealed_copy(&temp).await;
         let pool = agent_db().await;
         let fetched = fetch(&rt, &pool, "alice", &phrase, NEW_PASSPHRASE, &line_of(key(9), ADDR)).await.unwrap();
+        let asked = rt.recovery_dials.came("alice").len();
         let held = [rt.recovery_dials.hold(Dial::Fetch, "alice"), rt.recovery_dials.hold(Dial::Admission, "alice")];
 
         let installed = install(&rt, &NobodyResident, &NoSessions, &NoClaims, &pool, fetched).await.expect("the local section returns");
-        assert!(rt.recovery_dials.came("alice").is_empty(), "a dial came to the hold: {:?}", rt.recovery_dials.came("alice"));
+        assert_eq!(rt.recovery_dials.came("alice").len(), asked, "a dial came to the hold: {:?}", rt.recovery_dials.came("alice"));
 
         let admitting = admit(&rt, installed);
         tokio::pin!(admitting);
@@ -824,7 +840,8 @@ mod tests {
     /// one connection carries them the recovery installs, and what is offered is all carried.
     /// Where it does not, the refusal counts them and says nothing was changed, and the log, the
     /// sealed copy and the registry are byte for byte as they were with no copy written. The
-    /// same words and the same material then install on a machine that holds nothing.
+    /// same words and the same material then install on a machine that holds nothing, and on this
+    /// one where it keeps a copy they open.
     #[tokio::test]
     async fn a_recovery_whose_events_one_connection_does_not_carry_is_refused() {
         use kotton_crypto::kel_verify::{build_add_recovery, digest, kel_recovery_pubkey, tip_set};
@@ -921,6 +938,14 @@ mod tests {
             let clean = install(&cold, &NobodyResident, &NoSessions, &claims, &pool, fetched).await;
             let clean = clean.unwrap_or_else(|e| panic!("{case}: a machine that holds nothing did not recover: {e:#}"));
             assert_eq!(kel_store::load_chain(cold.base_dir(), "alice").unwrap(), [&served[..], &[clean.rotation]].concat(), "{case}");
+
+            // This device, where it keeps its copy.
+            std::fs::write(&recovery, &copies).unwrap();
+            let mut fetched = fetch(&rt, &pool, "alice", &phrase, NEW_PASSPHRASE, &line).await.unwrap();
+            (fetched.material, fetched.beside_a_held_log) = (material(), true);
+            let here = install(&rt, &NobodyResident, &NoSessions, &NoClaims, &pool, fetched).await;
+            let here = here.unwrap_or_else(|e| panic!("{case}: a device that keeps a copy did not recover: {e:#}"));
+            assert_eq!(kel_store::load_chain(base, "alice").unwrap(), [&held[..], &[here.rotation]].concat(), "{case}");
         }
     }
 

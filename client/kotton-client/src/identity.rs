@@ -44,6 +44,9 @@ pub struct Recovery {
     /// How many other sets of recovery words made for this identity the recovery
     /// retired: they recover it no longer.
     pub words_retired: u32,
+    /// Their host did not answer for the words, and they were recovered from this device alone.
+    /// Said beside the success.
+    pub alone: bool,
     /// Why the vault the line names was not recorded as the person's drive,
     /// when the phrase proved and the record could not be written; `None` when
     /// it is recorded. Said beside the success: recovering again would rotate
@@ -341,9 +344,9 @@ impl KottonClient {
             vault_line: vault_line.trim().to_string(),
         };
         match self.client.send(&request).await? {
-            UserResponse::Recovered { did, new_key_hex, sealed_copy_removed, words_retired, drive_not_recorded, not_taken, first_drive, user_id } => {
+            UserResponse::Recovered { did, new_key_hex, sealed_copy_removed, words_retired, alone, drive_not_recorded, not_taken, first_drive, user_id } => {
                 let user_id = user_id.or(named).unwrap_or_default();
-                Ok(Recovery { user_id, did, new_key_hex, sealed_copy_removed, words_retired, drive_not_recorded, not_taken, first_drive })
+                Ok(Recovery { user_id, did, new_key_hex, sealed_copy_removed, words_retired, alone, drive_not_recorded, not_taken, first_drive })
             }
             UserResponse::Error { message } => Err(io::Error::other(message)),
             got => Err(crate::protocol::unexpected(got)),
