@@ -762,7 +762,6 @@ async fn a_host_that_is_gone_is_replaced_from_the_computer_that_holds_her_things
     assert_eq!(line, line_of(&new));
     assert!(!has(&hers, old_key).await, "the host that is gone is still hers");
     whole(&new).await;
-    a_clean_machine_recovers("from the host that replaced it", &words, line.as_bytes()).await;
 
     let old = off.starts("the host that was gone").await;
     a_pass(&hers);
@@ -789,6 +788,8 @@ async fn a_host_that_is_gone_is_replaced_from_the_computer_that_holds_her_things
     late.stops("OldHostSilent", Some(&was_on), PromptAnswer::Gone).await;
     assert_eq!(late.is_done("harbor", false).await, line);
     an_edit_passes_each_way("at the host that replaced it", &hers, &joined).await;
+    // Last: it rotates her identity, which each of her computers takes at its next pass.
+    a_clean_machine_recovers("from the host that replaced it", &words, line.as_bytes()).await;
 }
 
 /// **A replace that was cut off once the old host was let go of is finished by the next press, and

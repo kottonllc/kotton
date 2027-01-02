@@ -547,7 +547,7 @@ pub async fn open_pair_listener(
 
 /// What the new device (N) obtains from a successful node enrollment join.
 ///
-/// A `Full` join is handed the data keys, the log and the drives; a **blind**
+/// A `Full` join is handed the data keys, the log, the drives and the recovery copy; a **blind**
 /// (`BlindStorage`) join a transport identity and a membership relationship,
 /// the log and the recovery copy, and **no** data keys, so the provider cannot
 /// decrypt; a gateway whom it serves and where. No join is handed the
@@ -564,9 +564,9 @@ pub struct JoinedNode {
     /// `did:kel` AID (`kel[0].aid`) as its user identity. Empty for a blind
     /// enrollment or a `did:key`-only issuer (none exist post-8c).
     pub kel: Vec<kotton_wire::kel::KelEvent>,
-    /// The issuer's phrase-sealed recovery copy, for a blind node to keep
-    /// (`PairingPayload::BlindRelay::recovery_bundle`). `None` on every other
-    /// posture and from an issuer without a phrase.
+    /// The issuer's phrase-sealed recovery copy, for the joiner to keep
+    /// (`recovery_bundle` of `PairingPayload::DataKeys` and `BlindRelay`). `None` for a
+    /// gateway and from an issuer without a phrase.
     pub recovery_bundle: Option<String>,
     /// Present when the joiner was admitted as a gateway.
     pub gateway: Option<kotton_wire::peer::GatewayHandout>,
@@ -1720,7 +1720,7 @@ where
 /// What the issuing side hands a joiner of `posture`; it keeps nothing of it.
 /// **A device a person adds is handed their data keys or no key, and never the
 /// identity's key or any part of it:** a `Full` device is handed the data
-/// domain, the log and the drives it syncs with, and is refused here when this
+/// domain, the log, the recovery bundle and the drives it syncs with, and is refused here when this
 /// side has no data keys to hand; a blind storage is handed the chain and the
 /// recovery bundle, and no key; a gateway is handed whom it serves and where,
 /// and no key.
@@ -1774,7 +1774,7 @@ fn payload_for(
                     "a full device is handed this person's log with their data keys, and this device holds no log to hand"
                 ));
             }
-            PairingPayload::DataKeys { data_keys, kel: issuer_kel, drives }
+            PairingPayload::DataKeys { data_keys, kel: issuer_kel, drives, recovery_bundle: issuer_recovery_bundle }
         }
     })
 }
@@ -2094,7 +2094,7 @@ where
         posture: None,
     };
     let joined = match payload {
-        PairingPayload::DataKeys { data_keys, kel, drives } => {
+        PairingPayload::DataKeys { data_keys, kel, drives, recovery_bundle } => {
             // A join that hands data keys hands the log, and the log must
             // resolve to the key that signed the attestation: a log for
             // identity A under a transcript signed with key B is refused, and
@@ -2111,7 +2111,7 @@ where
                 data_keys: Some(data_keys),
                 root_did,
                 kel,
-                recovery_bundle: None,
+                recovery_bundle,
                 gateway: None,
                 drives,
             }
@@ -2472,7 +2472,7 @@ mod tests {
         assert!(serde_json::from_slice::<PairingPayload>(&refused).is_err(), "the refusal parses as a payload");
 
         let payloads = [
-            PairingPayload::DataKeys { data_keys: full_keys([3u8; 32]), kel: vec![], drives: vec![] },
+            PairingPayload::DataKeys { data_keys: full_keys([3u8; 32]), kel: vec![], drives: vec![], recovery_bundle: None },
             PairingPayload::Gateway(kotton_wire::peer::GatewayHandout {
                 user_id: "alice".to_string(),
                 relay_url: "https://relay.example".to_string(),
@@ -2564,7 +2564,7 @@ mod tests {
             let payload = offered(posture, Some(full_keys([3u8; 32]))).unwrap();
             match posture {
                 Posture::Full => {
-                    let PairingPayload::DataKeys { data_keys: keys, kel, drives: handed } = &payload else {
+                    let PairingPayload::DataKeys { data_keys: keys, kel, drives: handed, .. } = &payload else {
                         panic!("a full device was not handed the data keys")
                     };
                     assert_eq!((keys.cek, keys.master_secret), (full_keys([3u8; 32]).cek, full_keys([3u8; 32]).master_secret));
@@ -3837,7 +3837,35 @@ mod relayed_tests {
 
     fn data_keys(kel: Vec<kotton_wire::kel::KelEvent>) -> Vec<u8> {
         let data_keys = DataKeys { cek: [3u8; 32], cek_epoch: 0, master_secret: [4u8; 32] };
-        serde_json::to_vec(&PairingPayload::DataKeys { data_keys, kel, drives: vec![] }).unwrap()
+        serde_json::to_vec(&PairingPayload::DataKeys { data_keys, kel, drives: vec![], recovery_bundle: None }).unwrap()
+    }
+
+    /// **A join that hands the data keys hands the sealed copies**, and no more where there is none:
+    /// the payload leaves the member out. A payload from a build without the member still joins,
+    /// with no copy, and such a build reads a payload that has it.
+    #[tokio::test]
+    async fn a_join_that_hands_the_data_keys_hands_the_sealed_copies() {
+        #[derive(Serialize, Deserialize)]
+        enum Before {
+            DataKeys { data_keys: DataKeys, kel: Vec<kotton_wire::kel::KelEvent>, drives: Vec<kotton_wire::peer::DriveHandout> },
+        }
+        let signer = key();
+        let log = vec![kotton_crypto::kel_verify::build_fresh_inception(&signer)];
+        for copies in [Some("sealed-5e5e".to_string()), None] {
+            let keys = DataKeys { cek: [3u8; 32], cek_epoch: 0, master_secret: [4u8; 32] };
+            let payload = payload_for(Posture::Full, Some(keys), log.clone(), copies.clone(), vec![], None).unwrap();
+            let bytes = serde_json::to_vec(&payload).unwrap();
+            assert_eq!(String::from_utf8_lossy(&bytes).contains("recovery_bundle"), copies.is_some());
+            assert!(!format!("{payload:?}").contains("5e5e"), "the copy is printed: {payload:?}");
+
+            let Before::DataKeys { data_keys, kel, drives } = serde_json::from_slice(&bytes).expect("an older build reads it");
+            assert_eq!((data_keys.cek, kel.len()), ([3u8; 32], 1));
+            let older = serde_json::to_vec(&Before::DataKeys { data_keys, kel, drives }).unwrap();
+            for (payload, handed) in [(bytes, copies), (older, None)] {
+                let joined = joined_against(&signer, payload).await.expect("it joins");
+                assert_eq!((joined.recovery_bundle, joined.data_keys.map(|k| k.cek)), (handed, Some([3u8; 32])));
+            }
+        }
     }
 
     /// **A join whose log resolves to another key than the one that signed is

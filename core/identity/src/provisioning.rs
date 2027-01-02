@@ -509,6 +509,39 @@ pub fn keep_delivered_recovery_copies(
     write_recovery_set(base_dir, user_id, &set)
 }
 
+/// Keep, on a person's computer, the recovery copies handed to it at its join or served by one of
+/// their hosts: as [`keep_delivered_recovery_copies`], save that a copy this computer's log does
+/// not show the identity signed is kept in no case. `offered` is `None` where none was: what is
+/// held under words the log answers no longer is dropped all the same.
+///
+/// A log that answers nobody keeps nothing and drops nothing. The file is written only where what
+/// it holds changes, so a pass that brings nothing writes nothing.
+pub fn keep_checked_recovery_copies(base_dir: &std::path::Path, user_id: &str, offered: Option<&str>) -> Result<()> {
+    let offered = offered.map(RecoveryBundleSet::parse).transpose()?.unwrap_or_default();
+    let _writing = one_write_at_a_time();
+    let log = crate::kel_store::load_chain(base_dir, user_id)
+        .context("the key log held here does not read; the copies kept are as they were")?;
+    let in_force = kotton_crypto::kel_verify::claimable_authorities(&log);
+    if in_force.is_empty() {
+        return Ok(());
+    }
+    let held = load_recovery_set(base_dir, user_id)?.unwrap_or_default();
+    let before = serde_json::to_string(&held)?;
+    let (mut copies, mut taken) = held.by_words();
+    for (words, copy) in offered.by_words().0 {
+        if copy.is_signed(&words, &log) && !copies.get(&words).is_some_and(|had| had.is_signed(&words, &log)) {
+            taken.remove(&words);
+            copies.insert(words, copy);
+        }
+    }
+    let mut set = RecoveryBundleSet::of(copies, taken);
+    set.keep_only(&in_force);
+    if serde_json::to_string(&set)? == before {
+        return Ok(());
+    }
+    write_recovery_set(base_dir, user_id, &set)
+}
+
 /// This device's recovery file, as it is handed to a node. Where `identity` is the key the
 /// person's log names now, every unsigned copy held here that is not noted as taken is signed
 /// first, at the log's latest event, and kept so: a copy held since before copies were signed is
@@ -3140,6 +3173,69 @@ mod recovery_set_tests {
                 assert_eq!(kept_after(&log, &kept, &delivered), stands, "{case}, under `{words}`");
             }
         }
+    }
+
+    /// **A computer keeps from a host only a copy its log shows signed**, under words and under
+    /// none: a signed one where it held none or one it cannot check, and never one it cannot
+    /// check, whatever it held. One held under words the log answers no longer is dropped, where a
+    /// copy is served and where none is. What changes nothing writes nothing.
+    #[test]
+    fn a_computer_keeps_from_a_host_only_a_copy_its_log_shows_signed() {
+        let (identity, log) = her_log(&[0xA0]);
+        let made = MadeAt { identity: &identity, event: &log[0] };
+        let stranger = ed25519_dalek::SigningKey::from_bytes(&[8; 32]);
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path();
+        crate::kel_store::save_chain(base, "u", &log).unwrap();
+        // What is held once `offered` was, and whether the file was written.
+        let keeps = |held: Option<&str>, offered: Option<&str>| {
+            let path = recovery_bundle_path(base, "u");
+            let _ = std::fs::remove_file(&path);
+            if let Some(held) = held {
+                write_recovery_file(base, "u", held).unwrap();
+            }
+            keep_checked_recovery_copies(base, "u", offered).unwrap();
+            read_recovery_bundle_raw(base, "u").unwrap()
+        };
+        let value = |file: &str| serde_json::from_str::<serde_json::Value>(file).unwrap();
+
+        let words = authority_key_hex(&seed(0xA0));
+        let keyed = |copy: RecoveryBundle| file_of(0xA0, copy);
+        let bare = |copy: RecoveryBundle| serde_json::to_string(&RecoveryBundleSet { legacy: Some(copy), ..Default::default() }).unwrap();
+        for (words, file) in [(words.as_str(), &keyed as &dyn Fn(RecoveryBundle) -> String), (UNKEYED, &bare)] {
+            let signed = || file(unsigned(0xA0).signed(words, &made).unwrap());
+            let plain = || file(unsigned(0xA0));
+            let by_another = || file(unsigned(0xA0).signed(words, &MadeAt { identity: &stranger, event: &log[0] }).unwrap());
+            for (case, held, offered, takes) in [
+                ("none held, signed", None, signed(), true),
+                ("none held, unsigned", None, plain(), false),
+                ("none held, another's signature", None, by_another(), false),
+                ("unsigned held, signed", Some(plain()), signed(), true),
+                ("unsigned held, unsigned", Some(plain()), plain(), false),
+                ("signed held, unsigned", Some(signed()), plain(), false),
+                ("signed held, signed", Some(signed()), signed(), false),
+            ] {
+                let stands = keeps(held.as_deref(), Some(&offered));
+                match takes {
+                    true => assert_eq!(value(&stands.expect(case)), value(&offered), "{case}, under `{words}`"),
+                    false => assert_eq!(stands, held, "{case}, under `{words}`: the file was written"),
+                }
+            }
+        }
+
+        let signed = |n: u8| unsigned(n).signed(&authority_key_hex(&seed(n)), &made).unwrap();
+        let both = RecoveryBundleSet::of([0xA0, 0xB0].map(|n| (authority_key_hex(&seed(n)), signed(n))).into(), Default::default());
+        let (both, retired) = (serde_json::to_string(&both).unwrap(), file_of(0xB0, signed(0xB0)));
+        for offered in [None, Some(retired.as_str())] {
+            let stands = value(&keeps(Some(&both), offered).unwrap());
+            assert_eq!(stands["copies"].as_object().unwrap().keys().collect::<Vec<_>>(), [&words], "served {offered:?}");
+        }
+        assert_eq!(keeps(None, Some(&retired)), None, "a copy under words the log does not answer");
+
+        // By a log that answers nobody, nothing is kept and nothing dropped.
+        crate::kel_store::save_chain(base, "u", &her_log(&[]).1).unwrap();
+        assert_eq!(keeps(None, Some(&both)), None);
+        assert_eq!(keeps(Some(&both), None), Some(both));
     }
 
     /// **A copy signed before the identity rotated still checks, at its event**, and the key the

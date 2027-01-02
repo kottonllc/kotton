@@ -349,7 +349,7 @@ pub(crate) async fn add_recovery_phrase(
     match added {
         Ok(recovery_key) => {
             let copies_delivered_to = match copy {
-                Some(copy) => deliver_recovery_copy(runtime, db, &user_id, copy, To::Drives).await,
+                Some(copy) => deliver_recovery_copy(runtime, db, &user_id, copy).await,
                 None => Vec::new(),
             };
             Ok(UserResponse::RecoveryPhraseAdded {
@@ -389,20 +389,14 @@ fn words_changed(runtime: &DeviceRuntime, user_id: &str) -> Option<CopyToHand> {
     Some(CopyToHand { bundle, kel })
 }
 
-/// Which nodes a recovery copy is handed to.
-#[derive(PartialEq, Eq)]
-enum To {
-    /// Every node a drive of the person's is reached through: words added.
-    Drives,
-    /// Those, and every other node the person pairs that says it keeps a copy: a rotation,
-    /// after which each keeps by its own log.
-    DrivesAndEveryKeeper,
-}
-
 /// Hand `copy` to every node a drive of the person's is reached
 /// through (`kotton_peer::daemon::drives`) — a vault, which holds nothing it can
-/// open — so a vault enrolled before the phrase existed can serve a recovery. Best effort, node by node: one that is asleep
-/// is logged and skipped, and the caller is told which ones have it. The copy goes
+/// open — so a vault enrolled before the phrase existed can serve a recovery, and then to every
+/// other computer of the person's ([`own_computers`]) that answers with their log
+/// ([`answers_with_their_log`]), whether it keeps a copy yet or none. Each keeps by its own log. Best effort,
+/// node by node: one that is asleep is logged and skipped, and a computer takes the copy from a
+/// host at its next pass. The caller is told which nodes a drive is reached through have it, since
+/// those are where a new machine is told to ask. The copy goes
 /// with the person's log or to no node ([`chain_with_the_copy`]); the phrase is
 /// handed back to the person either way.
 async fn deliver_recovery_copy(
@@ -410,7 +404,6 @@ async fn deliver_recovery_copy(
     db: &std::sync::Arc<sqlx::SqlitePool>,
     user_id: &str,
     copy: CopyToHand,
-    to: To,
 ) -> Vec<kotton_wire::peer::PairedNode> {
     // The events that authorize the copy travel with it: the same for every node.
     let CopyToHand { bundle, kel: chain } = copy;
@@ -422,17 +415,12 @@ async fn deliver_recovery_copy(
         }
     };
     let drives = nodes.len();
-    if to == To::DrivesAndEveryKeeper {
-        match kotton_peer::daemon::db::list_paired_nodes(db, user_id).await {
-            Ok(paired) => {
-                for node in paired {
-                    if !nodes.iter().any(|n| n.public_key == node.public_key) {
-                        nodes.push(node);
-                    }
-                }
-            }
-            Err(e) => tracing::warn!(error = %e, "recovery copy: could not list the paired nodes"),
+    match kotton_peer::daemon::db::list_paired_nodes(db, user_id).await {
+        Ok(paired) => {
+            let computers = own_computers(paired, &nodes);
+            nodes.extend(computers);
         }
+        Err(e) => tracing::warn!(error = %e, "recovery copy: could not list the paired nodes"),
     }
     let mut delivered = Vec::new();
     for (at, node) in nodes.into_iter().enumerate() {
@@ -444,7 +432,7 @@ async fn deliver_recovery_copy(
             let client = runtime.dialer().connect(node, user_id).await?;
             if at >= drives {
                 let kept = client.send_sealed(SealedVerb::RecoveryFetch { user_id: user_id.to_string() }).await?;
-                if !matches!(kept, UserResponse::RecoveryMaterial { bundle: Some(_), .. }) {
+                if !answers_with_their_log(&kept, &chain) {
                     return Ok(false);
                 }
             }
@@ -456,7 +444,7 @@ async fn deliver_recovery_copy(
                 })
                 .await?;
             kotton_device::users::recover::copy_taken(answer).map_err(|why| anyhow::anyhow!(why))?;
-            anyhow::Ok(true)
+            anyhow::Ok(at < drives)
         }
         .await;
         match outcome {
@@ -468,6 +456,29 @@ async fn deliver_recovery_copy(
         }
     }
     delivered
+}
+
+/// Of `paired`, the person's rows, one for each computer of theirs: a key whose narrowest row says
+/// `full` or names no kind, as the peer door reads it, and that is no drive's in `drives`. A host
+/// and a gateway are none.
+fn own_computers(paired: Vec<kotton_wire::peer::PairedNode>, drives: &[kotton_wire::peer::PairedNode]) -> Vec<kotton_wire::peer::PairedNode> {
+    use kotton_schemas::membership::Posture;
+    let mut own: Vec<kotton_wire::peer::PairedNode> = Vec::new();
+    for node in &paired {
+        let rows = paired.iter().filter(|row| row.public_key == node.public_key).map(|row| row.posture.as_deref());
+        let says = kotton_peer::daemon::db::narrowest(rows).flatten();
+        let a_computer = says.is_none_or(|says| Posture::parse(says) == Some(Posture::Full));
+        if a_computer && !drives.iter().chain(&own).any(|n| n.public_key == node.public_key) {
+            own.push(node.clone());
+        }
+    }
+    own
+}
+
+/// Whether a node asked what it keeps of the person's recovery answered with a log that begins as
+/// `chain` does, theirs: a computer of theirs does, and what refuses is handed no copy.
+fn answers_with_their_log(answer: &UserResponse, chain: &[kotton_wire::kel::KelEvent]) -> bool {
+    matches!(answer, UserResponse::RecoveryMaterial { kel, .. } if kel.first().is_some_and(|first| chain.first() == Some(first)))
 }
 
 /// The person's log, as it goes with the recovery copy to each blind node, or
@@ -816,7 +827,7 @@ pub(crate) async fn rotate_identity(
             // The copies go to each node that keeps one, as after a recovery, with the log it
             // then keeps them by. Best effort, node by node, with the lock let go.
             if let Some(copy) = copy {
-                deliver_recovery_copy(runtime, db, &user_id, copy, To::DrivesAndEveryKeeper).await;
+                deliver_recovery_copy(runtime, db, &user_id, copy).await;
             }
             Ok(UserResponse::IdentityRotated { new_key_hex, words_retired })
         }
@@ -889,6 +900,62 @@ mod a_blind_nodes_answer_to_the_recovery_copy {
         assert_eq!(said, "the node answered: `no \\u{60}room\\u{60}\\nhere`");
         let said = kotton_device::users::recover::copy_taken(UserResponse::VaultFull { held: 17, quota: 9 }).unwrap_err();
         assert_eq!(said, "the node answered `VaultFull`");
+    }
+
+    /// **Words made here are handed to every computer that answers with the person's log**: one
+    /// that keeps no copy yet and is behind, and one that keeps one. One that refuses, one that
+    /// holds no log of theirs and one that answers with another's are sent none.
+    #[test]
+    fn words_made_here_are_handed_to_every_computer_that_answers_with_the_log() {
+        use kotton_crypto::kel_verify::{build_add_recovery, build_fresh_inception};
+        let identity = ed25519_dalek::SigningKey::from_bytes(&[7; 32]);
+        let first = build_fresh_inception(&identity);
+        let log = vec![first.clone(), build_add_recovery(&first, &[[9; 32]], &identity)];
+        let another = build_fresh_inception(&ed25519_dalek::SigningKey::from_bytes(&[8; 32]));
+        let answers = |kel: &[_], bundle: Option<&str>| UserResponse::RecoveryMaterial {
+            kel: kel.to_vec(),
+            bundle: bundle.map(str::to_owned),
+            user_id: Some("alice".into()),
+        };
+        for (case, answer, handed) in [
+            ("no copy, and behind", answers(&log[..1], None), true),
+            ("a copy", answers(&log, Some("{}")), true),
+            ("no log", answers(&[], None), false),
+            ("another's log", answers(&[another], Some("{}")), false),
+            ("a refusal", UserResponse::Error { message: "no".into() }, false),
+        ] {
+            assert_eq!(answers_with_their_log(&answer, &log), handed, "{case}");
+        }
+    }
+
+    /// **Words made here are handed on to the person's own computers alone**: a row that says
+    /// `full` or names no kind. A gateway, a host and a kind not known are handed none, nor is a key
+    /// that any row of the person's calls one of those, nor a drive's, which was handed it already.
+    #[test]
+    fn words_made_here_go_to_no_gateway_or_host_by_way_of_the_computers() {
+        let row = |id: &str, key: u8, posture: Option<&str>| kotton_wire::peer::PairedNode {
+            id: id.into(),
+            device_did: kotton_crypto::DidKeyMethod::from_public_key_bytes(&[key; 32]).unwrap_or_else(|_| {
+                kotton_wire::did::Did::new("key", "z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK")
+            }),
+            public_key: [key; 32],
+            paired_at: 0,
+            addresses: vec![],
+            relay_url: None,
+            posture: posture.map(str::to_owned),
+        };
+        let paired = vec![
+            row("laptop", 1, Some("full")),
+            row("older", 2, None),
+            row("older again", 2, None),
+            row("gateway", 3, Some("gateway")),
+            row("host", 4, Some("blind-storage")),
+            row("new kind", 5, Some("a-kind-of-tomorrow")),
+            row("gateway, unstated", 3, None),
+            row("the drive's", 6, None),
+        ];
+        let own = own_computers(paired, &[row("the drive's", 6, Some("blind-storage"))]);
+        assert_eq!(own.iter().map(|n| n.id.as_str()).collect::<Vec<_>>(), ["laptop", "older"]);
     }
 
     /// **A recovery copy is not sent without the log that goes with it.** With

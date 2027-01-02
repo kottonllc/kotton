@@ -99,7 +99,7 @@
 //! enrolled and carried by `drive move` like any drive. A vault enrolled later
 //! is a place for drives and receives no copy of the tree. So that every
 //! device follows a move of it, a pass first reads every vault's listing
-//! ([`SyncEngine::follow_every_vault`]), and only the listing, and then takes
+//! ([`SyncEngine::follow_every_vault`]), and of its drives only the listing, and then takes
 //! the drive the record says those listings name
 //! (`kotton_peer::daemon::drives::first`). A vault that does not answer leaves
 //! its record as it was, so a pass never falls back to a tree the drive was
@@ -552,6 +552,10 @@ impl SyncEngine {
     /// [`FOLLOW_WITHIN`], or not followed once reached — or, where vaults are on
     /// record and none was asked because this device has not opened the
     /// person's store, or where the record does not read, that none was.
+    ///
+    /// From each vault followed, this computer also takes the events of the person's key log it
+    /// lacks and the sealed recovery copies it can check (`drive_verbs::take_what_gets_back_in`),
+    /// at every pass, since words change.
     async fn follow_every_vault(&self, user_id: &str) -> Followed {
         let mut unread = Vec::new();
         let vaults = match kotton_peer::daemon::drives::list(&self.db, user_id).await {
@@ -590,6 +594,12 @@ impl SyncEngine {
             if let Err(e) = kotton_device::users::drive_verbs::follow(&store, &self.db, user_id, &vault.vault_key, &client).await {
                 tracing::debug!(user_id, drive = %vault.node.id, error = %e, "sync_engine: the vault's drives were not followed");
                 unread.push(vault.vault_key);
+                continue;
+            }
+            // What came of it decides nothing about the pass. Boxed, as `tell_owed`'s dial is.
+            let taken = Box::pin(kotton_device::users::drive_verbs::take_what_gets_back_in(&self.runtime, user_id, client)).await;
+            if let Err(why) = taken {
+                tracing::warn!(user_id, drive = %vault.node.id, why, "sync_engine: what gets the person back in was not taken from the vault");
             }
         }
         Followed::Read { unread }

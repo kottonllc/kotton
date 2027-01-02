@@ -180,7 +180,8 @@ impl Recovery {
         UserResponse::RecoveryMaterial { kel, bundle, user_id: Some(user_id.as_str().to_owned()) }
     }
 
-    /// Adopt the events that authorize a delivered copy, then keep the copy.
+    /// Adopt the events that authorize a delivered copy, then keep the copy, by the rule of a join
+    /// and a pass: this is a computer of the person's, and keeps what its log shows signed.
     pub(super) fn store(
         &self,
         peer_did: &str,
@@ -196,9 +197,9 @@ impl Recovery {
                 message: format!("the key events offered with the recovery copy do not replay: {e}"),
             };
         }
-        match kotton_identity::provisioning::keep_delivered_recovery_copies(&self.base, user_id.as_str(), bundle) {
+        match kotton_identity::provisioning::keep_checked_recovery_copies(&self.base, user_id.as_str(), Some(bundle)) {
             Ok(()) => {
-                tracing::info!(peer_did = %peer_did, user_id = %user_id, events = kel.len(), "kept a delivered recovery copy");
+                tracing::info!(peer_did = %peer_did, user_id = %user_id, events = kel.len(), "took a delivered recovery copy by this computer's log");
                 UserResponse::Ok
             }
             Err(e) => UserResponse::Error {
@@ -283,6 +284,34 @@ mod delivered_copies {
         node.made_and_delivered(20);
         node.takes(r#"{"copies":{}}"#, &node.log);
         assert_eq!(node.opens(), [true, false, false]);
+    }
+
+    /// **A copy this computer's log does not show signed is not kept**, one with no signature or
+    /// with another key's, where it holds none and where it holds one. The log that came with it is.
+    #[test]
+    fn a_delivered_copy_that_does_not_check_is_not_kept() {
+        let mut node = Node::new();
+        node.made_and_delivered(20);
+        let set = [tip_set(&node.log).unwrap(), &[kel_recovery_pubkey(&kotton_crypto::kdf::derive_kel_recovery_key(&[21; 32], 0))]].concat();
+        node.log.push(build_add_recovery(node.log.last().unwrap(), &set, &SigningKey::from_bytes(&KEY)));
+        let held = || read_recovery_bundle_raw(node.base.path(), "alice").unwrap();
+        let before = held();
+
+        let mut plain: serde_json::Value = serde_json::from_str(&copies(&[20, 21])).unwrap();
+        let mut by_another = plain.clone();
+        for copy in plain["copies"].as_object_mut().unwrap().values_mut() {
+            copy.as_object_mut().unwrap().remove("made").expect("it was signed");
+        }
+        for copy in by_another["copies"].as_object_mut().unwrap().values_mut() {
+            copy["made"]["signature"] = "00".repeat(64).into();
+        }
+        for unchecked in [plain, by_another] {
+            node.takes(&unchecked.to_string(), &node.log);
+            assert_eq!(held(), before, "an unchecked copy was kept");
+        }
+        assert_eq!(kotton_identity::kel_store::load_chain(node.base.path(), "alice").unwrap(), node.log);
+        node.takes(&copies(&[21]), &node.log);
+        assert_eq!(node.opens(), [true, true, false]);
     }
 
     /// **A copy delivered under words the node's log answers no longer is not kept.** Three
