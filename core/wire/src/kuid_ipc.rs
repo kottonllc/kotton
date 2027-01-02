@@ -776,7 +776,7 @@ pub enum HostChangeStop {
     /// key, which takes a host, and which alone can check every copy of what gets the person back
     /// in.
     RunItElsewhere,
-    /// This device does not have that host, and does not hold the identity's key to take it.
+    /// This device does not have that host, and does not hold the identity's newest key to take it.
     NotHeld,
     /// What answered there is another host, or is no host.
     NotThatHost,

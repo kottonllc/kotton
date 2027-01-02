@@ -16,7 +16,7 @@ use kotton_wire::line::InviteCode;
 use kotton_wire::ipc::{OperatedService, PinScope, PinValue, SecretText, FIRST_DRIVE_ID};
 use kotton_wire::{DriveCardAnswer, PromptAnswer, SurfaceHandle};
 use serde_json::{json, Value};
-use std::net::{SocketAddr, UdpSocket};
+use std::net::{SocketAddr, TcpListener, UdpSocket};
 
 /// A person at the window of one computer, an app open there that raises the card of their drive.
 struct Sits {
@@ -437,9 +437,15 @@ async fn a_computer_whose_key_was_replaced_is_told_to_run_it_elsewhere_and_dials
     let (_relay, relay) = crate::common::relay::spawn().await;
     let new = spawn_vault_at(&relay, "harbor").await;
     let (invite, _confirms, printed) = an_invite_called(&new, USER, "harbor").await;
-    // The same invite, met at a socket that hears whatever is sent.
-    let there = listener();
-    let heard_here = match InviteCode::parse(&invite).unwrap() {
+    // The same invite, met where whoever dials is held: a relay is dialled over TCP, and a
+    // connection waits to be accepted from the moment it is made.
+    let there = TcpListener::bind("127.0.0.1:0").unwrap();
+    there.set_nonblocking(true).unwrap();
+    let not_dialled = || {
+        let came = there.accept();
+        assert!(came.as_ref().is_err_and(|e| e.kind() == std::io::ErrorKind::WouldBlock), "the relay was dialled: {came:?}");
+    };
+    let met_here = match InviteCode::parse(&invite).unwrap() {
         InviteCode::Vault { key, words, relay_key, .. } => {
             let relay_addresses = AddressList::of_relay_url(&format!("http://{}", there.local_addr().unwrap())).unwrap();
             InviteCode::Vault { key, words, relay_key, relay_addresses }.to_text()
@@ -450,15 +456,17 @@ async fn a_computer_whose_key_was_replaced_is_told_to_run_it_elsewhere_and_dials
     let before = rows(&hers).await;
     sits.presses().await;
     let (id, _) = sits.asked().await;
-    sits.window.answer(id, PromptAnswer::HostGiven(SecretText::new(heard_here.clone()))).await;
-    sits.stops("RunItElsewhere", None, PromptAnswer::Seen).await;
-    heard_nothing(&there);
+    sits.window.answer(id, PromptAnswer::HostGiven(SecretText::new(met_here.clone()))).await;
+    let (id, asked) = sits.asked().await;
+    not_dialled();
+    assert_eq!(asked, json!({ "HostChangeStopped": { "why": "RunItElsewhere", "host": null } }));
+    sits.window.answer(id, PromptAnswer::Seen).await;
 
-    let refused = hers.cli.run(&["drive", "--user", USER, "enrol", &heard_here]);
+    let refused = hers.cli.run(&["drive", "--user", USER, "enrol", &met_here]);
+    not_dialled();
     let told = said(&refused).split_whitespace().collect::<Vec<_>>().join(" ");
     assert!(!refused.status.success(), "{told}");
     assert!(told.contains("Run this on the computer where your identity was made or last recovered"), "{told}");
-    heard_nothing(&there);
     assert_eq!(rows(&hers).await, before);
 
     let mut sits = Sits::with(&mut newest, "sh.kotton.test-again").await;
