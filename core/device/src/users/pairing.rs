@@ -355,8 +355,13 @@ pub async fn finalize_joined_node(
     // that answers no recovery words has none to keep, and the join stands without them.
     let answers_words = !kotton_crypto::kel_verify::claimable_authorities(&log).is_empty();
     if let Some(bundle) = joined.recovery_bundle.as_deref().filter(|_| answers_words) {
-        kotton_identity::provisioning::keep_delivered_recovery_copies(runtime.base_dir(), user_id, bundle)
-            .map_err(|e| io::Error::other(format!("keep delivered recovery bundle: {e}")))?;
+        use kotton_identity::provisioning::{keep_checked_recovery_copies, keep_delivered_recovery_copies};
+        // A computer of the person's keeps those the log shows signed, a host by its door's rule.
+        let kept = match joined.data_keys {
+            Some(_) => keep_checked_recovery_copies(runtime.base_dir(), user_id, Some(bundle)),
+            None => keep_delivered_recovery_copies(runtime.base_dir(), user_id, bundle),
+        };
+        kept.map_err(|e| io::Error::other(format!("keep delivered recovery bundle: {e}")))?;
     }
 
     // A node that was handed no data keys — a vault, a blind payload — cannot
@@ -847,14 +852,15 @@ pub async fn handle_device_add(
             Posture::Gateway => {}
         }
     }
-    // The phrase-sealed recovery copy rides along to a blind node so a device
-    // holding only the phrase can get it back from there. Only the
-    // blind posture carries it — see `PairingPayload::BlindRelay`.
-    let issuer_recovery_bundle = if matches!(posture, Posture::BlindStorage) {
-        kotton_identity::provisioning::own_copies_to_hand(runtime.base_dir(), &user_id, Some(&identity_key))
-            .unwrap_or_default()
-    } else {
-        None
+    // The phrase-sealed recovery copy rides along: to a blind node, so a device holding only the
+    // phrase can get it back from there, and to a computer of the person's, each of which holds
+    // it. A gateway is handed nothing that opens anything.
+    let issuer_recovery_bundle = match posture {
+        Posture::Full | Posture::BlindStorage => {
+            kotton_identity::provisioning::own_copies_to_hand(runtime.base_dir(), &user_id, Some(&identity_key))
+                .unwrap_or_default()
+        }
+        Posture::Gateway => None,
     };
     // The person's drives, handed to a `Full` joiner with its payload so its
     // first `sync` has drives to reach (`drives_to_hand`).

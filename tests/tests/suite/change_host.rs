@@ -6,8 +6,9 @@
 //! the second there, so the two are paired once. What the second is not told is where the new host
 //! is: it opens the host file the first wrote, and the harness gives no computer an address. In the
 //! cases of a move, the new host was away when the
-//! words were made, so neither it nor the second computer holds a sealed recovery copy, or the log
-//! since. The move is run from the second computer: what the new host serves came from the old one.
+//! words were made, so it holds no sealed recovery copy and no log since. The second computer was on,
+//! and was handed both when the words were made, as every computer of a person's is. The move is
+//! run from it: what the new host serves came from it or from the old host, whose copies are one.
 
 mod window;
 
@@ -21,12 +22,12 @@ use kotton_wire::line::InstanceLine;
 const USER: &str = "alice";
 
 /// What `vault` keeps of the person's sealed recovery copies, where it keeps any.
-fn copies_at(vault: &RunningVault) -> std::path::PathBuf {
+pub(crate) fn copies_at(vault: &RunningVault) -> std::path::PathBuf {
     kotton_identity::provisioning::recovery_bundle_path(&vault.base_path, USER)
 }
 
 /// A new host that `hers` enrols.
-async fn a_host_enrolled_later(hers: &Machine) -> (RunningVault, VaultIdentity) {
+pub(crate) async fn a_host_enrolled_later(hers: &Machine) -> (RunningVault, VaultIdentity) {
     let new = crate::vault::spawn_vault("the new host").await;
     let token = hers.env.client.session_token.clone().expect("create_user bound a session");
     let mut alice = crate::common::connect_when_ready(&hers.env.endpoint, "her first computer").await;
@@ -36,7 +37,7 @@ async fn a_host_enrolled_later(hers: &Machine) -> (RunningVault, VaultIdentity) 
 }
 
 /// `kotton sync` on `machine`, which does not fail.
-fn a_pass(machine: &Machine) {
+pub(crate) fn a_pass(machine: &Machine) {
     let synced = machine.cli.run(&["sync", "--user", USER]);
     assert!(synced.status.success(), "a pass.\n{}", said(&synced));
 }
@@ -86,7 +87,7 @@ async fn a_clean_machine_recovers(case: &str, words: &Words, file: &[u8]) {
 
 /// `joined` finds the new host in the person's set at its next pass, and opens the host file
 /// `hers` wrote.
-async fn finds_the_new_host(hers: &Machine, joined: &Machine) {
+pub(crate) async fn finds_the_new_host(hers: &Machine, joined: &Machine) {
     a_pass(hers);
     a_pass(joined);
     reaches(joined, &hers.writes_host_file(Some("new-host")));
@@ -99,14 +100,16 @@ async fn a_new_host_with_no_copy_and_a_joined_computer() -> (Machine, Machine, R
     let joined = joins_from(&hers).await;
     let (new, new_id) = a_host_enrolled_later(&hers).await;
     finds_the_new_host(&hers, &joined).await;
+    crate::recovery_copies::is_reached_from(&joined, &hers).await;
 
     let away = new.goes_off().await;
     let words = hers.adds_words();
     let new = away.starts("the new host").await;
     assert!(!copies_at(&new).exists(), "the premise: the new host was handed no copy");
-    assert!(!kotton_identity::provisioning::recovery_bundle_path(&joined.env.base_dir, USER).exists(), "nor was the joined computer");
+    let held = std::fs::read(kotton_identity::provisioning::recovery_bundle_path(&joined.env.base_dir, USER));
+    assert!(held.expect("the joined computer was handed a copy") == std::fs::read(copies_at(&old)).unwrap(), "the two hold another");
     let log = |base: &std::path::Path| kotton_identity::kel_store::load_chain(base, USER).unwrap();
-    assert!(log(&joined.env.base_dir).len() < log(&old.base_path).len(), "the premise: it was not told of the words");
+    assert!(log(&joined.env.base_dir) == log(&old.base_path), "the premise: it was told of the words");
     (hers, joined, old, words, new, new_id)
 }
 
@@ -130,7 +133,7 @@ fn another_signed_copy(hers: &Machine, old: &RunningVault) -> String {
 }
 
 /// The file at `path` with the signature of each copy left out, as it was before copies were signed.
-fn unsigned(path: &std::path::Path) -> String {
+pub(crate) fn unsigned(path: &std::path::Path) -> String {
     let mut file: serde_json::Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
     for copy in file["copies"].as_object_mut().expect("the copies, by words").values_mut() {
         copy.as_object_mut().unwrap().remove("made").expect("the premise: the copy is signed");
@@ -138,7 +141,7 @@ fn unsigned(path: &std::path::Path) -> String {
     file.to_string()
 }
 
-fn moves(machine: &Machine) -> std::process::Output {
+pub(crate) fn moves(machine: &Machine) -> std::process::Output {
     machine.cli.run(&["drive", "--user", USER, "move", FIRST_DRIVE_NAME, "--to", "new-host"])
 }
 
@@ -239,7 +242,7 @@ async fn a_new_host_that_does_not_keep_the_copy_is_not_moved_to() {
 
 /// **A host that held a copy it cannot check takes the first computer's own.** Every copy is as it
 /// was before copies were signed, and the new host has other bytes under the same words. From the
-/// joined computer, which has no copy, the move is refused and says where to run it, and neither
+/// joined computer, whose copy is removed and which no host can give one it checks, the move is refused and says where to run it, and neither
 /// host's copy changes. From the first computer it goes: the copy is signed there, the new host's
 /// file is the first computer's, and a clean machine recovers with the words from that host alone.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -249,6 +252,7 @@ async fn a_host_that_held_an_unchecked_copy_takes_the_first_computers_own() {
     for path in [&hers_at, &copies_at(&old)] {
         std::fs::write(path, unsigned(path)).unwrap();
     }
+    std::fs::remove_file(kotton_identity::provisioning::recovery_bundle_path(&joined.env.base_dir, USER)).unwrap();
     let mut other: serde_json::Value = serde_json::from_slice(&std::fs::read(copies_at(&old)).unwrap()).unwrap();
     for copy in other["copies"].as_object_mut().unwrap().values_mut() {
         copy["master_secret"]["ciphertext"] = "00".repeat(48).into();

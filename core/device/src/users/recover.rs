@@ -51,8 +51,9 @@
 //! person's for the words, the device recovers by the log and the copy it holds: the words are an
 //! authority in that log and open that copy, or the recovery is refused. The person is told that
 //! they were recovered from this device alone ([`Recovered::alone`]). The vault is offered the
-//! rotation when it is next reached. A device that joined was handed no copy, so it recovers by
-//! the vault's alone.
+//! rotation when it is next reached. Every computer of a person's holds the copy: it is handed it
+//! when it joins and takes it from a host at each pass. One that holds none recovers by the
+//! vault's alone.
 //!
 //! ## Three calls, and which of them dials
 //!

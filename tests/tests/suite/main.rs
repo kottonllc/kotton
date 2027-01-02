@@ -72,6 +72,7 @@ mod peer_sync;
 mod principal_sessions;
 mod quic_gateway;
 mod record_ops;
+mod recovery_copies;
 mod record_files;
 mod relay_carry;
 mod relay_channel;

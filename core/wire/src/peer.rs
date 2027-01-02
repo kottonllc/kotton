@@ -236,12 +236,13 @@ pub struct DriveHandout {
 /// The issuer seals one of these variants into the ChaCha20-Poly1305 envelope
 /// (`kotton_peer::pairing`). The joiner unseals it and branches:
 ///
-/// - [`PairingPayload::DataKeys`]: keeps the data keys, the log and the drives.
+/// - [`PairingPayload::DataKeys`]: keeps the data keys, the log, the drives and
+///   the sealed recovery copies.
 /// - [`PairingPayload::Gateway`]: keeps what it needs to reach its node.
 /// - [`PairingPayload::BlindRelay`]: boots with `session_cek = None`.
 ///
 /// No variant carries the identity's key or any part of it: a join hands the
-/// data keys, the log and the drives, or less.
+/// data keys, the log, the drives and the sealed recovery copies, or less.
 // `Debug` is hand-written below to redact key material — a derived `Debug` would
 // leak a `DataKeys` root into any `{payload:?}` log or error string.
 #[derive(Clone, Serialize, Deserialize)]
@@ -252,8 +253,7 @@ pub enum PairingPayload {
     DataKeys {
         /// The **data capability** (RFC-0036's `data` axis): both operational key
         /// domains together. Confidential via the outer ECDH pairing seal, so it
-        /// is not separately sealed; the mnemonic-wrapped recovery copy lives in
-        /// the VFS, never on the wire.
+        /// is not separately sealed.
         data_keys: DataKeys,
         /// The issuer's **key event log** (RFC-0038): the identity's autonomic
         /// history. The joiner stores it and adopts the `did:kel` AID as its user
@@ -272,6 +272,12 @@ pub enum PairingPayload {
         /// carries both directions. Empty from an issuer with no drive.
         #[serde(default)]
         drives: Vec<DriveHandout>,
+        /// The person's sealed recovery copies, as [`Self::BlindRelay`]'s are handed, since every
+        /// computer of a person's holds them. The joiner keeps those the log beside them shows
+        /// the identity signed. `None` where the issuer holds none, and from an older build; an
+        /// older joiner passes over the member.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        recovery_bundle: Option<String>,
     },
     /// A gateway (RFC-0078): receives no key material and no chain — only what it
     /// needs to reach the node it will relay for. Everything else a gateway is,
@@ -387,11 +393,12 @@ impl std::fmt::Debug for PairingPayload {
     /// are summarised, not dumped.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::DataKeys { data_keys, kel, drives } => f
+            Self::DataKeys { data_keys, kel, drives, recovery_bundle } => f
                 .debug_struct("DataKeys")
                 .field("data_keys", data_keys)
                 .field("kel_events", &kel.len())
                 .field("drives", &drives.len())
+                .field("recovery_bundle", &if recovery_bundle.is_some() { "sealed" } else { "none" })
                 .finish(),
             Self::Gateway(handout) => f.debug_tuple("Gateway").field(handout).finish(),
             Self::BlindRelay {
@@ -528,6 +535,7 @@ mod tests {
             data_keys: DataKeys { cek: [7u8; 32], cek_epoch: 3, master_secret: [8u8; 32] },
             kel: vec![],
             drives: vec![a_drive()],
+            recovery_bundle: None,
         }
     }
 
@@ -537,7 +545,8 @@ mod tests {
         keys
     }
 
-    /// **A join hands the data keys, the log and the drives, and nothing else.**
+    /// **A join from an issuer with no recovery copy hands the data keys, the log and the drives,
+    /// and nothing else.**
     /// The committed encoding of a join's payload decodes as what the issuer
     /// makes, is written back byte for byte, and names those three and no other
     /// field; the data keys name the two roots and the epoch. A payload under
@@ -555,7 +564,7 @@ mod tests {
         assert_eq!(keys(&handed["data_keys"]), ["cek", "cek_epoch", "master_secret"]);
 
         let read: PairingPayload = serde_json::from_str(A_JOIN).expect("the committed payload decodes");
-        let PairingPayload::DataKeys { data_keys, kel, drives } = read else { panic!("not the data keys") };
+        let PairingPayload::DataKeys { data_keys, kel, drives, recovery_bundle: None } = read else { panic!("not the data keys") };
         assert_eq!((data_keys.cek, data_keys.cek_epoch, data_keys.master_secret), ([7u8; 32], 3, [8u8; 32]));
         assert!(kel.is_empty());
         assert_eq!((drives.len(), drives[0].tenancy.as_str(), drives[0].node.id.as_str()), (1, "alice", "vault"));
@@ -567,6 +576,23 @@ mod tests {
             let refused = serde_json::from_value::<PairingPayload>(renamed).expect_err(other).to_string();
             assert!(refused.contains("expected one of `DataKeys`, `Gateway`, `BlindRelay`"), "{other}: {refused}");
         }
+    }
+
+    /// **A join hands the sealed recovery copies beside them where the issuer holds any**: the
+    /// payload is the committed one and one member more, text as sealed, and it is read back. One
+    /// with none is the committed one.
+    #[test]
+    fn a_join_hands_the_sealed_copies_as_one_member_more() {
+        let mut with = a_join();
+        let PairingPayload::DataKeys { recovery_bundle, .. } = &mut with else { panic!("not the data keys") };
+        *recovery_bundle = Some("sealed-5e5e".to_string());
+        let mut expected: serde_json::Value = serde_json::from_str(A_JOIN).unwrap();
+        expected["DataKeys"]["recovery_bundle"] = "sealed-5e5e".into();
+        assert_eq!(serde_json::to_value(&with).unwrap(), expected);
+        let PairingPayload::DataKeys { recovery_bundle, .. } = serde_json::from_value(expected).unwrap() else { panic!("not the data keys") };
+        assert_eq!(recovery_bundle.as_deref(), Some("sealed-5e5e"));
+        let printed = format!("{with:?}");
+        assert!(printed.contains(r#"recovery_bundle: "sealed""#) && !printed.contains("5e5e"), "{printed}");
     }
 
     /// **The drives ride the payload, and a payload that names none reads as

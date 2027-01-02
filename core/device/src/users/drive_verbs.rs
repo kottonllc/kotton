@@ -1789,10 +1789,27 @@ impl Recovery {
     }
 }
 
+/// What a pass takes from a host of the person's beside its listing: the events of their key log
+/// this computer lacks, and the sealed recovery copies that log shows the identity signed.
+pub async fn take_what_gets_back_in(runtime: &DeviceRuntime, user_id: &str, client: KottonPeerObjectStorage) -> Result<(), String> {
+    take_recovery(runtime, user_id, &PeerEnd(client, None)).await
+}
+
+/// [`take_what_gets_back_in`], from `end`. The events go first, through the log's own writer, which
+/// replays them: a copy is kept by the log as it then stands
+/// ([`kotton_identity::provisioning::keep_checked_recovery_copies`]). Where the two logs part,
+/// neither the log nor a copy is taken. Nothing is opened.
+async fn take_recovery(runtime: &DeviceRuntime, user_id: &str, end: &dyn VaultEnd) -> Result<(), String> {
+    let Recovery { log, copies } = end.recovery(user_id).await?;
+    super::admission::adopt_chain_extension(runtime, user_id, &log).map_err(|e| e.to_string())?;
+    kotton_identity::provisioning::keep_checked_recovery_copies(runtime.base_dir(), user_id, copies.as_deref())
+        .map_err(|e| format!("{e:#}"))
+}
+
 /// **Hand `to` what lets the person back in, and read it back** (module doc):
 /// `mine`, this device's, and what `from` serves. The log is the longer of the
-/// two, which the other must begin: a device is not told of words made at
-/// another after it joined, and the vault is. Of the copies `from` serves, those
+/// two, which the other must begin: this device may not have passed since words were
+/// made at another. Of the copies `from` serves, those
 /// that log does not show the identity signed are not handed on, and where one is
 /// the only copy for a set of words nothing is sent to `to`. Without a `from`, as where the vault
 /// the drive was on is gone, both are this device's alone. An `Err` is why `to`
@@ -3123,6 +3140,62 @@ mod tests {
         let to = end(Recovery::default(), false);
         assert_eq!(carry_recovery("alice", &kept(0), Some(&end(kept(0), false)), &to).await, Ok(()));
         assert_eq!(to.told(), ["RecoveryStore"]);
+    }
+
+    /// **A pass brings the log and the copies a computer lacks.** From a host whose log is longer
+    /// the events are taken and the copy under the words they add is kept by them, and the copy held
+    /// under words they gave up is dropped, where the host serves no copy too. From one whose log
+    /// is another history neither the log nor a copy is taken, and so from one that did not answer.
+    #[tokio::test]
+    async fn a_pass_brings_the_log_and_the_copies_a_computer_lacks() {
+        use kotton_crypto::kel_verify::{build_add_recovery, build_inception, kel_recovery_pubkey, rotation_by_phrase, tip_set};
+        use kotton_identity::provisioning::{read_recovery_bundle, read_recovery_bundle_raw, recovery_bundle_path, write_recovery_bundle, MadeAt};
+        let temp = tempfile::TempDir::new().unwrap();
+        let secrets = Arc::new(kotton_secret::MemorySecrets::new());
+        let rt = DeviceRuntime::new_with_secrets(temp.path().to_path_buf(), crate::config::RuntimeConfig::default(), secrets).await.unwrap();
+        let host = |log: &[KelEvent], copies: Option<&str>| {
+            let recovery = Recovery { log: log.to_vec(), copies: copies.map(str::to_owned) };
+            Fake { recovery: Mutex::new(recovery), ..Fake::default() }
+        };
+        let held = || kotton_identity::kel_store::load_chain(rt.base_dir(), "alice").unwrap();
+        let opens = |words: &[u8; 32]| read_recovery_bundle(rt.base_dir(), "alice", words).unwrap().is_some();
+        let authority = |seed: &[u8; 32]| kel_recovery_pubkey(&kotton_crypto::kdf::derive_kel_recovery_key(seed, 0));
+        let copies_of = |words: &[u8; 32], identity: &ed25519_dalek::SigningKey, event: &KelEvent| {
+            let base = tempfile::TempDir::new().unwrap();
+            write_recovery_bundle(base.path(), "alice", words, &[1; 32], &[2; 32], &MadeAt { identity, event }).unwrap();
+            read_recovery_bundle_raw(base.path(), "alice").unwrap().unwrap()
+        };
+
+        let (a, b, identity) = ([3; 32], [4; 32], ed25519_dalek::SigningKey::from_bytes(&[7; 32]));
+        let mut log = vec![build_inception(&identity, &[authority(&a)])];
+        let of_a = copies_of(&a, &identity, &log[0]);
+        kotton_identity::kel_store::save_chain(rt.base_dir(), "alice", &log).unwrap();
+        let path = recovery_bundle_path(rt.base_dir(), "alice");
+        assert_eq!(take_recovery(&rt, "alice", &host(&log, None)).await, Ok(()));
+        assert!(!path.exists(), "no copy was served");
+
+        let another = vec![build_inception(&ed25519_dalek::SigningKey::from_bytes(&[8; 32]), &[authority(&a)])];
+        let parts = take_recovery(&rt, "alice", &host(&another, Some(&of_a))).await.unwrap_err();
+        assert!(parts.contains("another event at sequence 0"), "{parts}");
+        assert!(held() == log && !path.exists(), "something of another history was kept");
+
+        take_recovery(&rt, "alice", &host(&[], Some(&of_a))).await.unwrap();
+        assert!(held() == log && opens(&a), "the copy the log held here shows signed was not kept");
+
+        // Words made since, and a copy under them alone.
+        let set = [tip_set(&log).unwrap(), &[authority(&b)]].concat();
+        log.push(build_add_recovery(&log[0], &set, &identity));
+        let of_b = copies_of(&b, &identity, &log[1]);
+        take_recovery(&rt, "alice", &host(&log, Some(&of_b))).await.unwrap();
+        assert!(held() == log && opens(&a) && opens(&b), "the events, or the copy under the words they add");
+
+        // A recovery with the first set gives up the one added after it.
+        log.push(rotation_by_phrase(&log, &a, &ed25519_dalek::SigningKey::from_bytes(&[9; 32]), 0).unwrap());
+        take_recovery(&rt, "alice", &host(&log, None)).await.unwrap();
+        assert!(held() == log && opens(&a) && !opens(&b), "the copy under the words given up");
+        // A host behind this computer takes nothing back.
+        take_recovery(&rt, "alice", &host(&log[..2], Some(&of_b))).await.unwrap();
+        assert!(held() == log && opens(&a) && !opens(&b), "a host that is behind");
     }
 
     /// **With no host to read from, what gets a person back in is this device's own**: its log and the
