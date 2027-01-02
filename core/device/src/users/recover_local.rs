@@ -71,6 +71,7 @@ pub async fn install(
     // Read again by the section once it has removed a claim of the name.
     let mut held_nothing = holds_nothing_of(runtime, &fetched.user_id);
     let mut rotated = false;
+    let alone = fetched.material.is_none();
     match section(runtime, users, sessions, claims, db, &mut fetched, &mut held_nothing, &mut rotated).await {
         Ok(Section { did, rotation, sealed_copy_removed, words_retired, first_drive }) => {
             let new_key_hex = hex::encode(fetched.device_key.public_bytes());
@@ -91,7 +92,7 @@ pub async fn install(
                 None
             });
             let vault_key = vault.as_ref().map(|v| *v.key());
-            Ok(Installed { user_id, did, new_key_hex, rotation, vault_key, copy, nodes, sealed_copy_removed, words_retired, drive_not_recorded, first_drive })
+            Ok(Installed { user_id, did, new_key_hex, rotation, vault_key, copy, nodes, sealed_copy_removed, words_retired, alone, drive_not_recorded, first_drive })
         }
         Err(refused) => {
             let (user_id, vault) = wiped(fetched);

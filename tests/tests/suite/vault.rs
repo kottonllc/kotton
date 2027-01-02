@@ -933,7 +933,7 @@ async fn a_recovery_the_vault_was_off_for_reaches_it_at_the_next_sync() {
         let recovered = recovered.expect("the recovery stands with the vault off");
         assert_eq!(recovered.drive_not_recorded, None, "{case}");
         let [said] = &recovered.not_taken[..] else { panic!("{case}: one vault, and not one said: {:?}", recovered.not_taken) };
-        assert!(said.starts_with("The vault 'vault' did not take the recovery: it was not reached."), "{case}: {said}");
+        assert!(said.starts_with("The host 'vault' did not take the recovery: it was not reached."), "{case}: {said}");
 
         let vault = off.starts("vault").await;
         if restarts {

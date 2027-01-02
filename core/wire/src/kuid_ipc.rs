@@ -581,8 +581,17 @@ pub enum PlatformPrompt {
     /// The identity is on this computer again. `name` is the name this device keeps to greet
     /// them, empty where it keeps none; `things` is how many came back; `words_retired` is how
     /// many other sets of their words stopped working. Where `still_coming`, the rest is not
-    /// here yet and `things` counts nothing. Answered as [`PromptAnswer::Seen`].
-    Recovered { name: String, things: u32, words_retired: u32, still_coming: bool },
+    /// here yet and `things` counts nothing. Where `alone`, their host did not answer for their
+    /// words and they were recovered from this computer alone, which the window says; left off the
+    /// pipe where it did. Answered as [`PromptAnswer::Seen`].
+    Recovered {
+        name: String,
+        things: u32,
+        words_retired: u32,
+        still_coming: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        alone: bool,
+    },
     /// Whether the network this computer is on is the person's home network. Answered as
     /// [`PromptAnswer::Yes`] or [`PromptAnswer::No`].
     HomeNetwork,
@@ -1558,7 +1567,7 @@ mod tests {
             (PlatformPrompt::Working { doing: Doing::AskingYourHost }, &[]),
             (PlatformPrompt::RecoverStopped { why: RecoverStop::NotReached }, &["again", "back"]),
             (
-                PlatformPrompt::Recovered { name: "Ada".into(), things: 3, words_retired: 1, still_coming: false },
+                PlatformPrompt::Recovered { name: "Ada".into(), things: 3, words_retired: 1, still_coming: false, alone: false },
                 &["seen"],
             ),
             (PlatformPrompt::HomeNetwork, &["yes", "no"]),

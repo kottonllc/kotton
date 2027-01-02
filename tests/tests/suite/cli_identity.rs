@@ -1588,7 +1588,7 @@ async fn a_joined_device_that_holds_a_copy_recovers_with_no_host_answering() {
     let recovered = joined.recovers_with(&a);
     // The command fails for the sync it could not finish, and says she is back.
     let said_to_her = recovered.transcript.split_whitespace().collect::<Vec<_>>().join(" ");
-    for says in ["'alice' is yours again on this device.", "'vault' did not take the recovery: it was not reached.", "the sync did not finish"] {
+    for says in ["'alice' is yours again on this device. You were recovered from this computer alone: your host did not answer", "The host 'vault' did not take the recovery: it was not reached.", "the sync did not finish"] {
         assert!(said_to_her.contains(says), "the words did not recover by the copy held, or `{says}` is not said.\n{recovered}");
     }
     let stands = kotton_identity::kel_store::load_chain(&joined.env.base_dir, USER).unwrap();

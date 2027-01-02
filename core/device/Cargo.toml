@@ -87,6 +87,8 @@ kotton-crypto = { path = "../crypto", features = ["test-utils"] }
 kotton-store = { path = "../store", features = ["test-support"] }
 tempfile = "3.8"
 zeroize = "1"
+# The clock held and moved, for a host that never answers.
+tokio = { workspace = true, features = ["test-util"] }
 # A relay written for a test: it completes the relay's channel under a key it is given, as
 # `kotton-relay` does, so a relay is proved by its channel. Both are already in the tree.
 kotton-handshake = { path = "../handshake" }

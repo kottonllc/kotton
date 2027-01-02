@@ -636,12 +636,14 @@ async fn all_three(window: &mut Window, id: u64, hers: &str, line: &str) {
 }
 
 /// Read what follows a recovery that went well, and answer it: `name` is what Ana is called,
-/// and `coming` whether her things are still to come.
+/// and `coming` whether her things are still to come. With her host off both they are, and she is
+/// told that it was from this computer alone.
 pub(crate) async fn came_back(window: &mut Window, name: &str, things: bool, coming: bool) {
     assert_eq!(window.asked().await.1, json!({ "Working": { "doing": "BringingThingsBack" } }));
     let (id, asked) = window.asked().await;
     let said = &asked["Recovered"];
     assert_eq!((&said["name"], &said["words_retired"], &said["still_coming"]), (&json!(name), &json!(0), &json!(coming)));
+    assert_eq!(said["alone"], if coming { json!(true) } else { Value::Null }, "{asked}");
     assert_eq!(said["things"].as_u64().is_some_and(|n| n > 0), things, "{asked}");
     window.answer(id, PromptAnswer::Seen).await;
 }

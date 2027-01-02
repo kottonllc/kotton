@@ -65,9 +65,17 @@ pub(super) struct Seat {
     /// Whether the words are still to be offered: their identity was made here, and the
     /// offer has not been answered.
     pub(super) offer_words: bool,
-    /// How many other sets of their words stopped working, where they got their identity back
-    /// here and have not yet been told that they have.
-    pub(super) came_back: Option<u32>,
+    /// What they are to be told where they got their identity back here, until they have been.
+    pub(super) came_back: Option<CameBack>,
+}
+
+/// What a person who got their identity back is told of the recovery.
+#[derive(Clone, Copy)]
+pub(super) struct CameBack {
+    /// How many other sets of their words stopped working.
+    pub(super) words_retired: u32,
+    /// Whether it was from this computer alone, their host not having answered for the words.
+    pub(super) alone: bool,
 }
 
 /// Why a walk of the front door stopped short of the desk.
@@ -180,8 +188,8 @@ impl DeviceDaemon {
                 next
             }
         });
-        if let Some(words_retired) = seat.came_back {
-            self.bring_things_back(ctx, seat, words_retired).await?;
+        if let Some(came_back) = seat.came_back {
+            self.bring_things_back(ctx, seat, came_back).await?;
             seat.came_back = None;
         }
         if seat.offer_words {

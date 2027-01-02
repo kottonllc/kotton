@@ -47,10 +47,12 @@
 //! vault is offered the events it had not seen with the rotation, as the log's latest; a device
 //! that keeps no copy the words open is refused where one connection does not carry them all.
 //!
-//! Where nothing answers as the vault, or it answers with no log of the person's for the words,
-//! the device recovers by the log and the copy it holds: the words are an authority in that log
-//! and open that copy, or the recovery is refused. The vault is offered the rotation when it is
-//! next reached. A device that joined was handed no copy, so it recovers by the vault's alone.
+//! Where nothing answers as the vault within [`ASK_WITHIN`], or it answers with no log of the
+//! person's for the words, the device recovers by the log and the copy it holds: the words are an
+//! authority in that log and open that copy, or the recovery is refused. The person is told that
+//! they were recovered from this device alone ([`Recovered::alone`]). The vault is offered the
+//! rotation when it is next reached. A device that joined was handed no copy, so it recovers by
+//! the vault's alone.
 //!
 //! ## Three calls, and which of them dials
 //!
@@ -171,6 +173,12 @@ pub use crate::users::recover_local::install;
 /// that has collapsed to its tip after that many recoveries.
 const CLAIM_RUNGS: u64 = 4;
 
+/// How long a host is given: to answer the ask of a device that holds a log and a copy that
+/// recover the person without it, and, after the install, to admit the device and take its copy.
+/// What is given it is boxed: a recovery runs inside the future of whoever asked for it, and a
+/// dial held in that by value is more than a thread's stack has room for.
+const ASK_WITHIN: std::time::Duration = std::time::Duration::from_secs(60);
+
 /// A refusal with its kind beside its sentence, for a door that says it in words of its own.
 #[derive(Debug)]
 struct Stopped {
@@ -225,6 +233,9 @@ pub struct Recovered {
     /// the phrase proved and the record could not be written; `None` when it is
     /// recorded.
     pub drive_not_recorded: Option<String>,
+    /// Whether the recovery was by the log and the copy this device held, the host having given
+    /// neither.
+    pub alone: bool,
     /// The drive this device made for the person ([`crate::users::residency::Arrived`]).
     pub first_drive: Option<kotton_wire::ipc::FirstDrive>,
 }
@@ -287,6 +298,8 @@ pub struct Installed {
     pub(super) nodes: Vec<PairedNode>,
     pub(super) sealed_copy_removed: bool,
     pub(super) words_retired: u32,
+    /// Whether the fetch carried nothing, so that the log and the copy held here recovered.
+    pub(super) alone: bool,
     pub(super) drive_not_recorded: Option<String>,
     pub(super) first_drive: Option<kotton_wire::ipc::FirstDrive>,
 }
@@ -849,8 +862,9 @@ async fn gather(
 /// made here in hand. What it serves is taken only where its log and `held` are one the beginning
 /// of the other, the words are an authority in the longer, and they open a copy, the vault's or
 /// the one kept here. `None` where the vault gives no log of this person's for the words, whether
-/// nothing answers as it or it answers with none, and the words are an authority in `held` and
-/// open the copy kept here: the recovery is then by those two.
+/// nothing answers as it, it has not answered within [`ASK_WITHIN`], or it answers with none, and
+/// the words are an authority in `held` and open the copy kept here: the recovery is then by those
+/// two.
 ///
 /// Nothing was changed by a refusal. Where the words are an authority in `held`, it names the
 /// vault asked and says what it answered; where they are not, and until the vault's log has proved
@@ -911,7 +925,15 @@ async fn ask_the_lines_vault(
         said_as(&e, said)
     };
     let device_key = Arc::new(kotton_identity::provisioning::make_device_key());
-    let served = match theirs_at(runtime, &device_key, node, user_id, held, seed32).await {
+    let asked = Box::pin(theirs_at(runtime, &device_key, node, user_id, held, seed32));
+    // A device that can go on without the host waits for it so long and no longer.
+    let asked = match opens_here {
+        true => tokio::time::timeout(ASK_WITHIN, asked)
+            .await
+            .unwrap_or_else(|_| Err(anyhow!("'{label}' did not answer within {} seconds", ASK_WITHIN.as_secs()))),
+        false => asked.await,
+    };
+    let served = match asked {
         Ok(served) => served,
         Err(why) if opens_here => {
             tracing::warn!(user_id, "recover: by the key log and recovery copy on this device, the host giving neither: {why:#}");
@@ -1021,7 +1043,10 @@ pub async fn admit(runtime: &DeviceRuntime, installed: Installed) -> Recovered {
         let label = node.id.clone();
         #[cfg(any(test, feature = "test-support"))]
         runtime.recovery_dials.at(dial_holds::Dial::Admission, user_id, &label).await;
-        let admitted = admit_at(&dialer, node.clone(), user_id, &installed.rotation, installed.copy.as_deref()).await;
+        let admitted = Box::pin(admit_at(&dialer, node.clone(), user_id, &installed.rotation, installed.copy.as_deref()));
+        let admitted = tokio::time::timeout(ASK_WITHIN, admitted)
+            .await
+            .unwrap_or_else(|_| Err(anyhow!("the node did not answer within {} seconds", ASK_WITHIN.as_secs())));
         #[cfg(any(test, feature = "test-support"))]
         runtime.recovery_dials.went(dial_holds::Dial::Admission, user_id, &admitted);
         match admitted {
@@ -1042,16 +1067,17 @@ pub async fn admit(runtime: &DeviceRuntime, installed: Installed) -> Recovered {
         not_taken,
         sealed_copy_removed: installed.sealed_copy_removed,
         words_retired: installed.words_retired,
+        alone: installed.alone,
         drive_not_recorded: installed.drive_not_recorded.clone(),
         first_drive: installed.first_drive.clone(),
     }
 }
 
-/// What a person is told of a node that did not take their recovery: named as a vault where it
+/// What a person is told of a node that did not take their recovery: named as a host where it
 /// is one, and as not reached where nothing answered as it. A sync dials vaults alone, so
 /// `kotton sync` is named for one alone.
 fn did_not_take(label: &str, vault: bool, not_reached: bool) -> String {
-    let (which, sync) = if vault { ("The vault ", "; `kotton sync` does it now") } else { ("", "") };
+    let (which, sync) = if vault { ("The host ", "; `kotton sync` does it now") } else { ("", "") };
     let why = if not_reached { ": it was not reached" } else { "" };
     format!(
         "{which}'{label}' did not take the recovery{why}. Nothing is lost, and this device offers it the recovery \
@@ -1529,7 +1555,7 @@ pub(super) mod tests {
         let done = admit(&rt, installed).await;
         assert_eq!(done.nodes_admitted, 0);
         let [said] = &done.not_taken[..] else { panic!("one vault did not admit: {:?}", done.not_taken) };
-        assert!(said.starts_with("The vault 'vault' did not take the recovery. "), "a dial that was not made is said as one: {said}");
+        assert!(said.starts_with("The host 'vault' did not take the recovery. "), "a dial that was not made is said as one: {said}");
         let came = rt.recovery_dials.came("alice");
         let [(dial_holds::Dial::Fetch, _), (dial_holds::Dial::Admission, ended)] = &came[..] else { panic!("{came:?}") };
         let refused = ended.clone().expect("the admission ended").expect_err("the admission was admitted");
@@ -1634,18 +1660,23 @@ pub(super) mod tests {
         }
 
         async fn a_host(known: &[KelEvent], says: UserResponse) -> Host {
-            let dir = tempfile::tempdir().unwrap();
-            let secrets = Arc::new(kotton_secret::MemorySecrets::new());
-            let config = crate::config::RuntimeConfig::default();
-            let runtime = Arc::new(DeviceRuntime::new_with_secrets(dir.path().to_path_buf(), config, secrets).await.unwrap());
             let says = serde_json::to_value(says).unwrap();
-            runtime.stand_node(kotton_peer::door::PeerDoor::<serde_json::Value, serde_json::Value>::serving(
+            let door = kotton_peer::door::PeerDoor::<serde_json::Value, serde_json::Value>::serving(
                 move |_, _| {
                     let says = says.clone();
                     async move { says }
                 },
                 serde_json::Value::String,
-            ));
+            );
+            a_host_serving(known, door).await
+        }
+
+        async fn a_host_serving(known: &[KelEvent], door: kotton_peer::PeerHandler) -> Host {
+            let dir = tempfile::tempdir().unwrap();
+            let secrets = Arc::new(kotton_secret::MemorySecrets::new());
+            let config = crate::config::RuntimeConfig::default();
+            let runtime = Arc::new(DeviceRuntime::new_with_secrets(dir.path().to_path_buf(), config, secrets).await.unwrap());
+            runtime.stand_node(door);
             let public = runtime.machine_key_bytes();
             runtime.reachability().admission_of(&public).unwrap().learn_chain(known);
             runtime.start_peer_listener(0).await.unwrap();
@@ -1773,7 +1804,8 @@ pub(super) mod tests {
                 put(&alice.rt, &alice.one);
                 std::fs::write(alice.rt.base_dir().join("users").join("alice").join(VAULT_FILE), &sealed).unwrap();
                 let host = a_host_that_serves(&alice.two.0, copy, Some(name)).await;
-                alice.is_given(words, &host.line).await.unwrap_or_else(|e| panic!("{case}: {e:#}"));
+                let done = alice.is_given(words, &host.line).await.unwrap_or_else(|e| panic!("{case}: {e:#}"));
+                assert!(!done.alone, "{case}: the host's log is said not to have come");
                 alice.is_in(case, &alice.two.0, words);
             }
         }
@@ -1803,9 +1835,47 @@ pub(super) mod tests {
                 let before = alice.rt.recovery_dials.nodes_dialled("alice", Dial::Fetch).len();
                 let done = alice.is_given(&alice.first, line).await.unwrap_or_else(|e| panic!("{case}: {e:#}"));
                 assert!(alice.rt.recovery_dials.nodes_dialled("alice", Dial::Fetch).len() > before, "{case}: the host was not asked");
-                assert!(!done.not_taken.is_empty(), "{case}: nobody is said to have missed it");
+                assert!(done.alone && !done.not_taken.is_empty(), "{case}: it is not said that the host gave nothing");
                 alice.is_in(case, &alice.two.0, &alice.first);
             }
+        }
+
+        /// **A host that admits and never answers does not hold a recovery that can go on without
+        /// it.** The host has the request of the ask, and after the install the one of the
+        /// admission, and answers neither; only then is the clock moved past the time it is given.
+        /// She is in by the log and the copy held here.
+        #[tokio::test]
+        async fn a_host_that_admits_and_never_answers_leaves_the_recovery_to_the_copy_held() {
+            let alice = Alice::with_two_sets_of_words().await;
+            let (asked, mut was_asked) = tokio::sync::mpsc::unbounded_channel();
+            let host = a_host_serving(
+                &alice.two.0,
+                kotton_peer::door::PeerDoor::<serde_json::Value, serde_json::Value>::serving(
+                    move |_, _| {
+                        asked.send(()).unwrap();
+                        std::future::pending()
+                    },
+                    serde_json::Value::String,
+                ),
+            )
+            .await;
+            let time_passes = async {
+                for _ in 0..2 {
+                    was_asked.recv().await.expect("the host is asked");
+                    tokio::time::pause();
+                    tokio::time::advance(ASK_WITHIN).await;
+                    tokio::time::resume();
+                }
+            };
+            let (done, ()) = tokio::join!(alice.is_given(&alice.first, &host.line), time_passes);
+            let done = done.expect("the copy held here recovers");
+            assert!(done.alone && done.nodes_admitted == 0, "{done:?}");
+            alice.is_in("a silent host", &alice.two.0, &alice.first);
+            // The ask never ended, and was let go of.
+            let [(Dial::Fetch, None), (Dial::Admission, Some(Err(why)))] = &alice.rt.recovery_dials.came("alice")[..] else {
+                panic!("{:?}", alice.rt.recovery_dials.came("alice"))
+            };
+            assert!(why.contains("did not answer within"), "{why}");
         }
 
         /// **Words the log held here does not answer are refused once the host is asked, and touch
@@ -1878,18 +1948,18 @@ pub(super) mod tests {
     }
 
     /// **What is said of a node that did not take a recovery is what is known of it**: it is
-    /// called a vault where it is one, a sync is named for a vault alone, and it was not reached
+    /// called a host where it is one, a sync is named for a vault alone, and it was not reached
     /// only where that is so.
     #[test]
     fn a_node_that_did_not_take_a_recovery_is_said_as_it_is() {
         assert_eq!(
             did_not_take("vault", true, true),
-            "The vault 'vault' did not take the recovery: it was not reached. Nothing is lost, and this device \
+            "The host 'vault' did not take the recovery: it was not reached. Nothing is lost, and this device \
              offers it the recovery again the next time it reaches it; `kotton sync` does it now. Do not recover again for this."
         );
         let other = did_not_take("laptop", false, false);
         assert!(other.starts_with("'laptop' did not take the recovery. "), "{other}");
-        assert!(!other.contains("vault") && !other.contains("reached.") && !other.contains("sync"), "{other}");
+        assert!(!other.contains("host") && !other.contains("reached.") && !other.contains("sync"), "{other}");
     }
 
     /// **The local section's source names no connection.** `recover_local.rs`, its cases
