@@ -21,6 +21,7 @@ use kotton_device::users::drive_verbs::{self, NotNamed};
 use kotton_schemas::{is_the_record_of_what_is_kept, NamedDrive};
 use kotton_diag::service::EventBus;
 use kotton_schemas::FIRST_DRIVE_ID;
+use kotton_peer::daemon::drives::LetGo;
 use kotton_store::runtime::failure_in_a_log;
 use kotton_wire::runner::{RootsUnread, RunnerDriveFacts, RunnerKeeperKind, RunnerRoot};
 use kotton_wire::ipc::SecretText;
@@ -73,7 +74,7 @@ pub struct DaemonAppHost<'a> {
 
 /// The host that keeps a person's first drive, out of this device's own records.
 struct Kept {
-    /// The host's key. None where the host it was on is let go of and no other keeps it yet.
+    /// The host's key. None where no host is known here to keep it ([`kept_by_none`]).
     at: Option<[u8; 32]>,
     /// What this device calls the drive.
     name: String,
@@ -87,7 +88,7 @@ struct Kept {
 }
 
 /// The drives a grant can name for `user_id`, whose open store is `store`: the tree in `data` where
-/// this device records that a storage keeps it, or that one is to since its host is gone, and its
+/// this device records that a storage keeps it, or that none does now ([`kept_by_none`]), and its
 /// person has added it here ([`added`]), by what
 /// its person called it if they did, then this device's own in the order they were made.
 /// Empty where the first is not so and there are none of the device's own, no store is open, or
@@ -101,12 +102,12 @@ async fn drives_of(
     let mut drives = match kotton_peer::daemon::drives::firsts(db, user_id).await {
         Ok(_) if !added::is_added(runtime, user_id, FIRST_DRIVE_ID) => Vec::new(),
         Ok(kept) => {
-            let replacing = replaced(db, user_id, &kept).await;
-            if kept.is_empty() && replacing.is_none() {
+            let none = kept_by_none(db, user_id, &kept).await;
+            if kept.is_empty() && none.is_none() {
                 Vec::new()
             } else {
                 let first = first_drive();
-                let called = kept.into_iter().find_map(|kept| kept.called).or(replacing.and_then(|replacing| replacing.called));
+                let called = kept.into_iter().find_map(|kept| kept.called).or(none.and_then(|none| none.called));
                 vec![NamedDrive { name: called.unwrap_or(first.name), ..first }]
             }
         }
@@ -123,18 +124,25 @@ async fn drives_of(
     drives
 }
 
-/// How this person's first drive is being given another host, where none keeps it: `kept` is each
-/// that does.
-async fn replaced(
+/// That this person has a first drive which no host is known here to keep, `kept` being each that
+/// does: its host is gone and another is to keep it, or its host let go of it and no other lists it.
+async fn kept_by_none(
     db: &Arc<sqlx::SqlitePool>,
     user_id: &str,
     kept: &[kotton_peer::daemon::drives::Drive],
-) -> Option<kotton_peer::daemon::drives::Replacing> {
+) -> Option<LetGo> {
+    use kotton_peer::daemon::drives;
     if !kept.is_empty() {
         return None;
     }
-    kotton_peer::daemon::drives::replace_begun(db, user_id, FIRST_DRIVE_ID).await.unwrap_or_else(|why| {
-        tracing::warn!(%user_id, "whether a drive is being given another host could not be read, so it is not said: {why}");
+    let read = async {
+        Ok::<_, std::io::Error>(match drives::replace_begun(db, user_id, FIRST_DRIVE_ID).await? {
+            Some(replacing) => Some(LetGo { called: replacing.called }),
+            None => drives::let_go(db, user_id, FIRST_DRIVE_ID).await?,
+        })
+    };
+    read.await.unwrap_or_else(|why| {
+        tracing::warn!(%user_id, "whether a person has a drive that no host keeps could not be read, so it is not said: {why}");
         None
     })
 }
@@ -228,9 +236,13 @@ impl AppHost for DaemonAppHost<'_> {
 
     async fn keepers(&self, user_id: &str) -> Vec<DriveKeeper> {
         // A host keeps one drive for now, and it is the person's first: kept anywhere, there is
-        // none to make here. A Mac keeps no host.
+        // none to make here. One its host let go of is at another. A Mac keeps no host.
         let kept = kotton_peer::daemon::drives::firsts(self.db, user_id).await;
-        let is_free = !cfg!(target_os = "macos") && !self.home_hosts.is_sharing(user_id) && kept.is_ok_and(|kept| kept.is_empty());
+        let moved = kotton_peer::daemon::drives::let_go(self.db, user_id, FIRST_DRIVE_ID).await;
+        let is_free = !cfg!(target_os = "macos")
+            && !self.home_hosts.is_sharing(user_id)
+            && kept.is_ok_and(|kept| kept.is_empty())
+            && moved.is_ok_and(|moved| moved.is_none());
         is_free.then_some(DriveKeeper::ThisComputer).into_iter().chain([DriveKeeper::OnlyThisComputer]).collect()
     }
 
@@ -464,7 +476,7 @@ impl DaemonAppHost<'_> {
             return Err("the host on this computer keeps it".into());
         }
         if kept.at.is_none() {
-            return Err("no host keeps it yet".into());
+            return Err("no host is known here to keep it".into());
         }
         if self.keeps_unsent(user_id, &store, drive).await.unwrap_or(true) {
             kotton_device::users::pins::mark_unsent(self.db, user_id, drive, true).await.map_err(|e| e.to_string())?;
@@ -516,19 +528,19 @@ impl DaemonAppHost<'_> {
     /// The storage that keeps this person's first drive, whose it is and what it is called, and how
     /// many places hold all of the drive: it, and each device that keeps the drive whole. The
     /// host on this computer is this computer, and what the two hold is one place. `None`
-    /// where no storage does and none is to. All of it out of this device's own records.
+    /// where no storage does and none did ([`kept_by_none`]). All of it out of this device's own records.
     async fn first_drive_is_kept(
         &self,
         user_id: &str,
         store: &kotton_store::runtime::user::UserStore,
     ) -> Result<Option<Kept>, String> {
         let firsts = kotton_peer::daemon::drives::firsts(self.db, user_id).await.map_err(|e| e.to_string())?;
-        let replacing = replaced(self.db, user_id, &firsts).await;
-        if firsts.is_empty() && replacing.is_none() {
+        let none = kept_by_none(self.db, user_id, &firsts).await;
+        if firsts.is_empty() && none.is_none() {
             return Ok(None);
         }
         let at = kotton_peer::daemon::drives::first(self.db, user_id).await.map_err(|e| e.to_string())?;
-        if at.is_none() && replacing.is_none() {
+        if at.is_none() && none.is_none() {
             return Err("two storages say they keep it, and its person has not chosen".to_string());
         }
         let (_, records) = super::dispatch::resident_with_records(self.runtime, self.users, self.record_stores, user_id)?;
@@ -541,7 +553,7 @@ impl DaemonAppHost<'_> {
         let whole_here = kotton_device::users::pins::keeps_whole(&settings, kotton_wire::ipc::FIRST_DRIVE_NAME);
         whole.retain(|device| !is_here || device != kotton_device::users::pins::THIS_DEVICE);
         let copies = u32::try_from(whole.len()).unwrap_or(u32::MAX).saturating_add(u32::from(at.is_some()));
-        let called = firsts.into_iter().find_map(|first| first.called).or(replacing.and_then(|replacing| replacing.called));
+        let called = firsts.into_iter().find_map(|first| first.called).or(none.and_then(|none| none.called));
         let name = called.unwrap_or(first_drive().name);
         let (by, keeper) = match &at {
             Some(at) => self.host_is_called(user_id, store, &at.node).await?,

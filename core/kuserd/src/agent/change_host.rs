@@ -159,7 +159,8 @@ impl Change {
                 if is_there && left_off.is_none() {
                     return Some(At::Changed { to, moved: false });
                 }
-                let is_stuck = left_off == Some(to) && !is_there;
+                // Nor does a host that does not keep a drive which no host is known here to keep.
+                let is_stuck = (left_off == Some(to) && !is_there) || (left_off.is_none() && self.keeps().await.is_none());
                 let change = self.clone();
                 match self.working(Doing::MovingYourDrive, async move { change.move_to(to).await }).await? {
                     Ok(moved) => At::Changed { to, moved },
@@ -328,7 +329,12 @@ impl Change {
         }
         // One still on the record let go of nothing.
         drives::end_replace(&self.ctx.db, &self.person, &self.drive).await.map_err(|e| self.failed(&e))?;
-        let drive = self.keeps().await.ok_or_else(|| self.failed(&"where the drive is was not read"))?;
+        let Some(drive) = self.keeps().await else {
+            // The host it was on let go of it, and the one given answered and does not list it.
+            let moved = drives::let_go(&self.ctx.db, &self.person, &self.drive).await.map_err(|e| self.failed(&e))?;
+            let failed = self.failed(&"no host here is known to keep the drive");
+            return Err(moved.map_or(failed, |_| (HostChangeStop::NotChanged, None)));
+        };
         let new = self.host(&to).await.ok_or((HostChangeStop::NotHeld, None))?;
         let is_resumed = self.begun().await.is_some_and(|begun| begun.to.0 == to);
         if !is_resumed {

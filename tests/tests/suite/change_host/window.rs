@@ -312,9 +312,7 @@ async fn a_change_with_a_second_computer(is_off: bool) -> Changing {
 
 /// **A second computer that synchronized during the change follows with the file, and is asked
 /// nothing but the address.** It passes with the old host while the move is held before its
-/// copying, and its card is up since then: once the old host has let go, a computer that passes
-/// with it has the drive from no host, and no card of it is raised. Given the line the first window
-/// saved, it moves nothing and syncs with the new host, and again with the old one stopped.
+/// copying, and its card is up since then. Given the line the first window saved, it moves nothing and syncs with the new host, and again with the old one stopped.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_second_computer_that_passed_between_chooses_the_file_and_follows() {
     let Changing { hers, mut sits, mut joined, old, new: _new, copies, _relay } = a_change_with_a_second_computer(false).await;
@@ -332,6 +330,49 @@ async fn a_second_computer_that_passed_between_chooses_the_file_and_follows() {
     an_edit_passes_each_way("with both hosts up", &hers, &joined).await;
     old.stop().await;
     an_edit_passes_each_way("with the old host gone", &hers, &joined).await;
+}
+
+/// **A second computer whose drive its host let go of keeps the card, and follows from it with
+/// nothing unsent lost.** It knows the new host and not where that is. The first computer's change is
+/// over before she writes there, so the old host, which it asks next, has no drive to send the edit
+/// to. Its card says that no host here is known to keep the drive, that something is unsent, and
+/// offers no eject. The old host's own file is no way on, and the card asks again. Given the new
+/// host's, it moves nothing, and the edit is on the first computer after one pass of each.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_second_computer_whose_host_let_go_keeps_the_card_and_passes_its_edit_on() {
+    let Changing { hers, mut sits, mut joined, old, new, copies, _relay } = a_change_with_a_second_computer(false).await;
+    a_pass(&joined);
+    copies.send(()).expect("the move waits");
+    let line = sits.is_done("harbor", true).await;
+    assert!(drives_at(&old).is_empty(), "the premise: the old host let go");
+
+    let edit = b"written here and sent nowhere yet";
+    on(&joined).await.write_file(USER, "unsent.txt", edit).await.expect("write");
+    let passed = joined.cli.run(&["sync", "--user", USER]);
+    let db = joined.env.daemon.machine_db();
+    assert!(drives::firsts(&db, USER).await.unwrap().is_empty(), "the premise: no host it reaches keeps the drive.\n{}", said(&passed));
+
+    let mut follows = Sits::at(&mut joined).await;
+    strikes(&follows.window, follows.app, "Enter").await;
+    let raised = follows.window.next("DriveCardRaise").await;
+    let card = json!({
+        "name": FIRST_DRIVE_NAME, "kept_by": null, "on_now": false, "hold_off": false, "holds": "All", "copies": 2, "can_eject": false, "unsent": true,
+    });
+    assert_eq!(raised["card"]["Shared"], card, "{raised}");
+    answers(&follows.window, &raised["id"], DriveCardAnswer::ChangeHost).await;
+
+    let lets_go = line_of(&old);
+    follows.says(asks(None, Value::Null), PromptAnswer::HostGiven(SecretText::new(lets_go.clone()))).await;
+    follows.says_yes_to("vault", &lets_go).await;
+    follows.stops("NotChanged", None, PromptAnswer::Again).await;
+    follows.says(asks(None, Value::Null), PromptAnswer::HostGiven(SecretText::new(line.clone()))).await;
+    follows.says_yes_to("harbor", &line).await;
+    assert_eq!(follows.is_done("harbor", false).await, line);
+    old.stop().await;
+    assert_eq!(is_at(&joined).await.0, new.vault.line().key);
+    a_pass(&hers);
+    assert_eq!(on(&hers).await.read_file(USER, "unsent.txt").await.expect("the edit came"), edit);
+    an_edit_passes_each_way("from the new host", &hers, &joined).await;
 }
 
 /// **A second computer does not say it follows while it would still synchronize with the old
