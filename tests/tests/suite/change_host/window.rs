@@ -14,7 +14,7 @@ use crate::vault::{an_invite_called, spawn_vault_at};
 use kotton_peer::daemon::drives;
 use kotton_wire::address::AddressList;
 use kotton_wire::line::InviteCode;
-use kotton_wire::ipc::{OperatedService, PinScope, PinValue, SecretText, FIRST_DRIVE_ID};
+use kotton_wire::ipc::{OperatedService, PinScope, PinValue, SecretText, SyncDirection, FIRST_DRIVE_ID};
 use kotton_wire::{DriveCardAnswer, PromptAnswer, SurfaceHandle};
 use serde_json::{json, Value};
 use std::net::{SocketAddr, TcpListener, UdpSocket};
@@ -43,12 +43,18 @@ impl Sits {
         Self { window, app }
     }
 
-    /// Press Change host on the card of the drive.
-    async fn presses(&mut self) {
+    /// Ask for the card of the drive: its id, and what it says.
+    async fn raises(&mut self) -> (Value, Value) {
         strikes(&self.window, self.app, "Enter").await;
         let raised = self.window.next("DriveCardRaise").await;
         assert!(raised["card"]["Shared"].is_object(), "{raised}");
-        answers(&self.window, &raised["id"], DriveCardAnswer::ChangeHost).await;
+        (raised["id"].clone(), raised["card"]["Shared"].clone())
+    }
+
+    /// Press Change host on the card of the drive.
+    async fn presses(&mut self) {
+        let (id, _) = self.raises().await;
+        answers(&self.window, &id, DriveCardAnswer::ChangeHost).await;
     }
 
     /// What is asked next, passing over what only says that work is under way.
@@ -312,7 +318,8 @@ async fn a_change_with_a_second_computer(is_off: bool) -> Changing {
 
 /// **A second computer that synchronized during the change follows with the file, and is asked
 /// nothing but the address.** It passes with the old host while the move is held before its
-/// copying, and its card is up since then. Given the line the first window saved, it moves nothing and syncs with the new host, and again with the old one stopped.
+/// copying, and its card is up since then. Given the line the first window saved, it moves
+/// nothing and syncs with the new host, and again with the old one stopped.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_second_computer_that_passed_between_chooses_the_file_and_follows() {
     let Changing { hers, mut sits, mut joined, old, new: _new, copies, _relay } = a_change_with_a_second_computer(false).await;
@@ -353,13 +360,12 @@ async fn a_second_computer_whose_host_let_go_keeps_the_card_and_passes_its_edit_
     assert!(drives::firsts(&db, USER).await.unwrap().is_empty(), "the premise: no host it reaches keeps the drive.\n{}", said(&passed));
 
     let mut follows = Sits::at(&mut joined).await;
-    strikes(&follows.window, follows.app, "Enter").await;
-    let raised = follows.window.next("DriveCardRaise").await;
+    let (id, says) = follows.raises().await;
     let card = json!({
         "name": FIRST_DRIVE_NAME, "kept_by": null, "on_now": false, "hold_off": false, "holds": "All", "copies": 2, "can_eject": false, "unsent": true,
     });
-    assert_eq!(raised["card"]["Shared"], card, "{raised}");
-    answers(&follows.window, &raised["id"], DriveCardAnswer::ChangeHost).await;
+    assert_eq!(says, card);
+    answers(&follows.window, &id, DriveCardAnswer::ChangeHost).await;
 
     let lets_go = line_of(&old);
     follows.says(asks(None, Value::Null), PromptAnswer::HostGiven(SecretText::new(lets_go.clone()))).await;
@@ -373,6 +379,51 @@ async fn a_second_computer_whose_host_let_go_keeps_the_card_and_passes_its_edit_
     a_pass(&hers);
     assert_eq!(on(&hers).await.read_file(USER, "unsent.txt").await.expect("the edit came"), edit);
     an_edit_passes_each_way("from the new host", &hers, &joined).await;
+}
+
+/// **What a pass kept back from the old host stays said, and the new host is sent it.** The second
+/// computer only receives from the old host and has no room there, so its pass while the change is
+/// held finds the edit, which that host does not hold, and notes that it kept it back. The note
+/// outlasts the old host's letting go. Given the new host's file, one pass sends the edit, and the
+/// card says that nothing is unsent.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_edit_a_pass_kept_back_goes_to_the_new_host_once_the_old_one_let_go() {
+    use kotton_device::users::pins::kept_back;
+    let Changing { hers, mut sits, mut joined, old, new, copies, _relay } = a_change_with_a_second_computer(false).await;
+    a_pass(&joined);
+    let (client, drive) = (&mut joined.env.client, PinScope::parse(FIRST_DRIVE_NAME).unwrap());
+    client.pin_set(USER, drive, Some(PinValue::OnDemand)).await.expect("no file is kept whole");
+    client.mount(USER, "vault", "/", "/", Some(1), vec![]).await.expect("no room for the old host's drive");
+    client.configure_sync(USER, "vault", Some(SyncDirection::Pull), false).await.expect("it only receives");
+    let edit = b"kept back from the old host";
+    client.write_file(USER, "kept-back.txt", edit).await.expect("write");
+    let store = joined.env.users.get(USER).expect("she is in");
+    store.get_remote(kotton_common::LOCAL_MOUNT).unwrap().pack_loose().await.unwrap().expect("a store with keys packs");
+    a_pass(&joined);
+    let db = joined.env.daemon.machine_db();
+    let noted = kept_back(&db, USER, FIRST_DRIVE_ID).await.unwrap();
+    assert!(noted.not_at_host > 0, "the premise: the pass kept the edit back: {noted:?}");
+
+    copies.send(()).expect("the move waits");
+    let line = sits.is_done("harbor", true).await;
+    let passed = joined.cli.run(&["sync", "--user", USER]);
+    assert!(drives::firsts(&db, USER).await.unwrap().is_empty(), "the premise: no host it reaches keeps the drive.\n{}", said(&passed));
+    assert_eq!(kept_back(&db, USER, FIRST_DRIVE_ID).await.unwrap(), noted);
+
+    let mut follows = Sits::at(&mut joined).await;
+    let (id, says) = follows.raises().await;
+    assert!(says["kept_by"].is_null() && says["unsent"] == true, "{says}");
+    answers(&follows.window, &id, DriveCardAnswer::ChangeHost).await;
+    follows.says(asks(None, Value::Null), PromptAnswer::HostGiven(SecretText::new(line.clone()))).await;
+    follows.says_yes_to("harbor", &line).await;
+    assert_eq!(follows.is_done("harbor", false).await, line);
+    old.stop().await;
+    assert_eq!(is_at(&joined).await.0, new.vault.line().key);
+    let (_, says) = follows.raises().await;
+    assert!(says["kept_by"] == "harbor" && says["unsent"] == false, "{says}");
+    assert!(kept_back(&db, USER, FIRST_DRIVE_ID).await.unwrap().is_none());
+    a_pass(&hers);
+    assert_eq!(on(&hers).await.read_file(USER, "kept-back.txt").await.expect("the edit came"), edit);
 }
 
 /// **A second computer does not say it follows while it would still synchronize with the old

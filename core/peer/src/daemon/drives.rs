@@ -353,12 +353,11 @@ pub async fn reconcile(
             continue;
         };
         sqlx::query(
-            "INSERT OR REPLACE INTO drive_let_go (user_id, drive_id, host, called) SELECT ?1, ?2, ?3, ?4 \
+            "INSERT OR REPLACE INTO drive_let_go (user_id, drive_id, called) SELECT ?1, ?2, ?3 \
              WHERE NOT EXISTS (SELECT 1 FROM drives WHERE user_id = ?1 AND drive_id = ?2)",
         )
         .bind(user_id)
         .bind(id)
-        .bind(vault_key.as_slice())
         .bind(called)
         .execute(tx.conn())
         .await
@@ -637,7 +636,7 @@ pub struct LetGo {
 
 /// Whether `user_id`'s drive whose id is `drive` is let go of ([`LetGo`]).
 pub async fn let_go(db: &Arc<SqlitePool>, user_id: &str, drive: &str) -> io::Result<Option<LetGo>> {
-    let row = sqlx::query_scalar("SELECT called FROM drive_let_go WHERE user_id = ? AND drive_id = ? ORDER BY called IS NULL, host LIMIT 1");
+    let row = sqlx::query_scalar("SELECT called FROM drive_let_go WHERE user_id = ? AND drive_id = ?");
     let row: Option<Option<String>> = row.bind(user_id).bind(drive).fetch_optional(db.as_ref()).await.map_err(db_err)?;
     Ok(row.map(|called| LetGo { called }))
 }

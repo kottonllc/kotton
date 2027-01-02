@@ -544,6 +544,11 @@ only the computers that hold all of it. Everything this computer holds of the dr
 what it had not sent is sent once a host keeps the drive: `unsent` says so meanwhile. On a computer
 where the drive is not added it is the `Add` card, with `kept_by` null, that stays.
 
+**The one way out of that is a host that lists the drive to this computer**: its host file is given
+in Change host, or the computer is added again by one that has the host. There is no eject until
+then, and "This computer" is not listed for a new drive here. Where no host ever lists the drive
+again, both stay so.
+
 **`"ChangeHost"` is the other answer that card takes**, on every computer, the one whose host keeps
 the drive among them. The card is down, the app is told nothing, and the daemon goes on by itself
 with [the cards about changing a host](#the-cards-about-changing-a-host).
