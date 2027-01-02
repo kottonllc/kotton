@@ -11,6 +11,7 @@ use crate::common::window::Window;
 use crate::common::{TestEnv, TEST_PASSPHRASE};
 use crate::guest_files::drive_card::{answers, installed, opened, strikes};
 use crate::vault::{an_invite_called, spawn_vault_at};
+use kotton_peer::daemon::drives;
 use kotton_wire::address::AddressList;
 use kotton_wire::line::InviteCode;
 use kotton_wire::ipc::{OperatedService, PinScope, PinValue, SecretText, FIRST_DRIVE_ID};
@@ -31,9 +32,14 @@ impl Sits {
 
     /// [`Self::at`], by an app called `app`, which is not installed there yet.
     async fn with(machine: &mut Machine, app: &str) -> Self {
+        Self::on_the_drive(machine, app, FIRST_DRIVE_NAME).await
+    }
+
+    /// [`Self::with`], the drive being shown there as `name`.
+    async fn on_the_drive(machine: &mut Machine, app: &str, name: &str) -> Self {
         let mut window = Window::open(&machine.env.daemon).await;
         let app = installed(&mut machine.env, app, true).await;
-        let (app, _) = opened(&mut machine.env, &mut window, &app, &[("in", FIRST_DRIVE_NAME), ("settings", "")]).await;
+        let (app, _) = opened(&mut machine.env, &mut window, &app, &[("in", name), ("settings", "")]).await;
         Self { window, app }
     }
 
@@ -75,8 +81,13 @@ impl Sits {
     }
 
     /// Give the host's `invite`, and answer whether its digits are those the host `printed`.
-    async fn takes(&mut self, invite: &str, mut printed: tokio::sync::watch::Receiver<Option<u32>>, answer: PromptAnswer) {
+    async fn takes(&mut self, invite: &str, printed: tokio::sync::watch::Receiver<Option<u32>>, answer: PromptAnswer) {
         self.gives(Some("vault"), invite).await;
+        self.compares(printed, answer).await;
+    }
+
+    /// Answer whether the digits are those the host `printed`.
+    async fn compares(&mut self, mut printed: tokio::sync::watch::Receiver<Option<u32>>, answer: PromptAnswer) {
         let (id, asked) = self.asked().await;
         let at_the_host = printed.wait_for(Option::is_some).await.expect("the host prints them").unwrap();
         assert_eq!(asked, json!({ "HostDigits": { "digits": format!("{at_the_host:06}") } }));
@@ -93,10 +104,15 @@ impl Sits {
     }
 
     /// Say that `host`, which did not answer, is gone, and answer the card that says what this
-    /// computer `holds`.
+    /// computer `holds`, and that the words made earlier still work.
     async fn says_gone(&mut self, host: &str, holds: &str, answer: PromptAnswer) {
+        self.says_gone_told(host, holds, "StillWork", answer).await;
+    }
+
+    /// [`Self::says_gone`], the card saying `words` of the words made earlier.
+    async fn says_gone_told(&mut self, host: &str, holds: &str, words: &str, answer: PromptAnswer) {
         self.stops("OldHostSilent", Some(host), PromptAnswer::Gone).await;
-        self.says(json!({ "HostGone": { "host": host, "holds": holds } }), answer).await;
+        self.says(json!({ "HostGone": { "host": host, "holds": holds, "words": words } }), answer).await;
     }
 
     async fn stops(&mut self, why: &str, host: Option<&str>, answer: PromptAnswer) {
@@ -173,10 +189,14 @@ async fn opens_again(machine: &mut Machine) -> Sits {
 
 /// [`opens_again`], by an app called `app`, which is not installed there yet.
 async fn opens_again_by(machine: &mut Machine, app: &str) -> Sits {
+    is_unlocked_again(machine).await;
+    Sits::with(machine, app).await
+}
+
+async fn is_unlocked_again(machine: &mut Machine) {
     let unlocked = machine.env.client.unlock_with_pin(USER, TEST_PASSPHRASE).await;
     assert!(matches!(unlocked, Ok(kotton::PinUnlock::Unlocked)), "it does not open: {unlocked:?}");
     machine.cli.seed_session(USER, machine.env.client.session_token.as_deref().expect("the unlock opened a session"));
-    Sits::with(machine, app).await
 }
 
 /// **A person moves her drive to another host from its card, and the words she made earlier bring
@@ -625,7 +645,7 @@ async fn a_host_that_is_gone_is_replaced_from_the_computer_that_holds_her_things
     sits.takes(&invite, printed, PromptAnswer::Yes).await;
     sits.stops("OldHostSilent", Some("vault"), PromptAnswer::Gone).await;
     let (id, asked) = sits.asked().await;
-    assert_eq!(asked, json!({ "HostGone": { "host": "vault", "holds": "All" } }));
+    assert_eq!(asked, json!({ "HostGone": { "host": "vault", "holds": "All", "words": "StillWork" } }));
     std::fs::remove_file(copies_at(&new)).expect("the new host was handed the copy as it was taken");
     std::fs::create_dir(copies_at(&new)).expect("stand in the way of the copy");
     let before = rows(&hers).await;
@@ -725,6 +745,156 @@ async fn a_replace_cut_off_after_the_old_host_was_let_go_of_is_finished_by_the_n
     assert!(drives_at(&new).len() == 1 && drives_at(&new) != left, "the new host keeps {:?}", drives_at(&new));
     drop((sits, hers));
     a_clean_machine_recovers("after a replace that was cut off", &words, line.as_bytes()).await;
+}
+
+/// Her drive is called `name`, as `machine` last read it from the host it is on, which is off.
+async fn is_called(machine: &Machine, name: &str) {
+    let db = machine.env.daemon.machine_db();
+    let on = drives::first(&db, USER).await.unwrap().expect("a host keeps it");
+    let listed = drives::Listed { tree: on.tree, name: on.name, id: FIRST_DRIVE_ID.into(), called: Some(name.into()) };
+    drives::reconcile(&db, USER, &on.vault_key, &[listed]).await.unwrap();
+}
+
+/// Where `machine` reads that her drive is, and what it is called there.
+async fn is_at(machine: &Machine) -> ([u8; 32], Option<String>) {
+    a_pass(machine);
+    let on = drives::first(&machine.env.daemon.machine_db(), USER).await.unwrap().expect("a host keeps it");
+    (on.vault_key, on.called)
+}
+
+/// Alice's drive, called Family, whose host is gone and let go of, and the host that was to replace
+/// it, which went off before it kept the drive. Its window has the card that says so up, and the
+/// press before it was Again.
+async fn a_replace_whose_new_host_went_off() -> (Machine, Sits, crate::vault::VaultOff, Words, u64) {
+    let (hers, mut sits, old) = at_her_window().await;
+    let (first, _) = a_host_enrolled_later(&hers).await;
+    let (words, old_key) = (hers.adds_words(), old.vault.line().key);
+    old.stop().await;
+    let (revokes, lets_go) = hers.env.runtime.test_hooks.pause_next_revoke();
+    sits.gives(Some("vault"), &line_of(&first)).await;
+    // The app asked for its card by the name it had.
+    is_called(&hers, "Family").await;
+    sits.says_yes_to("new-host", &line_of(&first)).await;
+    sits.says_gone("vault", "All", PromptAnswer::Yes).await;
+    revokes.await.expect("the old host is being let go of");
+    let off = first.goes_off().await;
+    lets_go.send(()).expect("the revoke waits");
+    sits.stops("NotThereYet", Some("new-host"), PromptAnswer::Again).await;
+    assert!(!has(&hers, old_key).await, "the premise: the old host is let go of");
+    let (id, asked) = sits.asked().await;
+    assert_eq!(asked, json!({ "HostChangeStopped": { "why": "NotThereYet", "host": "new-host" } }));
+    (hers, sits, off, words, id)
+}
+
+/// **After a replace that did not finish, another host can be given, and the drive keeps its
+/// name.** The first new host answers again by then and has no drive. As the second is taken by its
+/// invite the drive is made there, under the name its person gave it. The words made earlier
+/// recover from it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn another_host_given_after_a_replace_that_did_not_finish_keeps_the_drive_by_its_name() {
+    let (hers, mut sits, off, words, id) = a_replace_whose_new_host_went_off().await;
+    let first = off.starts("the first new host").await;
+    sits.window.answer(id, PromptAnswer::Again).await;
+    let (_relay, relay) = crate::common::relay::spawn().await;
+    let new = spawn_vault_at(&relay, "harbor").await;
+    let (invite, _confirms, printed) = an_invite_called(&new, USER, "harbor").await;
+    sits.says(asks(None, Value::Null), PromptAnswer::HostGiven(SecretText::new(invite))).await;
+    sits.compares(printed, PromptAnswer::Yes).await;
+    let line = sits.is_done("harbor", true).await;
+    assert!(drives_at(&first).is_empty(), "the first new host keeps {:?}", drives_at(&first));
+    assert_eq!(is_at(&hers).await, (new.vault.line().key, Some("Family".to_owned())));
+    drop((sits, hers));
+    a_clean_machine_recovers("from the second host given", &words, line.as_bytes()).await;
+}
+
+/// **The host that was to replace another can be gone too, and a cut before it is let go of loses
+/// nothing.** She gives a second host and says that the first is gone. The daemon stops as it is
+/// about to be let go of: the drive keeps its card, and the next press goes on. This time the
+/// second host loses what it was handed before the first is let go of. It is handed it again before
+/// the drive is made there, so the words made earlier recover from it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_second_host_that_is_gone_too_is_replaced_and_a_cut_in_between_is_finished() {
+    let (mut hers, mut sits, _off, words, id) = a_replace_whose_new_host_went_off().await;
+    sits.window.answer(id, PromptAnswer::Again).await;
+    let (_relay, relay) = crate::common::relay::spawn().await;
+    let new = spawn_vault_at(&relay, "harbor").await;
+    let (invite, _confirms, printed) = an_invite_called(&new, USER, "harbor").await;
+    sits.says(asks(None, Value::Null), PromptAnswer::HostGiven(SecretText::new(invite))).await;
+    sits.compares(printed, PromptAnswer::Yes).await;
+    let (revokes, _lets_go) = hers.env.runtime.test_hooks.pause_next_revoke();
+    sits.says_gone("new-host", "All", PromptAnswer::Yes).await;
+    revokes.await.expect("the first new host is being let go of");
+    drop(sits);
+    hers.env.restarts().await;
+    assert!(drives_at(&new).is_empty(), "the drive was made before the first new host was let go of");
+
+    is_unlocked_again(&mut hers).await;
+    let mut sits = Sits::on_the_drive(&mut hers, "sh.kotton.test-again", "Family").await;
+    sits.presses().await;
+    sits.stops("NotThereYet", Some("new-host"), PromptAnswer::Again).await;
+    let line = line_of(&new);
+    sits.says(asks(None, Value::Null), PromptAnswer::HostGiven(SecretText::new(line.clone()))).await;
+    sits.says_yes_to("harbor", &line).await;
+    let (revokes, lets_go) = hers.env.runtime.test_hooks.pause_next_revoke();
+    sits.says_gone("new-host", "All", PromptAnswer::Yes).await;
+    revokes.await.expect("the first new host is being let go of");
+    assert_eq!(answered_by(&new, &[&words]), [IN_FORCE], "the first was let go of before the second answers the words");
+    std::fs::remove_file(copies_at(&new)).expect("the second host was handed the copy");
+    lets_go.send(()).expect("the revoke waits");
+    assert_eq!(sits.is_done("harbor", true).await, line);
+    assert_eq!(is_at(&hers).await, (new.vault.line().key, Some("Family".to_owned())));
+    drop((sits, hers));
+    a_clean_machine_recovers("from the second host given", &words, line.as_bytes()).await;
+}
+
+/// **A replace that could not let go of the old host leaves nothing on the record.** Her computer
+/// does not take the host's row away: she is told that it failed, the host is hers still, and were
+/// it removed later no replace would go on from there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_replace_that_could_not_let_go_of_the_old_host_is_not_on_the_record() {
+    let (hers, mut sits, old) = at_her_window().await;
+    let (new, _) = a_host_enrolled_later(&hers).await;
+    let old_key = old.vault.line().key;
+    old.stop().await;
+    let db = hers.env.daemon.machine_db();
+    let keeps = "CREATE TRIGGER keeps BEFORE DELETE ON paired_nodes BEGIN SELECT RAISE(ABORT, 'a test keeps it'); END";
+    sqlx::query(keeps).execute(db.as_ref()).await.unwrap();
+    let (revokes, lets_go) = hers.env.runtime.test_hooks.pause_next_revoke();
+    sits.gives(Some("vault"), &line_of(&new)).await;
+    sits.says_yes_to("new-host", &line_of(&new)).await;
+    sits.says_gone_told("vault", "All", "NoneMade", PromptAnswer::Yes).await;
+    revokes.await.expect("the old host is being let go of");
+    let on_the_record = || sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM drive_replaced").fetch_one(db.as_ref());
+    assert_eq!(on_the_record().await.unwrap(), 1, "the premise: it is on the record before");
+    lets_go.send(()).expect("the revoke waits");
+    sits.stops("Failed", None, PromptAnswer::Seen).await;
+    assert!(has(&hers, old_key).await && drives_at(&new).is_empty());
+    assert_eq!(on_the_record().await.unwrap(), 0);
+}
+
+/// **A computer with no copy for the words made earlier says so before she says yes.** A no lets go
+/// of nothing. After a yes the new host keeps the drive, and holds no copy for them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn words_this_computer_holds_no_copy_for_are_said_to_be_lost_before_a_host_is_replaced() {
+    let (hers, mut sits, old) = at_her_window().await;
+    hers.adds_words();
+    std::fs::remove_file(kotton_identity::provisioning::recovery_bundle_path(&hers.env.base_dir, USER)).expect("it had a copy");
+    let old_key = old.vault.line().key;
+    old.stop().await;
+    let (_relay, relay) = crate::common::relay::spawn().await;
+    let new = spawn_vault_at(&relay, "harbor").await;
+    let (invite, _confirms, printed) = an_invite_called(&new, USER, "harbor").await;
+    sits.takes(&invite, printed, PromptAnswer::Yes).await;
+    sits.says_gone_told("vault", "All", "AllLost", PromptAnswer::No).await;
+    assert!(has(&hers, old_key).await && drives_at(&new).is_empty(), "a no let go of something");
+
+    let line = line_of(&new);
+    sits.gives(Some("vault"), &line).await;
+    sits.says_yes_to("harbor", &line).await;
+    sits.says_gone_told("vault", "All", "AllLost", PromptAnswer::Yes).await;
+    sits.is_done("harbor", true).await;
+    assert!(!has(&hers, old_key).await && !copies_at(&new).exists());
+    whole(&new).await;
 }
 
 /// **A computer that holds only the files it opened says so before she says yes**, and keeps what

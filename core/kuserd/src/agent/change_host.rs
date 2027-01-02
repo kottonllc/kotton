@@ -14,7 +14,8 @@
 //!
 //! **Only the person says that a host is gone**, and only of one that did not answer. Where no other
 //! host keeps the drive they are first told what this computer holds of it, which is all that the
-//! other host will be given. The other host then serves back what gets the person back in, and only
+//! other host will be given, and whether the recovery words they made earlier get them back in from
+//! it. The other host then serves back what gets the person back in, and only
 //! after that is the one that is gone let go of ([`drive_verbs::let_go_once_served`]), here and in
 //! the person's set; the drive is made at the other under its id, and one pass carries to it what
 //! this computer holds. What is between the two is on the record
@@ -44,7 +45,7 @@ use kotton_sync::engine::AwaitResult;
 use kotton_wire::host_file::host_at;
 use kotton_wire::ipc::{HostOpened, SecretText, UserResponse};
 use kotton_wire::line::InviteCode;
-use kotton_wire::{Doing, DriveHolds, GivenRefusal, HostChangeStop, LineRefusal, PairedNode, PlatformPrompt, PromptAnswer};
+use kotton_wire::{Doing, DriveHolds, EarlierWords, GivenRefusal, HostChangeStop, LineRefusal, PairedNode, PlatformPrompt, PromptAnswer};
 use tokio::sync::mpsc;
 
 use super::{custody_window::Asking, dispatch, drives_told, get_it_back, AgentContext};
@@ -163,13 +164,12 @@ impl Change {
                     if pairing::newest_identity_key(&self.ctx.runtime, &self.person).is_err() {
                         return Some(At::stopped(HostChangeStop::RunItElsewhere));
                     }
-                    let holds = match self.holds_all().await {
-                        Ok(true) => DriveHolds::All,
-                        Ok(false) => DriveHolds::WhenNeeded,
+                    let (holds, words) = match self.what_is_left(&gone).await {
+                        Ok(left) => left,
                         Err(why) => return Some(At::Stopped { why, again: Box::new(At::Gone(gone, to)), to: None }),
                     };
                     let host = self.called(&self.host(&gone).await?).await;
-                    match self.asks(PlatformPrompt::HostGone { host, holds }).await? {
+                    match self.asks(PlatformPrompt::HostGone { host, holds, words }).await? {
                         PromptAnswer::Yes => {}
                         _ => return None,
                     }
@@ -315,6 +315,8 @@ impl Change {
         if let Some(replacing) = self.replacing().await {
             return self.place(to, replacing).await;
         }
+        // One still on the record let go of nothing.
+        drives::end_replace(&self.ctx.db, &self.person, &self.drive).await.map_err(|e| self.failed(&e))?;
         let drive = self.keeps().await.ok_or_else(|| self.failed(&"where the drive is was not read"))?;
         let new = self.host(&to).await.ok_or((HostChangeStop::NotHeld, None))?;
         let is_resumed = self.begun().await.is_some_and(|begun| begun.to.0 == to);
@@ -376,20 +378,24 @@ impl Change {
             return Err((HostChangeStop::OldHostSilent, Some(gone)));
         }
         let was_moved = self.begun().await.is_some_and(|begun| begun.to.0 == to);
-        let called = match self.replacing().await {
-            Some(before) => before.called,
-            None => self.keeps().await.and_then(|drive| drive.called),
-        };
+        // Where the host that was to replace another is gone too, what is on the record holds until
+        // that one is let go of as well, and [`Self::place`] then writes `to` in it.
+        let begins = kept.is_empty() && self.replacing().await.is_none();
+        let called = self.keeps().await.and_then(|drive| drive.called);
         let lets_go = async {
-            if kept.is_empty() {
+            if begins {
                 let replacing = Replacing { gone, to, called };
                 drives::begin_replace(&ctx.db, &self.person, &self.drive, &replacing).await?;
             }
             let (named, asked) = (old.device_did.to_string(), nodes::Asked::Locally);
-            let said = drive_devices::revoke(&ctx.runtime, store.as_ref(), &ctx.db, self.person.clone(), named, asked).await?;
+            let said = drive_devices::revoke(&ctx.runtime, store.as_ref(), &ctx.db, self.person.clone(), named, asked).await;
             if self.host(&gone).await.is_some() {
-                return Err(std::io::Error::other(kotton_wire::ipc::own_daemon_said(&said)));
+                if begins {
+                    drives::end_replace(&ctx.db, &self.person, &self.drive).await?;
+                }
+                return Err(said.map_or_else(|e| e, |said| std::io::Error::other(kotton_wire::ipc::own_daemon_said(&said))));
             }
+            said?;
             drives::end_move(&ctx.db, &self.person).await
         };
         let from = kept.first().map(|drive| &drive.node);
@@ -409,9 +415,14 @@ impl Change {
         let (ctx, (store, _)) = (&self.ctx, self.store()?);
         let new = self.host(&to).await.ok_or((HostChangeStop::NotHeld, None))?;
         if replacing.to != to {
-            // It may have been made there by a change that was cut off.
-            if let Some(before) = self.host(&replacing.to).await {
-                self.hand_on(&before, &new).await?;
+            match self.host(&replacing.to).await {
+                // It may have been made there by a change that was cut off.
+                Some(before) => self.hand_on(&before, &new).await?,
+                // That one is gone too, and what is handed on is this computer's alone.
+                None => {
+                    let handed = drive_verbs::let_go_once_served(&ctx.runtime, &self.person, None, &new, std::future::ready(())).await;
+                    handed.map_err(|why| Self::not_carried(why, &new, &new))?;
+                }
             }
             let replacing = Replacing { to, ..replacing.clone() };
             drives::begin_replace(&ctx.db, &self.person, &self.drive, &replacing).await.map_err(|e| self.failed(&e))?;
@@ -525,10 +536,22 @@ impl Change {
         kept.into_iter().filter(|kept| kept.id.as_ref() == Some(&self.drive) && kept.vault_key != *gone).collect()
     }
 
-    /// Whether this computer holds the content of every file of the drive that it has heard of.
-    async fn holds_all(&self) -> Result<bool, Stop> {
-        let (store, _) = self.store()?;
-        store.all_kept_here(kotton_common::LOCAL_MOUNT).await.map_err(|e| self.failed(&e))
+    /// What this computer has for the next host where the one under `gone` is let go of: what it
+    /// holds of the drive, and whether the words made earlier get the person back in from there. A
+    /// computer that never synchronized with `gone` does not hold what is on it. Where an earlier
+    /// host is let go of already, `gone` was only ever given what is here.
+    async fn what_is_left(&self, gone: &[u8; 32]) -> Result<(DriveHolds, EarlierWords), Stop> {
+        let (ctx, (store, _)) = (&self.ctx, self.store()?);
+        let has_heard = self.replacing().await.is_some()
+            || drives::has_synced(&ctx.db, &self.person, &self.drive, gone).await.map_err(|e| self.failed(&e))?;
+        let all = has_heard && store.all_kept_here(kotton_common::LOCAL_MOUNT).await.map_err(|e| self.failed(&e))?;
+        let words = match drive_verbs::words_with_a_copy_here(&ctx.runtime, &self.person).map_err(|e| self.failed(&e))? {
+            (0, _) => EarlierWords::NoneMade,
+            (_, 0) => EarlierWords::AllLost,
+            (made, held) if held < made => EarlierWords::SomeLost,
+            _ => EarlierWords::StillWork,
+        };
+        Ok((if all { DriveHolds::All } else { DriveHolds::WhenNeeded }, words))
     }
 
     /// Whether this computer synchronizes the drive with the host under `key`, and no change of it is
@@ -721,7 +744,8 @@ mod tests {
     /// **That a host is gone is offered only after it was silent, and a no lets go of nothing.** Her
     /// drive is on `study`, which nothing answers for, and a move to `harbor` is on the record. The
     /// first thing she is told is that `study` did not answer. She says it is gone, is told what this
-    /// computer holds, and says no.
+    /// computer holds, and says no. It never synchronized with `study`, so it is not said to hold
+    /// all of the drive; once it has, it is.
     #[tokio::test]
     async fn gone_is_offered_only_after_the_old_host_was_silent() {
         let mut ana = Anas::sits_down().await;
@@ -736,17 +760,23 @@ mod tests {
         drives::reconcile(&ctx.db, "ana", &key(9), &[first]).await.unwrap();
         drives::begin_move(&ctx.db, "ana", &MoveBegun { from: (key(9), "drive-09".into()), to: (key(5), "drive-05".into()) }).await.unwrap();
         let before = ana.rows().await;
-        let walk = ana.begins();
-        let mut said = Vec::new();
-        while said.len() < 2 {
-            let (id, asked) = ana.window.asked().await;
-            if asked.get("Working").is_none() {
-                ana.window.answer(id, if said.is_empty() { PromptAnswer::Gone } else { PromptAnswer::No }).await;
-                said.push(asked);
+        for holds in ["WhenNeeded", "All"] {
+            if holds == "All" {
+                drives::mark_synced(&ctx.db, "ana", &key(9), "drive-09").await.unwrap();
             }
+            let walk = ana.begins();
+            let mut said = Vec::new();
+            while said.len() < 2 {
+                let (id, asked) = ana.window.asked().await;
+                if asked.get("Working").is_none() {
+                    ana.window.answer(id, if said.is_empty() { PromptAnswer::Gone } else { PromptAnswer::No }).await;
+                    said.push(asked);
+                }
+            }
+            walk.await.unwrap();
+            let gone = json!({ "HostGone": { "host": "study", "holds": holds, "words": "NoneMade" } });
+            assert_eq!(said, [stopped("OldHostSilent", Some("study")), gone]);
         }
-        walk.await.unwrap();
-        assert_eq!(said, [stopped("OldHostSilent", Some("study")), json!({ "HostGone": { "host": "study", "holds": "All" } })]);
         assert_eq!(ana.rows().await, before);
         assert!(drives::replace_begun(&ctx.db, "ana", FIRST_DRIVE_ID).await.unwrap().is_none());
     }

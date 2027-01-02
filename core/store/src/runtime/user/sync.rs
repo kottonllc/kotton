@@ -414,7 +414,8 @@ impl UserStore {
     }
 
     /// Whether this device holds, here, the content of every file the index names in the person's
-    /// tree on `mount` ([`Self::kept_here`]): all of it that this device has heard of.
+    /// tree on `mount` ([`Self::kept_here`]): all of it that this device has heard of, and so
+    /// nothing of a drive this device has not synced with.
     pub async fn all_kept_here(&self, mount: &str) -> Result<bool> {
         let in_tree = |p: &str| p.strip_prefix(super::files::PERSON_TREE_ROOT).is_some_and(|rest| rest.starts_with('/'));
         Ok(self.packs_are_here(mount, &in_tree).await?.unwrap_or(true))

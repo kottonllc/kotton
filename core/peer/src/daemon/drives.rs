@@ -465,6 +465,15 @@ pub async fn first(db: &Arc<SqlitePool>, user_id: &str) -> io::Result<Option<Dri
     })
 }
 
+/// Whether `user_id`'s drive whose id is `drive`, as the vault under `vault_key` keeps it, is the
+/// one this device's tree last synced with, or that this device made ([`mark_synced`]). Of one it
+/// never synced with this device has heard of no file.
+pub async fn has_synced(db: &Arc<SqlitePool>, user_id: &str, drive: &str, vault_key: &[u8; 32]) -> io::Result<bool> {
+    let marked = sqlx::query("SELECT 1 FROM drives WHERE user_id = ? AND drive_id = ? AND vault_key = ? AND synced = 1");
+    let marked = marked.bind(user_id).bind(drive).bind(vault_key.as_slice()).fetch_optional(db.as_ref());
+    Ok(marked.await.map_err(db_err)?.is_some())
+}
+
 /// Mark the drive at `vault_key` and `tree` as the copy of `personal` this
 /// device's tree syncs with, and no other ([`first`]): what a pass that synced
 /// with it, and the device that made it, write. A row that is not a copy of
@@ -561,7 +570,8 @@ pub async fn end_move(db: &Arc<SqlitePool>, user_id: &str) -> io::Result<()> {
 /// and never sent anywhere.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Replacing {
-    /// The key of the host that is gone.
+    /// The key of the host that is gone. Where a second one is gone too, it is the first still:
+    /// what says that the drive is being replaced is that this device has let go of it.
     pub gone: [u8; 32],
     /// The key of the host that is to keep the drive.
     pub to: [u8; 32],
@@ -588,7 +598,8 @@ pub async fn replace_begun(db: &Arc<SqlitePool>, user_id: &str, drive: &str) -> 
     Ok(super::db::paired_node_for_key(db, user_id, &replacing.gone).await?.is_none().then_some(replacing))
 }
 
-/// Forget that `user_id`'s drive whose id is `drive` was being replaced: another host keeps it.
+/// Forget that `user_id`'s drive whose id is `drive` was being replaced: another host keeps it, or
+/// nothing was let go of.
 pub async fn end_replace(db: &Arc<SqlitePool>, user_id: &str, drive: &str) -> io::Result<()> {
     let row = sqlx::query("DELETE FROM drive_replaced WHERE user_id = ? AND drive_id = ?").bind(user_id).bind(drive);
     row.execute(db.as_ref()).await.map(drop).map_err(db_err)

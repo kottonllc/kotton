@@ -829,7 +829,7 @@ one or is told of it.
 | `{"ChangeHost":{"kept_by":"Study","refused":null}}` | what the other host gave; `refused` is `NotRead` or `OnlySaysWhere`, of what was given before | `{"HostGiven":"…"}` or `"Back"` |
 | `{"HostAt":{"host":"Harbor","address":"203.0.113.9:7710"}}` | whether to connect there, which is where the line given says the host is, and, where that host does not keep the drive, to move the drive to it: no later card asks | `"Yes"` or `"No"` |
 | `{"HostDigits":{"digits":"798095"}}` | whether the host shows the same six digits; a yes takes the host and moves the drive to it | `"Yes"` or `"No"` |
-| `{"HostGone":{"host":"Study","holds":"WhenNeeded"}}` | whether to let go of that host, which the person said is gone, and have the other keep the drive; `holds` is `All`, or `WhenNeeded` where only the files opened here are on this computer, and then the rest is lost | `"Yes"` or `"No"` |
+| `{"HostGone":{"host":"Study","holds":"WhenNeeded","words":"StillWork"}}` | whether to let go of that host, which the person said is gone, and have the other keep the drive; `holds` is `All`, or `WhenNeeded` where only the files opened here are on this computer, and then the rest is lost; `words` is whether the recovery words made earlier get the person back in after it | `"Yes"` or `"No"` |
 | `{"HostChanged":{"kept_by":"Harbor","line":"kotton-instance …","moved":true}}` | that host keeps the drive | `"Seen"` |
 | `{"HostChangeStopped":{"why":"OldHostSilent","host":"Study"}}` | the host was not changed, or not wholly | `"Seen"`, `"Again"`, or `"Gone"` |
 
@@ -854,9 +854,10 @@ the drive from no host, and raises no card of it: there the file is opened with 
 `why` is `RunItElsewhere`, `NotHeld`, `NotThatHost`, `NoAnswer`, `NotAdmitted`, `DigitsDiffer`,
 `NotTaken`, `OldHostSilent`, `CopyNotKept`, `NotChanged`, `BothHold`, `NotThereYet` or `Failed`;
 `"Again"` is taken for `NoAnswer` and for each from `OldHostSilent` on, and `"Gone"` for
-`OldHostSilent` alone. The drive is where it was for each but two. At `BothHold` the new host keeps
-it and `host` still holds its copy. At `NotThereYet` the host that was gone is let go of and `host`
-does not keep the drive yet, or not all that this computer holds of it, which is here still. A
+`OldHostSilent` alone. At `BothHold` the new host keeps the drive and `host` still holds its copy. At
+`NotThereYet` the host that was gone is let go of and `host` does not keep the drive yet, or not all
+that this computer holds of it, which is here still. At any other the try moved nothing: the drive is
+where it was, and where a host that was gone was let go of before, no host keeps it yet. A
 change that was cut off is finished by the next press of Change host, before anything is asked.
 While the daemon works the window is told `{"Working":{"doing":"ReachingYourHost"}}` or
 `MovingYourDrive`. Nothing is asked or said once the person has locked. Making this computer's own host the new one is not built.
@@ -864,12 +865,20 @@ While the daemon works the window is told `{"Working":{"doing":"ReachingYourHost
 **Only the person says that a host is gone, and only of one that did not answer.** `HostGone` is
 asked where no other host keeps the drive, on the computer that holds the identity's newest key, and
 nothing of it is chosen for them. `holds` is read from what is on this computer and not from what it
-is set to keep. It says nothing of what another computer sent to the host since this one last
-synchronized: that is on that computer. After a yes the new host is handed what gets the person back
-in, and serves it back, before the one that is gone is let go of on this computer and in the
-person's set. Then the drive is made at the new host, and one pass carries to it what this computer
-holds before `HostChanged` is said. Should the host that was gone answer again, nothing it keeps is
-merged, and it is not told to drop anything.
+is set to keep, and is `WhenNeeded` where this computer never synchronized with that host. It says
+nothing of what another computer sent to the host since this one last synchronized: that is on that
+computer. After a yes the new host is handed what gets the person back in, and serves it back, before
+the one that is gone is let go of on this computer and in the person's set. Then the drive is made at
+the new host, and one pass carries to it what this computer holds before `HostChanged` is said.
+Should the host that was gone answer again, nothing it keeps is merged, and it is not told to drop
+anything.
+
+**What gets the person back in is this computer's alone then**, there being no host to read it from:
+its log, and a sealed copy for each set of recovery words that it holds one for. `words` says what
+that comes to, before the yes. `StillWork`: every set made earlier gets the person back in from the
+new host. `SomeLost`: this computer holds no copy for some sets, and those do not. `AllLost`: it
+holds none, and no words made earlier do. `NoneMade`: there were none. The sets are those in this
+computer's log.
 
 **Another of the person's computers is not told that the host is gone** until it reaches the new one.
 It follows by the host's line where it has the new host, and otherwise once it is added again. It is

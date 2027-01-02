@@ -380,6 +380,21 @@ pub enum DriveHolds {
     WhenNeeded,
 }
 
+/// Whether the recovery words a person made earlier get them back in from the host that is to keep
+/// their drive, where the one that kept it is gone ([`PlatformPrompt::HostGone`]). What that host
+/// is handed is this device's sealed copies alone, one for each set of words.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum EarlierWords {
+    /// They made none.
+    NoneMade,
+    /// Every set does.
+    StillWork,
+    /// This device holds no copy for some sets, and those do not.
+    SomeLost,
+    /// This device holds no copy for any set, and none does.
+    AllLost,
+}
+
 /// Who may keep a new drive ([`DriveCard::New`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DriveKeeper {
@@ -620,10 +635,11 @@ pub enum PlatformPrompt {
     HostDigits { digits: String },
     /// `host` did not answer, and the person said that it is gone. `holds` is what this device holds
     /// of the drive, as its last pass left it, which is what the other host will be given: all of
-    /// it, or the files opened here, and then the rest is lost with that host. Answered as
+    /// it, or the files opened here, and then the rest is lost with that host. `words` is whether
+    /// the recovery words made earlier get the person back in after it. Answered as
     /// [`PromptAnswer::Yes`], which lets go of it and has the other host keep the drive, or
     /// [`PromptAnswer::No`], which changes nothing.
-    HostGone { host: Option<String>, holds: DriveHolds },
+    HostGone { host: Option<String>, holds: DriveHolds, words: EarlierWords },
     /// `kept_by` keeps the drive. `line` is that host's line as this device reaches it, which a
     /// host file holds: it says where the host is and lets nobody in, so it brings another of the
     /// person's devices there only where that device has the host already, as one that synced while
@@ -1650,8 +1666,19 @@ mod tests {
         is(PlatformPrompt::HostDigits { digits: "042095".into() }, r#"{"HostDigits":{"digits":"042095"}}"#);
         for (holds, said) in [(DriveHolds::All, "All"), (DriveHolds::WhenNeeded, "WhenNeeded")] {
             is(
-                PlatformPrompt::HostGone { host: study(), holds },
-                &format!(r#"{{"HostGone":{{"host":"Study","holds":"{said}"}}}}"#),
+                PlatformPrompt::HostGone { host: study(), holds, words: EarlierWords::StillWork },
+                &format!(r#"{{"HostGone":{{"host":"Study","holds":"{said}","words":"StillWork"}}}}"#),
+            );
+        }
+        for (words, said) in [
+            (EarlierWords::NoneMade, "NoneMade"),
+            (EarlierWords::StillWork, "StillWork"),
+            (EarlierWords::SomeLost, "SomeLost"),
+            (EarlierWords::AllLost, "AllLost"),
+        ] {
+            is(
+                PlatformPrompt::HostGone { host: None, holds: DriveHolds::All, words },
+                &format!(r#"{{"HostGone":{{"host":null,"holds":"All","words":"{said}"}}}}"#),
             );
         }
         is(
@@ -1770,7 +1797,7 @@ mod tests {
             (PlatformPrompt::ChangeHost { kept_by: None, refused: Some(GivenRefusal::NotRead) }, &["host given", "back"]),
             (PlatformPrompt::HostAt { host: None, address: "203.0.113.9:7710".into() }, &["yes", "no"]),
             (PlatformPrompt::HostDigits { digits: "798095".into() }, &["yes", "no"]),
-            (PlatformPrompt::HostGone { host: None, holds: DriveHolds::WhenNeeded }, &["yes", "no"]),
+            (PlatformPrompt::HostGone { host: None, holds: DriveHolds::WhenNeeded, words: EarlierWords::AllLost }, &["yes", "no"]),
             (PlatformPrompt::HostChanged { kept_by: None, line: None, moved: true }, &["seen"]),
         ]
     }

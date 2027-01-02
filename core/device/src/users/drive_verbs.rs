@@ -1389,8 +1389,9 @@ pub async fn finish_first(runtime: &DeviceRuntime, db: &Arc<SqlitePool>, user_id
 
 /// **Make `personal` at the vault `to`, where the one it was on is let go of**, under its id and the
 /// name its person `called` it ([`make_first`]), or finish the one this device made there.
-/// [`MadeFirst::Kept`] is another vault's. An unfinished copy that a move left at any vault holds
-/// nothing a finished drive needs, the one it was read from being gone, and is retired first.
+/// [`MadeFirst::Kept`] is another vault's. An unfinished copy that a move left at any vault is
+/// retired first: nothing finishes it, the one it was read from being gone. It may hold objects
+/// this device does not, and they go with it.
 pub async fn make_first_again(
     runtime: &DeviceRuntime,
     store: &UserStore,
@@ -1868,6 +1869,15 @@ pub async fn hand_on_what_gets_back_in(
     let from = dial(runtime, from, user_id).await.map_err(|e| NotCarried::FromUnanswered(e.to_string()))?;
     let to = dial(runtime, to, user_id).await.map_err(|e| NotCarried::ToUnanswered(e.to_string()))?;
     carry_recovery(user_id, &mine, Some(&PeerEnd(from, None)), &PeerEnd(to, None)).await
+}
+
+/// How many sets of `user_id`'s recovery words get them back in by this device's log, and of how
+/// many of those this device holds the sealed copy: what it can hand a vault on where there is no
+/// other to read from ([`let_go_once_served`]).
+pub fn words_with_a_copy_here(runtime: &DeviceRuntime, user_id: &str) -> io::Result<(usize, usize)> {
+    let Recovery { log, copies } = Recovery::here(runtime, user_id)?;
+    kotton_identity::provisioning::words_with_a_copy(copies.as_deref(), &log)
+        .map_err(|e| io::Error::other(format!("this device could not read what gets you back in: {e:#}")))
 }
 
 /// **Do `lets_go`, which lets go of a vault that is gone, once `to` serves back what lets the person
