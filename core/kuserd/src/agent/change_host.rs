@@ -14,8 +14,8 @@
 //!
 //! **What was given decides what is dialled.** The line of a host this computer has is dialled once
 //! the person has seen the address in it and said so. The invite of a host is taken by the ceremony
-//! an invite has, with its six digits, and only where the identity's key is. Anything else is
-//! refused on the card, and nothing is dialled for it.
+//! an invite has, with its six digits, and only where the identity's newest key is. Anything else
+//! is refused on the card, and nothing is dialled for it.
 //!
 //! **Nothing resumes by itself.** A move that was cut off is on the record
 //! ([`drives::move_begun`]), and the next press finishes it before it asks anything. What is said
@@ -164,7 +164,7 @@ impl Change {
     /// What the person gave, read. Nothing is dialled for it.
     async fn read(&self, given: SecretText) -> At {
         let text = given.expose().trim();
-        let holds_identity = nodes::load_signing_key(&self.person, self.ctx.runtime.secrets()).is_ok();
+        let holds_identity = pairing::newest_identity_key(&self.ctx.runtime, &self.person).is_ok();
         match host_at(text) {
             Ok((key, _)) if self.host(&key).await.is_some() => At::Shows(text.to_owned()),
             Ok(_) if holds_identity => At::Asks(Some(GivenRefusal::OnlySaysWhere)),

@@ -11,6 +11,8 @@ use crate::common::window::Window;
 use crate::common::{TestEnv, TEST_PASSPHRASE};
 use crate::guest_files::drive_card::{answers, installed, opened, strikes};
 use crate::vault::{an_invite_called, spawn_vault_at};
+use kotton_wire::address::AddressList;
+use kotton_wire::line::InviteCode;
 use kotton_wire::ipc::{OperatedService, PinScope, PinValue, SecretText, FIRST_DRIVE_ID};
 use kotton_wire::{DriveCardAnswer, PromptAnswer, SurfaceHandle};
 use serde_json::{json, Value};
@@ -403,6 +405,63 @@ async fn a_computer_without_the_identity_is_told_which_computer_changes_host() {
     asks.stops("RunItElsewhere", None, PromptAnswer::Seen).await;
     assert_eq!(rows(&joined).await, before);
 
+    sits.takes(&invite, printed, PromptAnswer::Yes).await;
+    sits.is_done("harbor", true).await;
+}
+
+/// **A computer whose key was replaced by a recovery made elsewhere is told to run it there, and
+/// dials nothing.** Alice recovered on her second computer and added the first again from it, which
+/// is how the first one's log heard of it. At its window, and at a terminal there, an invite is
+/// refused before the relay it meets at is dialled. The computer she recovered on takes a host.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_computer_whose_key_was_replaced_is_told_to_run_it_elsewhere_and_dials_nothing() {
+    let (mut hers, _old) = alice_and_her_vault_on(TestEnv::spawn_with_real_runner().await, true).await;
+    let words = hers.adds_words();
+    let mut newest = joins(&hers).await;
+    let recovered = newest.recovers_with(&words);
+    assert!(recovered.ok, "{recovered}");
+    newest.env.client = on(&newest).await;
+    let full = kotton_schemas::membership::Posture::Full;
+    let (_, again, _) = crate::common::enroll_streamed_as(on(&newest).await, on(&hers).await, USER, "device-b", "device-a", full).await;
+    hers.cli.seed_session(USER, again.session_token.as_deref().expect("the join issued a session"));
+    hers.env.client = again;
+    let key = |machine: &Machine| {
+        let runtime = machine.env.daemon.runtime();
+        let held = kotton_identity::identity_signing_key_for(USER, runtime.secrets()).expect("the premise: it holds a key");
+        let named = kotton_identity::kel_store::resolve_current_key_for(&machine.env.base_dir, USER, false).unwrap().unwrap();
+        (held.verifying_key().to_bytes(), *named.as_bytes())
+    };
+    let ((old_key, named), (held, newest_named)) = (key(&hers), key(&newest));
+    assert!(old_key != named && named == held && held == newest_named, "the premise: the first computer's log names the second's key");
+
+    let (_relay, relay) = crate::common::relay::spawn().await;
+    let new = spawn_vault_at(&relay, "harbor").await;
+    let (invite, _confirms, printed) = an_invite_called(&new, USER, "harbor").await;
+    // The same invite, met at a socket that hears whatever is sent.
+    let there = listener();
+    let heard_here = match InviteCode::parse(&invite).unwrap() {
+        InviteCode::Vault { key, words, relay_key, .. } => {
+            let relay_addresses = AddressList::of_relay_url(&format!("http://{}", there.local_addr().unwrap())).unwrap();
+            InviteCode::Vault { key, words, relay_key, relay_addresses }.to_text()
+        }
+        _ => panic!("no invite of a host"),
+    };
+    let mut sits = Sits::at(&mut hers).await;
+    let before = rows(&hers).await;
+    sits.presses().await;
+    let (id, _) = sits.asked().await;
+    sits.window.answer(id, PromptAnswer::HostGiven(SecretText::new(heard_here.clone()))).await;
+    sits.stops("RunItElsewhere", None, PromptAnswer::Seen).await;
+    heard_nothing(&there);
+
+    let refused = hers.cli.run(&["drive", "--user", USER, "enrol", &heard_here]);
+    let told = said(&refused).split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(!refused.status.success(), "{told}");
+    assert!(told.contains("Run this on the computer where your identity was made or last recovered"), "{told}");
+    heard_nothing(&there);
+    assert_eq!(rows(&hers).await, before);
+
+    let mut sits = Sits::with(&mut newest, "sh.kotton.test-again").await;
     sits.takes(&invite, printed, PromptAnswer::Yes).await;
     sits.is_done("harbor", true).await;
 }

@@ -834,10 +834,11 @@ one or is told of it.
 
 **What is given decides what is dialled.** The line of a host this computer has is shown as an
 address and dialled after the yes. That yes also moves the drive where the host does not keep it
-already; where it does, nothing is moved and `moved` is false. The invite of a host is taken by the ceremony an invite has, on the computer that
-holds the identity's key and on no other. For anything else the card comes back with `refused`, and
-nothing is dialled. What was given may be an invite, which lets its holder in, so it is in no line
-of the log.
+already; where it does, nothing is moved and `moved` is false. The invite of a host is taken by the
+ceremony an invite has, on the computer that holds the identity's key and on no other: any other is
+told `RunItElsewhere`. A computer whose own log names a newer key than the one it holds is one of
+those others. For anything else the card comes back with `refused`, and nothing is dialled. What was
+given may be an invite, which lets its holder in, so it is in no line of the log.
 
 **The host the drive is on lets go last.** The other host is handed what gets the person back in and
 serves it back before anything is copied; the words made before the change recover from it. The host

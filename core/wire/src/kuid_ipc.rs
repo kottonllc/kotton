@@ -772,8 +772,9 @@ pub enum GivenRefusal {
 /// Why a host was not changed ([`PlatformPrompt::HostChangeStopped`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum HostChangeStop {
-    /// Another of the person's devices changes it: the one that holds the identity's key, which
-    /// takes a host, and which alone can check every copy of what gets the person back in.
+    /// Another of the person's devices changes it: the one that holds the identity's newest
+    /// key, which takes a host, and which alone can check every copy of what gets the person back
+    /// in.
     RunItElsewhere,
     /// This device does not have that host, and does not hold the identity's key to take it.
     NotHeld,
