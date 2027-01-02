@@ -391,7 +391,8 @@ pub enum EarlierWords {
     StillWork,
     /// This device holds no copy for some sets, and those do not.
     SomeLost,
-    /// This device holds no copy for any set, and none does.
+    /// This device holds no copy for any set, and none does. The new host is then handed
+    /// nothing that gets the person back in, the log included.
     AllLost,
 }
 
