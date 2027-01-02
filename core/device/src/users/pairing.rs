@@ -1655,6 +1655,20 @@ fn not_the_invited_relay(refused: &kotton_peer::pairing::NotTheInvitedRelay) -> 
     )
 }
 
+/// The identity's key, where the one this device holds is the newest that the person's log names
+/// here. A host takes a device only under that one. A device whose log has not heard of a rotation
+/// made elsewhere cannot know that its key was replaced, and is answered the key it holds.
+pub fn newest_identity_key(runtime: &DeviceRuntime, user_id: &str) -> io::Result<ed25519_dalek::SigningKey> {
+    let held = load_signing_key(user_id, runtime.secrets())?;
+    match runtime.user_current_key(user_id) {
+        Some(newest) if newest != held.verifying_key().to_bytes() => Err(io::Error::other(
+            "the key of your identity on this computer has been replaced by a newer one, so nothing was dialled \
+             and nothing was handed over. Run this on the computer where your identity was made or last recovered",
+        )),
+        _ => Ok(held),
+    }
+}
+
 /// Admit a vault by its invite, or a node **listening** for this one by its
 /// code, under `posture`. Only `BlindStorage` is
 /// admitted this way today — a vault. A Full device joins the other way round,
@@ -1665,7 +1679,8 @@ fn not_the_invited_relay(refused: &kotton_peer::pairing::NotTheInvitedRelay) -> 
 /// ([`kotton_peer::pairing::NotTheInvitedRelay`]), and the vault must prove its
 /// key inside the channel before this side says anything about itself
 /// ([`kotton_peer::pairing::NotThePinnedKey`]). A stand-in at either is refused
-/// and nothing is handed over. The six digits stay the standing check: an
+/// and nothing is handed over. Nothing is dialled by a device whose key the
+/// person's log has replaced ([`newest_identity_key`]). The six digits stay the standing check: an
 /// invite is a bearer at member level, and the person compares them.
 ///
 /// `pinned`, when given, is the vault the person's operator credential names
@@ -1716,9 +1731,8 @@ pub async fn handle_device_admit(
         }
         _ => {}
     }
-    let secrets = runtime.secrets();
     let self_name = crate::config::ops::resolve_device_name(&device_db).await;
-    let identity_key = load_signing_key(&user_id, secrets)?;
+    let identity_key = newest_identity_key(&runtime, &user_id)?;
     let (op_key, ends) = issuing_key(&runtime, &user_id)?;
     let (issuer_kel, issuer_recovery_bundle) = handed_to_a_blind_node(&runtime, &user_id, &identity_key)?;
     // Admitting an invite never sets this device's relay: a device that has
