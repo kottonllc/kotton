@@ -7,7 +7,9 @@
 //! stopped, or was away, before it could have handed it. A computer that is away here is locked as
 //! a restart leaves it: it passes with no host and answers no other computer.
 
-use crate::change_host::{a_host_enrolled_later, a_pass, copies_at, finds_the_new_host, moves, unsigned};
+use crate::change_host::{
+    a_host_enrolled_later, a_pass, an_edit_passes_each_way, copies_at, finds_the_new_host, moves, on, unsigned,
+};
 use crate::cli_identity::{alice_and_her_vault, alice_with_words_and_a_joined_device, joins_from, Machine, Words};
 use crate::common::TEST_PASSPHRASE;
 use kotton_identity::kel_store::load_chain;
@@ -113,7 +115,9 @@ async fn words_made_at_one_computer_are_handed_to_another_that_holds_no_copy() {
 
 /// **A computer learns at its next pass that its person recovered elsewhere.** Her first computer
 /// holds the identity's key and the words recover on a clean machine. After a pass the first
-/// holds the host's log, which names the other's key, and makes no words: nothing of it changes.
+/// holds the host's log, which names the other's key. It makes no words and adds no device, which
+/// it says in its own words with no code given out, and nothing of it changes. It is not shut out:
+/// it passes again, and an edit goes each way between it and the one she recovered on.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_computer_learns_at_its_next_pass_that_its_person_recovered_elsewhere() {
     let (hers, vault) = alice_and_her_vault(true).await;
@@ -130,7 +134,23 @@ async fn a_computer_learns_at_its_next_pass_that_its_person_recovered_elsewhere(
     let held = copies_on(&hers);
     let refused = hers.cli.run(&["id", "add-recovery", USER]);
     assert!(!refused.status.success(), "words were made by a retired key.\n{}", crate::common::cli::said(&refused));
-    assert!(load_chain(&hers.env.base_dir, USER).unwrap() == log && copies_on(&hers) == held, "the refusal changed something");
+    let full = kotton_schemas::membership::Posture::Full;
+    let said = match on(&hers).await.device_add_stream(USER, None, 30, 0, full).await {
+        Err(e) => e.to_string(),
+        Ok(mut frames) => {
+            let mut said = String::new();
+            while let Some(frame) = frames.recv().await {
+                assert!(!matches!(frame, kotton_wire::UserResponse::PairAdvertising { .. }), "it gave out a code");
+                said += &format!("{frame:?}");
+            }
+            said
+        }
+    };
+    assert!(said.contains("the key of your identity on this computer has been replaced by a newer one"), "{said}");
+    assert!(load_chain(&hers.env.base_dir, USER).unwrap() == log && copies_on(&hers) == held, "a refusal changed something");
+
+    a_pass(&hers);
+    an_edit_passes_each_way("after she recovered elsewhere", &hers, &clean).await;
 }
 
 /// **A computer takes no copy from a host that it cannot check.** The host's copy has no signature,

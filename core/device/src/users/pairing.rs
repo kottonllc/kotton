@@ -820,7 +820,7 @@ pub async fn handle_device_add(
         Some(n) => n,
         None => crate::config::ops::resolve_device_name(&device_db).await,
     };
-    let identity_key = load_signing_key(&user_id, secrets)?;
+    let identity_key = newest_identity_key(&runtime, &user_id)?;
     let (op_key, ends) = issuing_key(&runtime, &user_id)?;
     // A `Full` enrollment must hand over the whole data domain; enrolling one
     // with a partial capability would produce a device that reads files but is
@@ -1662,7 +1662,8 @@ fn not_the_invited_relay(refused: &kotton_peer::pairing::NotTheInvitedRelay) -> 
 }
 
 /// The identity's key, where the one this device holds is the newest that the person's log names
-/// here. A host takes a device only under that one. A device whose log has not heard of a rotation
+/// here. A host takes a device, and a device that joins takes the one that admits it, only under
+/// that one. A device whose log has not heard of a rotation
 /// made elsewhere cannot know that its key was replaced, and is answered the key it holds.
 pub fn newest_identity_key(runtime: &DeviceRuntime, user_id: &str) -> io::Result<ed25519_dalek::SigningKey> {
     let held = load_signing_key(user_id, runtime.secrets())?;

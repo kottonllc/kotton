@@ -55,7 +55,7 @@ fn reaches(machine: &Machine, file: &std::path::Path) {
 }
 
 /// A connection to `machine`'s daemon, on the session kept there.
-async fn on(machine: &Machine) -> kotton::KottonClient {
+pub(crate) async fn on(machine: &Machine) -> kotton::KottonClient {
     let token = std::fs::read_to_string(session_file(&machine.env.base_dir, USER)).expect("the computer's session");
     let mut client = crate::common::connect_when_ready(&machine.env.endpoint, "her computer").await;
     client.authenticate(token.trim()).await.expect("present the session");
@@ -63,7 +63,7 @@ async fn on(machine: &Machine) -> kotton::KottonClient {
 }
 
 /// What is written on either computer is on the other after a pass of each.
-async fn an_edit_passes_each_way(case: &str, one: &Machine, other: &Machine) {
+pub(crate) async fn an_edit_passes_each_way(case: &str, one: &Machine, other: &Machine) {
     for (n, (from, to)) in [(one, other), (other, one)].into_iter().enumerate() {
         let (name, body) = (format!("{case} {n}.txt"), format!("{case}, the {n}"));
         on(from).await.write_file(USER, &name, body.as_bytes()).await.expect("write");

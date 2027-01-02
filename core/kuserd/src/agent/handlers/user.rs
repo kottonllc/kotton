@@ -392,8 +392,8 @@ fn words_changed(runtime: &DeviceRuntime, user_id: &str) -> Option<CopyToHand> {
 /// Hand `copy` to every node a drive of the person's is reached
 /// through (`kotton_peer::daemon::drives`) — a vault, which holds nothing it can
 /// open — so a vault enrolled before the phrase existed can serve a recovery, and then to every
-/// other node the person pairs that answers with their log ([`answers_with_their_log`]): each
-/// computer of theirs, whether it keeps a copy yet or none. Each keeps by its own log. Best effort,
+/// other computer of the person's ([`own_computers`]) that answers with their log
+/// ([`answers_with_their_log`]), whether it keeps a copy yet or none. Each keeps by its own log. Best effort,
 /// node by node: one that is asleep is logged and skipped, and a computer takes the copy from a
 /// host at its next pass. The caller is told which nodes a drive is reached through have it, since
 /// those are where a new machine is told to ask. The copy goes
@@ -417,11 +417,8 @@ async fn deliver_recovery_copy(
     let drives = nodes.len();
     match kotton_peer::daemon::db::list_paired_nodes(db, user_id).await {
         Ok(paired) => {
-            for node in paired {
-                if !nodes.iter().any(|n| n.public_key == node.public_key) {
-                    nodes.push(node);
-                }
-            }
+            let computers = own_computers(paired, &nodes);
+            nodes.extend(computers);
         }
         Err(e) => tracing::warn!(error = %e, "recovery copy: could not list the paired nodes"),
     }
@@ -459,6 +456,23 @@ async fn deliver_recovery_copy(
         }
     }
     delivered
+}
+
+/// Of `paired`, the person's rows, one for each computer of theirs: a key whose narrowest row says
+/// `full` or names no kind, as the peer door reads it, and that is no drive's in `drives`. A host
+/// and a gateway are none.
+fn own_computers(paired: Vec<kotton_wire::peer::PairedNode>, drives: &[kotton_wire::peer::PairedNode]) -> Vec<kotton_wire::peer::PairedNode> {
+    use kotton_schemas::membership::Posture;
+    let mut own: Vec<kotton_wire::peer::PairedNode> = Vec::new();
+    for node in &paired {
+        let rows = paired.iter().filter(|row| row.public_key == node.public_key).map(|row| row.posture.as_deref());
+        let says = kotton_peer::daemon::db::narrowest(rows).flatten();
+        let a_computer = says.is_none_or(|says| Posture::parse(says) == Some(Posture::Full));
+        if a_computer && !drives.iter().chain(&own).any(|n| n.public_key == node.public_key) {
+            own.push(node.clone());
+        }
+    }
+    own
 }
 
 /// Whether a node asked what it keeps of the person's recovery answered with a log that begins as
@@ -912,6 +926,36 @@ mod a_blind_nodes_answer_to_the_recovery_copy {
         ] {
             assert_eq!(answers_with_their_log(&answer, &log), handed, "{case}");
         }
+    }
+
+    /// **Words made here are handed on to the person's own computers alone**: a row that says
+    /// `full` or names no kind. A gateway, a host and a kind not known are handed none, nor is a key
+    /// that any row of the person's calls one of those, nor a drive's, which was handed it already.
+    #[test]
+    fn words_made_here_go_to_no_gateway_or_host_by_way_of_the_computers() {
+        let row = |id: &str, key: u8, posture: Option<&str>| kotton_wire::peer::PairedNode {
+            id: id.into(),
+            device_did: kotton_crypto::DidKeyMethod::from_public_key_bytes(&[key; 32]).unwrap_or_else(|_| {
+                kotton_wire::did::Did::new("key", "z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK")
+            }),
+            public_key: [key; 32],
+            paired_at: 0,
+            addresses: vec![],
+            relay_url: None,
+            posture: posture.map(str::to_owned),
+        };
+        let paired = vec![
+            row("laptop", 1, Some("full")),
+            row("older", 2, None),
+            row("older again", 2, None),
+            row("gateway", 3, Some("gateway")),
+            row("host", 4, Some("blind-storage")),
+            row("new kind", 5, Some("a-kind-of-tomorrow")),
+            row("gateway, unstated", 3, None),
+            row("the drive's", 6, None),
+        ];
+        let own = own_computers(paired, &[row("the drive's", 6, Some("blind-storage"))]);
+        assert_eq!(own.iter().map(|n| n.id.as_str()).collect::<Vec<_>>(), ["laptop", "older"]);
     }
 
     /// **A recovery copy is not sent without the log that goes with it.** With
