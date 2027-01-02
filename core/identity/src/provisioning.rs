@@ -641,6 +641,17 @@ pub fn serves_every_copy(served: &str, mine: Option<&str>, theirs: Option<&str>,
     Ok(true)
 }
 
+/// How many sets of recovery words `log` lets the person back in with, and of how many of those
+/// `file`, a recovery file, holds the copy. A copy stays under a set's first key after a recovery
+/// with it, so one under any key that set has had counts. The un-keyed copy names no words, and is
+/// counted for none.
+pub fn words_with_a_copy(file: Option<&str>, log: &[kotton_wire::kel::KelEvent]) -> Result<(usize, usize)> {
+    let copies = file.map(RecoveryBundleSet::parse).transpose()?.unwrap_or_default().by_words().0;
+    let sets = kotton_crypto::kel_verify::phrases_standing(log);
+    let with = sets.iter().filter(|keys| keys.iter().any(|key| copies.contains_key(&hex::encode(key)))).count();
+    Ok((sets.len(), with))
+}
+
 /// Read and unseal the recovery bundle with the mnemonic seed, if present.
 ///
 /// Returns [`DataRoots`] rather than a pair of `[u8; 32]`s: two same-typed arrays
@@ -3222,6 +3233,26 @@ mod recovery_set_tests {
         let serves = |served: &str, mine, theirs| serves_every_copy(served, mine, theirs, &log).unwrap();
         assert!(serves(&mine, Some(&mine), Some(&theirs)) && serves(&theirs, Some(&mine), Some(&theirs)));
         assert!(!serves(&other, Some(&mine), Some(&other)));
+    }
+
+    /// **Each set of words the log lets the person back in with is counted, and those with a
+    /// copy**: a copy of other words and the un-keyed one count for none, and after a recovery the
+    /// set that made it is the one that stands, by the copy under its first key.
+    #[test]
+    fn the_words_with_a_copy_are_those_the_log_lets_the_person_back_in_with() {
+        let (_, mut log) = her_log(&[0xA0, 0xB0]);
+        let next = ed25519_dalek::SigningKey::from_bytes(&[8; 32]);
+        let plain = |n: u8| file_of(n, unsigned(n));
+        let bare = serde_json::to_string(&unsigned(0xA0)).unwrap();
+        let counts = |file: Option<&str>, log: &[_]| words_with_a_copy(file, log).unwrap();
+        assert_eq!(counts(Some(&plain(0xA0)), &her_log(&[]).1), (0, 0));
+        assert_eq!(counts(Some(&plain(0xA0)), &log), (2, 1));
+        for file in [None, Some(plain(0xC0)), Some(bare)] {
+            assert_eq!(counts(file.as_deref(), &log), (2, 0), "{file:?}");
+        }
+        log.push(kotton_crypto::kel_verify::rotation_by_phrase(&log, &seed(0xA0), &next, 0).unwrap());
+        assert_eq!(counts(Some(&plain(0xA0)), &log), (1, 1));
+        assert_eq!(counts(Some(&plain(0xB0)), &log), (1, 0));
     }
 
     /// The first rung of each phrase in `of`, as a log that answers them gives it.

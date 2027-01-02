@@ -1878,12 +1878,18 @@ pub async fn handle_device_admit(
 /// first** (kotton-protocol's storage model; [`crate::users::drive_verbs::make_first`]): made by this
 /// device, the one that enrols it, before the enrolment answers, so the
 /// person runs no verb for it. A vault enrolled after the first is a place for
-/// drives and is given nothing. What it did is logged; an enrolment it could
-/// not make `personal` at still stands, and `status` then says `personal` is
-/// not found (`crate::users::pins`).
+/// drives and is given nothing. Where the one it was on is gone and another is to keep it
+/// (`drives::replace_begun`), it keeps the name its person gave it.
+/// What it did is logged; an enrolment it could not make `personal` at still stands, and `status`
+/// then says `personal` is not found (`crate::users::pins`).
 async fn first_drive_at(runtime: &DeviceRuntime, store: &kotton_store::runtime::user::UserStore, db: &Arc<SqlitePool>, user_id: &str, node: &kotton_wire::peer::PairedNode) {
     use crate::users::drive_verbs::{make_first, MadeFirst};
-    match make_first(runtime, store, db, user_id, &node.public_key, None).await {
+    let replacing = kotton_peer::daemon::drives::replace_begun(db, user_id, kotton_schemas::FIRST_DRIVE_ID).await;
+    let called = match replacing {
+        Ok(replacing) => replacing.and_then(|replacing| replacing.called),
+        Err(e) => return tracing::warn!(user_id, vault = %node.id, error = %e, "personal was not made at the vault just enrolled: what it is called was not read"),
+    };
+    match make_first(runtime, store, db, user_id, &node.public_key, called.as_deref()).await {
         Ok(MadeFirst::Made) => tracing::info!(user_id, vault = %node.id, "personal is made at the first vault"),
         Ok(MadeFirst::Kept) => tracing::info!(user_id, vault = %node.id, "personal lives on another vault; this one is a place for drives"),
         Ok(MadeFirst::Unanswered(vaults)) => tracing::warn!(

@@ -863,6 +863,29 @@ pub fn claimable_authorities(chain: &[KelEvent]) -> std::collections::BTreeSet<[
     claimable
 }
 
+/// The phrases that can recover the identity of `chain`: for each authority its tip commits that no
+/// recovery has revealed, that key, and then the ones its phrase had before, back to the first. A
+/// recovery rotation commits the next key of the phrase whose key it revealed, so the keys of one
+/// phrase are read back along the chain, with none derived.
+pub fn phrases_standing(chain: &[KelEvent]) -> Vec<Vec<[u8; 32]>> {
+    let spent: std::collections::BTreeSet<&[u8; 32]> = chain.iter().filter_map(revealed_key).collect();
+    let committed: std::collections::BTreeSet<&[u8; 32]> = tip_set(chain).unwrap_or_default().iter().collect();
+    let phrase = |standing: &[u8; 32]| {
+        let (mut key, mut keys) = (*standing, vec![*standing]);
+        for (at, event) in chain.iter().enumerate().rev() {
+            let Some(revealed) = revealed_key(event) else { continue };
+            let is_new = committed_set(event).is_some_and(|set| set.contains(&key))
+                && !tip_set(&chain[..at]).is_some_and(|before| before.contains(&key));
+            if is_new {
+                key = *revealed;
+                keys.push(key);
+            }
+        }
+        keys
+    };
+    committed.difference(&spent).map(|key| phrase(key)).collect()
+}
+
 /// The recovery authority `event` revealed, where it is a recovery rotation.
 fn revealed_key(event: &KelEvent) -> Option<&[u8; 32]> {
     match &event.authorization {
@@ -1954,6 +1977,28 @@ mod tests {
         resolve_current_key(&log, &LocalArbiter, false).expect("the log replays");
         claimable(&log, &[&sixth[..], &[(23, 0), (23, 1)]].concat());
         assert!(claimable_authorities(&[]).is_empty());
+    }
+
+    /// **The phrases that stand are those the tip commits, each by every key it has had.** Of
+    /// three, the second recovers twice and is the one that stands, by three keys. One added after
+    /// stands beside it by its first.
+    #[test]
+    fn a_phrase_stands_by_every_key_it_has_had() {
+        let standing = |log: &[KelEvent], want: &[&[(u8, u64)]]| {
+            let want: std::collections::BTreeSet<Vec<_>> =
+                want.iter().map(|keys| keys.iter().map(|(n, rung)| rung_of(*n, *rung)).collect()).collect();
+            assert_eq!(phrases_standing(log).into_iter().collect::<std::collections::BTreeSet<_>>(), want);
+        };
+        standing(&[], &[]);
+        let (mut log, _) = log_of_phrases(&[20, 21, 22]);
+        standing(&log, &[&[(20, 0)], &[(21, 0)], &[(22, 0)]]);
+        let key = |n: u8| SigningKey::from_bytes(&[n; 32]);
+        for made in [30, 31] {
+            log.push(rotation_by_phrase(&log, &[21; 32], &key(made), 0).unwrap());
+        }
+        standing(&log, &[&[(21, 2), (21, 1), (21, 0)]]);
+        add_phrase(&mut log, 23, &key(31));
+        standing(&log, &[&[(21, 2), (21, 1), (21, 0)], &[(23, 0)]]);
     }
 
     /// **A rotation that keeps another phrase standing leads on from its own reveal alone.**

@@ -805,6 +805,8 @@ pub async fn revoke(
             });
         }
     }
+    #[cfg(feature = "test-support")]
+    runtime.test_hooks.revoke_told().await;
     // What was resolved is what is revoked: the row the drives were just told
     // of, or the members the set's own listing returned.
     let revoked = revoke_named(member_store, db, &user_id, &named, &runtime.set_for(&user_id).unwrap_or_default()).await?;

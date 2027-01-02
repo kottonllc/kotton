@@ -1387,18 +1387,72 @@ pub async fn finish_first(runtime: &DeviceRuntime, db: &Arc<SqlitePool>, user_id
     }
 }
 
+/// **Make `personal` at the vault `to`, where the one it was on is let go of**, under its id and the
+/// name its person `called` it ([`make_first`]), or finish the one this device made there.
+/// [`MadeFirst::Kept`] is another vault's. An unfinished copy that a move left at any vault is
+/// retired first: nothing finishes it, the one it was read from being gone. It may hold objects
+/// this device does not, and they go with it.
+pub async fn make_first_again(
+    runtime: &DeviceRuntime,
+    store: &UserStore,
+    db: &Arc<SqlitePool>,
+    user_id: &str,
+    to: &[u8; 32],
+    called: Option<&str>,
+) -> io::Result<MadeFirst> {
+    let seen = follow_every_vault(runtime, store, db, user_id).await?;
+    let (vaults, names) = (record::list(db, user_id).await?, device_names(runtime, store, user_id).await);
+    for left in seen.copies.iter().filter(|c| !c.finished && c.id == FIRST_DRIVE_ID) {
+        let Some((vault, tree)) = vaults.iter().find(|v| v.vault_key == left.vault_key).zip(left.made()) else { continue };
+        let held = match Leased::take(runtime, &names, &vault.node, user_id, Holding::Drive(tree)).await? {
+            Ok(held) => held,
+            Err(held) => return Ok(MadeFirst::Making(held.said(runtime, store, user_id, Held::AtDestination(FIRST_DRIVE_NAME), &vault.node.id).await)),
+        };
+        let retired = retire(&PeerEnd(dial(runtime, &vault.node, user_id).await?, Some(Arc::clone(&held))), user_id, tree).await;
+        held.let_go().await;
+        retired.map_err(io::Error::other)?;
+    }
+    match make_first(runtime, store, db, user_id, to, called).await? {
+        MadeFirst::Kept if finish_first(runtime, db, user_id, to).await? => Ok(MadeFirst::Made),
+        made => Ok(made),
+    }
+}
+
+/// The first of `user_id`'s vaults that does not answer, but for the one under `gone`. Each that does
+/// is followed ([`follow`]).
+pub async fn unanswered_but(
+    runtime: &DeviceRuntime,
+    store: &UserStore,
+    db: &Arc<SqlitePool>,
+    user_id: &str,
+    gone: &[u8; 32],
+) -> io::Result<Option<PairedNode>> {
+    for vault in record::list(db, user_id).await?.into_iter().filter(|v| v.vault_key != *gone) {
+        let followed = match dial(runtime, &vault.node, user_id).await {
+            Ok(client) => follow(store, db, user_id, &vault.vault_key, &client).await,
+            Err(e) => Err(e),
+        };
+        if let Err(e) = followed {
+            tracing::warn!(user_id, vault = %vault.node.id, error = %e, "a storage's drives were not listed");
+            return Ok(Some(vault.node));
+        }
+    }
+    Ok(None)
+}
+
 /// `personal`, made by this device at `made`: added here (`crate::users::added`),
 /// the copy its tree syncs with ([`record::mark_synced`]), and kept
 /// whole until told otherwise — a drive
-/// setting written only when this device's settings would not keep it whole
-/// already, as a device that joined defaults to on demand. The claim that says
+/// setting written only where the person set none for it here, and this device's default would not
+/// keep it whole already, as a device that joined defaults to on demand. The claim that says
 /// so is written by the pass that carries this device's tree to it, which is
 /// the first time the drive can hold it (`crate::users::pins::claim`).
 async fn made_here(runtime: &DeviceRuntime, db: &Arc<SqlitePool>, user_id: &str, made: &Drive) -> io::Result<()> {
     super::added::add(runtime, db, user_id, FIRST_DRIVE_ID).await?;
     record::mark_synced(db, user_id, &made.vault_key, &made.tree).await?;
-    if !pins::keeps_whole(&pins::settings(db, user_id).await?, FIRST_DRIVE_NAME) {
-        pins::write(db, user_id, &kotton_wire::ipc::PinScope::Drive { drive: FIRST_DRIVE_NAME.into() }, Some(kotton_wire::ipc::PinValue::Whole)).await?;
+    let (drive, settings) = (kotton_wire::ipc::PinScope::Drive { drive: FIRST_DRIVE_NAME.into() }, pins::settings(db, user_id).await?);
+    if !settings.iter().any(|set| set.scope == drive) && !pins::keeps_whole(&settings, FIRST_DRIVE_NAME) {
+        pins::write(db, user_id, &drive, Some(kotton_wire::ipc::PinValue::Whole)).await?;
     }
     Ok(())
 }
@@ -1740,11 +1794,15 @@ impl Recovery {
 /// two, which the other must begin: a device is not told of words made at
 /// another after it joined, and the vault is. Of the copies `from` serves, those
 /// that log does not show the identity signed are not handed on, and where one is
-/// the only copy for a set of words nothing is sent to `to`. An `Err` is why `to`
+/// the only copy for a set of words nothing is sent to `to`. Without a `from`, as where the vault
+/// the drive was on is gone, both are this device's alone. An `Err` is why `to`
 /// may not be moved to. `Ok` with nothing sent where neither holds a copy.
-async fn carry_recovery(user_id: &str, mine: &Recovery, from: &dyn VaultEnd, to: &dyn VaultEnd) -> Result<(), NotCarried> {
+async fn carry_recovery(user_id: &str, mine: &Recovery, from: Option<&dyn VaultEnd>, to: &dyn VaultEnd) -> Result<(), NotCarried> {
     use kotton_identity::provisioning::{recovery_copies_to_hand, serves_every_copy, ToHand};
-    let theirs = from.recovery(user_id).await.map_err(NotCarried::FromUnread)?;
+    let theirs = match from {
+        Some(from) => from.recovery(user_id).await.map_err(NotCarried::FromUnread)?,
+        None => Recovery::default(),
+    };
     let (log, begins) = if theirs.log.len() > mine.log.len() { (&theirs.log, &mine.log) } else { (&mine.log, &theirs.log) };
     if !log.starts_with(begins) {
         return Err(NotCarried::AnotherHistory);
@@ -1810,7 +1868,48 @@ pub async fn hand_on_what_gets_back_in(
     let mine = Recovery::here(runtime, user_id).map_err(|e| NotCarried::DoesNotRead(e.to_string()))?;
     let from = dial(runtime, from, user_id).await.map_err(|e| NotCarried::FromUnanswered(e.to_string()))?;
     let to = dial(runtime, to, user_id).await.map_err(|e| NotCarried::ToUnanswered(e.to_string()))?;
-    carry_recovery(user_id, &mine, &PeerEnd(from, None), &PeerEnd(to, None)).await
+    carry_recovery(user_id, &mine, Some(&PeerEnd(from, None)), &PeerEnd(to, None)).await
+}
+
+/// How many sets of `user_id`'s recovery words get them back in by this device's log, and of how
+/// many of those this device holds the sealed copy: what it can hand a vault on where there is no
+/// other to read from ([`let_go_once_served`]).
+pub fn words_with_a_copy_here(runtime: &DeviceRuntime, user_id: &str) -> io::Result<(usize, usize)> {
+    let Recovery { log, copies } = Recovery::here(runtime, user_id)?;
+    kotton_identity::provisioning::words_with_a_copy(copies.as_deref(), &log)
+        .map_err(|e| io::Error::other(format!("this device could not read what gets you back in: {e:#}")))
+}
+
+/// **Do `lets_go`, which lets go of a vault that is gone, once `to` serves back what lets the person
+/// back in** ([`carry_recovery`]), and never before. `from` is a vault that keeps the drive now, which
+/// may be `to` itself; where none does, what is handed on is this device's alone.
+pub async fn let_go_once_served<T>(
+    runtime: &DeviceRuntime,
+    user_id: &str,
+    from: Option<&PairedNode>,
+    to: &PairedNode,
+    lets_go: impl std::future::Future<Output = T>,
+) -> Result<T, NotCarried> {
+    let mine = Recovery::here(runtime, user_id).map_err(|e| NotCarried::DoesNotRead(e.to_string()))?;
+    let to_end = PeerEnd(dial(runtime, to, user_id).await.map_err(|e| NotCarried::ToUnanswered(e.to_string()))?, None);
+    let from = match from {
+        Some(from) if from.public_key != to.public_key => {
+            Some(PeerEnd(dial(runtime, from, user_id).await.map_err(|e| NotCarried::FromUnanswered(e.to_string()))?, None))
+        }
+        from => from.map(|_| PeerEnd(to_end.0.clone(), None)),
+    };
+    served_then(user_id, &mine, from.as_ref().map(|from| from as &dyn VaultEnd), &to_end, lets_go).await
+}
+
+async fn served_then<T>(
+    user_id: &str,
+    mine: &Recovery,
+    from: Option<&dyn VaultEnd>,
+    to: &dyn VaultEnd,
+    lets_go: impl std::future::Future<Output = T>,
+) -> Result<T, NotCarried> {
+    carry_recovery(user_id, mine, from, to).await?;
+    Ok(lets_go.await)
 }
 
 /// Which computer a move that could not hand on what gets a person back in is run from.
@@ -1837,7 +1936,7 @@ pub async fn carry_and_settle(
 ) -> Settled {
     let mut refused = Vec::new();
     let carried = async {
-        carry_recovery(user_id, mine, from, to).await.map_err(|why| why.to_string())?;
+        carry_recovery(user_id, mine, Some(from), to).await.map_err(|why| why.to_string())?;
         let listed = from.objects().await.map_err(|e| format!("the drive could not be listed: {e}"))?;
         let (wanted, not_canonical) = admit_listing(listed);
         if !not_canonical.is_empty() {
@@ -1905,7 +2004,7 @@ pub async fn top_up_and_settle(
 ) -> Settled {
     let mut refused = Vec::new();
     let topped = async {
-        carry_recovery(user_id, mine, from, to).await.map_err(|why| why.to_string())?;
+        carry_recovery(user_id, mine, Some(from), to).await.map_err(|why| why.to_string())?;
         let listed = from.objects().await.map_err(|e| format!("the tree it left could not be listed: {e}"))?;
         let (wanted, not_canonical) = admit_listing(listed);
         if !not_canonical.is_empty() {
@@ -3002,7 +3101,7 @@ mod tests {
         let kept = |at: usize| with(Some(copies[at].clone()));
         let end = |recovery: Recovery, drops_recovery| Fake { recovery: Mutex::new(recovery), drops_recovery, ..Fake::default() };
         for served in [Recovery::default(), kept(1)] {
-            let why = carry_recovery("alice", &kept(0), &end(kept(0), false), &end(served, true)).await.unwrap_err();
+            let why = carry_recovery("alice", &kept(0), Some(&end(kept(0), false)), &end(served, true)).await.unwrap_err();
             assert!(matches!(why, NotCarried::NotKept(_)), "{why:?}");
             assert!(why.to_string().starts_with("the other storage could not keep what gets you back in: "), "{why}");
         }
@@ -3015,15 +3114,53 @@ mod tests {
             (Recovery { log: fork, copies: None }, NotCarried::AnotherHistory, "another history of your keys"),
         ] {
             let to = end(Recovery::default(), false);
-            let why = carry_recovery("alice", &with(None), &end(theirs, false), &to).await.unwrap_err();
+            let why = carry_recovery("alice", &with(None), Some(&end(theirs, false)), &to).await.unwrap_err();
             assert!(why.to_string().contains(says), "{why}");
             assert_eq!(why, kind);
             assert!(to.told().is_empty(), "the other was told {:?}", to.told());
         }
 
         let to = end(Recovery::default(), false);
-        assert_eq!(carry_recovery("alice", &kept(0), &end(kept(0), false), &to).await, Ok(()));
+        assert_eq!(carry_recovery("alice", &kept(0), Some(&end(kept(0), false)), &to).await, Ok(()));
         assert_eq!(to.told(), ["RecoveryStore"]);
+    }
+
+    /// **With no host to read from, what gets a person back in is this device's own**: its log and the
+    /// copy it has are what the other is handed and serves back. A device with no copy hands none.
+    #[tokio::test]
+    async fn what_gets_a_person_back_in_is_handed_on_with_no_host_to_read_from() {
+        let words = [[3; 32]];
+        let (log, copies) = recoverable(&words, &[&words]);
+        let mine = Recovery { log: log.clone(), copies: Some(copies[0].clone()) };
+        let to = Fake::default();
+        assert_eq!(carry_recovery("alice", &mine, None, &to).await, Ok(()));
+        let served = to.recovery("alice").await.unwrap();
+        assert!(served.log == log, "the other serves another log");
+        let of = |file: &str| serde_json::from_str::<serde_json::Value>(file).unwrap()["copies"].clone();
+        assert_eq!(of(&served.copies.expect("the other serves a copy")), of(&copies[0]));
+
+        let to = Fake::default();
+        assert_eq!(carry_recovery("alice", &Recovery { log, copies: None }, None, &to).await, Ok(()));
+        assert!(to.told().is_empty(), "the other was told {:?}", to.told());
+    }
+
+    /// **A host that is gone is let go of only after the other serves the copy back.** What lets go
+    /// of it reads, as it runs, what the other serves by then; a host that serves nothing back, or
+    /// another copy, has it never run.
+    #[tokio::test]
+    async fn a_gone_host_is_let_go_only_after_the_other_serves_the_copy_back() {
+        let words = [[3; 32]];
+        let (log, copies) = recoverable(&words, &[&words, &words]);
+        let kept = |at: usize| Recovery { log: log.clone(), copies: Some(copies[at].clone()) };
+        for served in [Recovery::default(), kept(1)] {
+            let (to, gone) = (Fake { recovery: Mutex::new(served), drops_recovery: true, ..Fake::default() }, AtomicBool::new(false));
+            let why = served_then("alice", &kept(0), None, &to, async { gone.store(true, Ordering::SeqCst) }).await.unwrap_err();
+            assert!(matches!(why, NotCarried::NotKept(_)), "{why:?}");
+            assert!(!gone.into_inner(), "the host was let go of");
+        }
+        let to = Fake::default();
+        let served = served_then("alice", &kept(0), None, &to, async { to.recovery("alice").await.unwrap() }).await.unwrap();
+        assert!(served.log == log && served.copies.is_some(), "the host was let go of before the other served the copy");
     }
 
     /// **A log that differs is not moved on**: where the old host's is another history than this

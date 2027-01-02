@@ -409,14 +409,27 @@ impl UserStore {
     /// `path` in the person's tree on `mount` is in — kept whole, or fetched since — so
     /// reading it asks no drive. `false` for a path the index does not name.
     pub async fn kept_here(&self, mount: &str, path: &str) -> Result<bool> {
-        let local = self.get_remote(mount).ok_or_else(|| anyhow!("Local mount '{mount}' not found"))?;
         let key = crate::fs_view::rooted_key(super::files::PERSON_TREE_ROOT, path);
-        let named = |p: &str| p == key;
-        let Some(holding) = local.packs_holding(&named).await? else {
-            return Ok(true);
+        Ok(self.packs_are_here(mount, &|p| p == key).await?.unwrap_or(false))
+    }
+
+    /// Whether this device holds, here, the content of every file the index names in the person's
+    /// tree on `mount` ([`Self::kept_here`]): all of it that this device has heard of, and so
+    /// nothing of a drive this device has not synced with.
+    pub async fn all_kept_here(&self, mount: &str) -> Result<bool> {
+        let in_tree = |p: &str| p.strip_prefix(super::files::PERSON_TREE_ROOT).is_some_and(|rest| rest.starts_with('/'));
+        Ok(self.packs_are_here(mount, &in_tree).await?.unwrap_or(true))
+    }
+
+    /// Whether every pack with content of a file that is `named` is here. `None` where the index
+    /// names no pack of any.
+    async fn packs_are_here(&self, mount: &str, named: &(dyn for<'p> Fn(&'p str) -> bool + Send + Sync)) -> Result<Option<bool>> {
+        let local = self.get_remote(mount).ok_or_else(|| anyhow!("Local mount '{mount}' not found"))?;
+        let Some(holding) = local.packs_holding(named).await? else {
+            return Ok(Some(true));
         };
         if holding.is_empty() {
-            return Ok(false);
+            return Ok(None);
         }
         let here: BTreeSet<String> = local
             .list_sealed(Path::new(crate::packed::PACK_PREFIX))
@@ -424,7 +437,7 @@ impl UserStore {
             .into_iter()
             .map(|m| m.key)
             .collect();
-        Ok(holding.keys().all(|id| here.contains(id.as_str())))
+        Ok(Some(holding.keys().all(|id| here.contains(id.as_str()))))
     }
 }
 
@@ -1786,6 +1799,7 @@ mod keep_tests {
         assert!(report.short.is_empty(), "{report:?}");
         assert!(b.kept_here("local", "/photos/a.jpg").await.unwrap(), "the photo was not kept");
         assert!(!b.kept_here("local", "/notes/b.md").await.unwrap(), "the note was kept, which nothing pins");
+        assert!(!b.all_kept_here("local").await.unwrap(), "the note is not here, and all was said to be");
         assert_eq!(b.read_file("/photos/a.jpg").await.unwrap(), photo);
         let listed = b.list_files("/notes").await.unwrap();
         assert!(format!("{listed:?}").contains("b.md"), "the index does not name the note: {listed:?}");
@@ -1794,6 +1808,7 @@ mod keep_tests {
         b.lend_pack_source(Arc::new(FromDrive(Arc::clone(&the_drive))));
         assert_eq!(b.read_file("/notes/b.md").await.unwrap(), b"a note", "fetched on open");
         assert!(b.kept_here("local", "/notes/b.md").await.unwrap(), "what was opened is kept");
+        assert!(b.all_kept_here("local").await.unwrap(), "each was kept or opened");
 
         // Room for all B holds but the note's pack, which no pin keeps: it goes.
         let held = |rt: &UserStore| {

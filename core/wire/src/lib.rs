@@ -103,7 +103,7 @@ pub use remote::{RemoteBackend, RemoteConfig, SyncResult};
 pub use rendezvous::RendezvousStatusInfo;
 pub use runner::{RunnerInput, RunnerMessage, RunnerOp, RunnerOutput};
 pub use kuid_ipc::{
-    ClosingWhy, CompositorEvent, ComputerPick, CopiesAsked, Doing, DriveCard, DriveCardAnswer, DriveHolds, DriveKeeper, DriveNameRefusal, FoundHost, FromCompositor, GivenRefusal, HostChangeStop, HostStop, KuidRequest, KuidResponse, LineRefusal, Looked, OutsideAnswer, OutsideHow, PassphraseRefusal, PlatformPrompt, PromptAnswer, RecoverStop, UnlockRefusal, WelcomeRefusal, WhyPassphrase, WordsRefusal,
+    ClosingWhy, CompositorEvent, ComputerPick, CopiesAsked, Doing, DriveCard, DriveCardAnswer, DriveHolds, DriveKeeper, DriveNameRefusal, EarlierWords, FoundHost, FromCompositor, GivenRefusal, HostChangeStop, HostStop, KuidRequest, KuidResponse, LineRefusal, Looked, OutsideAnswer, OutsideHow, PassphraseRefusal, PlatformPrompt, PromptAnswer, RecoverStop, UnlockRefusal, WelcomeRefusal, WhyPassphrase, WordsRefusal,
 };
 pub use surface::{
     HostWindow, PanelEdge, SurfaceHandle, SurfaceRole, SurfaceSpec, WindowView,

@@ -465,6 +465,15 @@ pub async fn first(db: &Arc<SqlitePool>, user_id: &str) -> io::Result<Option<Dri
     })
 }
 
+/// Whether `user_id`'s drive whose id is `drive`, as the vault under `vault_key` keeps it, is the
+/// one this device's tree last synced with, or that this device made ([`mark_synced`]). Of one it
+/// never synced with this device has heard of no file.
+pub async fn has_synced(db: &Arc<SqlitePool>, user_id: &str, drive: &str, vault_key: &[u8; 32]) -> io::Result<bool> {
+    let marked = sqlx::query("SELECT 1 FROM drives WHERE user_id = ? AND drive_id = ? AND vault_key = ? AND synced = 1");
+    let marked = marked.bind(user_id).bind(drive).bind(vault_key.as_slice()).fetch_optional(db.as_ref());
+    Ok(marked.await.map_err(db_err)?.is_some())
+}
+
 /// Mark the drive at `vault_key` and `tree` as the copy of `personal` this
 /// device's tree syncs with, and no other ([`first`]): what a pass that synced
 /// with it, and the device that made it, write. A row that is not a copy of
@@ -554,6 +563,46 @@ pub async fn end_move(db: &Arc<SqlitePool>, user_id: &str) -> io::Result<()> {
         .await
         .map_err(db_err)?;
     Ok(())
+}
+
+/// **A drive whose host its person said is gone, until another keeps it** (migration 0045). Between
+/// the two no host keeps the drive, and this is what says where it is to be made. This device's own,
+/// and never sent anywhere.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Replacing {
+    /// The key of the host that is gone. Where a second one is gone too, it is the first still:
+    /// what says that the drive is being replaced is that this device has let go of it.
+    pub gone: [u8; 32],
+    /// The key of the host that is to keep the drive.
+    pub to: [u8; 32],
+    /// [`Drive::called`].
+    pub called: Option<String>,
+}
+
+/// Write how `user_id`'s drive whose id is `drive` is being replaced, over what was written before.
+pub async fn begin_replace(db: &Arc<SqlitePool>, user_id: &str, drive: &str, replacing: &Replacing) -> io::Result<()> {
+    let Replacing { gone, to, called } = replacing;
+    let row = sqlx::query("INSERT OR REPLACE INTO drive_replaced (user_id, drive_id, gone, to_host, called) VALUES (?, ?, ?, ?, ?)");
+    let row = row.bind(user_id).bind(drive).bind(gone.as_slice()).bind(to.as_slice()).bind(called);
+    row.execute(db.as_ref()).await.map(drop).map_err(db_err)
+}
+
+/// How `user_id`'s drive whose id is `drive` is being replaced, if it is. Where this device still has
+/// the host that is gone, nothing was let go of, and it is not.
+pub async fn replace_begun(db: &Arc<SqlitePool>, user_id: &str, drive: &str) -> io::Result<Option<Replacing>> {
+    let row = sqlx::query_as("SELECT gone, to_host, called FROM drive_replaced WHERE user_id = ? AND drive_id = ?");
+    let row: Option<(Vec<u8>, Vec<u8>, Option<String>)> = row.bind(user_id).bind(drive).fetch_optional(db.as_ref()).await.map_err(db_err)?;
+    let Some((gone, to, called)) = row else { return Ok(None) };
+    let key = |key: Vec<u8>| <[u8; 32]>::try_from(key).map_err(|_| io::Error::other("corrupt host key in drive_replaced"));
+    let replacing = Replacing { gone: key(gone)?, to: key(to)?, called };
+    Ok(super::db::paired_node_for_key(db, user_id, &replacing.gone).await?.is_none().then_some(replacing))
+}
+
+/// Forget that `user_id`'s drive whose id is `drive` was being replaced: another host keeps it, or
+/// nothing was let go of.
+pub async fn end_replace(db: &Arc<SqlitePool>, user_id: &str, drive: &str) -> io::Result<()> {
+    let row = sqlx::query("DELETE FROM drive_replaced WHERE user_id = ? AND drive_id = ?").bind(user_id).bind(drive);
+    row.execute(db.as_ref()).await.map(drop).map_err(db_err)
 }
 
 async fn read(db: &Arc<SqlitePool>, user_id: &str, vaults_only: bool) -> io::Result<Vec<Drive>> {
